@@ -352,10 +352,11 @@ machine reads paths the Unix way, whatever computer shows it.
 The Changes panel shows the focused repo's diff by scope: Unstaged (with new
 files), Staged, Commit (a picked commit), Branch (from where it left a picked
 branch, with uncommitted and new files) or Last turn (what the latest agent turn
-changed; it needs `sh`, and turns count once the panel has been opened). The branch
-pill shows the branch and switches it with `git switch`, which refuses to overwrite
-uncommitted work. A small diff stacks every file in one scroll, each foldable by its
-header, and the filterable file tree beside it scrolls to a file; a large one (over 128
+changed; it needs `sh`, and turns count once the panel has been opened). The file tree
+refreshes as files and folders change, including when the focused terminal's folder moves
+or is removed inside the repo. The branch pill switches branches with `git switch`,
+which refuses to overwrite uncommitted work. A small diff stacks every file in one scroll,
+each foldable by its header. The tree beside it scrolls to a file. A large diff (over 128
 files or 6,000 changed lines) shows one file at a time, picked in the tree. A file's
 header steps to the next or previous file. The expand button widens the panel; the pill
 of tools finds a file by name, compares side by side and shows the tree, and its `…`
@@ -364,8 +365,7 @@ stay until sent to one of the space's agents with `hc send`. On a changed line, 
 offers its hunk's Stage or Unstage and Revert; a file header's hover `…` and the toolbar's
 do the same for a file and the whole diff. A revert always asks first and can't
 be undone. Cmd-click (Ctrl-click) a line opens it in Cursor, VS Code or Zed,
-else the system's app. Commit takes what's staged, or everything if nothing is, by its
-button, Enter or `cmd-enter` (`ctrl-enter`).
+else the system's app.
 
 In the expanded sidebar footer, the three-dot **More actions** menu beside **Settings** offers
 **Add machine** and **Customize**. Use ↑ or ↓ and Enter to choose an action.
