@@ -36,7 +36,6 @@ const minus = "\u2212";
 const CONTROL_ICONS = {
   __proto__: null,
   branch: "git-branch-outline",
-  commit: "heroicons/document-check",
   "find-in-diff": "heroicons/magnifying-glass",
   "split-view": "split-diff-outline",
   "file-tree": "file-tree-outline",
@@ -77,17 +76,6 @@ export default class Changes extends View {
     this.job = null; this.spans = new Map();
     this.handle = cx.focus_handle();
     this.scroll = VirtualListScrollHandle.new(); this.treeScroll = VirtualListScrollHandle.new(); this.jumpScroll = VirtualListScrollHandle.new();
-
-    this.message = "";
-    this.input = InputState.new({ placeholder: "Commit message" });
-    this.input.on("change", (_e, cx) => {
-      const had = Boolean(this.message.trim());
-      this.message = this.input.value();
-      if (had !== Boolean(this.message.trim())) cx.notify();
-    });
-    this.input.on("submit", (_e, cx) => this.commit(cx));
-    this.input.on("focus", (_e, cx) => { this.typing = true; cx.notify(); });
-    this.input.on("blur", (_e, cx) => { this.typing = false; cx.notify(); });
 
     this.filter = "";
     this.filterInput = InputState.new({ placeholder: "Filter files" });
@@ -144,7 +132,7 @@ export default class Changes extends View {
   reset(context) {
     this.context = context; this.root = null; this.spec = null; this.raw = null; this.files = []; this.open = null;
     this.gaps = new Map(); this.shutDirs = new Set(); this.shut = new Set(); this.tooLong = false; this.error = null; this.note = null; this.empty = null;
-    this.watched = null; this.large = false; this.limited = false; this.message = ""; this.input.set_value("");
+    this.watched = null; this.large = false; this.limited = false;
     this.draft = null; this.comments = []; this.viewed = {}; this.loadedRoot = null; this.branch = null;
     this.compose();
   }
@@ -173,9 +161,15 @@ export default class Changes extends View {
     this.behind = false;
     this.loading = true; this.loadStarted = Date.now();
     const gen = this.gen, current = () => key() === context && gen === this.gen;
+    const previousRoot = this.root;
+    const findRoot = (cwd) => exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
     cx.spawn(async (cx) => {
       try {
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
+        const top = await findRoot(cwd).catch((error) => {
+          // A terminal can keep reporting its old cwd after that folder is moved or removed.
+          if (!previousRoot || previousRoot === cwd || !current()) throw error;
+          return findRoot(previousRoot);
+        });
         if (!current()) return;
         if (top.code !== 0) { this.root = null; this.spec = null; this.error = "Not a git repository"; this.clear(null); return; }
         const root = top.stdout.trim(), git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
@@ -646,29 +640,6 @@ export default class Changes extends View {
       finally { await fs.unlink(path).catch(() => {}); }
     }
     if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
-  }
-
-  canCommit() {
-    return Boolean(this.message.trim() && this.root && !this.busy && !this.loading && (this.scope !== "staged" || this.files.length));
-  }
-
-  // What's staged is committed as it stands; with nothing staged, everything is.
-  commit(cx) {
-    if (!this.canCommit() || this.context !== key()) return;
-    const { root, on, context } = this, message = this.message.trim();
-    this.busy = true; this.note = null;
-    cx.spawn(async (cx) => {
-      try {
-        const staged = await exec("git", ["diff", "--cached", "--quiet"], { cwd: root, on });
-        for (const args of [...(staged.code === 0 ? [["add", "-A"]] : []), ["commit", "-m", message]]) {
-          const r = await exec("git", args, { cwd: root, on });
-          if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
-        }
-        if (key() === context) { this.message = ""; this.input.set_value(""); }
-      } catch (e) { if (key() === context) this.note = `Commit failed: ${e?.message ?? e}`; }
-      finally { this.busy = false; this.raw = null; this.refresh(cx); cx.notify(); }
-    });
-    cx.notify();
   }
 
   openInEditor(path, line, cx) {
@@ -1255,19 +1226,10 @@ export default class Changes extends View {
       .child(control);
   }
 
-  commitBar(t) {
-    const enabled = this.canCommit(), files = plural(this.files.length, "file").toUpperCase();
+  changeSummary(t) {
+    const files = plural(this.files.length, "file").toUpperCase();
     const staged = this.staged ? `${this.staged} STAGED` : "NOTHING STAGED";
-    return h_flex().flex_none().pl(14).pr(8).py(8).gap(8).items_center()
-      .child(spaced(`${staged} · ${files}`, 10.5, 0.1).text_color(t.label))
-      .child(h_flex().id("commit-message").flex_1().min_w(0).h(34).px(11).gap(6).items_center().rounded(11).bg(this.typing ? t.selected : t.pill).border_1().border_color(t.pill_ring).cursor_text()
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .on_key_down((e, cx) => { if (e.key === "enter" && (e.modifiers.platform || e.modifiers.control)) { cx.stop_propagation(); this.commit(cx); } })
-        .child(div().flex_1().min_w(0).child(Input.new(this.input).h_full().text_size(13).text_color(t.foreground)))
-        .child(div().flex_none().font_family(MONO).text_size(10.5).text_color(t.label).child(window()?.platform === "macos" ? "\u2318\u21b5" : "Ctrl \u21b5")))
-      .child(h_flex().id("commit").h(34).px(15).gap(6).flex_none().items_center().rounded(11).bg(t.accent).text_color(t.accent_foreground).text_size(13.5).font_medium()
-        .when(!enabled, (e) => e.opacity(0.55)).when(enabled, (e) => e.cursor_pointer()).on_click((_e, cx) => this.commit(cx))
-        .child(icon("commit", 16)).child(this.busy ? "Committing…" : "Commit"));
+    return h_flex().flex_none().px(14).py(8).child(spaced(`${staged} · ${files}`, 10.5, 0.1).text_color(t.label));
   }
 
   treeRow(row, t) {
@@ -1313,7 +1275,6 @@ export default class Changes extends View {
     this.tones = this.toned(t);
     this.paintSome(12);
     if (this.job) this.paintRest(cx);
-    const canCommit = this.scope === "unstaged" || this.scope === "staged";
     const diff = v_flex().flex_1().min_w(0).min_h(0).h_full().rounded(18).overflow_hidden().bg(t.card).border_1().border_color(t.card_border)
       .when(Boolean(file) && this.oneFile(), (el) => el.child(this.fileHeader(file, t)))
       .child(hasRows ? this.diffList(t) : this.emptyState(t))
@@ -1326,11 +1287,10 @@ export default class Changes extends View {
       .on_key_down((e, cx) => {
         if (e.key !== "escape") return;
         if (this.draft) { this.draft = null; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
-        else if (this.typing) { this.typing = false; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
       })
       .child(panelHeader(t, "changes"))
       .child(this.toolbar(t))
       .child(h_flex().flex_1().min_h(0).px(8).child(diff).child(this.treePane(t)))
-      .child(canCommit ? this.commitBar(t) : div().h(8).flex_none());
+      .child(this.scope === "unstaged" || this.scope === "staged" ? this.changeSummary(t) : div().h(8).flex_none());
   }
 }

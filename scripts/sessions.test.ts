@@ -581,7 +581,9 @@ test("a session file that goes away keeps the last result", async () => {
 });
 
 test("a change to another agent's session reads nothing here", async () => {
-  await one([said({ id: "m1", read: 100000 })]);
+  // A short ID can also occur in the temporary path the watcher reports.
+  const sessionId = "dae6ed21-989c-42fc-b06c-7d9ad0d1c1aa";
+  await one([said({ id: "m1", read: 100000 })], 101, sessionId);
   const reads = state.execs.length;
   state.watchers.shift()([fileOf("another")]);
   await ticks();
