@@ -100,6 +100,29 @@ test("Windows reads raw CPU and working-set counters without rounding", () => {
   });
 });
 
+test("readSnapshot prefers the native collector and falls back to exec when absent or failing", async () => {
+  const nativeSnap = snapshot([app], 1000, 400);
+  const neverExec = async () => { throw new Error("exec should not be called"); };
+  expect(await readSnapshot("windows", neverExec, async () => nativeSnap)).toBe(nativeSnap);
+
+  const calls: string[] = [];
+  const winExec = async (cmd: string) => {
+    calls.push(cmd);
+    return {
+      code: 0,
+      stdout: JSON.stringify({
+        appPid: 10, cores: 4, total: 8192, available: 2048, clock: 1000, processClock: 1000, idle: 600,
+        processes: [{ pid: 10, parent: 1, start: 1, cpu: 50, memory: 128 }],
+      }),
+    };
+  };
+  const fromNull = await readSnapshot("windows", winExec, async () => null);
+  expect(fromNull.appPid).toBe(10);
+  const fromError = await readSnapshot("windows", winExec, async () => { throw new Error("native failed"); });
+  expect(fromError.appPid).toBe(10);
+  expect(calls).toEqual(["powershell", "powershell"]);
+});
+
 const native = { linux: "linux", darwin: "macos", win32: "windows" }[process.platform];
 test.skipIf(!native)("the native collector identifies its app parent and returns live host readings", async () => {
   const exec = async (file: string, args: string[]) => {

@@ -15,6 +15,27 @@ export function exec(command: string, args?: string[], options?: { cwd?: string;
 /** Runs `hc` (herdr-core) with the given arguments. Add "--json" for machine output. */
 export function hc(args: string[]): Promise<ExecResult>;
 
+export interface SystemSnapshotProcess {
+  pid: number;
+  parent: number;
+  start: number;
+  cpu: number;
+  memory: number;
+}
+
+export interface SystemSnapshot {
+  appPid: number;
+  cores: number;
+  capacity: number;
+  cpu: { total: number; busy: number } | null;
+  memory: { total: number; available: number } | null;
+  processes: SystemSnapshotProcess[];
+}
+
+/** Reads local host CPU, memory, and process counters off the UI thread where Kavex provides
+ *  a native collector (Windows); resolves to null on platforms whose mods read via `exec`. */
+export function systemSnapshot(): Promise<SystemSnapshot | null>;
+
 /** The user's home directory. */
 export function home(): string;
 /** The app's folder (`~/.config/kavex`, or `$HERDR_APP_HOME`): settings.json, keys.json, layouts/. */

@@ -136,7 +136,15 @@ export function parseWindows(text) {
     memory: memory(total, available), processes };
 }
 
-export async function readSnapshot(platform, exec) {
+export async function readSnapshot(platform, exec, nativeSnapshot) {
+  if (typeof nativeSnapshot === "function") {
+    try {
+      const snapshot = await nativeSnapshot();
+      if (snapshot) return snapshot;
+    } catch {
+      // Fall through to the shell probe if the native collector fails.
+    }
+  }
   if (platform === "windows") {
     const { code, stdout } = await exec("powershell", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS]);
     if (code === 0) return parseWindows(stdout);
