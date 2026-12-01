@@ -529,7 +529,7 @@ test('real report CLI accepts the Pi profile and keeps the token out of the reci
   await fake.start('startup');
   const [status] = store.status(owner.coreId, owner.terminalId, owner.enrollmentId).invocations;
   assert.deepEqual(status.manualCommand, { argv: ['pi', '--agent-dir', agentDir, '--session-dir', sessionDir, '--session', first], cwd,
-    env: { PI_CODING_AGENT_DIR: agentDir, PI_CODING_AGENT_SESSION_DIR: sessionDir } });
+    env: { PI_CODING_AGENT_DIR: agentDir, PI_CODING_AGENT_SESSION_DIR: sessionDir }, unsetEnv: [] });
   assert.doesNotMatch(JSON.stringify(status), new RegExp(entry.token));
   assert.equal(await fake.beforeSwitch('new'), undefined);
   assert.equal(store.status(owner.coreId, owner.terminalId, owner.enrollmentId).invocations[0].manualCommand, null);
@@ -569,5 +569,5 @@ test('Claude hook subprocess keeps runtime output off stdout and rejects malform
   assert.equal(hook.stderr, '');
   const [status] = store.status(owner.coreId, owner.terminalId, owner.enrollmentId).invocations;
   assert.equal(status.automatic, false);
-  assert.deepEqual(status.manualCommand, { argv: ['claude', '--resume', sessionId], cwd, env: {} });
+  assert.deepEqual(status.manualCommand, { argv: ['claude', '--resume', sessionId], cwd, env: {}, unsetEnv: ['CLAUDE_CONFIG_DIR'] });
 });
