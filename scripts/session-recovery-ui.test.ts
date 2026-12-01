@@ -41,6 +41,7 @@ let focuses: number;
 let tasks: Promise<unknown>[];
 let failNext: string | null;
 let shownTerminal: typeof keptTerminal;
+let openTerminals: { address: string }[];
 let coreTerminal: typeof keptTerminal;
 let coreReads: string[][];
 let shownSpaces: { id: string; machine: string | null; active: boolean }[];
@@ -88,7 +89,7 @@ mock.module("herdr", () => ({
     expect(expected).toBe(disk);
     disk = text;
   },
-  terminals: () => [shownTerminal],
+  terminals: () => [shownTerminal, ...openTerminals],
   spaces: () => shownSpaces,
   window: () => ({ platform: "linux" }),
   theme: () => colors,
@@ -144,6 +145,7 @@ beforeEach(() => {
   focuses = 0;
   failNext = null;
   shownTerminal = keptTerminal;
+  openTerminals = [];
   coreTerminal = keptTerminal;
   coreReads = [];
   shownSpaces = [{ id: "local-space", machine: null, active: true }];
@@ -155,7 +157,8 @@ beforeEach(() => {
 
 test("Resume all uses one ticket per eligible session and continues after a failed launch", async () => {
   shownSpaces = [{ id: "remote/space", machine: "remote", active: true }, { id: "local-space", machine: null, active: false }];
-  const common = { phase: "ended", ownerAlive: false, canResume: true, revision: 8 };
+  openTerminals = ["old-c", "old-x", "old-a", "alias-a", "live"].map(address => ({ address }));
+  const common = { phase: "lost", ownerAlive: false, canResume: true, revision: 8 };
   status.invocations = [
     { ...common, agent: "claude", terminalId: "old-c", enrollmentId: "e-c", recordId: "rc", resumeKey: "one" },
     { ...common, agent: "codex", terminalId: "old-x", enrollmentId: "e-x", recordId: "rx", resumeKey: "two" },
@@ -177,13 +180,33 @@ test("Resume all uses one ticket per eligible session and continues after a fail
     name, space: "local-space", folder: "/home/person", background: index > 0,
     argv: [descriptor.node, descriptor.runtime, "resume-start", descriptor.db, String(index + 1).repeat(64)],
   }]));
-  expect(words(draw())).toContain("2 opened · 1 skipped · 1 failed");
+  // The running session is not part of the batch at all.
+  expect(words(draw())).toContain("2 opened · 0 skipped · 1 failed");
   expect(progress).toHaveLength(3);
   expect(progress[0]).toContain("Resuming Claude Code");
   expect(progress[1]).toContain("Resuming Codex");
   expect(progress[2]).toContain("Resuming Antigravity CLI");
   expect(words(draw())).toContain("Kavex could not find this command");
   expect(clipboard).toEqual([]);
+});
+
+test("Resume all leaves clean exits and closed tabs to their own Resume", async () => {
+  openTerminals = [{ address: "t-open" }, { address: "t-exited" }];
+  const common = { agent: "claude", ownerAlive: false, canResume: true, revision: 3 };
+  status.invocations = [
+    { ...common, phase: "lost", terminalId: "t-open", enrollmentId: "e-open", recordId: "open", resumeKey: "open" },
+    { ...common, phase: "ended", terminalId: "t-exited", enrollmentId: "e-exited", recordId: "exited", resumeKey: "exited" },
+    { ...common, phase: "failed", terminalId: "t-closed", enrollmentId: "e-closed", recordId: "closed", resumeKey: "closed" },
+  ];
+  const draw = await open(Recovery);
+  expect(words(draw())).toContain("1 ready");
+  for (const id of ["e-open", "e-exited", "e-closed"]) expect(button(draw(), `recovery-open-${id}`)).toBeDefined();
+  await click(draw, "recovery-resume-all");
+  expect(calls.filter(args => args[4] === "resume-claim").map(args => args[6])).toEqual(["open"]);
+
+  calls = [];
+  await click(draw, "recovery-open-e-exited");
+  expect(calls.filter(args => args[4] === "resume-claim").map(args => args[6])).toEqual(["exited"]);
 });
 
 test("an explicit Resume stages the current helper without enabling new launches and creates a local space when needed", async () => {

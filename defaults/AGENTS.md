@@ -288,65 +288,38 @@ on this screen in `shared("spaces.recent")`.
 
 ## Session recovery
 
-Go to **Settings > Recovery > Open Recovery** and select **Enable recovery**.
-Setup needs Node.js 22.13 or later with SQLite and is available on
-this computer only. New agent launches through Kavex can enroll, including
-`tab.new` and `terminal.open` with the agent in `argv`. Launches typed directly
-in a shell use the agent's ordinary behavior. **Disable for new launches**
-stops future enrollment. After a Kavex update, select **Disable for new
-launches**, then **Enable recovery**, to stage the current helper for
-future launches. Existing supervisors and replay records keep their original
-bundle.
+**Settings > Recovery > Open Recovery** (or `mod.open {name: "session-recovery"}`),
+then **Enable recovery**: this computer only, with Node.js 22.13 or later and
+SQLite. Agents started by Kavex commands (`space.new`, `tab.new`, `pane.split`,
+`terminal.open` with the agent in `argv`) can enroll; an agent typed in a
+shell keeps its ordinary behavior, and a split still closes when its agent
+exits. **Disable for new launches** stops enrolling. A machine-side helper
+keeps exact session records in its own SQLite database (not the
+`kavex.session` labels), in any layout and with the window closed.
 
-Each enrolled core has its own policy. When a compatible core replays an
-eligible record, **Ask** (default) waits for **Resume** or **Skip** while the
-matching terminal's recovery attempt is live and pending. **Automatic** starts
-eligible sessions without asking, and **Workspace only** leaves the restored
-terminal for manual recovery. The machine-side helper works with any layout
-and while the window is closed. It keeps exact session records in its own
-local SQLite database, separate from the `kavex.session` labels used for usage
-and notes. Pi, Crush and Hermes can also report directly to the core, whose
-native recovery runs independently of these choices.
-
-Same-terminal managed replay requires a core with native recovery support.
-Released core 0.1.22 supports the manual path through Kavex, even though a
-development build with native replay reports the same version. Eligible Pi
-1.7.0 sessions can replay after abrupt terminal or core loss while their saved
-replay record is still active and the original launcher is available and still
-passes the version check. A graceful shutdown can end recovery. For
-example, Pi can handle Unix `SIGTERM` and report the same successful exit as
-an intentional quit. Kavex disarms replay on observed exits and shutdown
-signals to keep closed sessions from reopening.
-
-The following launches save one exact session reference,
-which can become historical after a session switch.
-
-- Claude Code 2.1.332 or later in the 2.1 series, with supported interactive
-  flags. On Windows, capture requires a direct executable.
-- Codex 0.172.0 with explicit `--no-daemon` and the current Kavex `SessionStart`
-  hook approved in `/hooks` for that profile.
-- Antigravity CLI 1.4.4 or later in the 1.x series, with title reporting enabled
-  and the updated Kavex title bridge.
-- OpenCode 1.19.6 in the private interactive TUI. A custom TUI config must
-  include the Kavex capture plugin.
-
-DeepSeek Harness and unsupported versions or modes use the ordinary launch
-path. On Windows, a CMD launch also uses that path if capture arguments would
-push the command over CMD's length limit. The agent command registry is broader
-than managed capture.
-
-For saved Claude Code, Codex and Antigravity sessions, **Resume** opens the
-exact saved reference in a new local tab. **Resume all** opens eligible saved
-sessions and skips ones that are running or unavailable. A saved reference
-can be historical after a session switch. Click-to-resume works with the
-released core and can reopen an ended conversation by request.
-
-**Copy resume command** appears for other recoverable agents with a validated exact
-command once the owner is gone and there is no unresolved attempt or
-conflicting managed owner or reservation. Run the command yourself after
-checking that the agent has closed. **Clear stalled attempt** appears for a
-resolvable attempt after its supervisor is gone. Confirm that the former agent
-has closed to release the reservation.
+- **After an interruption**, per core: **Ask** (default) offers **Resume** or
+  **Skip** for a live pending attempt in its terminal, **Automatic** resumes
+  eligible sessions, **Workspace only** leaves the shell for manual recovery.
+  Same-terminal replay covers Pi 1.7.0 and needs a core with native recovery
+  (released core 0.1.22 has none). Kavex never reopens a session whose exit it
+  saw, so a graceful shutdown can end recovery. Pi, Crush and Hermes can also
+  report to the core themselves.
+- **Saved references**: Claude Code 2.1.332+ in 2.1 (a direct executable on
+  Windows), Codex 0.172.0 with `--no-daemon` and the approved Kavex
+  `SessionStart` hook, Antigravity CLI 1.4.4+ in 1.x (titles on, current
+  title bridge), OpenCode 1.19.6's private TUI. A reference can be historical
+  after a session switch. Other agents, versions and modes, DeepSeek Harness,
+  and a Windows CMD launch whose capture arguments would pass CMD's length
+  limit use the ordinary launch.
+- **Resume** opens a saved Claude Code, Codex or Antigravity session in a new
+  local tab, even one that ended. **Resume all** reopens only sessions an
+  interruption left in a tab that is still open: a clean exit or a closed tab
+  needs its own **Resume**.
+- **Updating the helper**: after a Kavex update, **Disable for new launches**
+  then **Enable recovery**. A **Resume** with a helper too old for it stages
+  the current one by itself, keeping the database and the on/off choice.
+- **Copy resume command** (other agents) and **Clear stalled attempt** appear
+  once the owning process is gone. Check that the agent has closed first.
 
 ## Layouts: `layouts/<name>.json`
 

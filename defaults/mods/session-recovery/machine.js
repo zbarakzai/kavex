@@ -1,10 +1,9 @@
 import { appHome, exec, hc, home, readTextFile, run, spaces, window, writeTextFile } from "herdr";
+import { hostPath } from "./shared.js";
 
 const ownerId = /^[a-zA-Z0-9_.:-]{1,200}$/;
-const absolute = (value) => typeof value === "string" && value.length > 0 &&
-  !/[\x00-\x1f\x7f-\x9f]/.test(value) && (window()?.platform === "windows"
-    ? /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i.test(value)
-    : value.startsWith("/"));
+// Node reports these paths itself. Like the app's launch seam, accept any absolute form.
+const absolute = (value) => hostPath(value, { windows: window()?.platform === "windows", device: true });
 const file = () => `${appHome()}/recovery-machines.json`;
 
 // Identical files share an immutable bundle. A core replay can still use its
@@ -21,7 +20,7 @@ new DatabaseSync(":memory:").close();
 const [app, coreId, savedDb] = process.argv.slice(1);
 const dir = p.join(app, "mods", "session-recovery");
 const captureAssets = fs.readdirSync(dir).filter(name => /^capture-[a-z-]+\.(?:mjs|js|ts|json)$/.test(name)).sort();
-const assets = Object.fromEntries(["runtime.mjs", "entry.mjs", "owner-lifetime.mjs", "adapters.js", "capture.js", ...captureAssets]
+const assets = Object.fromEntries(["runtime.mjs", "entry.mjs", "owner-lifetime.mjs", "shared.js", "adapters.js", "capture.js", ...captureAssets]
   .map(name => [name, fs.readFileSync(p.join(dir, name), "utf8")]));
 for (const required of ["capture-pi.ts", "capture-claude.mjs"]) {
   if (!Object.hasOwn(assets, required)) throw new Error("Missing recovery capture asset");

@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { buildResumeCommand, recoveryCapability } from './adapters.js';
 import { isEntryPoint } from './entry.mjs';
 import { holdOwnerLifetime, ownerLifetimeEnded } from './owner-lifetime.mjs';
+import { clickAgents, copyPhases, envValue, hostPath as sharedHostPath, maxManualPacketLength, uuid } from './shared.js';
 
 const runtimePath = fileURLToPath(import.meta.url);
 const windows = process.platform === 'win32';
@@ -21,11 +22,8 @@ const captureDeadlineMs = 30_000;
 const startupLimit = 2;
 const maxReportBytes = 16_384;
 const maxProbeReasonLength = 400;
-const maxManualPacketLength = 16_384;
 const modes = new Set(['ask', 'auto', 'workspace-only']);
-const copyPhases = new Set(['active', 'lost', 'failed', 'skipped', 'workspace-only', 'blocked', 'resolved']);
 const ownerPhases = new Set(['unknown', 'active', 'ending', 'pending', 'approved', 'starting', 'awaiting-capture', 'unconfirmed']);
-const clickAgents = new Set(['claude', 'codex', 'antigravity']);
 const clickTicketMs = 20_000;
 const control = /[\x00-\x1f\x7f-\x9f]/u;
 const opaque = /^[a-f0-9]{32}$/u;
@@ -59,7 +57,9 @@ function sameOwner(row, owner) {
 
 function unresolvedOwner(row) {
   if (row.phase === 'unconfirmed' && row.exact_key !== null) return true;
-  if (clickMayHaveSpawned(row)) return ownerPhases.has(row.phase);
+  // Until a clicked launch reports its exact session, a lost owner may have
+  // left the agent running. Once it reports, it is an ordinary managed session.
+  if (clickMayHaveSpawned(row) && !row.capture_seen) return ownerPhases.has(row.phase);
   return row.source_record_id !== null && row.launched_ms !== null &&
     (['awaiting-capture', 'unconfirmed'].includes(row.phase) || (row.phase === 'ending' && !row.capture_seen));
 }
@@ -133,9 +133,9 @@ function recipePayload(record) {
   return JSON.stringify({ agent, locator: { kind: locator.kind, value: locator.value }, cwd, profileEnv: sorted(profileEnv), launchContext: sorted(launchContext) });
 }
 
+// The helper is handed programs, databases and working folders by the platform.
 function hostPath(path) {
-  if (typeof path !== 'string' || !isAbsolute(path) || !path.isWellFormed() || control.test(path)) return false;
-  return !windows || /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/])/iu.test(path);
+  return sharedHostPath(path, { device: true });
 }
 
 function canonicalPath(path, allowMissing = false) {
@@ -202,7 +202,7 @@ function exactKey(record, identifyPath = pathIdentity) {
     if (canonical === null) return null;
     metadata[name] = canonical;
   }
-  const value = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu.test(session) ? session.toLowerCase() : session;
+  const value = uuid.test(session) ? session.toLowerCase() : session;
   const family = agent === 'opencode2' ? 'opencode' : agent;
   return sha256(JSON.stringify([family, locator.kind, value, sorted(metadata), profile ?? null, launcher ?? null]));
 }
@@ -236,11 +236,6 @@ function piFileKey(canonical) {
 
 function fileExists(path) {
   try { return statSync(path).isFile(); } catch { return false; }
-}
-
-function envValue(env, name) {
-  const key = windows ? Object.keys(env).find(key => key.toUpperCase() === name) : name;
-  return env[key] || undefined;
 }
 
 function profileMatches(record, env, useRecorded) {
@@ -1063,7 +1058,10 @@ function windowsScriptArgumentsRepresentable(argv, env) {
   return true;
 }
 
-function spawnAgent(argv, cwd, env, overrides = {}) {
+// `ordinary` stands in for the shell's own launch of a declined agent. A
+// PowerShell script then gets the shell's words as they are, forwarding them as
+// it would from the shell, so only managed launches need exact arguments.
+function spawnAgent(argv, cwd, env, overrides = {}, { ordinary = false } = {}) {
   const [program, ...args] = argv;
   const options = { cwd, env, stdio: 'inherit', ...overrides };
   if (!windows) return spawn(program, args, options);
@@ -1076,7 +1074,7 @@ function spawnAgent(argv, cwd, env, overrides = {}) {
     return spawn(command.shell, command.args, { ...options, windowsVerbatimArguments: true });
   }
   if (suffix === '.ps1') {
-    if (!windowsScriptArgumentsRepresentable([target, ...args], env)) {
+    if (!ordinary && !windowsScriptArgumentsRepresentable([target, ...args], env)) {
       throw new Error('Agent arguments cannot be represented safely by a PowerShell script shim.');
     }
     const shell = windowsProgram('pwsh.exe', cwd, env) ??
@@ -1232,7 +1230,7 @@ function overlayEnv(env, variables, remove = []) {
 }
 
 function manualPath(path) {
-  return hostPath(path) && !/^[\\/]{2}[?.][\\/]/u.test(path);
+  return sharedHostPath(path);
 }
 
 function manualPacket(encoded, launcher) {
@@ -1326,7 +1324,7 @@ function notice(message) {
   process.stderr.write(`Kavex session recovery: ${message}\n`);
 }
 
-export async function supervise(store, id, token, command, { env = process.env, stdout = process.stdout } = {}) {
+export async function supervise(store, id, token, command, { env = process.env, stdout = process.stdout, ordinary = false } = {}) {
   const native = store && nativeToken(stdout, env);
   let reported = null;
   let stopping = false;
@@ -1371,7 +1369,7 @@ export async function supervise(store, id, token, command, { env = process.env, 
   try {
     const childEnv = store && token ? inheritedChildEnv(env, command.env, token) : env;
     const shim = store && scriptLauncher(command.argv[0], command.cwd, childEnv);
-    child = spawnAgent(command.argv, command.cwd, childEnv);
+    child = spawnAgent(command.argv, command.cwd, childEnv, {}, { ordinary });
     if (native) timer = setInterval(poll, pollMs);
     const result = await new Promise(resolveExit => {
       if (store) child.once('spawn', () => {
@@ -1464,16 +1462,26 @@ async function recover(store, owner, recordId, env, database) {
 
 async function start(owner, agent, argv, env, database) {
   const original = { argv, cwd: process.cwd(), env: {} };
-  const ordinary = () => supervise(null, null, null, original, { env });
+  const ordinary = () => supervise(null, null, null, original, { env, ordinary: true });
   if (!validOwner(owner) || !hostPath(database)) return ordinary();
   const dispatch = await loadCaptureDispatch();
   const capture = await capturedCommand(dispatch, agent, original, env, 'start', database);
   if (!capture.ok) return ordinary();
   let store;
   try { store = openStore(database); } catch { return ordinary(); }
+  let entry = null;
   try {
-    const entry = store.start(owner, agent, process.pid, Boolean(nativeToken(process.stdout, env)), capture.launcher);
-    if (!entry.ok) return entry;
+    entry = store.start(owner, agent, process.pid, Boolean(nativeToken(process.stdout, env)), capture.launcher);
+  } catch {
+    // A busy or unreadable database must not cost the person their agent.
+  }
+  if (!entry?.ok) {
+    // The shell has already handed this launch over: a refusal keeps the
+    // original launch, without recovery.
+    try { store.close(); } catch {}
+    return ordinary();
+  }
+  try {
     return await supervise(store, entry.id, entry.token, capture.command, { env });
   } finally {
     store.close();

@@ -155,28 +155,57 @@ test('a competing owner in a different profile vetoes the final spawn', t => {
   assert.deepEqual(f.store.resumeResult(ticket), { ok: true, state: 'failed', detail: 'duplicate-session' });
 });
 
+function clickLaunch(store, row, pid) {
+  const { ticket } = store.claimResume(core, row.recordId, row.revision);
+  const bound = store.bindResume(ticket, 'new-tab', pid);
+  assert.ok(bound.ok);
+  assert.ok(store.allowResumeSpawn(ticket, bound, true).ok);
+  return bound;
+}
+
 test('a possible spawn with a lost supervisor keeps its reservation until resolution', t => {
   const f = fixture(t);
   const row = saved(f, 'antigravity');
   let live = true;
   const store = openStore(f.db, { isAlive: pid => pid === 700 && live });
   try {
-    const { ticket } = store.claimResume(core, row.recordId, row.revision);
-    const bound = store.bindResume(ticket, 'new-tab', 700);
-    assert.ok(bound.ok);
-    assert.ok(store.allowResumeSpawn(ticket, bound, true).ok);
+    clickLaunch(store, row, 700);
+    live = false;
+    const spawned = store.status(core, 'new-tab').invocations[0];
+    assert.equal(spawned.phase, 'unconfirmed');
+    assert.equal(spawned.canResolve, true);
+    assert.equal(spawned.canResume, false);
+    const refreshed = store.status(core, 'old').invocations[0];
+    assert.equal(store.claimResume(core, row.recordId, refreshed.revision).code, 'duplicate-session');
+    assert.ok(store.decide(spawned.attemptId, spawned.revision, 'resolve').ok);
+    assert.equal(store.status(core, 'old').invocations[0].canResume, true);
+  } finally { store.close(); }
+});
+
+test('a clicked launch that reported its session is resumable after its supervisor is lost', t => {
+  const f = fixture(t);
+  const row = saved(f, 'antigravity');
+  let live = true;
+  const store = openStore(f.db, { isAlive: pid => pid === 700 && live });
+  try {
+    const bound = clickLaunch(store, row, 700);
     const reported = store.report(bound.owner, bound.token, { event: 'exact', generation: 0, sequence: 1,
       locator: { kind: 'id', value: session }, cwd: f.cwd, profileEnv: {}, launchContext: {}, automatic: false }, {});
     assert.equal(reported.generation, 1);
     assert.equal(store.nativeRecord(bound.id), null);
     live = false;
-    const spawned = store.status(core, 'new-tab').invocations[0];
-    assert.equal(spawned.phase, 'unconfirmed');
-    assert.equal(spawned.canResolve, true);
+    const lost = store.status(core, 'new-tab').invocations[0];
+    assert.equal(lost.phase, 'active');
+    assert.equal(lost.ownerAlive, false);
+    assert.equal(lost.canResolve, false);
+    assert.equal(lost.canResume, true);
+    // Either saved row reopens the same session, once.
     const refreshed = store.status(core, 'old').invocations[0];
-    assert.equal(store.claimResume(core, row.recordId, refreshed.revision).code, 'duplicate-session');
-    assert.ok(store.decide(spawned.attemptId, spawned.revision, 'resolve').ok);
-    assert.equal(store.status(core, 'old').invocations[0].canResume, true);
+    assert.equal(refreshed.canResume, true);
+    assert.equal(refreshed.resumeKey, lost.resumeKey);
+    assert.match(store.claimResume(core, row.recordId, refreshed.revision).ticket, /^[a-f0-9]{64}$/u);
+    const again = store.status(core, 'new-tab').invocations[0];
+    assert.equal(store.claimResume(core, again.recordId, again.revision).code, 'duplicate-session');
   } finally { store.close(); }
 });
 

@@ -2,6 +2,7 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { terminals, theme, window } from "herdr";
 import { coreId, enrollment, helper, openSavedTab, resumeRuntime, setEnrollment, terminalOnCore } from "./machine.js";
+import { clickAgents, copyPhases, maxManualPacketLength } from "./shared.js";
 
 const MODES = [
   ["ask", "Ask", "Ask before resuming an eligible session."],
@@ -13,7 +14,6 @@ const AGENT_NAMES = {
   pi: "Pi", claude: "Claude Code", codex: "Codex", antigravity: "Antigravity CLI",
   opencode: "OpenCode", opencode2: "OpenCode", dsh: "DeepSeek Harness",
 };
-const CLICK_AGENTS = new Set(["claude", "codex", "antigravity"]);
 const SKIPPED = new Set(["stale-record", "owner-live", "duplicate-session", "cwd-unavailable"]);
 
 const PHASES = {
@@ -66,7 +66,6 @@ const REASONS = {
 
 const quote = (word) => `'${word.replace(/'/g, "'\\''")}'`;
 const psQuote = (word) => `'${word.replace(/['\u2018\u2019\u201a\u201b]/g, "$&$&")}'`;
-const MAX_MANUAL_PACKET = 16_384;
 
 export function copyCommand(command, windows, transport) {
   if (!command || typeof command.cwd !== "string" || !Array.isArray(command.argv) || !command.argv.length ||
@@ -81,7 +80,7 @@ export function copyCommand(command, windows, transport) {
     const data = encodeURIComponent(JSON.stringify({
       agent: transport.agent, argv: command.argv, cwd: command.cwd, env: command.env, unsetEnv: command.unsetEnv,
     }));
-    if (data.length >= MAX_MANUAL_PACKET) return null;
+    if (data.length >= maxManualPacketLength) return null;
     const runner = [transport.node, transport.runtime, "manual"].map(psQuote).join(" ");
     const name = psQuote(command.argv[0]);
     // PowerShell resolves the file. Node receives the saved words as data and
@@ -90,7 +89,7 @@ export function copyCommand(command, windows, transport) {
       `$program = Microsoft.PowerShell.Core\\Get-Command -Name $name -ErrorAction SilentlyContinue; ` +
       `if ($null -eq $program -or $program.CommandType -notin @('Application','ExternalScript')) { throw 'The saved agent must resolve to a program file.' }; ` +
       `$data = ${psQuote(data)}; ` +
-      `if ($data.Length + $program.Path.Length -gt ${MAX_MANUAL_PACKET}) { throw 'The saved resume command is too long.' }; ` +
+      `if ($data.Length + $program.Path.Length -gt ${maxManualPacketLength}) { throw 'The saved resume command is too long.' }; ` +
       `& ${runner} $data $program.Path }`;
   }
   const unset = command.unsetEnv.flatMap(key => ["-u", key]);
@@ -106,8 +105,7 @@ function phaseOf(row) {
 
 function manualResume(row, entry) {
   if (!row?.recordId || row.canCopy !== true || row.ownerAlive !== false || row.canResolve || row.needsAttention ||
-      row.detail === "duplicate-session" ||
-      !["lost", "failed", "skipped", "workspace-only", "abandoned", "blocked", "resolved"].includes(phaseOf(row))) return null;
+      row.detail === "duplicate-session" || !copyPhases.has(row.phase)) return null;
   return copyCommand(row.manualCommand, window()?.platform === "windows", { ...entry, agent: row.agent });
 }
 
@@ -120,18 +118,20 @@ function keptLiveTerminal(terminal, row) {
 }
 
 function canClickResume(row) {
-  if (!CLICK_AGENTS.has(row.agent) || !row.recordId || row.ownerAlive !== false || row.canResolve || row.needsAttention) return false;
+  if (!clickAgents.has(row.agent) || !row.recordId || row.ownerAlive !== false || row.canResolve || row.needsAttention) return false;
   // A click can refresh an older staged helper. That helper's projection is
   // only a display hint. The updated database authorizes each claim.
   return row.canResume ?? (Boolean(row.manualCommand) && (row.phase === "ended" || row.canCopy === true));
 }
 
-function distinctSaved(rows) {
+// Resume all reopens what an interruption left behind: sessions whose tab is
+// still open (the core never reuses a terminal address). A session that exited
+// cleanly, or whose tab was closed, stays closed unless its own Resume is chosen.
+function resumeAllSessions(rows, addresses) {
   const saved = new Map();
   for (const row of rows) {
-    if (!CLICK_AGENTS.has(row.agent) || !row.recordId) continue;
-    const key = row.resumeKey ?? row.recordId;
-    if (!saved.has(key) || canClickResume(row)) saved.set(key, row);
+    if (row.phase === "ended" || !addresses.has(row.terminalId) || !canClickResume(row)) continue;
+    saved.set(row.resumeKey ?? row.recordId, row);
   }
   return [...saved.values()];
 }
@@ -319,7 +319,7 @@ export default class SessionRecovery extends View {
   session(t, row, terminal) {
     const phase = phaseOf(row);
     const click = canClickResume(row);
-    const command = CLICK_AGENTS.has(row.agent) ? null : manualResume(row, this.entry);
+    const command = clickAgents.has(row.agent) ? null : manualResume(row, this.entry);
     const hasAttempt = row.attemptId && Number.isSafeInteger(row.revision);
     const waiting = hasAttempt && row.ownerAlive && matchesEnrollment(terminal, row) && phase === "pending";
     const canResume = waiting && keptLiveTerminal(terminal, row);
@@ -371,8 +371,8 @@ export default class SessionRecovery extends View {
     const addresses = new Map(terminals().map(terminal => [terminal.address, terminal]));
     const rows = [...(this.status?.invocations ?? []), ...(this.status?.unresolvedAttempts ?? [])];
     const showSessions = rows.length || (this.status && this.entry?.enabled);
-    const saved = distinctSaved(this.status?.invocations ?? []);
-    const ready = saved.filter(canClickResume).length;
+    const interrupted = resumeAllSessions(this.status?.invocations ?? [], addresses);
+    const ready = interrupted.length;
     return v_flex().id("session-recovery").w_full().p(14).gap(9).text_color(t.foreground)
       .child(h_flex().flex_none().gap(8).justify_between().items_center()
         .child(div().text_size(17).font_semibold().child("Session recovery"))
@@ -388,7 +388,7 @@ export default class SessionRecovery extends View {
             .child(div().text_size(11).font_medium().text_color(t.muted).child("Saved sessions"))
             .when(ready > 0, actions => actions.child(h_flex().gap(6).items_center()
               .child(text(t, `${ready} ready`))
-              .child(button(t, "recovery-resume-all", "Resume all", (_e, cx) => this.resumeSaved(saved, true, cx), false, this.busy || this.reading)))))
+              .child(button(t, "recovery-resume-all", "Resume all", (_e, cx) => this.resumeSaved(interrupted, true, cx), false, this.busy || this.reading)))))
           .when(!rows.length, list => list.child(text(t, "Open a supported agent through Kavex to save a session.")))
           .children(rows.map(row => this.session(t, row, addresses.get(row.terminalId))))))
       );

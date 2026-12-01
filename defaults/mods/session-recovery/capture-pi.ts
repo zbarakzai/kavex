@@ -1,6 +1,7 @@
 import { statSync } from 'node:fs';
 import { setTimeout as delay } from 'node:timers/promises';
-import { capturePath, captureProfile, managedCaptureContext, managedReporter } from './capture.js';
+import { captureProfile, managedCaptureContext, managedReporter } from './capture.js';
+import { hostPath } from './shared.js';
 
 type PiContext = {
   cwd: string;
@@ -50,7 +51,7 @@ function warn(ctx: PiContext, message: string) {
 }
 
 function savedSessionFile(file: string | undefined): file is string {
-  if (!file || !capturePath(file)) return false;
+  if (!file || !hostPath(file)) return false;
   try {
     const stat = statSync(file);
     return stat.isFile() && stat.size > 0;
@@ -140,7 +141,7 @@ export function createPiCapture({ report, profileEnv, launchContext }: {
       const { cwd, sessionManager } = ctx;
       const file = sessionManager.getSessionFile();
       const sessionDir = sessionManager.getSessionDir();
-      if (!capturePath(cwd) || !capturePath(sessionDir) || !savedSessionFile(file)) return;
+      if (!hostPath(cwd) || !hostPath(sessionDir) || !savedSessionFile(file)) return;
       // `--session` uses the saved header even after Pi temporarily opens the
       // session in a fallback project. Keep those files available for manual resume.
       const automatic = sessionManager.getHeader()?.cwd === cwd;

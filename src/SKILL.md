@@ -112,8 +112,9 @@ Pi 1.7.0 can handle a shutdown signal and exit as if the person quit, so that
 shutdown may leave the session unrecovered.
 
 **Resume** opens a saved Claude Code, Codex or Antigravity session in a new
-local tab. **Resume all** opens eligible saved sessions and skips running or
-unavailable ones. These actions use the saved reference, which can be
+local tab, even one that ended. **Resume all** reopens only sessions an
+interruption left in a tab that is still open: a clean exit or a closed tab
+needs its own **Resume**. These actions use the saved reference, which can be
 historical after a session switch.
 
 **Copy resume command** is available for other recoverable agents with a validated

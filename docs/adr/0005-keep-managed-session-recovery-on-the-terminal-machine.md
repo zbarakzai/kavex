@@ -15,8 +15,11 @@ need an installed and verified helper on that machine and have no managed setup
 in this change. Existing commands such as `space.new`, `tab.new`, `pane.split`
 and `terminal.open` can enroll a supported `argv`. The internal launch seam
 probes the version and launch mode and rechecks the executable selected by the
-staying shell. A refusal keeps the original launch path. Commands typed
-directly in a shell follow the agent's own behavior.
+staying shell. A refusal keeps the original launch path, including a refusal
+after the shell has handed the launch to the helper. A split, or
+`terminal.open` beside a pane, keeps its direct launch: the shell only hands
+the agent to the helper, and the pane still closes when the agent exits.
+Commands typed directly in a shell follow the agent's own behavior.
 
 `<appHome>/recovery-machines.json` records enabled state and absolute Node,
 runtime and database paths per core ID. Setup verifies Node.js 22.13 or later
@@ -24,7 +27,10 @@ with `node:sqlite` and stages an immutable, content-addressed bundle under
 `<appHome>/recovery-runtimes/`. New launches keep using the enrolled helper
 after the shipped mod is replaced. To stage the current helper for future
 launches, choose **Disable for new launches**, then **Enable recovery**.
-Existing supervisors and replay records keep referring to their original bundle.
+A **Resume** click whose enrolled helper predates click-to-resume also stages
+the current helper for future launches, keeping its database and enabled
+setting. Existing supervisors and replay records keep referring to their
+original bundle.
 
 The machine-local `kavex/session-recovery/recovery.sqlite` database lives under
 `%LOCALAPPDATA%` on Windows and `$XDG_STATE_HOME` or `~/.local/state` on Unix by
@@ -126,9 +132,14 @@ Antigravity references in new local tabs. Each explicit launch spends a
 revisioned ticket against the local database, checks competing owners again
 at spawn, and restores the recorded cwd and profile. The staying shell remains
 available after a launch failure. A live launch without recapture holds its
-reservation. A lost owner after possible spawn requires explicit resolution.
-These clicks can reopen an ended conversation on the released core. They do
-not arm native replay.
+reservation. A lost owner after a possible spawn requires explicit resolution
+until the launch reports its exact session. After that report, a lost owner
+leaves an ordinary saved session that can be resumed again. A session's own
+**Resume** can reopen an ended conversation on the released core. **Resume
+all** only reopens sessions an interruption left in a tab that is still open.
+Core terminal addresses are never reused, so a session whose tab was closed,
+or whose agent exited cleanly, stays closed unless its own **Resume** is
+chosen. These clicks do not arm native replay.
 
 **Copy resume command** is offered for other eligible agents with a validated exact
 command once its owner is gone and the helper finds no unresolved attempt or
@@ -142,3 +153,23 @@ leaves shell input untouched. Using the newest session in a folder can select
 another agent's conversation.
 Synthetic prompts would change the session. Typing a command into a shell or
 replacing a pane would risk interfering with the process that owns it.
+
+## Growing the app's core
+
+The launch seam (`src/recovery.rs`) is new app core: it runs on every local
+launch with an `argv`, reads `recovery-machines.json`, asks the enrolled
+helper, and can rewrite the launch's argv, environment and labels. Answers to
+the three questions in the repository's `AGENTS.md`:
+
+1. Does the app itself act on it? Yes. It changes what the app starts.
+2. Can only the app see it? Yes. The argv of `space.new`, `tab.new`,
+   `pane.split` and `terminal.open` exists only inside the app until the core
+   starts the terminal, whichever layout, mod or `kavex do` asked for it.
+3. Can mods not do it correctly, even with care? Yes. A mod cannot wrap
+   another caller's launch before it starts. Status, policy, the panel and
+   every agent-specific rule stay in the `session-recovery` mod and its helper.
+
+This changes documented behavior. The guide said a lost terminal's original
+command is never run again. A lost terminal still comes back as a shell at its
+address, but with a compatible core and an eligible record its exact agent
+session can now resume there.

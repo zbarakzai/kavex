@@ -1,4 +1,5 @@
-import { capturePath, captureProfile, managedCaptureContext, managedReporter, uuid } from './capture.js';
+import { captureProfile, managedCaptureContext, managedReporter } from './capture.js';
+import { hostPath, uuid } from './shared.js';
 import { isEntryPoint } from './entry.mjs';
 
 export async function captureClaudeStart(payload, env = process.env, report = managedReporter('claude', env)) {
@@ -6,7 +7,7 @@ export async function captureClaudeStart(payload, env = process.env, report = ma
   const profileEnv = captureProfile('claude', env);
   if (!context || !profileEnv || !report || payload?.hook_event_name !== 'SessionStart' || Object.hasOwn(payload, 'agent_id') ||
       !['startup', 'resume'].includes(context.source) || payload.source !== context.source ||
-      typeof payload.session_id !== 'string' || !uuid.test(payload.session_id) || !capturePath(payload.cwd)) return;
+      typeof payload.session_id !== 'string' || !uuid.test(payload.session_id) || !hostPath(payload.cwd)) return;
   const id = payload.session_id.toLowerCase();
   if ((context.source === 'resume' && !context.expectedId) || (context.expectedId && context.expectedId !== id)) return;
 

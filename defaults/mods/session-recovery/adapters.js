@@ -1,6 +1,8 @@
 // A resume recipe describes an explicit selection. The caller verifies its machine,
 // installed agent, effective profile and session ownership before offering any action.
 
+import { uuid } from "./shared.js";
+
 const recordKeys = ["agent", "locator", "cwd", "profileEnv", "launchContext"];
 const locatorKeys = ["kind", "value"];
 const manualReason = "Recovery capture and lifecycle ownership have not been verified for this agent.";
@@ -9,7 +11,6 @@ const usageReason = "Kavex usage metadata does not establish current session own
 const noExactCommand = "No exact native resume command is known for this program.";
 const unknownAgent = "Unknown recovery agent family.";
 
-const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const ampThread = /^T-[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const openCodeId = /^ses_[a-f0-9]{12}[A-Za-z0-9]{14}$/;
 const hermesId = /^\d{8}_\d{6}_[a-z0-9]+$/i;

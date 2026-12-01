@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
-import { dirname, isAbsolute, join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { recoveryCapability } from './adapters.js';
+import { envValue, hostPath, uuid } from './shared.js';
 
 const windows = process.platform === 'win32';
-const control = /[\x00-\x1f\x7f-\x9f]/u;
 const ownerKeys = ['HC_TERMINAL_ID', 'KAVEX_RECOVERY_CORE_ID', 'KAVEX_RECOVERY_ENROLLMENT_ID'];
 const tokenKey = 'KAVEX_RECOVERY_REPORT_TOKEN';
 const contextKey = 'KAVEX_RECOVERY_CAPTURE_CONTEXT';
@@ -14,24 +14,13 @@ const claudeCommands = new Set(['agents', 'attach', 'auth', 'auto-mode', 'chat',
   'setup-token', 'stop', 'ultrareview', 'update', 'upgrade']);
 const claudeEfforts = new Set(['low', 'medium', 'high', 'xhigh', 'max', 'ultracode']);
 const unavailable = { ok: false, code: 'report-unavailable' };
-export const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
-
-function envValue(env, name) {
-  const key = windows ? Object.keys(env).find(key => key.toUpperCase() === name) : name;
-  return env[key] || undefined;
-}
-
-export function capturePath(path) {
-  return typeof path === 'string' && path.isWellFormed() && !control.test(path) && isAbsolute(path) &&
-    (!windows || /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/iu.test(path));
-}
 
 export function captureProfile(agent, env) {
   const profile = {};
   for (const name of recoveryCapability(agent).profileEnvKeys) {
     const value = envValue(env, name);
     if (value === undefined) continue;
-    if (!capturePath(value)) return null;
+    if (!hostPath(value)) return null;
     profile[name] = value;
   }
   return profile;
@@ -50,7 +39,7 @@ function piLaunch(args) {
     } else if (arg === '--agent-dir' || arg === '--session-dir') {
       const key = arg === '--agent-dir' ? 'agentDir' : 'sessionDir';
       const path = args[++i];
-      if (!capturePath(path) || Object.hasOwn(launchContext, key)) return null;
+      if (!hostPath(path) || Object.hasOwn(launchContext, key)) return null;
       launchContext[key] = path;
     } else if (piSessionSelectors.has(arg)) {
       if (selected) return null;
@@ -101,7 +90,7 @@ export function prepareCaptureLaunch(agent, argv, { cwd, env = {}, nodePath, run
   if (agent !== 'pi' && agent !== 'claude') return decline('Managed capture is unavailable for this agent.');
   if (!['start', 'recover'].includes(phase) || !Array.isArray(argv) || !argv[0] ||
       !argv.every(word => typeof word === 'string' && !word.includes('\0')) ||
-      ![cwd, nodePath, runtimePath].every(capturePath)) return decline('Managed launch paths or arguments are unavailable.');
+      ![cwd, nodePath, runtimePath].every(path => hostPath(path))) return decline('Managed launch paths or arguments are unavailable.');
 
   const profile = captureProfile(agent, env);
   if (!profile) return decline('The agent profile requires absolute paths.');
@@ -146,7 +135,7 @@ export function managedCaptureContext(agent, env) {
   const value = envValue(env, contextKey);
   if (!value || value.length > 16_384 || !/^[a-f0-9]{64}$/u.test(envValue(env, tokenKey) ?? '') ||
       !ownerKeys.every(key => /^[a-zA-Z0-9_.:-]{1,200}$/u.test(envValue(env, key) ?? '')) ||
-      !['KAVEX_RECOVERY_DB', 'KAVEX_RECOVERY_NODE', 'KAVEX_RECOVERY_RUNTIME'].every(key => capturePath(envValue(env, key)))) return null;
+      !['KAVEX_RECOVERY_DB', 'KAVEX_RECOVERY_NODE', 'KAVEX_RECOVERY_RUNTIME'].every(key => hostPath(envValue(env, key)))) return null;
   try {
     const context = JSON.parse(value);
     return context?.agent === agent && context.launchContext && typeof context.launchContext === 'object' ? context : null;

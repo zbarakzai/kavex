@@ -2466,8 +2466,11 @@ impl AppWindow {
                 env = managed.env;
                 labels["kavex.recovery-enrollment"] = json!(managed.enrollment);
             }
-            if (staying || enrolled) && !argv.is_empty() {
+            if staying && !argv.is_empty() {
                 argv = Self::agent_argv(argv, on, enrolled);
+            } else if enrolled {
+                // A split keeps its direct launch: no shell stays after the agent.
+                argv = crate::recovery::direct_argv(argv);
             }
             let made = match core.run(argv.clone(), cwd.clone(), labels.clone(), on, &env) {
                 // An agent on a machine without `sh` (Windows): in its PowerShell instead.

@@ -1,4 +1,5 @@
-import { captureContextKey, envValue, openCodeId, openCodePluginId } from './capture-more.js';
+import { captureContextKey, openCodeId, openCodePluginId } from './capture-more.js';
+import { envValue } from './shared.js';
 import { captureNativeReport, contextFrom, sameOpenCodeCwd } from './capture-more-report.mjs';
 
 // OpenCode v1.19.6 TuiPluginModule. The lead must be in the actual TUI route,

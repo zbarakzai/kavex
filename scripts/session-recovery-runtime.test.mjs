@@ -273,6 +273,20 @@ test('Windows preflight declines capture argv that a CMD shim cannot represent',
   assert.deepEqual(syncCli(f, ['status', owner.coreId]).output.invocations, []);
 });
 
+test('a launch the store refuses after the shell handed it over still starts the agent', async t => {
+  const f = scratch(t);
+  const { program, env } = syntheticProgram(f, 'pi', '1.7.0', 'console.log(JSON.stringify(process.argv.slice(2)))');
+  const { openStore } = await import(runtimeUrl);
+  const store = openStore(f.db);
+  f.connections.push(store);
+  // A live managed owner already holds this terminal, so the store refuses.
+  assert.ok(store.start(owner, 'pi', process.pid, false).ok);
+  const launched = syncCli(f, ['start', 'pi', '--', program, 'task'], { env });
+  assert.equal(launched.status, 0);
+  assert.deepEqual(launched.output, ['task']);
+  assert.equal(syncCli(f, ['status', owner.coreId]).output.invocations.length, 1);
+});
+
 test('Windows CMD preflight protects final receiver argv from a trailing backslash', { skip: process.platform !== 'win32' }, t => {
   const f = scratch(t);
   const { program, env } = syntheticProgram(f, 'pi', '1.7.0', 'console.log(JSON.stringify(process.argv.slice(2)))');
@@ -335,20 +349,26 @@ test('runtime CLI and app import bootstrap run through a real directory alias', 
   assert.equal(imported.stdout, '');
 });
 
-test('Windows PowerShell 5.1 preflight and start refuse lossy script arguments', { skip: process.platform !== 'win32' }, t => {
+test('Windows PowerShell 5.1 lossy script arguments decline capture and start as the shell would', { skip: process.platform !== 'win32' }, t => {
   const f = scratch(t);
   const { program, output, env } = powerShellPi(f);
   assert.equal(syncCli(f, ['status', owner.coreId]).output.ok, true);
   const path = join(f.cwd, 'profile with spaces');
-  // Without enrollment, start goes straight to the ordinary spawn path.
-  const ordinary = { ...env, KAVEX_RECOVERY_ENROLLMENT_ID: '' };
-  const start = args => {
-    const result = spawnSync(process.execPath, [runtime, 'start', 'pi', '--', program, ...args], {
-      cwd: f.cwd, env: ordinary, encoding: 'utf8', timeout: 15000,
-    });
+  const received = result => {
     assert.ifError(result.error);
-    return result;
+    assert.equal(result.status, 0, result.stderr);
+    const words = JSON.parse(readFileSync(output, 'utf8'));
+    unlinkSync(output);
+    return words;
   };
+  // The shell's own launch: the script forwards these words with legacy quoting.
+  const shell = args => received(spawnSync(join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), [
+    '-NoLogo', '-NoProfile', '-Command', `& ${[program, ...args].map(word => `'${word.replaceAll("'", "''")}'`).join(' ')}; exit $LASTEXITCODE`,
+  ], { cwd: f.cwd, env, encoding: 'utf8', timeout: 45_000 }));
+  // The helper's ordinary path after a decline.
+  const start = args => received(spawnSync(process.execPath, [runtime, 'start', 'pi', '--', program, ...args], {
+    cwd: f.cwd, env, encoding: 'utf8', timeout: 45_000,
+  }));
   for (const args of [
     ['--agent-dir', path + '\\', 'task'],
     ['before', 'say "hello world"', 'after'],
@@ -356,10 +376,7 @@ test('Windows PowerShell 5.1 preflight and start refuse lossy script arguments',
   ]) {
     assert.deepEqual(syncCli(f, ['probe', 'pi', '--', program, ...args], { env }).output, { ok: false, code: 'capture-unavailable' });
     assert.equal(existsSync(output), false);
-    const refused = start(args);
-    assert.equal(refused.status, 1, refused.stderr);
-    assert.equal(refused.stdout, '');
-    assert.equal(existsSync(output), false);
+    assert.deepEqual(start(args), shell(args));
   }
   assert.deepEqual(syncCli(f, ['status', owner.coreId]).output.invocations, []);
 });
@@ -434,6 +451,7 @@ test('generic probe only exposes bounded single-line planner reasons', t => {
   const localRuntime = join(bundle, 'runtime.mjs');
   copyFileSync(runtime, localRuntime);
   copyFileSync(join(dirname(runtime), 'adapters.js'), join(bundle, 'adapters.js'));
+  copyFileSync(join(dirname(runtime), 'shared.js'), join(bundle, 'shared.js'));
   copyFileSync(join(dirname(runtime), 'entry.mjs'), join(bundle, 'entry.mjs'));
   copyFileSync(join(dirname(runtime), 'owner-lifetime.mjs'), join(bundle, 'owner-lifetime.mjs'));
   writeFileSync(join(bundle, 'capture-more.js'), `

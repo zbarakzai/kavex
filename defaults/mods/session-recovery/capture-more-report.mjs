@@ -2,7 +2,8 @@ import { execFile } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
 import { relative, sep } from 'node:path';
 import { buildResumeCommand, recoveryCapability } from './adapters.js';
-import { captureContextKey, comparablePath, envValue, hostPath, openCodeId, physicalPath, uuid } from './capture-more.js';
+import { captureContextKey, comparablePath, openCodeId, physicalPath } from './capture-more.js';
+import { envValue, hostPath, uuid } from './shared.js';
 import { isEntryPoint } from './entry.mjs';
 
 const tokenKey = 'KAVEX_RECOVERY_REPORT_TOKEN';

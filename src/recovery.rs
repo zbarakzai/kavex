@@ -147,6 +147,8 @@ pub(crate) fn powershell_start(argv: &[String]) -> String {
     // The staying shell can select a longer CMD launcher than the app probe saw.
     // Check its exact argv before any start so a decline can use PowerShell's
     // ordinary quoting and budget, without treating a child exit as a decline.
+    // A PowerShell script the helper declines still starts: its ordinary path
+    // calls the script as this shell would.
     format!(
         "$kavexRecoveryName = [System.Management.Automation.WildcardPattern]::Escape({}); \
          $kavexRecoveryProgram = Microsoft.PowerShell.Core\\Get-Command -Name $kavexRecoveryName -ErrorAction SilentlyContinue; \
@@ -167,6 +169,24 @@ pub(crate) fn powershell_start(argv: &[String]) -> String {
          if (-not $kavexRecoveryManaged) {{ {} }}",
         &name[2..], &payload[2..], powershell_line(original),
     )
+}
+
+/// A managed agent from a launch that runs its program directly (`pane.split`,
+/// `terminal.open` beside a pane). The shell only hands it to the helper and
+/// exits with its code, so the pane still closes when the agent exits.
+pub(crate) fn direct_argv(argv: Vec<String>) -> Vec<String> {
+    if cfg!(windows) {
+        // Like a direct launch, no profile runs. `-Command` alone exits with 0 or 1.
+        let script = format!("{}; exit $LASTEXITCODE", powershell_start(&argv));
+        return vec![crate::window::shell(), "-NoLogo".into(), "-NoProfile".into(), "-Command".into(), script];
+    }
+    posix_direct_argv("sh", argv)
+}
+
+fn posix_direct_argv(sh: &str, argv: Vec<String>) -> Vec<String> {
+    let mut run = vec![sh.into(), "-c".into(), POSIX_START.into(), "sh".into()];
+    run.extend(argv);
+    run
 }
 
 #[cfg(windows)]
@@ -470,5 +490,154 @@ mod tests {
         ]).output().unwrap();
         assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
         assert_eq!(String::from_utf8_lossy(&reply.stdout).trim(), format!("user function: {task}"));
+    }
+
+    fn posix_shell() -> Option<&'static Path> {
+        #[cfg(unix)]
+        let shell = Path::new("/bin/sh");
+        #[cfg(windows)]
+        let shell = Path::new("C:/Program Files/Git/bin/sh.exe");
+        shell.is_file().then_some(shell)
+    }
+
+    // The helper words stand in for Node: printf shows the argv the helper gets.
+    fn helper_lines(stdout: &[u8]) -> Vec<String> {
+        String::from_utf8_lossy(stdout).lines().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn posix_shell_hands_the_resolved_program_and_its_task_to_the_helper() {
+        let Some(shell) = posix_shell() else { return };
+        let task = "a 'quoted' task; $(not-a-command)";
+        let reply = crate::spawn::command(shell).args([
+            "-c", POSIX_START, "sh", "printf", "%s\\n", "start", "pi", "--", "sh", task,
+        ]).output().unwrap();
+        assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+        let lines = helper_lines(&reply.stdout);
+        assert_eq!(lines[..3], ["start", "pi", "--"]);
+        assert!(lines[3].starts_with('/') && lines[3].ends_with("sh"), "{lines:?}");
+        assert_eq!(lines[4..], [task]);
+    }
+
+    #[test]
+    fn fish_hands_the_resolved_program_to_the_helper_and_leaves_functions_alone() {
+        let Some(fish) = ["/usr/bin/fish", "/bin/fish", "/usr/local/bin/fish", "/opt/homebrew/bin/fish"]
+            .into_iter().map(Path::new).find(|path| path.is_file()) else { return };
+        let task = "a 'quoted' task; (not-a-command)";
+        // As launched: `fish -ic <script> <fish> <helper words> <program> <task>`.
+        let run = |script: &str, program: &str| crate::spawn::command(fish).args([
+            "-c", script, "fish", "printf", "%s\\n", "start", "pi", "--", program, task,
+        ]).output().unwrap();
+
+        let reply = run(FISH_START, "sh");
+        assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+        let lines = helper_lines(&reply.stdout);
+        assert_eq!(lines[..3], ["start", "pi", "--"]);
+        assert!(lines[3].starts_with('/') && lines[3].ends_with("sh"), "{lines:?}");
+        assert_eq!(lines[4..], [task]);
+
+        // Fish launches never run functions (`command`), managed or not.
+        let reply = run(&format!("function kavex_fixture_agent; echo function; end; {FISH_START}"), "kavex_fixture_agent");
+        assert!(!reply.status.success());
+        assert!(!String::from_utf8_lossy(&reply.stdout).contains("start"));
+    }
+
+    #[test]
+    fn a_direct_managed_launch_exits_with_the_agent_and_leaves_no_shell() {
+        let Some(shell) = posix_shell() else { return };
+        let shell = shell.to_string_lossy();
+        // The helper is `sh -c 'exit 7'`: the pane's program ends with its code.
+        let run = posix_direct_argv(&shell, ["sh", "-c", "exit 7", "pi", "--", "sh"].map(str::to_owned).to_vec());
+        assert_eq!(run[1..4], ["-c", POSIX_START, "sh"]);
+        assert!(!run[2].contains("exec"));
+        let reply = crate::spawn::command(&run[0]).args(&run[1..]).output().unwrap();
+        assert_eq!(reply.status.code(), Some(7), "{}", String::from_utf8_lossy(&reply.stderr));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_direct_managed_powershell_launch_exits_with_the_agent_and_leaves_no_shell() {
+        let Ok(node) = crate::spawn::command("node.exe")
+            .args(["-p", "process.execPath"]).output() else { return };
+        assert!(node.status.success());
+        let node = String::from_utf8(node.stdout).unwrap().trim().to_owned();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let fixture = std::env::temp_dir().join(format!("kavex-recovery-direct-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let runtime = fixture.join("runtime.mjs");
+        std::fs::write(&runtime, "process.exit(7)").unwrap();
+        let argv = [node.clone(), runtime.to_string_lossy().into_owned(), "start".into(), "pi".into(), "--".into(), node];
+        let run = direct_argv(argv.to_vec());
+        let reply = crate::spawn::command(&run[0]).args(&run[1..]).current_dir(&fixture).output().unwrap();
+        std::fs::remove_file(&runtime).unwrap();
+        std::fs::remove_dir(&fixture).unwrap();
+        assert!(!run.iter().any(|word| word == "-NoExit"));
+        assert_eq!(reply.status.code(), Some(7), "{}", String::from_utf8_lossy(&reply.stderr));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_51_still_starts_a_script_launcher_whose_task_managed_capture_declines() {
+        let Ok(node) = crate::spawn::command("node.exe")
+            .args(["-e", "require('node:sqlite'); console.log(process.execPath)"]).output() else { return };
+        if !node.status.success() { return; } // The runtime requires Node with SQLite.
+        let node = String::from_utf8(node.stdout).unwrap().trim().to_owned();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let fixture = std::env::temp_dir().join(format!("kavex-recovery-ps1-{}-{stamp}", std::process::id()));
+        let bin = fixture.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // The shell picks this script and hands the launch to the helper. Managed
+        // capture declines a quote or a trailing backslash: a script shim can pass
+        // them on with Windows PowerShell's legacy native quoting.
+        let launcher = bin.join("pi.ps1");
+        std::fs::write(&launcher, concat!(
+            "if ($args[0] -eq '--version') { '1.7.0'; exit 0 }\r\n",
+            "Add-Content -LiteralPath (Join-Path $PSScriptRoot '..\\received.txt') -Value ($args -join ' | ')\r\n",
+            "exit 23\r\n",
+        )).unwrap();
+        let system_root = std::env::var("SystemRoot").unwrap();
+        let system32 = Path::new(&system_root).join("System32");
+        let powershell = system32.join("WindowsPowerShell/v1.0/powershell.exe");
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("defaults/mods/session-recovery/runtime.mjs");
+        let entry = Descriptor { enabled: true, node, runtime: runtime.to_string_lossy().into_owned(), db: fixture.join("recovery.sqlite").to_string_lossy().into_owned() };
+        let receiver = fixture.join("received.txt");
+        let env = |command: &mut std::process::Command| {
+            command.env_clear().current_dir(&fixture)
+                .env("SystemRoot", &system_root).env("ComSpec", system32.join("cmd.exe"))
+                .env("Path", &bin).env("PATHEXT", ".CMD;.BAT;.EXE")
+                .env("HC_SESSION", "kavex-ps1-boundary-fixture").env("HC_TERMINAL_ID", "t-fixture")
+                .env("HOME", &fixture).env("USERPROFILE", &fixture).env("APPDATA", &fixture).env("LOCALAPPDATA", &fixture)
+                .env("HERDR_APP_HOME", &fixture).env("TEMP", &fixture).env("TMP", &fixture)
+                // The helper's own PowerShell runs the script for its version check.
+                .env("PSExecutionPolicyPreference", "Bypass")
+                .env("KAVEX_RECOVERY_DB", &entry.db);
+        };
+        let status = || {
+            let mut command = crate::spawn::command(&entry.node);
+            env(&mut command);
+            let reply = command.args([entry.runtime.as_str(), "status", "fixture-core"]).output().unwrap();
+            assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+            serde_json::from_slice::<Value>(&reply.stdout).unwrap()
+        };
+        let run = |argv: &[String]| {
+            let guard = "$selected = Microsoft.PowerShell.Core\\Get-Command -Name 'pi'; \
+                         if ($selected.CommandType -ne 'ExternalScript' -or \
+                             $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { exit 77 }";
+            let start = powershell_start(&entry.launch("fixture-core", "0".repeat(32), "pi", argv).argv);
+            let mut shell = crate::spawn::command(&powershell);
+            env(&mut shell);
+            shell.envs(entry.launch("fixture-core", "0".repeat(32), "pi", &[]).env);
+            let result = shell.args(["-NoLogo", "-NoProfile", "-Command", &format!("{guard}; {start}; exit $LASTEXITCODE")])
+                .output().unwrap();
+            assert_eq!(result.status.code(), Some(23), "{}", String::from_utf8_lossy(&result.stderr));
+            let received = std::fs::read_to_string(&receiver).unwrap();
+            std::fs::remove_file(&receiver).unwrap();
+            received.trim_end().to_owned()
+        };
+
+        assert_eq!(status()["invocations"], json!([]));
+        assert_eq!(run(&["pi".into(), "a \"quoted\" task".into(), "tail \\".into()]), "a \"quoted\" task | tail \\");
+        assert_eq!(status()["invocations"], json!([]));
+        std::fs::remove_dir_all(&fixture).unwrap();
     }
 }

@@ -1,24 +1,13 @@
 import { closeSync, constants, fstatSync, lstatSync, openSync, readSync, realpathSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { recoveryCapability } from './adapters.js';
+import { envValue, hostPath, uuid } from './shared.js';
 
 const windows = process.platform === 'win32';
 export const captureContextKey = 'KAVEX_RECOVERY_CAPTURE_CONTEXT';
-export const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/iu;
 export const openCodeId = /^ses_[a-f0-9]{12}[A-Za-z0-9]{14}$/u;
 export const openCodePluginId = 'kavex.session-recovery.capture';
-
-export function envValue(env, name) {
-  const key = windows ? Object.keys(env).find(key => key.toUpperCase() === name) : name;
-  return env[key] || undefined;
-}
-
-export function hostPath(path) {
-  return typeof path === 'string' && path.isWellFormed() && !/[\x00-\x1f\x7f-\x9f]/u.test(path) &&
-    isAbsolute(path) && (!windows || /^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/iu.test(path)) &&
-    !/^[\\/]{2}[?.][\\/]/u.test(path);
-}
 
 export function comparablePath(path) {
   const full = resolve(path);
@@ -353,7 +342,7 @@ function openCodePluginPath(entry, overlay) {
 export function prepareCaptureLaunch(agent, argv, { cwd, env = {}, nodePath, runtimePath, phase, version } = {}) {
   if (!['start', 'recover'].includes(phase) || !Array.isArray(argv) || !argv[0] ||
       !argv.every(word => typeof word === 'string' && word.isWellFormed() && !word.includes('\0')) ||
-      ![cwd, nodePath, runtimePath].every(hostPath)) return decline('Managed launch paths or arguments are unavailable.');
+      ![cwd, nodePath, runtimePath].every(path => hostPath(path))) return decline('Managed launch paths or arguments are unavailable.');
   if (phase === 'recover') return decline('This agent capture supports manual resume only.');
   const [program, ...args] = argv;
   if (typeof agent !== 'string' || agent !== captureAgentForCommand(program)) return decline('Unknown managed agent launcher or backend.');
