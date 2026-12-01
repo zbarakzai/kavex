@@ -1,5 +1,12 @@
 # Kavex changelog
 
+## [0.8.1] - 2026-12-01
+
+### Fixed
+
+- Recovery stays inside Settings, with simpler controls, less text, and a close button. Escape closes Settings, and reopening it no longer dismisses the new page. (#47)
+- Recovery stops polling and no longer needs a Refresh button. Saving sessions responds immediately, reuses verified setup, and avoids repeated status checks when toggled. (#47)
+
 ## [0.8.0] - 2026-12-01
 
 ### New
