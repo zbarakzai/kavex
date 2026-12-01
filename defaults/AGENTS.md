@@ -457,6 +457,11 @@ percentages are shares of all logical cores. A session includes its terminal
 process tree. Shared pages can appear in more than one resident memory figure.
 RAM appears on the first reading. CPU arrives after a short sampling interval.
 The monitor samples locally while its popup is open and the window is active.
+On Windows it reads native counters through a small helper cached under
+`$HERDR_APP_HOME/cache/system-monitor` (or the normal app home). Its first use
+compiles the helper with Windows PowerShell; later readings run it directly,
+without PowerShell or WMI queries. The cache is disposable and regenerated if
+missing. Processes Windows won't let the current user inspect are unavailable.
 
 Use `mod.open {name: "system-monitor"}` to open it from any layout. Personal
 layouts can set `monitor: true` in the `workspace-status` mod's props to show

@@ -1,6 +1,9 @@
 import { expect, test } from "bun:test";
 import { parseLinux, parseMac, parseWindows, readSnapshot } from "../defaults/mods/system-monitor/collect.js";
 import { measure } from "../defaults/mods/system-monitor/measure.js";
+import { mkdtempSync, readdirSync, rmSync, unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 
 const app = { pid: 10, parent: 1, start: 1, cpu: 200, memory: 80 };
 const shell = { pid: 20, parent: 1, start: 2, cpu: 300, memory: 20 };
@@ -102,22 +105,76 @@ test("Windows reads raw CPU and working-set counters without rounding", () => {
 
 const native = { linux: "linux", darwin: "macos", win32: "windows" }[process.platform];
 test.skipIf(!native)("the native collector identifies its app parent and returns live host readings", async () => {
+  const commands: string[] = [];
   const exec = async (file: string, args: string[]) => {
+    commands.push(file);
     const child = Bun.spawn([file, ...args], { stdout: "pipe", stderr: "pipe" });
     const [code, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
     if (code) throw new Error(stderr || `Collector exited ${code}`);
     return { code, stdout, stderr };
   };
-  const before = await readSnapshot(native, exec);
-  await Bun.sleep(110);
-  const after = await readSnapshot(native, exec);
-  const current = measure(before, after, []);
-  if (native === "macos") expect(before.cpu).toMatchObject({ total: expect.any(Number), busy: expect.any(Number) });
-  expect(after.appPid).toBe(process.pid);
-  expect(after.cores).toBeGreaterThan(0);
-  expect(current.memory.used).toBeGreaterThan(0);
-  expect(current.cpu).toBeGreaterThanOrEqual(0);
-  expect(current.cpu).toBeLessThanOrEqual(100);
-  expect(current.desktop.memory).toBeGreaterThan(0);
-  expect(current.desktop.cpu).toBeGreaterThanOrEqual(0);
+  // Exercise spaces, apostrophes and non-ASCII in a real user's app-home path.
+  const cache = mkdtempSync(join(tmpdir(), "kavex monitor '\u2018\u2019\u201a\u201b test-\u00e9-"));
+  try {
+    const before = await readSnapshot(native, exec, cache);
+    await Bun.sleep(110);
+    commands.length = 0;
+    const after = await readSnapshot(native, exec, cache);
+    const current = measure(before, after, []);
+    if (native === "macos") expect(before.cpu).toMatchObject({ total: expect.any(Number), busy: expect.any(Number) });
+    expect(before.appPid).toBe(process.pid);
+    expect(after.appPid).toBe(process.pid);
+    expect(after.cores).toBeGreaterThan(0);
+    expect(current.memory.used).toBeGreaterThan(0);
+    expect(current.cpu).toBeGreaterThanOrEqual(0);
+    expect(current.cpu).toBeLessThanOrEqual(100);
+    expect(current.desktop.memory).toBeGreaterThan(0);
+    expect(current.desktop.cpu).toBeGreaterThanOrEqual(0);
+    if (native === "windows") {
+      expect(commands).toHaveLength(1);
+      expect(commands[0]).toEndWith(".exe");
+      expect(readdirSync(cache)).toHaveLength(1);
+      // Deleting a disposable cache must recover without restarting the app.
+      unlinkSync(commands[0]);
+      expect((await readSnapshot(native, exec, cache)).appPid).toBe(process.pid);
+    }
+  } finally { rmSync(cache, { recursive: true, force: true }); }
+}, 20000);
+
+test.skipIf(native !== "windows")("native Windows counters attribute CPU and resident memory to a busy agent", async () => {
+  const cache = mkdtempSync(join(tmpdir(), "kavex-monitor-cpu-"));
+  const worker = Bun.spawn([process.execPath, "-e", `
+    const memory = new Uint8Array(32 * 1024 * 1024); memory.fill(123);
+    console.log('ready');
+    for (;;) { for (let i = 0; i < memory.length; i += 4096) memory[i]++; }
+  `], { stdout: "pipe", stderr: "pipe" });
+  const exec = async (file: string, args: string[]) => {
+    const child = Bun.spawn([file, ...args], { stdout: "pipe", stderr: "pipe" });
+    const [code, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()]);
+    if (code) throw new Error(stderr);
+    return { code, stdout, stderr };
+  };
+  try {
+    const reader = worker.stdout.getReader();
+    expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready");
+    reader.releaseLock();
+    const before = await readSnapshot(native, exec, cache);
+    await Bun.sleep(500);
+    const after = await readSnapshot(native, exec, cache);
+    const result = measure(before, after, [{ address: "t1", pid: worker.pid,
+      state: "live", program: { agent: true, name: "Busy test agent" } }]);
+    const row = result.sessions[0];
+    expect(row.memory).toBeGreaterThan(32 * 1024 * 1024);
+    expect(row.cpu).toBeGreaterThan(0);
+    // One busy thread cannot consume more than one logical core (allow sampling skew).
+    expect(row.cpu).toBeLessThan(150 / after.cores);
+    expect(result.agents).toMatchObject({ cpu: row.cpu, memory: row.memory });
+    const own = after.processes.find((p: any) => p.pid === worker.pid)!;
+    expect(own.parent).toBe(process.pid);
+    expect(own.start).toBe(before.processes.find((p: any) => p.pid === worker.pid)!.start);
+  } finally {
+    worker.kill();
+    await worker.exited;
+    rmSync(cache, { recursive: true, force: true });
+  }
 }, 20000);
