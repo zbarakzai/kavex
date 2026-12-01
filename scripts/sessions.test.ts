@@ -1507,7 +1507,7 @@ test("each model's prices are the page's, short and long", async () => {
     ["gpt-6.1-terra", "$0.65", "$1.36"],
     ["gpt-6-luna", "$0.07", "$0.14"],
     ["gpt-6-sol", "$1.32", "$2.74"],
-    ["gpt-5.6-sol", "$2.64", "$5.48"],
+    ["gpt-5.6-sol", "$3.90", "$7.60"],
     ["gpt-5.6-terra", "$1.56", "$3.04"],
     ["gpt-5.6-luna", "$0.16", "$0.30"],
     ["gpt-5.5", "$3.90", "$7.60"],
@@ -1538,7 +1538,7 @@ test("exactly 272K in is still the short price, by the response and not by the s
 test("a session on several models counts each at its own price, and one with no price makes it all no price", async () => {
   const id = uuid(1);
   const seen = await card((await codexRow(id, [turn("gpt-6.1-sol"), spent(id, { input: 100000 }), turn("gpt-5.6-sol"), spent(id, { input: 100000 })])).draw);
-  expect(seen).toContain("$0.60");
+  expect(seen).toContain("$0.70");
   expect(seen).toContain("GPT-5.6 Sol");
   rmSync(rollout(id));
   state.totals = {};
@@ -1703,12 +1703,12 @@ test("a helper's tier and model are its own, and don't leak into its parent's ne
   const one = uuid(1), kid = uuid(2);
   codexWrites(kid, [helperFirst(kid, one), turn("gpt-5.6-sol"), tier("fast"), spent(kid, { input: 100000 })]);
   const { draw } = await codexRow(one, [turn(), started(kid), spent(one, { input: 100000 })]);
-  expect(known(draw)).toContain("$1.00");
+  expect(known(draw)).toContain("$1.20");
   codexWrites(one, [spent(one, { input: 100000 })]);
   changed(rollout(one));
   await ticks();
-  // $0.20 + $0.80 and a further $0.20 at GPT-6.1 Sol, not Fast GPT-5.6 Sol's $0.80.
-  expect(known(draw)).toContain("$1.20");
+  // $0.20 + $1.00 and a further $0.20 at GPT-6.1 Sol, not Fast GPT-5.6 Sol's $1.00.
+  expect(known(draw)).toContain("$1.40");
   expect(known(draw)).toContain("GPT-6.1 Sol");
 });
 
@@ -2197,9 +2197,9 @@ test("a 100 MB Codex session is read whole, past lines bigger than a window, and
   expect(rowPercents(draw, "t1")).toEqual(["25%"]);
   const seen = await card(draw);
   expect(seen).toContain("in 2.1M · out 5.5k · cached 110k");
-  // 550 at GPT-5.6 Sol: 900 in, 100 cached, 5 out, $0.00374 each. 549 at GPT-6.1 Sol: $0.00186
-  // each. The last at $0.14706, and the helper's 1M at the long $4: $7.2252.
-  expect(seen).toContain("$7.23");
+  // 550 at GPT-5.6 Sol: 900 in, 100 cached, 5 out, $0.0047 each. 549 at GPT-6.1 Sol: $0.00186
+  // each. The last at $0.14706, and the helper's 1M at the long $4: $7.7532.
+  expect(seen).toContain("$7.75");
   expect(Math.max(...state.outputs)).toBeLessThanOrEqual(EXEC_OUTPUT);
 
   state.execs = [];
