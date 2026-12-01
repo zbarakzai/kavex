@@ -21,7 +21,7 @@ new DatabaseSync(":memory:").close();
 const [app, coreId] = process.argv.slice(1);
 const dir = p.join(app, "mods", "session-recovery");
 const captureAssets = fs.readdirSync(dir).filter(name => /^capture-[a-z-]+\.(?:mjs|js|ts|json)$/.test(name)).sort();
-const assets = Object.fromEntries(["runtime.mjs", "adapters.js", "capture.js", ...captureAssets]
+const assets = Object.fromEntries(["runtime.mjs", "entry.mjs", "owner-lifetime.mjs", "adapters.js", "capture.js", ...captureAssets]
   .map(name => [name, fs.readFileSync(p.join(dir, name), "utf8")]));
 for (const required of ["capture-pi.ts", "capture-claude.mjs"]) {
   if (!Object.hasOwn(assets, required)) throw new Error("Missing recovery capture asset");

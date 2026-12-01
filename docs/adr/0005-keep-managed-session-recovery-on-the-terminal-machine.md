@@ -99,10 +99,21 @@ the terminal has the matching enrollment. **Automatic** starts eligible
 sessions without asking, and **Workspace only** keeps the restored terminal
 available for manual recovery. Ask and automatic replay use the same exact
 recipe and ownership checks. The supervisor verifies the core, terminal,
-enrollment, prior owner and generation. Its reservation checks for another
-live managed owner or unresolved managed attempt for the exact session within
-that core's namespace in the recovery database. Native reports sent directly
-to the core and agents started directly in a shell fall outside that check.
+enrollment, prior owner and generation. The database records each supervisor's
+process-lifetime marker alongside its PID. The supervisor holds a local SQLite
+file lock while running. A readable matching marker confirms it has released
+the lock even if another process occupies that PID. Missing or unreadable
+lifetime evidence leaves an occupied PID blocked. An interrupted supervisor can
+leave its marker on disk for later status and replay checks.
+
+Pi's replay reservation checks for another live managed owner or unresolved
+attempt sharing the same filesystem file identity within the core, including
+hard links. Replay keeps the pinned session and profile paths and rechecks the
+launcher selected by the original shell and the supported Pi version. If the
+launcher is unavailable or has changed, use manual recovery. Windows CMD
+launches use the ordinary path when capture arguments would take the full
+command past CMD's limit. Native reports sent directly to the core and agents
+started directly in a shell fall outside the managed reservation check.
 
 At most two recovery startups hold slots on a machine. An
 acknowledged spawn releases its startup slot on exact confirmation, observed

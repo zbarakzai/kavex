@@ -312,7 +312,8 @@ Same-terminal managed replay requires a core with native recovery support.
 Released core 0.1.22 supports the manual path through Kavex, even though a
 development build with native replay reports the same version. Eligible Pi
 1.7.0 sessions can replay after abrupt terminal or core loss while their saved
-replay record is still active. A graceful shutdown can end recovery. For
+replay record is still active and the original launcher is available and still
+passes the version check. A graceful shutdown can end recovery. For
 example, Pi can handle Unix `SIGTERM` and report the same successful exit as
 an intentional quit. Kavex disarms replay on observed exits and shutdown
 signals to keep closed sessions from reopening.
@@ -332,7 +333,9 @@ which can become historical after a session switch.
   include the Kavex capture plugin.
 
 DeepSeek Harness and unsupported versions or modes use the ordinary launch
-path. The agent command registry is broader than managed capture.
+path. On Windows, a CMD launch also uses that path if capture arguments would
+push the command over CMD's length limit. The agent command registry is broader
+than managed capture.
 
 **Copy resume command** appears on a recoverable row with a validated exact
 command once the owner is gone and there is no unresolved attempt or

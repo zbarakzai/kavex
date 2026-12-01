@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
@@ -24,7 +24,8 @@ function fixture(t) {
   const codexHome = join(home, 'custom codex');
   const settingsPath = join(home, '.gemini', 'antigravity-cli', 'settings.json');
   const env = {
-    HOME: home, USERPROFILE: home, CODEX_HOME: codexHome,
+    HOME: home, USERPROFILE: home, APPDATA: home, LOCALAPPDATA: home, HERDR_APP_HOME: home,
+    HC_SESSION: 'kavex-more-capture-fixture', CODEX_HOME: codexHome,
     KAVEX_RECOVERY_DB: db, HC_TERMINAL_ID: owner.terminalId, KAVEX_RECOVERY_CORE_ID: owner.coreId,
     KAVEX_RECOVERY_ENROLLMENT_ID: owner.enrollmentId, KAVEX_RECOVERY_NODE: process.execPath,
     KAVEX_RECOVERY_RUNTIME: runtimePath, SystemRoot: process.env.SystemRoot,
@@ -94,9 +95,13 @@ test('Codex records one historical exact ID and fences malformed, foreign, and l
   const f = fixture(t);
   const env = f.begin('codex', f.plan('codex', ['codex', '--no-daemon'], '0.172.0'));
   const payload = codexPayload(f);
+  const wrongLayout = join(f.codexHome, 'other', basename(payload.transcript_path));
+  f.write(payload.transcript_path, '{}\n');
+  f.write(codexPayload(f, second).transcript_path, '{}\n');
+  f.write(wrongLayout, '{}\n');
   for (const changes of [
     { hook_event_name: 'SubagentStart' }, { source: 'fork' }, { agent_id: second }, { source: 'resume' },
-    { cwd: f.home }, { transcript_path: codexPayload(f, second).transcript_path },
+    { cwd: f.home }, { transcript_path: codexPayload(f, second).transcript_path }, { transcript_path: wrongLayout },
     { transcript_path: join(f.cwd, 'sessions', '2026', '12', '01', `rollout-${first}.jsonl`) },
   ]) assert.equal(await captureNativeReport('codex', { ...payload, ...changes }, env), false);
   const invalidEnv = { ...env, KAVEX_RECOVERY_REPORT_TOKEN: 'a'.repeat(64) };
@@ -198,13 +203,54 @@ test('Codex captures an exact reverted rollout by the thread component, includin
   const env = f.begin('codex', f.plan('codex', ['codex', 'resume', first, '--no-daemon'], '0.172.0'));
   const base = codexPayload(f, first, { source: 'resume' });
   const transcript = suffix => base.transcript_path.replace(/\.jsonl$/u, `_${suffix}.jsonl`);
+  f.write(transcript('invalid'), '{}\n');
   assert.equal(await captureNativeReport('codex', { ...base, transcript_path: transcript('invalid') }, env), false);
   const wrongThread = transcript(first).replace('-' + first + '_', '-' + second + '_');
+  f.write(wrongThread, '{}\n');
   assert.equal(await captureNativeReport('codex', { ...base, transcript_path: wrongThread }, env), false);
+  f.write(transcript(second), '{}\n');
   assert.equal(await captureNativeReport('codex', { ...base, transcript_path: transcript(second) }, env), true);
   const row = f.store.status(owner.coreId).invocations[0];
   assert.equal(row.automatic, false);
   assert.deepEqual(row.manualCommand.argv, ['codex', 'resume', '--no-daemon', first]);
+});
+
+test('Codex admits an aliased profile and rejects a rollout escaping its physical namespace', async t => {
+  const f = fixture(t);
+  const linkType = windows ? 'junction' : 'dir';
+  const profile = join(f.home, 'profile alias');
+  const bundle = join(f.home, 'bundle alias');
+  symlinkSync(f.codexHome, profile, linkType);
+  symlinkSync(dirname(reporter), bundle, linkType);
+  const env = { ...f.env, CODEX_HOME: profile };
+  const launch = f.plan('codex', ['codex', '--no-daemon'], '0.172.0', { env });
+  const managed = { ...f.begin('codex', launch), CODEX_HOME: profile };
+  const faked = codexPayload(f, first, { transcript_path: codexPayload({ codexHome: profile }).transcript_path });
+  const real = codexPayload(f);
+  const foreign = join(f.home, 'foreign codex');
+  const foreignPayload = codexPayload(f, first, { transcript_path: codexPayload({ codexHome: foreign }).transcript_path });
+  f.write(foreignPayload.transcript_path, '{}\n');
+  symlinkSync(join(foreign, 'sessions'), join(f.codexHome, 'sessions'), linkType);
+  assert.equal(await captureNativeReport('codex', faked, managed), false);
+  rmSync(join(f.codexHome, 'sessions'));
+  f.write(real.transcript_path, '{}\n');
+  const input = JSON.stringify(faked);
+  const run = (args, env = managed) => spawnSync(process.execPath, args, { cwd: f.cwd, env, input, encoding: 'utf8', timeout: 5000 });
+  const imported = run(['-e', `import(${JSON.stringify(pathToFileURL(reporter).href)})`, 'codex']);
+  assert.equal(imported.status, 0, imported.stderr);
+  assert.equal(f.store.status(owner.coreId).invocations[0].manualCommand, null);
+  const entry = join(bundle, 'capture-more-report.mjs');
+  const executed = run([entry, 'codex']);
+  assert.equal(executed.status, 0, executed.stderr);
+  assert.equal(executed.stdout + executed.stderr, '');
+  assert.deepEqual(f.store.status(owner.coreId).invocations[0].manualCommand?.env, { CODEX_HOME: profile });
+  f.store.finish(f.store.current(owner).id, 'ended');
+  const bootstrapped = run(['-e', 'import(require("node:url").pathToFileURL(process.argv[1]).href)', entry, 'codex'], {
+    ...f.begin('codex', launch), CODEX_HOME: profile,
+  });
+  assert.equal(bootstrapped.status, 0, bootstrapped.stderr);
+  assert.equal(bootstrapped.stdout + bootstrapped.stderr, '');
+  assert.deepEqual(f.store.status(owner.coreId).invocations[0].manualCommand?.env, { CODEX_HOME: profile });
 });
 
 test('Antigravity uses only the native CLI title identity and keeps exact cwd and resume selection', async t => {

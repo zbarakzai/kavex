@@ -107,7 +107,9 @@ for Kavex-managed sessions. **Ask** offers **Resume** or **Skip** for a live,
 pending attempt in the matching enrolled terminal after a compatible core
 replays an eligible record. Native Pi, Crush and Hermes recovery follows the
 core's own behavior. Same-terminal managed replay needs an active replay
-record when the terminal is lost.
+record when the terminal is lost and the original Pi launcher still needs to
+pass its version check. On Windows, Kavex uses the ordinary CMD launch when
+capture arguments would push it over CMD's length limit.
 Pi 1.7.0 can handle a shutdown signal and exit as if the person quit, so that
 shutdown may leave the session unrecovered.
 

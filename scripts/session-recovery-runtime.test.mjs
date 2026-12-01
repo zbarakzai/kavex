@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { closeSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, copyFileSync, existsSync, linkSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, normalize } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -33,6 +33,9 @@ function exact(cwd, generation = 0, sequence = 1, value = first) {
 function childEnv(fixture, address = owner) {
   return {
     ...(process.platform === 'win32' ? { SystemRoot: process.env.SystemRoot } : {}),
+    HOME: fixture.cwd, USERPROFILE: fixture.cwd, APPDATA: fixture.cwd, LOCALAPPDATA: fixture.cwd,
+    XDG_CONFIG_HOME: fixture.cwd, XDG_STATE_HOME: fixture.cwd, XDG_CACHE_HOME: fixture.cwd,
+    HERDR_APP_HOME: fixture.cwd, HC_SESSION: 'kavex-recovery-fixture',
     KAVEX_RECOVERY_DB: fixture.db,
     KAVEX_RECOVERY_CORE_ID: address.coreId,
     HC_TERMINAL_ID: address.terminalId,
@@ -50,6 +53,7 @@ function syntheticProgram(fixture, name, version, source) {
   } else {
     writeFileSync(program, `#!/bin/sh\nif [ "$1" = --version ]; then echo '${version}'; exit; fi\nexec "$FIXTURE_NODE" "$FIXTURE_AGENT" "$@"\n`, { mode: 0o700 });
   }
+  assert.equal(realpathSync.native(program), join(realpathSync.native(fixture.cwd), process.platform === 'win32' ? `${name}.cmd` : name));
   return { program, env: { ...childEnv(fixture), PATH: fixture.cwd, FIXTURE_NODE: process.execPath, FIXTURE_AGENT: agent } };
 }
 
@@ -61,6 +65,27 @@ function powerShellEnvironment(fixture) {
     PSExecutionPolicyPreference: 'Bypass',
     PSModulePath: join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'Modules'),
   };
+}
+
+const powerShellStage = stage =>
+  `[IO.File]::AppendAllText($env:FIXTURE_STAGES, '${stage} ' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() + [Environment]::NewLine)`;
+
+function powerShellPositive(t, fixture, args, env, output) {
+  const stages = join(fixture.cwd, 'powershell-stages.txt');
+  const startedMs = Date.now();
+  // Both fixtures hit 15 seconds on Windows CI before we had stage evidence.
+  // The diagnostic ceiling lets CI observe the complete cold shell startup.
+  const result = spawnSync(process.execPath, [runtime, ...args], {
+    cwd: fixture.cwd, env: { ...env, FIXTURE_STAGES: stages }, encoding: 'utf8', timeout: 45_000,
+  });
+  const events = existsSync(stages) ? readFileSync(stages, 'utf8').trim().split(/\r?\n/u).map(line => {
+    const [stage, at] = line.split(' ');
+    return [stage, Number(at) - startedMs];
+  }) : [];
+  t.diagnostic(JSON.stringify({ elapsedMs: Date.now() - startedMs, stagesMs: events, outputPresent: existsSync(output),
+    error: result.error?.code, status: result.status, signal: result.signal, stdout: result.stdout, stderr: result.stderr }));
+  assert.ifError(result.error);
+  return result;
 }
 
 function powerShellPi(fixture) {
@@ -76,13 +101,16 @@ function powerShellPi(fixture) {
   ].join('\n'));
   writeFileSync(program, [
     'if ($PSCommandPath -cne $env:FIXTURE_LAUNCHER -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { exit 77 }',
+    `if ($env:FIXTURE_STAGES) { ${powerShellStage('script-entry')} }`,
     "if ($args.Count -eq 1 -and $args[0] -ceq '--version') {",
     "  [IO.File]::WriteAllText($env:FIXTURE_OUTPUT, 'version probe'); [Console]::WriteLine('1.7.0'); exit 0",
     '}',
     '& $env:FIXTURE_NODE $env:FIXTURE_AGENT @args',
+    `if ($env:FIXTURE_STAGES) { ${powerShellStage('receiver-return')} }`,
     // The native receiver may start asynchronously in a redirected console.
     'for ($i = 0; $i -lt 100 -and ![IO.File]::Exists($env:FIXTURE_OUTPUT); $i++) { Start-Sleep -Milliseconds 20 }',
     'if (![IO.File]::Exists($env:FIXTURE_OUTPUT)) { exit 78 }',
+    `if ($env:FIXTURE_STAGES) { ${powerShellStage('output-observed')} }`,
     'exit $LASTEXITCODE',
   ].join('\r\n'));
   assert.equal(realpathSync.native(program), program);
@@ -151,6 +179,7 @@ test('stable-core CLI captures an exact session from a real child and tombstones
   } else {
     writeFileSync(program, '#!/bin/sh\nif [ "$1" = --version ]; then echo 1.7.0; exit; fi\nexec "$FIXTURE_NODE" "$FIXTURE_AGENT" "$@"\n', { mode: 0o700 });
   }
+  assert.equal(realpathSync.native(program), join(realpathSync.native(fixture.cwd), process.platform === 'win32' ? 'pi.cmd' : 'pi'));
   const preflightEnv = { ...childEnv(fixture) };
   delete preflightEnv.HC_TERMINAL_ID;
   delete preflightEnv.KAVEX_RECOVERY_ENROLLMENT_ID;
@@ -262,6 +291,49 @@ test('Windows CMD preflight protects final receiver argv from a trailing backsla
   assert.equal(syncCli(f, ['status', owner.coreId]).output.invocations[0].phase, 'ended');
 });
 
+test('Windows CMD declines an oversized managed command and sends the full ordinary task', { skip: process.platform !== 'win32' }, t => {
+  const f = scratch(t);
+  const execute = 'console.log(JSON.stringify(process.argv.slice(2)))';
+  const shorter = syntheticProgram(f, 'pi', '1.7.0', execute);
+  const shellDir = join(f.cwd, 'launcher selected by the staying shell');
+  mkdirSync(shellDir);
+  const selected = syntheticProgram({ ...f, cwd: shellDir }, 'pi', '1.7.0', execute);
+  const { program } = selected;
+  const env = { ...selected.env, ...childEnv(f), PATH: shellDir };
+  const cmd = join(process.env.SystemRoot, 'System32', 'cmd.exe');
+  const extension = join(dirname(runtime), 'capture-pi.ts');
+  const overhead = `${cmd} /d /v:off /s /c ""${program}" "--extension" "${extension}" """`.length;
+  const task = 'x'.repeat(8191 - overhead + 16);
+  const args = ['pi', '--', program, task];
+  const baseline = syncCli(f, ['start', ...args], { env: { ...env, KAVEX_RECOVERY_ENROLLMENT_ID: '' } });
+  assert.deepEqual(baseline, { status: 0, output: [task] });
+  assert.equal(syncCli(f, ['status', owner.coreId]).output.ok, true);
+  assert.deepEqual(syncCli(f, ['probe', 'pi', '--', 'pi', task], { env: shorter.env }).output, { ok: true });
+  assert.deepEqual(syncCli(f, ['probe', ...args], { env }).output, { ok: false, code: 'capture-unavailable' });
+  assert.deepEqual(syncCli(f, ['start', ...args], { env }), baseline);
+  assert.deepEqual(syncCli(f, ['status', owner.coreId]).output.invocations, []);
+});
+
+test('runtime CLI and app import bootstrap run through a real directory alias', t => {
+  const f = scratch(t);
+  const alias = join(f.cwd, 'runtime alias');
+  symlinkSync(dirname(runtime), alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const entry = join(alias, 'runtime.mjs');
+  const run = args => spawnSync(process.execPath, args, { cwd: f.cwd, env: childEnv(f), encoding: 'utf8', timeout: 5000 });
+  for (const args of [
+    [entry, 'status', owner.coreId],
+    ['-e', 'import(require("node:url").pathToFileURL(process.argv[1]).href)', entry, 'status', owner.coreId],
+  ]) {
+    const result = run(args);
+    assert.ifError(result.error);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(JSON.parse(result.stdout).ok, true);
+  }
+  const imported = run(['-e', `import(${JSON.stringify(runtimeUrl.href)})`]);
+  assert.equal(imported.status, 0, imported.stderr);
+  assert.equal(imported.stdout, '');
+});
+
 test('Windows PowerShell 5.1 preflight and start refuse lossy script arguments', { skip: process.platform !== 'win32' }, t => {
   const f = scratch(t);
   const { program, output, env } = powerShellPi(f);
@@ -361,6 +433,8 @@ test('generic probe only exposes bounded single-line planner reasons', t => {
   const localRuntime = join(bundle, 'runtime.mjs');
   copyFileSync(runtime, localRuntime);
   copyFileSync(join(dirname(runtime), 'adapters.js'), join(bundle, 'adapters.js'));
+  copyFileSync(join(dirname(runtime), 'entry.mjs'), join(bundle, 'entry.mjs'));
+  copyFileSync(join(dirname(runtime), 'owner-lifetime.mjs'), join(bundle, 'owner-lifetime.mjs'));
   writeFileSync(join(bundle, 'capture-more.js'), `
     export function captureAgentForCommand() { return 'dsh'; }
     export function prepareCaptureMore(_agent, argv) { return { supported: false, reason: argv[1] }; }
@@ -456,8 +530,7 @@ test('Windows PowerShell 5.1 manual launch preserves native receiver argv or ref
     ...packet, argv: ['pi', '--agent-dir', profile, '--session', saved],
   })), program];
 
-  const received = spawnSync(process.execPath, [runtime, ...args(profile)], { cwd: f.cwd, env, encoding: 'utf8', timeout: 15000 });
-  assert.ifError(received.error);
+  const received = powerShellPositive(t, f, args(profile), env, output);
   assert.equal(received.status, 0, received.stderr);
   assert.deepEqual(JSON.parse(readFileSync(output, 'utf8')), ['--agent-dir', profile, '--session', saved]);
   unlinkSync(output);
@@ -530,6 +603,70 @@ test('a late callback from an orphaned child cannot change the dead supervisor r
     ok: false, code: 'owner-gone',
   });
   assert.equal(f.store.status(owner.coreId).invocations[0].recordId, session.recordId);
+});
+
+test('a persisted owner does not inherit liveness from an unrelated process with its PID', async t => {
+  const f = scratch(t);
+  const { openStore } = await import(runtimeUrl);
+  const source = exact(f.cwd);
+  const supervisor = subprocess(['--input-type=module', '-e', `
+    import { openStore } from ${JSON.stringify(runtimeUrl.href)};
+    const store = openStore(${JSON.stringify(f.db)});
+    const owner = ${JSON.stringify(owner)};
+    const entry = store.start(owner, 'claude', process.pid, true);
+    const report = store.report(owner, entry.token, ${JSON.stringify(source)}, {});
+    console.log(JSON.stringify({ ...report, invocationId: entry.id, token: entry.token }));
+    process.stdin.resume();
+  `], { cwd: f.cwd, env: childEnv(f) });
+  try {
+    let response = '';
+    for await (const chunk of supervisor.child.stdout.iterator({ destroyOnReturn: false })) {
+      response += chunk;
+      if (response.includes('\n')) break;
+    }
+    const entry = JSON.parse(response);
+    assert.equal(entry.ok, true);
+    const store = openStore(f.db);
+    f.connections.push(store);
+    assert.match(store.invocation(entry.invocationId).owner_lifetime, /^[a-f0-9]{32}$/u);
+    assert.equal(store.status(owner.coreId).invocations[0].ownerAlive, true);
+    assert.equal(store.reserve(owner, entry.recordId, process.pid).code, 'owner-live');
+    supervisor.child.stdin.end();
+    assert.equal((await supervisor.finished).code, 0);
+    assert.notEqual(supervisor.child.pid, process.pid);
+    const raw = new DatabaseSync(f.db);
+    try { raw.prepare('UPDATE invocations SET pid = ? WHERE id = ?').run(process.pid, entry.invocationId); }
+    finally { raw.close(); }
+    assert.equal(process.kill(process.pid, 0), true);
+    const reopened = openStore(f.db);
+    f.connections.push(reopened);
+    assert.equal(reopened.status(owner.coreId).invocations[0].ownerAlive, false);
+    assert.equal(reopened.status(owner.coreId).invocations[0].canCopy, true);
+    assert.equal(reopened.report(owner, entry.token, { ...source, generation: 1, sequence: 2 }, {}).code, 'owner-gone');
+    const updatePhase = phase => {
+      const db = new DatabaseSync(f.db);
+      try { db.prepare('UPDATE invocations SET phase = ? WHERE id = ?').run(phase, entry.invocationId); }
+      finally { db.close(); }
+    };
+    updatePhase('unconfirmed');
+    assert.equal(reopened.status(owner.coreId).invocations[0].canResolve, true);
+    updatePhase('active');
+    assert.equal(reopened.reserve(owner, entry.recordId, process.pid).phase, 'pending');
+  } finally {
+    supervisor.child.stdin.end();
+    await supervisor.finished;
+  }
+});
+
+test('a legacy owner with unavailable lifetime evidence remains conservatively live', async t => {
+  const f = await database(t);
+  const source = captured(f, owner, process.pid);
+  const { openStore } = await import(runtimeUrl);
+  const store = openStore(f.db);
+  f.connections.push(store);
+  assert.equal(store.status(owner.coreId).invocations[0].ownerAlive, true);
+  assert.equal(store.status(owner.coreId).invocations[0].canCopy, false);
+  assert.equal(store.reserve(owner, source.recordId, process.pid).code, 'owner-live');
 });
 
 test('ask requires an explicit decision for the current attempt and revision', async t => {
@@ -676,6 +813,35 @@ test('a Pi binding opened after the recovery claim blocks spawn across different
   assert.deepEqual(f.store.allowSpawn(attempt.id, prepared.command), { ok: false, code: 'duplicate-session' });
 });
 
+test('Pi uses a hard-linked file identity at claim and final spawn', async t => {
+  const f = await database(t);
+  f.store.policy(owner.coreId, 'auto', 0);
+  const file = join(f.cwd, 'first.jsonl');
+  const alias = join(f.cwd, 'second.jsonl');
+  writeFileSync(file, '{}\n');
+  linkSync(file, alias);
+  const source = await piBinding(f, owner, 701, file, f.cwd);
+  f.alive.delete(701);
+  f.alive.add(801);
+  const attempt = f.store.reserve(owner, source.recordId, 801);
+  const prepared = f.store.prepare(attempt.id, {});
+  assert.equal(prepared.ok, true);
+  assert.equal(prepared.command.argv.at(-1), realpathSync.native(file));
+  const competing = await piBinding(f, other, 702, alias, f.cwd);
+  assert.equal(f.store.status(owner.coreId, other.terminalId).invocations[0].manualCommand.argv.at(-1), alias);
+  assert.deepEqual(f.store.allowSpawn(attempt.id, prepared.command), { ok: false, code: 'duplicate-session' });
+  const raw = new DatabaseSync(f.db);
+  try {
+    // A still-running staged v4 helper can only write the canonical path key.
+    raw.prepare('UPDATE invocations SET pi_file_key = NULL WHERE record_id = ?').run(competing.recordId);
+  } finally { raw.close(); }
+  const third = { ...owner, terminalId: 't3' };
+  const pendingSource = await piBinding(f, third, 703, file, f.cwd);
+  f.alive.delete(703);
+  assert.deepEqual(f.store.reserve(third, pendingSource.recordId, 802), { ok: false, code: 'duplicate-session' });
+  assert.equal(f.store.status(owner.coreId, other.terminalId).invocations[0].recordId, competing.recordId);
+});
+
 test('schema v3 Pi bindings are reindexed under the same file ownership key', async t => {
   const f = await database(t);
   f.store.policy(owner.coreId, 'auto', 0);
@@ -691,6 +857,7 @@ test('schema v3 Pi bindings are reindexed under the same file ownership key', as
   try {
     raw.exec(`DROP INDEX exact_session;
       ALTER TABLE invocations DROP COLUMN session_key;
+      ALTER TABLE invocations DROP COLUMN pi_file_key;
       CREATE INDEX exact_session ON invocations (core_id, exact_key);
       PRAGMA user_version = 3`);
   } finally { raw.close(); }
@@ -730,6 +897,7 @@ test('a v3 pinned Pi replay can restore its missing ownership key after the sour
   try {
     raw.exec(`DROP INDEX exact_session;
       ALTER TABLE invocations DROP COLUMN session_key;
+      ALTER TABLE invocations DROP COLUMN pi_file_key;
       CREATE INDEX exact_session ON invocations (core_id, exact_key);
       PRAGMA user_version = 3`);
   } finally { raw.close(); }
@@ -805,9 +973,9 @@ test('native replay pins the session and profile when a junction changes after t
   }
   symlinkSync(a, alias, linkType);
   symlinkSync(a, stableAlias, linkType);
-  const publish = (address, pid, directory) => {
+  const publish = (address, pid, directory, launcher) => {
     f.alive.add(pid);
-    const entry = f.store.start(address, 'pi', pid, true);
+    const entry = f.store.start(address, 'pi', pid, true, launcher);
     const env = { PI_CODING_AGENT_DIR: join(directory, 'profile') };
     const report = f.store.report(address, entry.token, {
       ...exact(f.cwd), locator: { kind: 'file', value: join(directory, filename) },
@@ -821,10 +989,7 @@ test('native replay pins the session and profile when a junction changes after t
   assert.ifError(predecessor.error);
   assert.equal(predecessor.status, 0);
   assert(predecessor.pid > 0);
-  const source = publish(owner, predecessor.pid, alias);
-  f.alive.delete(predecessor.pid);
   publish(other, process.pid, b);
-  assert.equal(f.store.status(owner.coreId, owner.terminalId).invocations[0].manualCommand.argv.at(-1), join(alias, filename));
 
   const ready = join(f.cwd, 'argv.json');
   const openFile = join(f.cwd, 'open-file');
@@ -854,7 +1019,12 @@ test('native replay pins the session and profile when a junction changes after t
         exact: callback(${JSON.stringify(stableAlias)}, ${JSON.stringify(stableAlias)}, 3) }));
     }, 20);
   `;
-  const { env } = syntheticProgram(f, 'pi', '1.7.0', agent);
+  const { program, env } = syntheticProgram(f, 'pi', '1.7.0', agent);
+  const target = realpathSync.native(program);
+  const stat = statSync(target, { bigint: true });
+  const source = publish(owner, predecessor.pid, alias, JSON.stringify({ path: program, target, fileKey: `${stat.dev}:${stat.ino}` }));
+  f.alive.delete(predecessor.pid);
+  assert.equal(f.store.status(owner.coreId, owner.terminalId).invocations[0].manualCommand.argv.at(-1), join(alias, filename));
   const run = subprocess(['--input-type=module', '-e', `
     process.stdout.isTTY = true;
     process.argv = [process.execPath, ${JSON.stringify(runtime)}, 'recover', ${JSON.stringify(source)}];
@@ -880,6 +1050,80 @@ test('native replay pins the session and profile when a junction changes after t
   }
 });
 
+test('managed Pi replay uses the shell-selected launcher outside PATH and probes its version again', async t => {
+  for (const updated of [false, true]) {
+    await t.test(updated ? 'updated launcher declines even with a supported Pi on PATH' : 'same-version Pi on PATH is ignored', async t => {
+      const f = scratch(t);
+      const bin = join(f.cwd, 'explicit launcher');
+      const pathBin = join(f.cwd, 'competing path');
+      mkdirSync(bin);
+      mkdirSync(pathBin);
+      const saved = join(realpathSync.native(f.cwd), 'saved.jsonl');
+      writeFileSync(saved, '{}\n');
+      const ready = join(f.cwd, 'ready');
+      const released = join(f.cwd, 'released');
+      const competitor = join(f.cwd, 'competitor');
+      const exactEvent = { ...exact(realpathSync.native(f.cwd)), locator: { kind: 'file', value: saved } };
+      const selected = syntheticProgram({ ...f, cwd: bin }, 'pi', '1.7.0', `
+        const assert = require('node:assert/strict');
+        const fs = require('node:fs');
+        const { spawnSync } = require('node:child_process');
+        const args = process.argv.slice(2);
+        assert.equal(args[0], '--extension');
+        if (args[2] === '--session') {
+          assert.deepEqual(args.slice(2), ['--session', ${JSON.stringify(saved)}]);
+          console.log('selected launcher received exact argv');
+        } else {
+          const reply = spawnSync(process.env.KAVEX_RECOVERY_NODE, [process.env.KAVEX_RECOVERY_RUNTIME, 'report'], {
+            input: JSON.stringify(${JSON.stringify(exactEvent)}), encoding: 'utf8',
+          });
+          assert.equal(reply.status, 0, reply.stderr || reply.stdout);
+          fs.writeFileSync(${JSON.stringify(ready)}, reply.stdout);
+          const timer = setInterval(() => { if (fs.existsSync(${JSON.stringify(released)})) clearInterval(timer); }, 20);
+        }
+      `);
+      const onPath = syntheticProgram({ ...f, cwd: pathBin }, 'pi', '1.7.0', 'process.exit(77)');
+      const hook = process.platform === 'win32' ? `@echo selected>"${competitor}"\r\n` : `printf selected >'${competitor.replaceAll("'", "'\\''")}'\n`;
+      const shim = readFileSync(onPath.program, 'utf8');
+      writeFileSync(onPath.program, process.platform === 'win32' ? hook + shim : shim.replace('#!/bin/sh\n', '#!/bin/sh\n' + hook));
+      const env = { ...selected.env, ...childEnv(f), PATH: pathBin, OSC7577_TOKEN: 'synthetic-native-pty' };
+      const bootstrap = `
+        process.stdout.isTTY = true;
+        await import(${JSON.stringify(runtimeUrl.href)});
+      `;
+      const cli = (...args) => ['--input-type=module', '-e', bootstrap, runtime, ...args];
+      const started = subprocess(cli('start', 'pi', '--', selected.program), { cwd: f.cwd, env });
+      let recordId;
+      try {
+        await Promise.race([
+          waitFor(() => {
+            try { recordId = JSON.parse(readFileSync(ready, 'utf8')).recordId; return Boolean(recordId); } catch { return false; }
+          }),
+          started.finished.then(result => assert.fail(JSON.stringify(result))),
+        ]);
+        assert.equal(syncCli(f, ['status', owner.coreId]).output.invocations[0].automatic, true);
+        assert.equal(started.child.kill('SIGKILL'), true);
+      } finally {
+        writeFileSync(released, '');
+        await started.finished;
+      }
+      assert.equal(syncCli(f, ['policy', owner.coreId, 'auto', '0']).output.ok, true);
+      if (updated) writeFileSync(selected.program, readFileSync(selected.program, 'utf8').replace('1.7.0', '1.8.0'));
+      const replay = spawnSync(process.execPath, cli('recover', recordId), { cwd: f.cwd, env, encoding: 'utf8', timeout: 8000 });
+      assert.ifError(replay.error);
+      assert.equal(existsSync(competitor), false);
+      if (updated) {
+        assert.match(replay.stderr, /capture integration is unavailable/);
+        assert.doesNotMatch(replay.stdout, /received exact argv/);
+        assert.equal(syncCli(f, ['status', owner.coreId]).output.invocations[0].detail, 'capture-unavailable');
+      } else {
+        assert.equal(replay.status, 0, replay.stderr);
+        assert.match(replay.stdout, /selected launcher received exact argv/);
+      }
+    });
+  }
+});
+
 test('reopening v1 indexes an existing alias for duplicate detection and requires a fresh capture before replay', async t => {
   const f = await database(t);
   const directory = join(f.cwd, 'directory');
@@ -900,6 +1144,7 @@ test('reopening v1 indexes an existing alias for duplicate detection and require
     raw.prepare('UPDATE invocations SET exact_key = ? WHERE id = ?').run(legacyKey, invocation.id);
     raw.exec(`DROP INDEX exact_session;
       ALTER TABLE invocations DROP COLUMN session_key;
+      ALTER TABLE invocations DROP COLUMN pi_file_key;
       CREATE INDEX exact_session ON invocations (core_id, exact_key);
       ALTER TABLE invocations DROP COLUMN pinned_key;
       ALTER TABLE invocations DROP COLUMN spawned_ms;
@@ -1109,6 +1354,9 @@ test('lazy or injected recipes cannot reserve or introduce arbitrary argv, token
   f.alive.add(701);
   const lazy = { ...exact(f.cwd), locator: { kind: 'file', value: join(f.cwd, 'not-saved.jsonl') } };
   assert.equal(f.store.report(owner, invocation.token, lazy, {}).code, 'session-file-unavailable');
+  writeFileSync(lazy.locator.value, '{}\n');
+  assert.equal(f.store.report(owner, invocation.token, { ...lazy, launcher: process.execPath }, {}).code, 'invalid-event');
+  assert.equal(f.store.report(owner, invocation.token, { ...lazy, launchContext: { launcher: process.execPath } }, {}).code, 'invalid-launch-context');
   assert.equal(f.store.status(owner.coreId).invocations[0].phase, 'unknown');
   const source = captured(f, other, 702);
   assert.equal(f.store.reserve({ ...other, coreId: 'other-core' }, source.recordId, 801).code, 'wrong-owner');
@@ -1332,8 +1580,12 @@ test('Windows script shims receive literal arguments and return the real child c
   const psProgram = join(env.Path, 'kavex-fixture.ps1');
   const psOutput = join(f.cwd, 'powershell.txt');
   const cmdOutput = join(f.cwd, 'cmd.txt');
-  writeFileSync(psProgram, 'param($output, $value)\r\n[IO.File]::WriteAllText($output, $value)\r\nexit 19\r\n');
-  writeFileSync(join(f.cwd, 'kavex-fixture.cmd'), '@echo off\r\nsetlocal DisableDelayedExpansion\r\n> "%~1" echo %2\r\nexit /b 23\r\n');
+  writeFileSync(psProgram, ['param($output, $value)',
+    'if ($PSCommandPath -cne $env:FIXTURE_LAUNCHER -or $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { exit 77 }',
+    powerShellStage('script-entry'), '[IO.File]::WriteAllText($output, $value)', powerShellStage('output-written'), 'exit 19',
+  ].join('\r\n'));
+  const cmdProgram = join(env.Path, 'kavex-fixture.cmd');
+  writeFileSync(cmdProgram, '@echo off\r\nsetlocal DisableDelayedExpansion\r\n> "%~1" echo %2\r\nexit /b 23\r\n');
   function start(program, ...args) {
     return spawnSync(process.execPath, [runtime, 'start', 'claude', '--', program, ...args], {
       cwd: f.cwd, env, encoding: 'utf8', timeout: 15000,
@@ -1341,7 +1593,8 @@ test('Windows script shims receive literal arguments and return the real child c
   }
   const literal = "single quotes 'b', & | $HOME";
   assert.equal(realpathSync.native(psProgram), psProgram);
-  const ps = start(psProgram, psOutput, literal);
+  assert.equal(realpathSync.native(cmdProgram), cmdProgram);
+  const ps = powerShellPositive(t, f, ['start', 'claude', '--', psProgram, psOutput, literal], { ...env, FIXTURE_LAUNCHER: psProgram }, psOutput);
   assert.equal(ps.status, 19, ps.stderr);
   assert.equal(readFileSync(psOutput, 'utf8'), literal);
   const cmd = start('kavex-fixture.cmd', cmdOutput, 'two & eight');

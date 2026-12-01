@@ -1,6 +1,5 @@
-import { resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { capturePath, captureProfile, managedCaptureContext, managedReporter, uuid } from './capture.js';
+import { isEntryPoint } from './entry.mjs';
 
 export async function captureClaudeStart(payload, env = process.env, report = managedReporter('claude', env)) {
   const context = managedCaptureContext('claude', env);
@@ -29,7 +28,7 @@ async function readHook(input) {
   return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks)));
 }
 
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url) && managedCaptureContext('claude', process.env)) {
+if (isEntryPoint(import.meta.url) && managedCaptureContext('claude', process.env)) {
   try {
     await captureClaudeStart(await readHook(process.stdin));
   } catch {

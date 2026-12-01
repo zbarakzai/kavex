@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process';
-import { basename, relative, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { realpathSync, statSync } from 'node:fs';
+import { relative, sep } from 'node:path';
 import { buildResumeCommand, recoveryCapability } from './adapters.js';
 import { captureContextKey, comparablePath, envValue, hostPath, openCodeId, physicalPath, uuid } from './capture-more.js';
+import { isEntryPoint } from './entry.mjs';
 
 const tokenKey = 'KAVEX_RECOVERY_REPORT_TOKEN';
 const ownerKeys = ['KAVEX_RECOVERY_CORE_ID', 'HC_TERMINAL_ID', 'KAVEX_RECOVERY_ENROLLMENT_ID'];
@@ -29,11 +30,19 @@ function codexId(payload, context) {
       Object.hasOwn(payload, 'agent_type') || !hostPath(payload.transcript_path) ||
       !hostPath(context.codexHome) || typeof payload.session_id !== 'string' || !uuid.test(payload.session_id)) return null;
   const id = payload.session_id.toLowerCase();
-  const transcript = relative(comparablePath(context.codexHome), comparablePath(payload.transcript_path)).split(sep);
+  let transcript;
+  try {
+    const profile = realpathSync.native(context.codexHome);
+    const file = realpathSync.native(payload.transcript_path);
+    if (!statSync(file).isFile()) return null;
+    transcript = relative(comparablePath(profile), comparablePath(file)).split(sep);
+  } catch {
+    return null;
+  }
   const active = transcript.length === 5 && transcript[0] === 'sessions' &&
     /^\d{4}$/u.test(transcript[1]) && /^\d{2}$/u.test(transcript[2]) && /^\d{2}$/u.test(transcript[3]);
   const archived = transcript.length === 2 && transcript[0] === 'archived_sessions' && payload.source === 'resume';
-  const [, thread, rollout] = codexRollout.exec(basename(payload.transcript_path)) ?? [];
+  const [, thread, rollout] = codexRollout.exec(transcript.at(-1)) ?? [];
   return (active || archived) && thread?.toLowerCase() === id && (rollout === undefined || uuid.test(rollout)) ? id : null;
 }
 
@@ -107,7 +116,7 @@ async function readInput() {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+if (isEntryPoint(import.meta.url)) {
   try {
     const [agent, argument, ...extra] = process.argv.slice(2);
     if (extra.length === 0 && ((agent === 'codex' && argument === undefined) ||

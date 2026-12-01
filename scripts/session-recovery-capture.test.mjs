@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import test from 'node:test';
 import { spawnSync } from 'node:child_process';
 import { prepareCaptureLaunch, managedReporter } from '../defaults/mods/session-recovery/capture.js';
@@ -554,7 +554,9 @@ test('Claude hook subprocess keeps runtime output off stdout and rejects malform
   assert.equal(entry.ok, true);
   const launch = prepareCaptureLaunch('claude', ['claude'], { ...planContext, version: '2.1.332' });
   const { command, args } = JSON.parse(launch.argv[2]).hooks.SessionStart[0].hooks[0];
-  const env = { ...managedEnv, ...launch.env, KAVEX_RECOVERY_DB: db, KAVEX_RECOVERY_REPORT_TOKEN: entry.token };
+  const env = { HOME: cwd, USERPROFILE: cwd, APPDATA: cwd, LOCALAPPDATA: cwd, HERDR_APP_HOME: cwd,
+    HC_SESSION: 'kavex-claude-capture-fixture', ...managedEnv, ...launch.env,
+    KAVEX_RECOVERY_DB: db, KAVEX_RECOVERY_REPORT_TOKEN: entry.token };
   for (const input of ['{"session_id":', ' '.repeat(70_000)]) {
     const hook = spawnSync(command, args, { encoding: 'utf8', input, env });
     assert.equal(hook.status, 0);
@@ -563,11 +565,25 @@ test('Claude hook subprocess keeps runtime output off stdout and rejects malform
     assert.equal(store.status(owner.coreId, owner.terminalId, owner.enrollmentId).invocations[0].manualCommand, null);
   }
   const input = JSON.stringify({ hook_event_name: 'SessionStart', source: 'startup', session_id: sessionId, cwd });
-  const hook = spawnSync(command, args, { encoding: 'utf8', input, env });
+  const imported = spawnSync(command, ['-e', `import(${JSON.stringify(pathToFileURL(args[0]).href)})`], { encoding: 'utf8', input, env });
+  assert.equal(imported.status, 0, imported.stderr);
+  assert.equal(store.status(owner.coreId).invocations[0].manualCommand, null);
+  const alias = join(cwd, 'hook alias');
+  await symlink(dirname(args[0]), alias, process.platform === 'win32' ? 'junction' : 'dir');
+  const hook = spawnSync(command, [join(alias, 'capture-claude.mjs')], { encoding: 'utf8', input, env });
   assert.equal(hook.status, 0);
   assert.equal(hook.stdout, '');
   assert.equal(hook.stderr, '');
   const [status] = store.status(owner.coreId, owner.terminalId, owner.enrollmentId).invocations;
   assert.equal(status.automatic, false);
   assert.deepEqual(status.manualCommand, { argv: ['claude', '--resume', sessionId], cwd, env: {}, unsetEnv: ['CLAUDE_CONFIG_DIR'] });
+  store.finish(entry.id, 'ended');
+  const next = store.start(owner, 'claude', process.pid, false);
+  assert.equal(next.ok, true);
+  const bootstrapped = spawnSync(command, ['-e', 'import(require("node:url").pathToFileURL(process.argv[1]).href)', join(alias, 'capture-claude.mjs')], {
+    encoding: 'utf8', input, env: { ...env, KAVEX_RECOVERY_REPORT_TOKEN: next.token }, timeout: 5000,
+  });
+  assert.equal(bootstrapped.status, 0, bootstrapped.stderr);
+  assert.equal(bootstrapped.stdout + bootstrapped.stderr, '');
+  assert.deepEqual(store.status(owner.coreId).invocations[0].manualCommand, status.manualCommand);
 });
