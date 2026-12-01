@@ -3,16 +3,16 @@
 // a similar name. Every figure comes from the provider's own pricing page, and the list is
 // checked at each release (see the release steps in AGENTS.md).
 //
-// Claude: platform.claude.com/docs/en/about-claude/pricing, read 2026-11-25.
+// Claude: platform.claude.com/docs/en/about-claude/pricing, read 2026-12-01.
 // `fast` is fast mode: the page gives its input and output, and its caching multipliers apply on
 // top of those. `over` is the price of a message whose prompt is over `tokens`, cache included.
 //
-// OpenAI: developers.openai.com/api/docs/pricing, read 2026-11-25.
+// OpenAI: developers.openai.com/api/docs/pricing, read 2026-12-01.
 // Standard and Fast tiers, short and long context; long is a response over 272K input tokens.
 // `read` is cached input. Cache writes aren't listed: the page prices 30-minute and 12-hour ones
 // and Codex writes one figure, so a session with any reads "no price". The page's "-" is no price
-// too: GPT-5.5 and GPT-5.4 have no long Fast price. GPT-5.6 Sol's is promotional until
-// 2026-11-30, so check it at the next release.
+// too: GPT-5.5 and GPT-5.4 have no long Fast price. GPT-5.6 Sol uses standard rates after
+// its promotion ended on 2026-11-30.
 
 const claude = (input, write5m, write1h, read, output) => ({ input, write5m, write1h, read, output });
 
@@ -54,7 +54,7 @@ export const PRICES = {
   "gpt-6.1-terra": openai([1, 0.05, 5], [2, 0.1, 7.5], [2, 0.1, 10], [4, 0.2, 15]),
   "gpt-6-luna": openai([0.1, 0.01, 0.5], [0.2, 0.02, 0.75], [0.2, 0.02, 1], [0.4, 0.04, 1.5]),
   "gpt-6-sol": openai([2, 0.2, 10], [4, 0.4, 15], [4, 0.4, 20], [8, 0.8, 30]),
-  "gpt-5.6-sol": openai([4, 0.4, 20], [8, 0.8, 30], [8, 0.8, 40], [16, 1.6, 60]),
+  "gpt-5.6-sol": openai([5, 0.5, 30], [10, 1, 45], [10, 1, 60], [20, 2, 90]),
   "gpt-5.6-terra": openai([2, 0.2, 12], [4, 0.4, 18], [4, 0.4, 24], [8, 0.8, 36]),
   "gpt-5.6-luna": openai([0.2, 0.02, 1.2], [0.4, 0.04, 1.8], [0.4, 0.04, 2.4], [0.8, 0.08, 3.6]),
   "gpt-5.5": openai([5, 0.5, 30], [10, 1, 45], [12.5, 1.25, 75]),
