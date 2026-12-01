@@ -39,6 +39,7 @@ pre-release: test docs-check
 build:
     cargo build --locked
 
+# The session recovery suites use Node.js 24 for TypeScript stripping and SQLite.
 test:
     bun test scripts/files.test.ts scripts/markdown.test.ts scripts/tab-groups.test.ts scripts/changes.test.ts scripts/look.test.ts
     bun test scripts/changes-live.test.ts
@@ -54,6 +55,9 @@ test:
     bun test scripts/sessions.test.ts
     bun test scripts/antigravity.test.ts
     bun test scripts/antigravity-bridge.test.ts
+    bun test scripts/session-recovery-adapters.test.ts
+    bun test --timeout 20000 scripts/session-recovery-ui.test.ts
+    node --test scripts/session-recovery-runtime.test.mjs scripts/session-recovery-capture.test.mjs scripts/session-recovery-more-capture.test.mjs
     bun test scripts/terminal-notes.test.ts
     bun test scripts/usage.test.ts
     bun test scripts/system-monitor.test.ts

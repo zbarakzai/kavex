@@ -11,6 +11,7 @@ const I = (name) => `mods/workspace-chrome/icons/${name}.svg`;
 const SECTIONS = [
   { id: "look", title: "Look", icon: "heroicons/swatch" },
   { id: "machines", title: "Machines", icon: "heroicons/server-stack" },
+  { id: "recovery", title: "Recovery", icon: "heroicons/arrow-path" },
   { id: "alerts", title: "Alerts", icon: "heroicons/bell" },
   { id: "updates", title: "Updates", icon: "heroicons/arrow-down-tray" },
   { id: "privacy", title: "Privacy", icon: "heroicons/shield-check" },
@@ -137,6 +138,15 @@ export default class Settings extends View {
 
   close() {
     closeOverlay(props().overlay);
+  }
+
+  recovery(t) {
+    return this.group(t, "Session recovery", this.card(t, this.row(t, "Agent sessions",
+      "Enable managed recovery, choose when agents resume, and review recovery attempts.",
+      this.button(t, "st-recovery-open", "Open Recovery", () => {
+        this.close();
+        run("mod.open", { name: "session-recovery" });
+      }))));
   }
 
   // Pieces ---------------------------------------------------------------
@@ -954,6 +964,8 @@ export default class Settings extends View {
                       ? this.look(t, cx)
                       : this.section === "machines"
                         ? this.machines(t)
+                      : this.section === "recovery"
+                        ? this.recovery(t)
                       : this.section === "alerts"
                         ? this.alerts(t)
                         : this.section === "privacy"

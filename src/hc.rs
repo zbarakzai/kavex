@@ -3,7 +3,7 @@
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -445,9 +445,8 @@ impl Core {
 
     /// Starts a program in a new core terminal and returns its address (`tN`).
     /// Starts a terminal, here or on another machine (`on`: its name in `hc machine ls`).
-    pub fn run(&self, argv: Vec<String>, cwd: Option<String>, labels: Value, on: Option<&str>) -> Result<String> {
-        let env = json!({"TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "kavex"});
-        let r = self.call("terminal.run", json!({"argv": argv, "cwd": cwd, "env": env, "labels": labels, "on": on, "keep": true}))?;
+    pub(crate) fn run(&self, argv: Vec<String>, cwd: Option<String>, labels: Value, on: Option<&str>, env: &BTreeMap<String, String>) -> Result<String> {
+        let r = self.call("terminal.run", terminal_run_params(argv, cwd, labels, on, env))?;
         r.get("address")
             .and_then(Value::as_str)
             .map(str::to_owned)
@@ -503,6 +502,12 @@ impl Core {
     }
 }
 
+fn terminal_run_params(argv: Vec<String>, cwd: Option<String>, labels: Value, on: Option<&str>, env: &BTreeMap<String, String>) -> Value {
+    let mut env = env.clone();
+    env.extend([("TERM".into(), "xterm-256color".into()), ("COLORTERM".into(), "truecolor".into()), ("TERM_PROGRAM".into(), "kavex".into())]);
+    json!({"argv": argv, "cwd": cwd, "env": env, "labels": labels, "on": on, "keep": true})
+}
+
 impl Drop for Core {
     fn drop(&mut self) {
         if let Ok(mut child) = self.child.lock() {
@@ -515,6 +520,18 @@ impl Drop for Core {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_run_keeps_explicit_environment_and_existing_terminal_defaults() {
+        let env = BTreeMap::from([("KAVEX_RECOVERY_ENROLLMENT_ID".into(), "abc".into())]);
+        let params = terminal_run_params(vec!["shell".into(), "transient task".into()], None, json!({}), None, &env);
+        assert_eq!(params["argv"], json!(["shell", "transient task"]));
+        assert_eq!(params["env"], json!({
+            "TERM": "xterm-256color", "COLORTERM": "truecolor", "TERM_PROGRAM": "kavex",
+            "KAVEX_RECOVERY_ENROLLMENT_ID": "abc"
+        }));
+        assert_eq!(params["keep"], true);
+    }
 
     #[test]
     fn the_event_stream_keeps_the_terminals_as_the_core_has_them() {

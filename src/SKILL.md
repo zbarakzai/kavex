@@ -92,6 +92,40 @@ Use unlabeled `hc run` for a background worker. Live sub-agents appear under
 their parent in the Agents sidebar. A worker with a pane that reports status
 gets its own row. Use app commands when the user wants a new tab or split.
 
+## Session recovery
+
+From any layout, go to **Settings > Recovery > Open Recovery** or use
+`kavex do mod.open --name session-recovery`. The person can opt in with
+**Enable recovery** on this computer. Supported new launches through
+Kavex commands can enroll. Launches typed directly in a shell use their
+ordinary behavior. The machine-side helper runs independently of the window.
+
+**Ask** (default), **Automatic** and **Workspace only** are per-core choices
+for Kavex-managed sessions. **Ask** offers **Resume** or **Skip** for a live,
+pending attempt in the matching enrolled terminal after a compatible core
+replays an eligible record. Native Pi, Crush and Hermes recovery follows the
+core's own behavior. Same-terminal managed replay needs an active replay
+record when the terminal is lost and the original Pi launcher still needs to
+pass its version check. On Windows, Kavex uses the ordinary CMD launch when
+capture arguments would push it over CMD's length limit.
+Pi 1.7.0 can handle a shutdown signal and exit as if the person quit, so that
+shutdown may leave the session unrecovered.
+
+**Resume** opens a saved Claude Code, Codex or Antigravity session in a new
+local tab, even one that ended. **Resume all** reopens only sessions an
+interruption left in a tab that is still open: a clean exit or a closed tab
+needs its own **Resume**. These actions use the saved reference, which can be
+historical after a session switch.
+
+**Copy resume command** is available for other recoverable agents with a validated
+exact command once the owner is gone and there is no unresolved attempt or
+conflicting managed owner or reservation. The person runs it after checking
+that the agent has closed.
+**Clear stalled attempt** is available for a resolvable attempt once its
+supervisor is gone. It releases the reservation after the person confirms the
+former agent is closed. The installed guide lists supported profiles and how
+to refresh the helper for future launches.
+
 ## Terminal notes
 
 Drag to select output for the Add note (pencil) or Copy (clipboard) outline icons;

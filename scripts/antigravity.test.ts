@@ -68,7 +68,7 @@ const terminal = (address = "t1", label = report()) => ({
 
 beforeEach(() => {
   terms = [terminal()];
-  saved = { "agents.setup": { antigravity: 2 } };
+  saved = { "agents.setup": { antigravity: 3 } };
   tasks = [];
   labels = [];
   offline = false;

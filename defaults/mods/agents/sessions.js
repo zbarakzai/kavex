@@ -144,9 +144,10 @@ export class Sessions {
 
   setUp(machine, key, agent, cx) {
     const name = onMachine(machine.on, key);
-    if (agent.setup === undefined || shared(SETUP)?.[name] === agent.setup || !due(this.tried, name, RETRY)) return;
+    const previousSetup = shared(SETUP)?.[name];
+    if (agent.setup === undefined || previousSetup === agent.setup || !due(this.tried, name, RETRY)) return;
     cx.spawn(async () => {
-      const done = await agent.install(machine.files, machine).catch(() => false);
+      const done = await agent.install(machine.files, machine, { previousSetup }).catch(() => false);
       if (typeof done !== "string") this.problems.delete(name);
       else if (this.problems.get(name)?.say !== done) this.problems.set(name, { ...agent.waiting, say: done });
       if (done === true) setShared(SETUP, { ...shared(SETUP), [name]: agent.setup });

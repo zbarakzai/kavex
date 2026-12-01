@@ -84,6 +84,7 @@ first frame or during GPU recovery it reports an error instead of a PNG.
 | `frame/` | the app's own screens (welcome, ...) | rewritten by Kavex on every start: don't edit, it won't stick |
 | `skills/`, `skills.json` | skills installed from Customize → Skills: one copy each, and where each came from | written by Kavex (see Skills) |
 | `view.json` | this screen's selected space/tab/pane, zoom, settled tabs, recent spaces and seen attention | written by Kavex |
+| `recovery-machines.json`, `recovery-runtimes/` | local managed recovery enrollment and immutable helper bundles | written by Recovery setup |
 | `shared.json`, `data/`, `seen.json`, `installed.json`, `installed-stamps.json`, `core-checked.json`, `window.json`, `windows.json` | mod state, bookkeeping (which herdr-core binaries answered, so an unchanged one isn't run again at start), where the window was (size, maximized), mods' windows (spots, kept ones) | written by Kavex |
 
 Shared state is saved atomically in the background, with the latest change winning.
@@ -164,9 +165,10 @@ on this screen in `shared("spaces.recent")`.
   it what to show (a file, a folder). Closing a terminal pane ends its
   terminal, and a program exiting closes its pane, even if Kavex was closed.
   Terminal panes are kept by their machine's core (`keep: true`). A lost
-  terminal (core crash, reboot, logout) gets a shell in its last folder,
-  with the same address; its original command is never run again. Splits
-  and mod panes stay. An exited or killed terminal is closed, not restarted.
+  terminal (core crash, reboot, logout) keeps its address and falls back to a
+  shell in its last folder. A compatible core can resume an eligible exact
+  agent session there. Splits and mod panes stay. An exited or killed terminal
+  is closed, not restarted.
   Focus, zoom, recent spaces, settled tabs and seen attention stay on this screen.
 - **Terminal notes:** Drag to select text and release the mouse for the **Add note** (pencil)
   and **Copy** (clipboard) outline icons. Hover an icon for its label.
@@ -283,6 +285,41 @@ on this screen in `shared("spaces.recent")`.
 - **Agent navigation order** belongs to the mods. A mod displaying agents calls
   `setAgentOrder(list.map(a => a.address))` on render so `agent.next` /
   `agent.prev` follow its list.
+
+## Session recovery
+
+**Settings > Recovery > Open Recovery** (or `mod.open {name: "session-recovery"}`),
+then **Enable recovery**: this computer only, with Node.js 22.13 or later and
+SQLite. Agents started by Kavex commands (`space.new`, `tab.new`, `pane.split`,
+`terminal.open` with the agent in `argv`) can enroll; an agent typed in a
+shell keeps its ordinary behavior, and a split still closes when its agent
+exits. **Disable for new launches** stops enrolling. A machine-side helper
+keeps exact session records in its own SQLite database (not the
+`kavex.session` labels), in any layout and with the window closed.
+
+- **After an interruption**, per core: **Ask** (default) offers **Resume** or
+  **Skip** for a live pending attempt in its terminal, **Automatic** resumes
+  eligible sessions, **Workspace only** leaves the shell for manual recovery.
+  Same-terminal replay covers Pi 1.7.0 and needs a core with native recovery
+  (released core 0.1.22 has none). Kavex never reopens a session whose exit it
+  saw, so a graceful shutdown can end recovery. Pi, Crush and Hermes can also
+  report to the core themselves.
+- **Saved references**: Claude Code 2.1.332+ in 2.1 (a direct executable on
+  Windows), Codex 0.172.0 with `--no-daemon` and the approved Kavex
+  `SessionStart` hook, Antigravity CLI 1.4.4+ in 1.x (titles on, current
+  title bridge), OpenCode 1.19.6's private TUI. A reference can be historical
+  after a session switch. Other agents, versions and modes, DeepSeek Harness,
+  and a Windows CMD launch whose capture arguments would pass CMD's length
+  limit use the ordinary launch.
+- **Resume** opens a saved Claude Code, Codex or Antigravity session in a new
+  local tab, even one that ended. **Resume all** reopens only sessions an
+  interruption left in a tab that is still open: a clean exit or a closed tab
+  needs its own **Resume**.
+- **Updating the helper**: after a Kavex update, **Disable for new launches**
+  then **Enable recovery**. A **Resume** with a helper too old for it stages
+  the current one by itself, keeping the database and the on/off choice.
+- **Copy resume command** (other agents) and **Clear stalled attempt** appear
+  once the owning process is gone. Check that the agent has closed first.
 
 ## Layouts: `layouts/<name>.json`
 
@@ -860,7 +897,10 @@ The main ones:
   `layout.reset {name?}` (reset a shipped layout and its clicks),
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}`, `overlay.close {id?}`, `app.help`, `app.palette`, `app.settings {section?}`
-  (sections: `look`, `machines`, `alerts`, `updates`, `privacy`; Machines lists, updates, renames and removes ssh machines; settings edit the same files you do).
+  (sections include `look`, `machines`, `alerts`, `recovery`, `updates`, `privacy`).
+  Settings edits the app's files for you. Machines lists, updates, renames and
+  removes ssh machines. Open the Recovery summary from any layout with
+  `mod.open {name:"session-recovery"}`.
   `app.check_updates`, `app.update_core` (a newer herdr-core of this generation, terminals kept;
   never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; never sends until the person clicks Send), `app.reset`,
   `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,

@@ -117,15 +117,18 @@ pub fn shell() -> String {
     std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
 }
 
-fn unix_agent_argv(sh: String, cmd: Vec<String>, login: bool) -> Vec<String> {
+fn unix_agent_argv(sh: String, cmd: Vec<String>, login: bool, managed: bool) -> Vec<String> {
     let fish = std::path::Path::new(&sh).file_name().and_then(|s| s.to_str()) == Some("fish");
-    let script = match (fish, login) {
-        (true, true) => "command $argv[2..]; exec $argv[1] -li",
-        (true, false) => "command $argv[2..]; exec $argv[1] -i",
-        (false, true) => "\"$@\"; exec \"$0\" -li",
-        (false, false) => "\"$@\"; exec \"$0\" -i",
+    let start = match (fish, managed) {
+        (true, true) => crate::recovery::FISH_START,
+        (false, true) => crate::recovery::POSIX_START,
+        (true, false) => "command $argv[2..]",
+        (false, false) => "\"$@\"",
     };
-    let mut run = vec![sh.clone(), if login { "-lic" } else { "-ic" }.into(), script.into(), sh];
+    let shell = if fish { "$argv[1]" } else { "\"$0\"" };
+    let stay = if login { "-li" } else { "-i" };
+    let script = format!("{start}; exec {shell} {stay}");
+    let mut run = vec![sh.clone(), if login { "-lic" } else { "-ic" }.into(), script, sh];
     run.extend(cmd);
     run
 }
@@ -291,6 +294,21 @@ enum Placement {
     Space { space: String, name: String, folder: String, tab: String, tab_name: String, pane: String, machine: Option<String>, background: bool },
     Tab { space: String, tab: String, name: String, pane: String, background: bool },
     Split { target: String, axis: Axis, pane: String },
+}
+
+enum TerminalLaunch {
+    Direct(Vec<String>),
+    Staying(Vec<String>),
+}
+
+impl TerminalLaunch {
+    fn agent(argv: Option<Vec<String>>, task: Option<&str>) -> Self {
+        let mut argv = argv.unwrap_or_default();
+        if !argv.is_empty() {
+            argv.extend(task.map(str::trim).filter(|t| !t.is_empty()).map(str::to_owned));
+        }
+        Self::Staying(argv)
+    }
 }
 
 /// Who waits for a command's reply.
@@ -2422,12 +2440,11 @@ impl AppWindow {
     /// window keeps drawing; `placement` puts it in the model then, and the
     /// command's caller gets its reply then (`finish_open`).
     #[allow(clippy::too_many_arguments)]
-    fn start_open(&mut self, argv: Option<Vec<String>>, cwd: String, space: &str, ctx: &str, on: Option<&str>, placement: Placement, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+    fn start_open(&mut self, launch: TerminalLaunch, cwd: String, space: &str, ctx: &str, on: Option<&str>, placement: Placement, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
         let _span = crate::bench::span("ui:spawn_terminal");
         if self.opening.is_some() {
             return Err("a terminal is still starting".into());
         }
-        let argv = argv.unwrap_or_default();
         let cwd = Some(cwd).filter(|c| !c.is_empty());
         self.require_document(on)?;
         let labels = json!({ "kavex.space": crate::mirror::local(space, on), "kavex.tab": crate::mirror::local(ctx, on) });
@@ -2436,10 +2453,29 @@ impl AppWindow {
         // Like terminal changes: quit's drain must not need the foreground continuation.
         let job = cx.background_executor().spawn(async move {
             let on = machine.as_deref();
-            let made = match core.run(argv.clone(), cwd.clone(), labels.clone(), on) {
+            let (mut argv, staying) = match launch {
+                TerminalLaunch::Direct(argv) => (argv, false),
+                TerminalLaunch::Staying(argv) => (argv, true),
+            };
+            let mut labels = labels;
+            let mut env = std::collections::BTreeMap::new();
+            let managed = crate::recovery::prepare(&core.hello, &argv, cwd.as_deref(), on);
+            let enrolled = managed.is_some();
+            if let Some(managed) = managed {
+                argv = managed.argv;
+                env = managed.env;
+                labels["kavex.recovery-enrollment"] = json!(managed.enrollment);
+            }
+            if staying && !argv.is_empty() {
+                argv = Self::agent_argv(argv, on, enrolled);
+            } else if enrolled {
+                // A split keeps its direct launch: no shell stays after the agent.
+                argv = crate::recovery::direct_argv(argv);
+            }
+            let made = match core.run(argv.clone(), cwd.clone(), labels.clone(), on, &env) {
                 // An agent on a machine without `sh` (Windows): in its PowerShell instead.
                 Err(e) if on.is_some() && argv.first().map(String::as_str) == Some("sh") && format!("{e:#}").contains("not found") => {
-                    core.run(Self::powershell_argv(&argv), cwd, labels, on)
+                    core.run(Self::powershell_argv(&argv), cwd, labels, on, &env)
                 }
                 r => r,
             }
@@ -2500,25 +2536,22 @@ impl AppWindow {
         vec!["powershell.exe".into(), "-NoLogo".into(), "-NoExit".into(), "-Command".into(), crate::programs::powershell_line(cmd)]
     }
 
-    /// An agent with its first message, in a shell that stays when the agent exits
+    /// An agent in a shell that stays when the agent exits
     /// (on another machine: that machine's shell).
-    fn agent_argv(argv: Option<Vec<String>>, task: Option<&str>, on: Option<&str>) -> Option<Vec<String>> {
-        let task = task.map(str::trim).filter(|t| !t.is_empty());
-        argv.filter(|a| !a.is_empty()).map(|mut cmd| {
-            cmd.extend(task.map(str::to_owned));
-            if on.is_some() {
-                let mut run = vec!["sh".into(), "-c".into(), "\"$@\"; exec \"${SHELL:-sh}\" -i".into(), "sh".into()];
-                run.extend(cmd);
-                return run;
-            }
-            let sh = shell();
-            if cfg!(windows) {
-                // PowerShell has no `-ic`: run it, then stay. `&` finds npm's `.cmd` shims too.
-                return vec![sh, "-NoExit".into(), "-Command".into(), crate::programs::powershell_line(&cmd)];
-            }
-            // macOS terminal sessions load login profiles (including Homebrew's PATH).
-            unix_agent_argv(sh, cmd, cfg!(target_os = "macos"))
-        })
+    fn agent_argv(cmd: Vec<String>, on: Option<&str>, managed: bool) -> Vec<String> {
+        if on.is_some() {
+            let mut run = vec!["sh".into(), "-c".into(), "\"$@\"; exec \"${SHELL:-sh}\" -i".into(), "sh".into()];
+            run.extend(cmd);
+            return run;
+        }
+        let sh = shell();
+        if cfg!(windows) {
+            // PowerShell has no `-ic`: run it, then stay. `&` finds npm's `.cmd` shims too.
+            let script = if managed { crate::recovery::powershell_start(&cmd) } else { crate::programs::powershell_line(&cmd) };
+            return vec![sh, "-NoExit".into(), "-Command".into(), script];
+        }
+        // macOS terminal sessions load login profiles (including Homebrew's PATH).
+        unix_agent_argv(sh, cmd, cfg!(target_os = "macos"), managed)
     }
 
     /// A space with its first tab and terminal, shown at once unless `background`.
@@ -2533,9 +2566,8 @@ impl AppWindow {
         let folder = folder.or_else(here).unwrap_or_else(|| if on.is_some() { String::new() } else { home() });
         let (space, ctx, pane) = (self.model.fresh_id_on("sp", on), self.model.fresh_id_on("tb", on), self.model.fresh_id_on("p", on));
         let tab_name = ctx_name.map(str::trim).unwrap_or_default().to_owned();
-        let argv = Self::agent_argv(argv.clone(), task, on).or(argv);
         let placement = Placement::Space { space: space.clone(), name: name.trim().to_owned(), folder: folder.clone(), tab: ctx.clone(), tab_name, pane, machine: machine.clone(), background };
-        self.start_open(argv, folder, &space, &ctx, machine.as_deref(), placement, window, cx)
+        self.start_open(TerminalLaunch::agent(argv, task), folder, &space, &ctx, machine.as_deref(), placement, window, cx)
     }
 
     /// A tab in a space (default: the shown one), shown at once unless `background`.
@@ -2548,9 +2580,8 @@ impl AppWindow {
         let folder = folder.unwrap_or_else(|| self.folder_for(&space));
         let on = self.machine_of(&space);
         let (ctx, pane) = (self.model.fresh_id_on("tb", on.as_deref()), self.model.fresh_id_on("p", on.as_deref()));
-        let argv = Self::agent_argv(argv.clone(), task, on.as_deref()).or(argv);
         let placement = Placement::Tab { space: space.clone(), tab: ctx.clone(), name: name.trim().to_owned(), pane, background };
-        self.start_open(argv, folder, &space, &ctx, on.as_deref(), placement, window, cx)
+        self.start_open(TerminalLaunch::agent(argv, task), folder, &space, &ctx, on.as_deref(), placement, window, cx)
     }
 
     /// A tab whose only pane is a mod (a file, a board), shown at once unless `background`.
@@ -2585,7 +2616,7 @@ impl AppWindow {
         let on = target_addr.and_then(|a| a.split_once('/').map(|(m, _)| m.to_owned())).or_else(|| self.machine_of(&space));
         let new = self.model.fresh_id_on("p", on.as_deref());
         let placement = Placement::Split { target, axis, pane: new };
-        self.start_open(argv, cwd, &space, &ctx, on.as_deref(), placement, window, cx)
+        self.start_open(TerminalLaunch::Direct(argv.unwrap_or_default()), cwd, &space, &ctx, on.as_deref(), placement, window, cx)
     }
 
     /// A click on a Markdown file in a terminal. Only another machine knows its
@@ -5091,7 +5122,7 @@ mod tests {
         let cmd = vec!["agent".to_owned(), "a 'quoted' task; $(not-a-command)\nnext line".to_owned(), "".to_owned()];
         for login in [false, true] {
             for sh in ["/bin/bash", "/bin/zsh", "/bin/sh", "/bin/dash", "/bin/fish"] {
-                let run = super::unix_agent_argv(sh.into(), cmd.clone(), login);
+                let run = super::unix_agent_argv(sh.into(), cmd.clone(), login, false);
                 assert_eq!(run[0], sh);
                 assert_eq!(run[1], if login { "-lic" } else { "-ic" });
                 assert_eq!(run[3], sh);
