@@ -1,0 +1,389 @@
+//! Private launch seam for the machine-side recovery helper.
+
+use serde::Deserialize;
+use serde_json::Value;
+use std::{collections::BTreeMap, path::Path, process::Stdio};
+
+#[derive(Deserialize)]
+struct Descriptor {
+    enabled: bool,
+    node: String,
+    runtime: String,
+    db: String,
+}
+
+pub(crate) struct Launch {
+    pub argv: Vec<String>,
+    pub env: BTreeMap<String, String>,
+    pub enrollment: String,
+}
+
+#[derive(Deserialize)]
+struct AcceptedProbe {
+    agent: String,
+    enrollment: String,
+}
+
+fn probe_reply(stdout: &[u8]) -> Option<AcceptedProbe> {
+    let reply: AcceptedProbe = serde_json::from_slice(stdout).ok()?;
+    let key = reply.agent.as_bytes();
+    let nonce = reply.enrollment.as_bytes();
+    if key.len() > 64 || !key.first().is_some_and(u8::is_ascii_lowercase)
+        || !key.iter().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
+        || nonce.len() != 32 || !nonce.iter().all(u8::is_ascii_hexdigit)
+    {
+        return None;
+    }
+    Some(reply)
+}
+
+fn owner_id(id: &str) -> bool {
+    (1..=200).contains(&id.len()) && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-".contains(&b))
+}
+
+fn descriptor(text: &str, core_id: &str) -> Option<Descriptor> {
+    let doc: Value = serde_json::from_str(text).ok()?;
+    if doc["version"].as_u64() != Some(1) || !owner_id(core_id) {
+        return None;
+    }
+    let entry: Descriptor = Descriptor::deserialize(doc.get("machines")?.get(core_id)?).ok()?;
+    let absolute = |p: &str| Path::new(p).is_absolute() && !p.chars().any(char::is_control);
+    (entry.enabled
+        && [&entry.node, &entry.runtime, &entry.db].into_iter().all(|p| absolute(p))
+        && Path::new(&entry.runtime).file_name().is_some_and(|name| name == "runtime.mjs"))
+        .then_some(entry)
+}
+
+impl Descriptor {
+    fn launch(&self, core_id: &str, enrollment: String, agent: &str, argv: &[String]) -> Launch {
+        let mut managed = vec![self.node.clone(), self.runtime.clone(), "start".into(), agent.into(), "--".into()];
+        managed.extend_from_slice(argv);
+        let env = BTreeMap::from([
+            ("KAVEX_RECOVERY_CORE_ID".into(), core_id.into()),
+            ("KAVEX_RECOVERY_ENROLLMENT_ID".into(), enrollment.clone()),
+            ("KAVEX_RECOVERY_DB".into(), self.db.clone()),
+        ]);
+        Launch { argv: managed, env, enrollment }
+    }
+
+    fn probe(&self, core_id: &str, argv: &[String], cwd: &Path) -> Option<Launch> {
+        let probed = crate::spawn::command(&self.node)
+            .args(["-e", PROBE, &self.runtime, "probe", "--"])
+            .args(argv)
+            .current_dir(cwd)
+            .env("KAVEX_RECOVERY_DB", &self.db)
+            .env("KAVEX_RECOVERY_CORE_ID", core_id)
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output().ok()?;
+        if !probed.status.success() {
+            return None;
+        }
+        let accepted = probe_reply(&probed.stdout)?;
+        let launch = self.launch(core_id, accepted.enrollment, &accepted.agent, argv);
+        #[cfg(windows)]
+        if !powershell_command_fits(&powershell_start(&launch.argv)) {
+            // Keep the original launch and its environment when the managed
+            // wrapper would add more than CreateProcessW can carry.
+            return None;
+        }
+        Some(launch)
+    }
+}
+
+// The helper checks Node/SQLite, the DB and the actual supported agent mode.
+// The nonce is created only after that succeeds. The probe receives argv as
+// data and never runs the interactive agent.
+const PROBE: &str = r#"
+const { spawnSync } = require("node:child_process");
+const { randomBytes } = require("node:crypto");
+const result = spawnSync(process.execPath, process.argv.slice(1), {
+  encoding: "utf8", timeout: 4500, windowsHide: true,
+});
+try {
+  const response = JSON.parse(result.stdout);
+  if (result.status === 0 && response.ok === true && typeof response.agent === "string") {
+    const enrollment = randomBytes(16).toString("hex");
+    process.stdout.write(JSON.stringify({ agent: response.agent, enrollment }));
+  }
+} catch {}
+"#;
+
+// The real interactive shell sees profile functions and PowerShell aliases that
+// an app worker's PATH probe cannot see. The first five words are the helper;
+// the sixth is the original command. Pass the shell's resolved file to Node.
+pub(crate) const POSIX_START: &str = r#"kavex_recovery_program=$(command -v "$6"); case "$kavex_recovery_program" in
+  /*) kavex_node=$1 kavex_runtime=$2 kavex_action=$3 kavex_agent=$4 kavex_separator=$5
+      shift 6
+      "$kavex_node" "$kavex_runtime" "$kavex_action" "$kavex_agent" "$kavex_separator" "$kavex_recovery_program" "$@" ;;
+  *) shift 5; "$@" ;;
+esac"#;
+
+pub(crate) const FISH_START: &str = r#"set -l kavex_recovery_program (command -v $argv[7])
+if not functions -q $argv[7]; and string match -q '/*' -- "$kavex_recovery_program"
+  command $argv[2..6] "$kavex_recovery_program" $argv[8..]
+else
+  command $argv[7..]
+end"#;
+
+// Windows PowerShell 5.1 serializes native argv again. Keep all original words
+// inside the JSON payload and invoke Node with fixed bootstrap arguments.
+const POWERSHELL_BOOTSTRAP: &str = r#"const payload=process.env.KAVEX_RECOVERY_START_ARGV;
+delete process.env.KAVEX_RECOVERY_START_ARGV;
+const end=payload.indexOf('\n');
+const words=JSON.parse(payload.slice(end+1));
+words[4]=payload.slice(0,end);
+process.argv=[process.execPath,...words];
+import(require('node:url').pathToFileURL(process.argv[1]).href)"#;
+
+pub(crate) fn powershell_start(argv: &[String]) -> String {
+    use crate::programs::powershell_line;
+    let original = &argv[5..];
+    let name = powershell_line(&original[..1]);
+    let payload = powershell_line(&[serde_json::to_string(&argv[1..]).expect("argv serializes")]);
+    let bootstrap = powershell_line(&[argv[0].clone(), "-e".into(), POWERSHELL_BOOTSTRAP.into()]);
+    format!(
+        "$kavexRecoveryName = [System.Management.Automation.WildcardPattern]::Escape({}); \
+         $kavexRecoveryProgram = Microsoft.PowerShell.Core\\Get-Command -Name $kavexRecoveryName -ErrorAction SilentlyContinue; \
+         if ($null -ne $kavexRecoveryProgram -and $kavexRecoveryProgram.CommandType -in @('Application','ExternalScript')) {{ \
+             $kavexRecoveryPrevious = $env:KAVEX_RECOVERY_START_ARGV; \
+             try {{ \
+                 $env:KAVEX_RECOVERY_START_ARGV = $kavexRecoveryProgram.Path + [char]10 + {}; \
+                 {} \
+             }} finally {{ $env:KAVEX_RECOVERY_START_ARGV = $kavexRecoveryPrevious }} \
+         }} else {{ {} }}",
+        &name[2..], &payload[2..], bootstrap, powershell_line(original),
+    )
+}
+
+#[cfg(windows)]
+const WINDOWS_COMMAND_LIMIT: usize = 32_767;
+
+// The core resolves the shell path before calling CreateProcessW with a null
+// application name. Reserve room for that MAX_PATH-bounded executable, its
+// quotes, the shell flags and the terminating NUL.
+#[cfg(windows)]
+const POWERSHELL_PREFIX_BUDGET: usize = 512;
+
+#[cfg(windows)]
+fn powershell_command_fits(script: &str) -> bool {
+    let mut units = POWERSHELL_PREFIX_BUDGET + 2; // The outer quotes around -Command's argument.
+    let mut slashes = 0;
+    for ch in script.chars() {
+        units += ch.len_utf16();
+        match ch {
+            '\\' => slashes += 1,
+            '"' => {
+                // Windows doubles these slashes and escapes the quote itself.
+                units += slashes + 1;
+                slashes = 0;
+            }
+            _ => slashes = 0,
+        }
+    }
+    units + slashes <= WINDOWS_COMMAND_LIMIT
+}
+
+/// Called on the launch worker. The helper identifies compatible commands.
+pub(crate) fn prepare(hello: &Value, argv: &[String], cwd: Option<&str>, on: Option<&str>) -> Option<Launch> {
+    if on.is_some() || argv.first().is_none_or(String::is_empty) {
+        return None;
+    }
+    let core_id = hello.pointer("/core/id")?.as_str()?;
+    let text = crate::mod_files::read(&crate::mods::app_dir().join("recovery-machines.json")).ok()??;
+    let entry = descriptor(&text, core_id)?;
+    let cwd = cwd.map(std::path::PathBuf::from).unwrap_or_else(crate::mods::home);
+    entry.probe(core_id, argv, &cwd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn enrollment_is_scoped_to_the_core_and_requires_absolute_paths() {
+        let node = if cfg!(windows) { "C:/node.exe" } else { "/usr/bin/node" };
+        let root = if cfg!(windows) { "C:/recovery" } else { "/recovery" };
+        let doc = json!({"version": 1, "machines": {"core-id": {
+            "enabled": true, "node": node, "runtime": format!("{root}/runtime.mjs"),
+            "db": format!("{root}/recovery.sqlite")
+        }}});
+        assert!(descriptor(&doc.to_string(), "core-id").is_some());
+        assert!(descriptor(&doc.to_string(), "display-name").is_none());
+        assert!(descriptor("{", "core-id").is_none());
+        for (key, bad) in [("node", json!("node")), ("runtime", json!("../runtime.mjs")),
+            ("db", json!(format!("{root}/bad\npath"))), ("enabled", json!(false))] {
+            let mut invalid = doc.clone();
+            invalid["machines"]["core-id"][key] = bad;
+            assert!(descriptor(&invalid.to_string(), "core-id").is_none(), "{key}");
+        }
+    }
+
+    #[test]
+    fn launch_keeps_the_task_in_argv_and_the_enrollment_in_terminal_env() {
+        let entry = Descriptor {
+            enabled: true, node: "/node path".into(), runtime: "/helper path/runtime.mjs".into(), db: "/private/recovery.sqlite".into(),
+        };
+        let original = ["agy", "", "task with 'quotes' and $expansion"].map(str::to_owned);
+        let nonce = "e1234567890123456789012345678901";
+        let reply = json!({"agent": "antigravity", "enrollment": nonce});
+        let accepted = probe_reply(reply.to_string().as_bytes()).unwrap();
+        let launch = entry.launch("core-id", accepted.enrollment, &accepted.agent, &original);
+        assert_eq!(launch.argv[..5], ["/node path", "/helper path/runtime.mjs", "start", "antigravity", "--"]);
+        assert_eq!(launch.argv[5..], original);
+        assert_eq!(launch.env["KAVEX_RECOVERY_CORE_ID"], "core-id");
+        assert_eq!(launch.env["KAVEX_RECOVERY_ENROLLMENT_ID"], nonce);
+        assert_eq!(launch.env["KAVEX_RECOVERY_DB"], "/private/recovery.sqlite");
+        assert_eq!(launch.env.len(), 3);
+        assert_eq!(launch.enrollment, nonce);
+    }
+
+    #[test]
+    fn malformed_canonical_keys_and_enrollments_decline_launch() {
+        let nonce = "0123456789abcdef0123456789abcdef";
+        for agent in ["", "Agy", "--agy", "a/b", "a\nb", "open code"] {
+            assert!(probe_reply(json!({"agent": agent, "enrollment": nonce}).to_string().as_bytes()).is_none());
+        }
+        assert!(probe_reply(br#"{"agent":"opencode2","enrollment":"not-a-nonce"}"#).is_none());
+        assert!(probe_reply(br#"{"agent":"opencode2"}"#).is_none());
+        assert!(probe_reply(json!({"agent": "opencode2", "enrollment": nonce}).to_string().as_bytes()).is_some());
+    }
+
+    #[test]
+    fn missing_node_declines_managed_launch() {
+        let cwd = std::env::current_dir().unwrap();
+        let entry = Descriptor {
+            enabled: true,
+            node: cwd.join("nonexistent-recovery-node").to_string_lossy().into_owned(),
+            runtime: cwd.join("runtime.mjs").to_string_lossy().into_owned(),
+            db: cwd.join("recovery.sqlite").to_string_lossy().into_owned(),
+        };
+        assert!(entry.probe("core-id", &["pi".into()], &cwd).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_keeps_the_users_function_or_alias_and_its_task() {
+        let task = "a 'quoted' task; $(not-a-command)";
+        let argv = ["Write-Output", "managed", "start", "pi", "--", "pi", task].map(str::to_owned);
+        for declaration in [
+            "function pi { Write-Output ('user function: ' + $args[0]) }",
+            "function userPi { Write-Output ('user function: ' + $args[0]) }; Set-Alias pi userPi",
+        ] {
+            let script = format!("{declaration}; {}", powershell_start(&argv));
+            let reply = crate::spawn::command("powershell.exe")
+                .args(["-NoLogo", "-NoProfile", "-Command", &script]).output().unwrap();
+            assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+            assert_eq!(String::from_utf8_lossy(&reply.stdout).trim(), format!("user function: {task}"));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_51_delivers_exact_argv_to_the_native_node_receiver() {
+        let Ok(node) = crate::spawn::command("node.exe")
+            .args(["-p", "process.execPath"]).output() else { return };
+        assert!(node.status.success());
+        let node = String::from_utf8(node.stdout).unwrap().trim().to_owned();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let fixture = std::env::temp_dir().join(format!("kavex-recovery-argv-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let runtime = fixture.join("runtime.mjs");
+        std::fs::write(&runtime, "console.log(JSON.stringify({argv:process.argv.slice(2),payload:process.env.KAVEX_RECOVERY_START_ARGV??null}))").unwrap();
+        let task = ["one \"quoted\" task", "", "tail \\", "one 'quote' and $literal"];
+        let mut argv = vec![node.clone(), runtime.to_string_lossy().into_owned(), "start".into(), "pi".into(), "--".into(), node];
+        argv.extend(task.map(str::to_owned));
+        let script = format!(
+            "$env:KAVEX_RECOVERY_START_ARGV = 'previous'; {}; Write-Output \"restored: $env:KAVEX_RECOVERY_START_ARGV\"",
+            powershell_start(&argv)
+        );
+        let reply = crate::spawn::command("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-Command", &script]).output().unwrap();
+        std::fs::remove_file(&runtime).unwrap();
+        std::fs::remove_dir(&fixture).unwrap();
+        assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+        let stdout = String::from_utf8(reply.stdout).unwrap();
+        let mut lines = stdout.lines();
+        let received: Value = serde_json::from_str(lines.next().expect("Node received the handoff")).unwrap();
+        let words = received["argv"].as_array().unwrap();
+        assert_eq!(words[..3], [json!("start"), json!("pi"), json!("--")]);
+        assert!(Path::new(words[3].as_str().unwrap()).is_absolute());
+        assert_eq!(words[4..], task.map(|word| json!(word)));
+        assert_eq!(received["payload"], Value::Null);
+        assert_eq!(lines.next(), Some("restored: previous"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn oversized_managed_powershell_keeps_the_long_task_on_the_ordinary_path() {
+        let Ok(node) = crate::spawn::command("node.exe")
+            .args(["-p", "process.execPath"]).output() else { return };
+        assert!(node.status.success());
+        let node = String::from_utf8(node.stdout).unwrap().trim().to_owned();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let fixture = std::env::temp_dir().join(format!("kavex-recovery-long-{}-{stamp}", std::process::id()));
+        std::fs::create_dir(&fixture).unwrap();
+        let runtime = fixture.join("runtime.mjs");
+        let receiver = fixture.join("receiver.mjs");
+        std::fs::write(&runtime, "console.log(JSON.stringify({ok:true,agent:'pi'}))").unwrap();
+        std::fs::write(&receiver, "console.log(JSON.stringify(process.argv.slice(2)))").unwrap();
+        let entry = Descriptor {
+            enabled: true,
+            node: node.clone(),
+            runtime: runtime.to_string_lossy().into_owned(),
+            db: fixture.join("recovery.sqlite").to_string_lossy().into_owned(),
+        };
+        let task = r"foo\bar\baz".repeat(1400);
+        let original = vec![node, receiver.to_string_lossy().into_owned(), task.clone()];
+        let short = [original[0].clone(), original[1].clone(), "short task".into()];
+        let accepts_short = entry.probe("fixture-core", &short, &fixture).is_some();
+        let accepts_long = entry.probe("fixture-core", &original, &fixture).is_some();
+        let start = |script: &str| crate::spawn::command("powershell.exe")
+            .args(["-NoLogo", "-NoProfile", "-Command", script]).current_dir(&fixture).output();
+        let unbounded = entry.launch("fixture-core", "0".repeat(32), "pi", &original);
+        let oversized = start(&powershell_start(&unbounded.argv));
+        let ordinary = start(&crate::programs::powershell_line(&original));
+        std::fs::remove_file(&runtime).unwrap();
+        std::fs::remove_file(&receiver).unwrap();
+        std::fs::remove_dir(&fixture).unwrap();
+
+        assert!(accepts_short, "the synthetic helper must accept an eligible launch");
+        assert_eq!(oversized.unwrap_err().raw_os_error(), Some(206));
+        let reply = ordinary.expect("Windows can start the ordinary launch");
+        assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+        let received: Vec<String> = serde_json::from_slice(&reply.stdout).unwrap();
+        assert_eq!(received, [task]);
+        assert!(!accepts_long, "decline the oversized managed wrapper before terminal.run");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_limit_includes_utf16_and_command_line_escaping() {
+        let budget = WINDOWS_COMMAND_LIMIT - POWERSHELL_PREFIX_BUDGET - 2;
+        let prefix = "x".repeat(budget - 2);
+        assert!(powershell_command_fits(&format!("{prefix}😀")));
+        assert!(!powershell_command_fits(&format!("{prefix}😀x")));
+        let prefix = "x".repeat(budget - 4);
+        assert!(powershell_command_fits(&format!("{prefix}\\\"")));
+        assert!(!powershell_command_fits(&format!("{prefix}\\\\\"")));
+    }
+
+    #[test]
+    fn posix_shell_keeps_the_users_function_and_its_task() {
+        #[cfg(unix)]
+        let shell = Path::new("/bin/sh");
+        #[cfg(windows)]
+        let shell = Path::new("C:/Program Files/Git/bin/sh.exe");
+        if !shell.is_file() {
+            return;
+        }
+        let task = "a 'quoted' task; $(not-a-command)";
+        let script = format!("pi() {{ printf 'user function: %s\\n' \"$1\"; }}; {POSIX_START}");
+        let reply = crate::spawn::command(shell).args([
+            "-c", &script, "sh", "printf", "managed", "start", "pi", "--", "pi", task,
+        ]).output().unwrap();
+        assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+        assert_eq!(String::from_utf8_lossy(&reply.stdout).trim(), format!("user function: {task}"));
+    }
+}

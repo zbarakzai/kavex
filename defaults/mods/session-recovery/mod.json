@@ -1,0 +1,5 @@
+{
+  "title": "Session recovery",
+  "place": "none",
+  "overlay": { "kind": "window", "key": "session-recovery", "width": 560, "height": 520 }
+}

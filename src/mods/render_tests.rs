@@ -167,6 +167,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
             let first = a.get(0).map(from_host).unwrap_or(Value::Null);
             let reply = match name {
                 "readTextFile" if first == "/fixture/app/settings.json" || first == "/fixture/.ssh/config" => Some(Value::Null),
+                "readTextFile" if first == "/fixture/app/recovery-machines.json" => Some(Value::Null),
                 "readTextFile" if first.as_str().is_some_and(|p| p.starts_with("/fixture/app/terminal-notes/")) => Some(Value::Null),
                 // Customize's skills: their list, what's installed, Claude Code's plugins (skills.js).
                 "readTextFile"
@@ -182,6 +183,9 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
                     .map(|_| json!("{}")),
                 "hc" if first == json!(["machine", "ls", "--json"]) => {
                     Some(json!({"code":0,"stdout":"{\"machines\":[{\"name\":\"remote\",\"state\":\"online\"}]}","stderr":""}))
+                }
+                "hc" if first == json!(["server", "status", "--json"]) => {
+                    Some(json!({"code":0,"stdout":"{\"core\":{\"id\":\"fixture-core\"}}","stderr":""}))
                 }
                 "hc" if first.as_array().and_then(|a| a.first()).and_then(Value::as_str) == Some("run") => {
                     Some(json!({"code":0,"stdout":"{\"address\":\"t-setup\"}","stderr":""}))
