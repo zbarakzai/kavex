@@ -184,7 +184,7 @@ test("Resume all uses one ticket per eligible session and continues after a fail
   expect(calls.filter(args => args[4] === "resume-claim").map(args => args.slice(5))).toEqual([
     ["core-one", "rc", "8"], ["core-one", "rx", "8"], ["core-one", "alias", "8"],
   ]);
-  expect(commands).toEqual(["Claude Code", "Codex", "Antigravity CLI"].map((name, index) => ["tab.new", {
+  expect(commands).toEqual(["Claude Code", "Codex", "Antigravity"].map((name, index) => ["tab.new", {
     name, space: "local-space", folder: "/home/person", background: index > 0,
     argv: [descriptor.node, descriptor.runtime, "resume-start", descriptor.db, String(index + 1).repeat(64)],
   }]));
@@ -193,7 +193,7 @@ test("Resume all uses one ticket per eligible session and continues after a fail
   expect(progress).toHaveLength(3);
   expect(progress[0]).toContain("Resuming Claude Code");
   expect(progress[1]).toContain("Resuming Codex");
-  expect(progress[2]).toContain("Resuming Antigravity CLI");
+  expect(progress[2]).toContain("Resuming Antigravity");
   expect(words(draw())).toContain("Kavex could not find this command");
   expect(clipboard).toEqual([]);
 });
