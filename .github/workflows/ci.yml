@@ -128,6 +128,7 @@ jobs:
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' && matrix.platform == 'linux-x86_64' }}
         run: python3 -m unittest discover -s scripts -p test_distribution.py
       - name: Install Bun
+        id: bun-unix
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' && runner.os != 'Windows' }}
         run: curl -fsSL https://bun.sh/install | bash -s "bun-v1.4.4"
       - name: Check documentation
@@ -161,13 +162,18 @@ jobs:
       - name: Test the Antigravity title bridge
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' && runner.os != 'Windows' }}
         run: ~/.bun/bin/bun test scripts/antigravity-bridge.test.ts
-      - name: Test the Windows usage probes and system monitor
+      - name: Install Bun on Windows
+        id: bun-windows
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' && runner.os == 'Windows' }}
         shell: pwsh
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'bun.zip'
           Invoke-WebRequest -Uri 'https://github.com/oven-sh/bun/releases/download/bun-v1.4.4/bun-windows-x64.zip' -OutFile $zip
           Expand-Archive -Path $zip -DestinationPath $env:RUNNER_TEMP
+      - name: Test the Windows usage probes and system monitor
+        if: ${{ !cancelled() && steps.bun-windows.outcome == 'success' }}
+        shell: pwsh
+        run: |
           & "$env:RUNNER_TEMP\bun-windows-x64\bun.exe" test scripts/usage.test.ts -t 'native Windows Codex probe'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP\bun-windows-x64\bun.exe" test scripts/usage-provider-cli.test.ts
@@ -183,6 +189,28 @@ jobs:
           & "$env:RUNNER_TEMP\bun-windows-x64\bun.exe" test scripts/file-menu.test.ts -t 'native Windows folder creation'
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP\bun-windows-x64\bun.exe" test scripts/files.test.ts -t 'Files lists literal folder names'
+      - name: Set up Node.js for session recovery
+        id: node
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' }}
+        uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+      - name: Test the session recovery runtime and capture
+        if: ${{ !cancelled() && steps.node.outcome == 'success' }}
+        run: node --test scripts/session-recovery-runtime.test.mjs scripts/session-recovery-capture.test.mjs scripts/session-recovery-more-capture.test.mjs
+      - name: Test the session recovery adapters and UI
+        if: ${{ !cancelled() && steps.bun-unix.outcome == 'success' && steps.node.outcome == 'success' }}
+        run: |
+          ~/.bun/bin/bun test scripts/session-recovery-adapters.test.ts
+          ~/.bun/bin/bun test --timeout 20000 scripts/session-recovery-ui.test.ts
+      - name: Test the session recovery adapters and UI on Windows
+        if: ${{ !cancelled() && steps.bun-windows.outcome == 'success' && steps.node.outcome == 'success' }}
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP\bun-windows-x64\bun.exe" test scripts/session-recovery-adapters.test.ts
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & "$env:RUNNER_TEMP\bun-windows-x64\bun.exe" test --timeout 20000 scripts/session-recovery-ui.test.ts
 
   # Keep the required check name stable while requiring every platform.
   test:
