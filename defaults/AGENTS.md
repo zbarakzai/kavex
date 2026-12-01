@@ -456,12 +456,14 @@ local agent sessions. Scroll the agent rows to see the full list. CPU
 percentages are shares of all logical cores. A session includes its terminal
 process tree. Shared pages can appear in more than one resident memory figure.
 RAM appears on the first reading. CPU arrives after a short sampling interval.
-The monitor samples locally while its popup is open and the window is active.
-On Windows it reads native counters through a small helper cached under
-`$HERDR_APP_HOME/cache/system-monitor` (or the normal app home). Its first use
-compiles the helper with Windows PowerShell; later readings run it directly,
-without PowerShell or WMI queries. The cache is disposable and regenerated if
-missing. Processes Windows won't let the current user inspect are unavailable.
+The monitor samples locally while its popup is open and the window is active,
+and keeps recent readings briefly when closed so reopening shows them while refreshing.
+On Windows it prefers the app's native counters, with no subprocess or compilation.
+If those are unavailable, a helper is cached under `$HERDR_APP_HOME/cache/system-monitor`
+(or the normal app home). First fallback use compiles it with Windows PowerShell;
+later fallback readings run it directly, without PowerShell or WMI queries.
+The cache is disposable and regenerated if missing. The fallback cannot inspect
+processes that Windows denies the current user access to.
 
 Use `mod.open {name: "system-monitor"}` to open it from any layout. Personal
 layouts can set `monitor: true` in the `workspace-status` mod's props to show
@@ -1284,6 +1286,8 @@ All of it is in `herdr.d.ts`. In short:
   shell agents start in); start one with `argv: agent.run`.
   `pickFolder({ prompt })`: the system's folder picker (here only),
   resolves with the folder or null.
+  `systemSnapshot()`: local host CPU, memory and process counters off the UI
+  thread where Kavex provides a native collector (Windows), or null.
 - Files: `readTextFile(path, { on })` (here, or on that machine),
   `writeTextFile(path, text, expected)` (here only), and
   `watchFolder(dir)` (here only; poll a remote space's folder): resolves with the changed paths the next time anything

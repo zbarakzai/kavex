@@ -1,3 +1,4 @@
+// Benchmark the mod-owned fallback, not the app's in-process systemSnapshot API.
 // Run on the target OS: bun scripts/system-monitor-bench.ts [--check]
 import { readSnapshot } from "../defaults/mods/system-monitor/collect.js";
 import { measure } from "../defaults/mods/system-monitor/measure.js";
@@ -16,7 +17,7 @@ const times: number[] = [];
 // Report first-use setup separately: it can compile a missing Windows helper.
 for (let i = 0; i < 4; i++) {
   const start = performance.now();
-  const snapshot = await readSnapshot(platform, exec, resolve(".scratch/system-monitor-bench/cache"));
+  const snapshot = await readSnapshot(platform, exec, undefined, resolve(".scratch/system-monitor-bench/cache"));
   const collected = performance.now();
   // Real process tree, with every process represented as an agent to stress attribution.
   const records = snapshot.processes.map((p: any) => ({

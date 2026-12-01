@@ -114,7 +114,15 @@ export function parseWindows(text) {
     memory: memory(total, available), processes };
 }
 
-export async function readSnapshot(platform, exec, cacheDir) {
+export async function readSnapshot(platform, exec, nativeSnapshot, cacheDir) {
+  if (typeof nativeSnapshot === "function") {
+    try {
+      const snapshot = await nativeSnapshot();
+      if (snapshot) return snapshot;
+    } catch {
+      // Keep the mod-owned collector available when the native one fails.
+    }
+  }
   if (platform === "windows") {
     return parseWindows(await readWindows(exec, cacheDir));
   } else if (platform === "linux" || platform === "macos") {

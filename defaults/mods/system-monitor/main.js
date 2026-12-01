@@ -1,12 +1,16 @@
 import { PathBuilder, View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { appHome, exec, props, setShared, settings, terminals, theme, window as appWindow } from "herdr";
+import { appHome, exec, props, setShared, settings, shared, systemSnapshot, terminals, theme, window as appWindow } from "herdr";
 import { readSnapshot } from "./collect.js";
 import { measure } from "./measure.js";
 import { look, MONO, soft } from "./look.js";
 
 const INTERVAL = 2000, COLS = 36, ROWS = 8;
+const HISTORY_WINDOW = (COLS - 1) * INTERVAL;
+const RESTORE_CURRENT_WINDOW = INTERVAL * 3;
+const MAX_DELTA_GAP = 30_000;
 const CPU_BASELINE_INTERVAL = 250;
+const RECENT_KEY = "system-monitor.recent";
 const GUTTER = 5, INSET = 14;
 const PANEL_HEIGHT = 400, MIN_WIDTH = 306;
 const CPU_COLUMN = 70, MEMORY_COLUMN = 90;
@@ -57,7 +61,7 @@ function plot(history, metric) {
   for (const point of history) {
     const column = COLS - 1 - Math.round((latest - point.at) / INTERVAL);
     const value = point[metric];
-    if (column < 0 || !Number.isFinite(value)) continue;
+    if (column < 0 || column >= COLS || !Number.isFinite(value)) continue;
     // The baseline point distinguishes a measured 0% from an unsampled column.
     const height = Math.max(1, Math.ceil(value * ROWS / 100));
     columns[column] = Array.from({ length: height }, (_, row) => row);
@@ -111,11 +115,35 @@ function processTable(k, reading, desktop, agents, sessions) {
       .when(Boolean(reading && !sessions.length), (el) => el.child(div().pl(10).pt(3).child(secondary(k, "No local agents running")))));
 }
 
+function withRestoredCpu(reading, carry) {
+  if (!carry) return reading;
+  const sessionCpu = new Map((carry.sessions ?? []).map((session) => [session.address, session.cpu]));
+  const keepCpu = (row, fallback) => row?.cpu === null && fallback != null ? { ...row, cpu: fallback } : row;
+  return {
+    ...reading,
+    cpu: reading.cpu ?? carry.cpu ?? null,
+    desktop: keepCpu(reading.desktop, carry.desktop?.cpu),
+    agents: keepCpu(reading.agents, carry.agents?.cpu),
+    sessions: (reading.sessions ?? []).map((session) => keepCpu(session, sessionCpu.get(session.address))),
+  };
+}
+
 export default class SystemMonitor extends View {
   init(_props, cx) {
     this.source = props()?.from;
     this.history = [];
     this.bindings = new Map();
+    const now = Date.now();
+    const recent = shared(RECENT_KEY);
+    if (recent && Number.isFinite(recent.at) && recent.at <= now && now - recent.at <= HISTORY_WINDOW && Array.isArray(recent.history)) {
+      this.history = recent.history.filter((point) => Number.isFinite(point?.at) && point.at <= now && now - point.at <= HISTORY_WINDOW);
+      if (recent.current && now - recent.at <= RESTORE_CURRENT_WINDOW) {
+        this.current = recent.current;
+        this.restored = recent.current;
+      }
+      this.memoryPlot = plot(this.history, "memory");
+      this.cpuPlot = plot(this.history, "cpu");
+    }
     if (window.is_window_active()) this.sample(cx);
     else cx.spawn(async (cx) => {
       // The popup can mount before the window activation event. Check briefly
@@ -133,6 +161,9 @@ export default class SystemMonitor extends View {
 
   close() {
     this.closed = true;
+    if (this.current && this.history.length) {
+      setShared(RECENT_KEY, { at: Date.now(), current: this.current, history: this.history });
+    }
     if (this.source) setShared("popup.closed", { from: this.source, at: Date.now() });
   }
 
@@ -147,14 +178,18 @@ export default class SystemMonitor extends View {
     this.pending = true;
     cx.spawn(async (cx) => {
       try {
-        const snapshot = await readSnapshot(host.platform, exec, `${appHome()}/cache/system-monitor`);
+        const snapshot = await readSnapshot(host.platform, exec, systemSnapshot, `${appHome()}/cache/system-monitor`);
         if (this.closed || !window.is_window_active()) return;
         const at = Date.now();
-        const previous = at - this.history.at(-1)?.at < INTERVAL * 3 ? this.previous : null;
-        this.current = measure(previous, snapshot, terminals(), this.bindings);
+        const previous = this.previous && at - this.previousAt < MAX_DELTA_GAP ? this.previous : null;
+        const reading = measure(previous, snapshot, terminals(), this.bindings);
+        const carry = !previous ? this.restored : null;
+        this.restored = null;
+        this.current = withRestoredCpu(reading, carry);
         this.previous = snapshot;
-        this.history = this.history.filter((point) => at - point.at <= (COLS - 1) * INTERVAL);
-        this.history.push({ at, memory: this.current.memory?.percent, cpu: this.current.cpu });
+        this.previousAt = at;
+        this.history = this.history.filter((point) => at - point.at <= HISTORY_WINDOW);
+        this.history.push({ at, memory: reading.memory?.percent, cpu: reading.cpu });
         this.memoryPlot = plot(this.history, "memory");
         this.cpuPlot = plot(this.history, "cpu");
         this.failed = false;

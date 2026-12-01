@@ -103,8 +103,37 @@ test("Windows reads raw CPU and working-set counters without rounding", () => {
   });
 });
 
+test("readSnapshot prefers the native collector without launching or compiling a helper", async () => {
+  const nativeSnap = snapshot([app], 1000, 400);
+  const neverExec = async () => { throw new Error("exec should not be called"); };
+  expect(await readSnapshot("windows", neverExec, async () => nativeSnap)).toBe(nativeSnap);
+  expect(await readSnapshot("windows", neverExec, async () => nativeSnap, "unused-cache")).toBe(nativeSnap);
+});
+
+test("missing or failing native collection falls back to the cached helper, never WMI", async () => {
+  const calls: string[] = [];
+  const winExec = async (cmd: string) => {
+    calls.push(cmd);
+    return {
+      code: 0,
+      stdout: JSON.stringify({
+        appPid: 10, cores: 4, total: 8192, available: 2048, clock: 1000, processClock: 1000, idle: 600,
+        processes: [{ pid: 10, parent: 1, start: 1, cpu: 50, memory: 128 }],
+      }),
+    };
+  };
+  const fromNull = await readSnapshot("windows", winExec, async () => null, "cache");
+  expect(fromNull.appPid).toBe(10);
+  const fromError = await readSnapshot("windows", winExec, async () => { throw new Error("native failed"); }, "cache");
+  expect(fromError.appPid).toBe(10);
+  const fromAbsent = await readSnapshot("windows", winExec, undefined, "cache");
+  expect(fromAbsent.appPid).toBe(10);
+  expect(calls).toHaveLength(3);
+  expect(calls.every(cmd => cmd.startsWith("cache/probe-") && cmd.endsWith(".exe"))).toBe(true);
+});
+
 const native = { linux: "linux", darwin: "macos", win32: "windows" }[process.platform];
-test.skipIf(!native)("the native collector identifies its app parent and returns live host readings", async () => {
+test.skipIf(!native)("the fallback collector identifies its app parent and returns live host readings", async () => {
   const commands: string[] = [];
   const exec = async (file: string, args: string[]) => {
     commands.push(file);
@@ -116,10 +145,10 @@ test.skipIf(!native)("the native collector identifies its app parent and returns
   // Exercise spaces, apostrophes and non-ASCII in a real user's app-home path.
   const cache = mkdtempSync(join(tmpdir(), "kavex monitor '\u2018\u2019\u201a\u201b test-\u00e9-"));
   try {
-    const before = await readSnapshot(native, exec, cache);
+    const before = await readSnapshot(native, exec, undefined, cache);
     await Bun.sleep(110);
     commands.length = 0;
-    const after = await readSnapshot(native, exec, cache);
+    const after = await readSnapshot(native, exec, undefined, cache);
     const current = measure(before, after, []);
     if (native === "macos") expect(before.cpu).toMatchObject({ total: expect.any(Number), busy: expect.any(Number) });
     expect(before.appPid).toBe(process.pid);
@@ -136,7 +165,7 @@ test.skipIf(!native)("the native collector identifies its app parent and returns
       expect(readdirSync(cache)).toHaveLength(1);
       // Deleting a disposable cache must recover without restarting the app.
       unlinkSync(commands[0]);
-      expect((await readSnapshot(native, exec, cache)).appPid).toBe(process.pid);
+      expect((await readSnapshot(native, exec, undefined, cache)).appPid).toBe(process.pid);
     }
   } finally { rmSync(cache, { recursive: true, force: true }); }
 }, 20000);
@@ -158,9 +187,9 @@ test.skipIf(native !== "windows")("native Windows counters attribute CPU and res
     const reader = worker.stdout.getReader();
     expect(new TextDecoder().decode((await reader.read()).value)).toContain("ready");
     reader.releaseLock();
-    const before = await readSnapshot(native, exec, cache);
+    const before = await readSnapshot(native, exec, undefined, cache);
     await Bun.sleep(500);
-    const after = await readSnapshot(native, exec, cache);
+    const after = await readSnapshot(native, exec, undefined, cache);
     const result = measure(before, after, [{ address: "t1", pid: worker.pid,
       state: "live", program: { agent: true, name: "Busy test agent" } }]);
     const row = result.sessions[0];

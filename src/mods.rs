@@ -1018,6 +1018,20 @@ fn exec_future(command: String, args: Vec<String>, cwd: Option<String>, on: Opti
     }
 }
 
+fn system_snapshot_future() -> impl std::future::Future<Output = Result<HostValue, HostError>> + Send {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let _span = crate::bench::events_on().then(|| crate::bench::span("system:snapshot"));
+        let _ = tx.send_blocking(crate::system_snapshot::snapshot());
+    });
+    async move {
+        match rx.recv().await.map_err(|_| HostError::new("the snapshot was lost"))?.map_err(HostError::new)? {
+            Some(v) => Ok(to_host(&v)),
+            None => Ok(HostValue::Null),
+        }
+    }
+}
+
 fn module(inst: Instance, copy: u64) -> HostModule {
     let props = inst.props.clone();
     let feedback_frame = inst.name == "frame-feedback";
@@ -1056,6 +1070,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             Ok(async move { Ok(HostValue::Bool(result.recv().await.unwrap_or(false))) })
         })
         .async_function("hc", |a| Ok(exec_future("hc".into(), strings(a.get(0)), None, None)))
+        .async_function("systemSnapshot", |_| Ok(system_snapshot_future()))
         .function("home", |_| Ok(home().to_string_lossy().into_owned().into()))
         .function("appHome", |_| Ok(app_dir().to_string_lossy().into_owned().into()))
         .function("fonts", |_| Ok(to_host(&json!(*FONTS.lock().unwrap()))))

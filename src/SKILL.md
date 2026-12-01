@@ -171,8 +171,9 @@ The memory icon beside **Usage** opens **System monitor** for this computer.
 It shows live CPU and memory history and the usage of Kavex's desktop process
 and local agent sessions. From any layout, open it with
 `kavex do mod.open '{"name":"system-monitor"}'`.
-On Windows the first use compiles a native-counter helper into the app home's
-`cache/system-monitor`; subsequent samples reuse it. Deleting that cache is safe.
+Windows uses the app's native counters. If those are unavailable, first fallback
+use compiles a helper into the app home's `cache/system-monitor`; later fallback
+samples reuse it. Deleting that cache is safe.
 
 First read `~/.config/kavex/AGENTS.md` (or `$HERDR_APP_HOME/AGENTS.md` if
 set). It is the installed guide to settings, layouts, commands and mods.
