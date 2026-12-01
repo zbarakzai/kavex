@@ -11,7 +11,7 @@
 - The Windows System monitor opens and refreshes faster, using native CPU and memory counters for the system and each agent, and keeps recent readings when reopened. Older app versions use a faster fallback. (#43, #45)
 - Changes keeps refreshing when a terminal's working folder is moved or deleted. (#42)
 - Changes now shows files and staged counts without the commit field, button or shortcut; commit from your terminal or agent. (#42)
-- GPT-5.6 Sol cost estimates use the current prices after its promotional rates expired.
+- GPT-5.6 Sol cost estimates use the current prices after its promotional rates expired. (#46)
 
 ## [0.7.0] - 2026-11-25
 
