@@ -43,6 +43,11 @@ let failNext: string | null;
 let shownTerminal: typeof keptTerminal;
 let coreTerminal: typeof keptTerminal;
 let coreReads: string[][];
+let shownSpaces: { id: string; machine: string | null; active: boolean }[];
+let resumeTickets: Map<string, string>;
+let resumeFailure: string | null;
+let observeResume: () => void;
+let installed: typeof descriptor;
 
 mock.module("gpui-kit", () => ({ View: class {}, div: element, svg: element, image: element }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: { new: () => ({ on() {} }) }, Input: { new: element } }));
@@ -62,6 +67,16 @@ mock.module("herdr", () => ({
       return ok({ ok: true });
     }
     if (action === "status") return ok(status);
+    if (action === "resume-claim") {
+      const ticket = String(resumeTickets.size + 1).repeat(64);
+      resumeTickets.set(ticket, argv[6]!);
+      return ok({ ok: true, ticket });
+    }
+    if (action === "resume-result") {
+      observeResume();
+      return ok(resumeTickets.get(argv[5]!) === resumeFailure
+        ? { ok: true, state: "failed", detail: "program-unavailable" } : { ok: true, state: "opened" });
+    }
     if (action === "probe") {
       if (argv[7] === "pi") return fail("capture-unavailable", "Managed Pi capture requires Pi 1.7.0.");
       if (argv[7] === "claude") return fail("capture-unavailable", "Claude launched with hooks disabled.");
@@ -69,6 +84,7 @@ mock.module("herdr", () => ({
       if (argv[7] === "agy") return fail("capture-unavailable", "The effective Antigravity profile needs the recovery-capable Kavex title bridge.");
       return ok({ ok: true, agent: "opencode" });
     }
+    if (argv.length === 5 && argv[2] === "/app") return ok(installed);
     return ok(descriptor);
   },
   appHome: () => "/app",
@@ -80,6 +96,7 @@ mock.module("herdr", () => ({
     disk = text;
   },
   terminals: () => [shownTerminal],
+  spaces: () => shownSpaces,
   window: () => ({ platform: "linux" }),
   theme: () => colors,
   themes: () => [],
@@ -103,6 +120,7 @@ const cx = {
   notify() {},
   spawn(task: (cx: unknown) => Promise<unknown>) { tasks.push(task(cx)); },
   timer: { every() {} },
+  async sleep() {},
   focus_handle: () => ({ focus() { focuses++; } }),
   write_to_clipboard(text: string) { clipboard.push(text); },
 };
@@ -125,7 +143,7 @@ beforeEach(() => {
   disk = JSON.stringify({ version: 1, machines: { "core-one": descriptor } });
   section = "recovery";
   layoutName = "main";
-  status = { ok: true, policy: { mode: "ask", revision: 4 }, invocations: [] };
+  status = { ok: true, resumeVersion: 1, policy: { mode: "ask", revision: 4 }, invocations: [] };
   calls = [];
   commands = [];
   clipboard = [];
@@ -135,6 +153,61 @@ beforeEach(() => {
   shownTerminal = keptTerminal;
   coreTerminal = keptTerminal;
   coreReads = [];
+  shownSpaces = [{ id: "local-space", machine: null, active: true }];
+  resumeTickets = new Map();
+  resumeFailure = null;
+  observeResume = () => {};
+  installed = descriptor;
+});
+
+test("Resume all uses one ticket per eligible session and continues after a failed launch", async () => {
+  shownSpaces = [{ id: "remote/space", machine: "remote", active: true }, { id: "local-space", machine: null, active: false }];
+  const common = { phase: "ended", ownerAlive: false, canResume: true, revision: 8 };
+  status.invocations = [
+    { ...common, agent: "claude", terminalId: "old-c", enrollmentId: "e-c", recordId: "rc", resumeKey: "one" },
+    { ...common, agent: "codex", terminalId: "old-x", enrollmentId: "e-x", recordId: "rx", resumeKey: "two" },
+    { ...common, agent: "antigravity", terminalId: "old-a", enrollmentId: "e-a", recordId: "ra", resumeKey: "three" },
+    { ...common, agent: "antigravity", terminalId: "alias-a", enrollmentId: "e-aa", recordId: "alias", resumeKey: "three" },
+    { ...common, agent: "codex", terminalId: "live", enrollmentId: "e-live", recordId: "live", ownerAlive: true, canResume: false },
+  ];
+  resumeFailure = "rx";
+  const draw = await open(Recovery);
+  const progress: string[] = [];
+  observeResume = () => progress.push(words(draw()));
+  expect(words(draw())).toContain("3 ready");
+  expect(button(draw(), "recovery-open-e-live")).toBeUndefined();
+  await click(draw, "recovery-resume-all");
+  expect(calls.filter(args => args[4] === "resume-claim").map(args => args.slice(5))).toEqual([
+    ["core-one", "rc", "8"], ["core-one", "rx", "8"], ["core-one", "alias", "8"],
+  ]);
+  expect(commands).toEqual(["Claude Code", "Codex", "Antigravity CLI"].map((name, index) => ["tab.new", {
+    name, space: "local-space", folder: "/home/person", background: index > 0,
+    argv: [descriptor.node, descriptor.runtime, "resume-start", descriptor.db, String(index + 1).repeat(64)],
+  }]));
+  expect(words(draw())).toContain("2 opened · 1 skipped · 1 failed");
+  expect(progress).toHaveLength(3);
+  expect(progress[0]).toContain("Resuming Claude Code");
+  expect(progress[1]).toContain("Resuming Codex");
+  expect(progress[2]).toContain("Resuming Antigravity CLI");
+  expect(words(draw())).toContain("Kavex could not find this command");
+  expect(clipboard).toEqual([]);
+});
+
+test("an explicit Resume stages the current helper without enabling new launches and creates a local space when needed", async () => {
+  disk = JSON.stringify({ version: 1, machines: { "core-one": { ...descriptor, enabled: false } } });
+  installed = { ...descriptor, runtime: "/app/recovery-runtimes/current/runtime.mjs" };
+  delete status.resumeVersion;
+  status.invocations = [{ agent: "claude", phase: "ended", ownerAlive: false, revision: 7, recordId: "old", enrollmentId: "saved",
+    terminalId: "closed", manualCommand: { argv: ["ignored by launch"], cwd: "/saved" } }];
+  shownSpaces = [{ id: "remote/space", machine: "remote", active: true }];
+  const draw = await open(Recovery);
+  status.resumeVersion = 1;
+  await click(draw, "recovery-open-saved");
+  expect(JSON.parse(disk!).machines["core-one"]).toEqual({ ...installed, enabled: false });
+  expect(calls.find(args => args.length === 5 && args[2] === "/app")?.slice(2)).toEqual(["/app", "core-one", descriptor.db]);
+  expect(commands).toEqual([["space.new", { machine: null, name: "Recovered sessions", tab: "Claude Code", folder: "/home/person",
+    background: false, argv: [installed.node, installed.runtime, "resume-start", descriptor.db, "1".repeat(64)] }]]);
+  expect(clipboard).toEqual([]);
 });
 
 test("frame Settings opens Recovery through mod.open only on explicit click", async () => {
@@ -207,7 +280,8 @@ test("Details starts collapsed and toggling it keeps recovery actions available"
   status.invocations = [pending];
   const draw = await open(Recovery);
   expect(words(draw())).toContain("Automatic Pi · setup required");
-  expect(words(draw())).toContain("Manual Claude, Codex, Antigravity, OpenCode");
+  expect(words(draw())).toContain("Click to resume Claude, Codex, Antigravity");
+  expect(words(draw())).toContain("Copy command OpenCode");
   expect(words(draw())).not.toContain("Pi 1.7.0");
   expect(button(draw(), "recovery-check-setup")).toBeUndefined();
   expect(button(draw(), "recovery-resume-a1")).toBeDefined();

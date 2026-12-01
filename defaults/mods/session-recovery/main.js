@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { terminals, theme, window } from "herdr";
-import { coreId, enrollment, helper, setEnrollment, terminalOnCore } from "./machine.js";
+import { coreId, enrollment, helper, openSavedTab, resumeRuntime, setEnrollment, terminalOnCore } from "./machine.js";
 
 const MODES = [
   ["ask", "Ask", "Ask before resuming an eligible session."],
@@ -21,6 +21,8 @@ const AGENT_NAMES = {
   pi: "Pi", claude: "Claude Code", codex: "Codex", antigravity: "Antigravity CLI",
   opencode: "OpenCode", opencode2: "OpenCode", dsh: "DeepSeek Harness",
 };
+const CLICK_AGENTS = new Set(["claude", "codex", "antigravity"]);
+const SKIPPED = new Set(["stale-record", "owner-live", "duplicate-session", "cwd-unavailable"]);
 
 const PHASES = {
   unknown: "Session unknown",
@@ -43,6 +45,14 @@ const PHASES = {
 const REASONS = {
   "startup-queued": "Waiting for another recovery to finish starting.",
   "owner-gone": "The process waiting to resume is gone.",
+  "owner-live": "The saved session is still running.",
+  "stale-record": "The saved session changed. Refresh and try again.",
+  "cwd-unavailable": "The saved working folder is unavailable.",
+  "ticket-expired": "The new tab did not start in time. Check your workspace and try again.",
+  "ticket-unavailable": "This resume request was already used or is no longer available.",
+  "wrong-terminal": "Resume needs a new local terminal.",
+  "recapture-unavailable": "The saved session was launched, but Kavex could not confirm it. Check its tab.",
+  "manual-arguments-unrepresentable": "The agent launcher cannot carry the saved arguments safely.",
   "spawn-failed": "The agent could not be started. The terminal and workspace are still available.",
   "child-exit": "The agent exited with an error. The terminal and workspace are still available.",
   "child-signal": "The agent was interrupted before recovery could be confirmed.",
@@ -115,6 +125,23 @@ function matchesEnrollment(terminal, row) {
 
 function keptLiveTerminal(terminal, row) {
   return matchesEnrollment(terminal, row) && terminal.keep === true && terminal.state === "live";
+}
+
+function canClickResume(row) {
+  if (!CLICK_AGENTS.has(row.agent) || !row.recordId || row.ownerAlive !== false || row.canResolve || row.needsAttention) return false;
+  // A click can refresh an older staged helper. That helper's projection is
+  // only a display hint. The updated database authorizes each claim.
+  return row.canResume ?? (Boolean(row.manualCommand) && (row.phase === "ended" || row.canCopy === true));
+}
+
+function distinctSaved(rows) {
+  const saved = new Map();
+  for (const row of rows) {
+    if (!CLICK_AGENTS.has(row.agent) || !row.recordId) continue;
+    const key = row.resumeKey ?? row.recordId;
+    if (!saved.has(key) || canClickResume(row)) saved.set(key, row);
+  }
+  return [...saved.values()];
 }
 
 function text(t, value) {
@@ -261,13 +288,14 @@ export default class SessionRecovery extends View {
 
   agents(t) {
     const row = (kind, agents) => h_flex().gap(8).items_start()
-      .child(div().w(74).flex_none().text_size(11).line_height("16px").font_medium().text_color(t.muted).child(kind))
+      .child(div().w(92).flex_none().text_size(11).line_height("16px").font_medium().text_color(t.muted).child(kind))
       .child(agents);
     return card(t).gap(5)
       .child(row("Automatic", h_flex().gap(5).flex_wrap().text_size(12).line_height("16px")
         .child(div().font_medium().child("Pi"))
         .child(text(t, "· setup required"))))
-      .child(row("Manual", div().min_w(0).text_size(12).line_height("16px").child("Claude, Codex, Antigravity, OpenCode")));
+      .child(row("Click to resume", div().min_w(0).text_size(12).line_height("16px").child("Claude, Codex, Antigravity")))
+      .child(row("Copy command", div().min_w(0).text_size(12).line_height("16px").child("OpenCode")));
   }
 
   details(t) {
@@ -286,7 +314,7 @@ export default class SessionRecovery extends View {
         .child(text(t, "Codex 0.172.0 · Use --no-daemon and approve the current Kavex hook in /hooks."))
         .child(text(t, "Antigravity CLI 1.4.4+ in the 1.x series · Enable titles and use the current Kavex title bridge."))
         .child(text(t, "OpenCode 1.19.6 · Private interactive TUI with the Kavex capture plugin."))
-        .child(text(t, "A manual reference can point to an earlier session after you switch. DeepSeek Harness uses its ordinary launch."))
+        .child(text(t, "Resume opens the saved reference in a new tab. It can point to an earlier session after you switch. DeepSeek Harness uses its ordinary launch."))
         .child(text(t, "Setup uses Node.js 22.13+ with SQLite. Added machines need an installed and verified helper. The usage setup updates the Codex hook and Antigravity bridge."))
         .child(text(t, "Pi, Crush, and Hermes can also report directly to the core, which handles their recovery independently."))));
   }
@@ -305,9 +333,52 @@ export default class SessionRecovery extends View {
     });
   }
 
+  resumeSaved(rows, all, cx) {
+    this.change(cx, async (id, entry, cx) => {
+      const runtime = await resumeRuntime(id, entry, this.status?.resumeVersion);
+      let opened = 0;
+      let skipped = 0;
+      const failed = [];
+      let firstSkip;
+      for (const row of rows) {
+        if (!canClickResume(row)) { skipped++; continue; }
+        const name = AGENT_NAMES[row.agent];
+        this.notice = `Resuming ${name}…${all ? ` ${opened} opened` : ""}`;
+        cx.notify();
+        try {
+          const claim = await helper(runtime, "resume-claim", id, row.recordId, String(row.revision));
+          if (!claim.ok && SKIPPED.has(claim.code)) {
+            skipped++;
+            firstSkip ??= REASONS[claim.code];
+            continue;
+          }
+          if (!claim.ok) throw new Error(REASONS[claim.code] ?? "Kavex could not reserve the saved session.");
+          if (!/^[a-f0-9]{64}$/.test(claim.ticket ?? "")) throw new Error("The recovery helper did not return a valid resume request.");
+          openSavedTab(runtime, claim.ticket, name, all && opened > 0);
+          const deadline = Date.now() + 25_000;
+          for (;;) {
+            const result = await helper(runtime, "resume-result", claim.ticket);
+            if (result.state === "opened") { opened++; break; }
+            if (!result.ok || result.state === "failed") {
+              throw new Error(REASONS[result.detail ?? result.code] ?? "Check the new tab for the launch error.");
+            }
+            if (Date.now() >= deadline) throw new Error("The new tab did not confirm startup. Check the tab before trying again.");
+            await cx.sleep(500);
+          }
+        } catch (error) {
+          failed.push(`${name}: ${error.message ?? String(error)}`);
+        }
+      }
+      const counts = `${opened} opened · ${skipped} skipped · ${failed.length} failed`;
+      this.notice = all ? [counts, failed[0]].filter(Boolean).join(". ")
+        : failed[0] ?? firstSkip ?? (opened ? "Opened the saved session in a new tab." : "This saved session is unavailable.");
+    });
+  }
+
   session(t, row, terminal) {
     const phase = phaseOf(row);
-    const command = manualResume(row, this.entry);
+    const click = canClickResume(row);
+    const command = CLICK_AGENTS.has(row.agent) ? null : manualResume(row, this.entry);
     const hasAttempt = row.attemptId && Number.isSafeInteger(row.revision);
     const waiting = hasAttempt && row.ownerAlive && matchesEnrollment(terminal, row) && phase === "pending";
     const canResume = waiting && keptLiveTerminal(terminal, row);
@@ -332,7 +403,9 @@ export default class SessionRecovery extends View {
       .when(Boolean(eligibility), el => el.child(text(t, eligibility)))
       .when(Boolean(details), el => el.child(text(t, details)))
       .when(Boolean(confirming), el => el.child(text(t, "Check the terminal and close any surviving agent before clearing this attempt.")))
-      .when(Boolean(waiting || queued || canResolve || command), el => el.child(h_flex().pt(3).gap(6)
+      .when(Boolean(waiting || queued || canResolve || command || click), el => el.child(h_flex().pt(3).gap(6)
+        .when(click, actions => actions.child(button(t, `recovery-open-${row.enrollmentId}`, "Resume",
+          (_e, cx) => this.resumeSaved([row], false, cx), false, this.busy || this.reading)))
         .when(Boolean(canResume), actions => actions.child(button(t, `recovery-resume-${row.attemptId}`,
           "Resume", (_e, cx) => decide("resume", cx), false, this.busy || this.reading)))
         .when(Boolean(waiting || queued), actions => actions.child(button(t, `recovery-skip-${row.attemptId}`,
@@ -357,6 +430,8 @@ export default class SessionRecovery extends View {
     const addresses = new Map(terminals().map(terminal => [terminal.address, terminal]));
     const rows = [...(this.status?.invocations ?? []), ...(this.status?.unresolvedAttempts ?? [])];
     const showSessions = rows.length || (this.status && this.entry?.enabled);
+    const saved = distinctSaved(this.status?.invocations ?? []);
+    const ready = saved.filter(canClickResume).length;
     return v_flex().id("session-recovery").w_full().p(14).gap(9).text_color(t.foreground)
       .child(h_flex().flex_none().gap(8).justify_between().items_center()
         .child(div().text_size(17).font_semibold().child("Session recovery"))
@@ -368,7 +443,11 @@ export default class SessionRecovery extends View {
         .when(this.detailsOpen || rows.length > 2, el => el.h(312).min_h(0).overflow_y_scrollbar())
         .child(this.controls(t))
         .when(Boolean(showSessions), el => el.child(v_flex().flex_none().gap(5)
-          .child(div().text_size(11).font_medium().text_color(t.muted).child("Saved sessions"))
+          .child(h_flex().gap(6).items_center().justify_between()
+            .child(div().text_size(11).font_medium().text_color(t.muted).child("Saved sessions"))
+            .when(ready > 0, actions => actions.child(h_flex().gap(6).items_center()
+              .child(text(t, `${ready} ready`))
+              .child(button(t, "recovery-resume-all", "Resume all", (_e, cx) => this.resumeSaved(saved, true, cx), false, this.busy || this.reading)))))
           .when(!rows.length, list => list.child(text(t, "Open a supported agent through Kavex to save a session.")))
           .children(rows.map(row => this.session(t, row, addresses.get(row.terminalId))))))
         .child(this.agents(t))

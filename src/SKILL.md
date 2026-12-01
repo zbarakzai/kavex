@@ -113,7 +113,12 @@ capture arguments would push it over CMD's length limit.
 Pi 1.7.0 can handle a shutdown signal and exit as if the person quit, so that
 shutdown may leave the session unrecovered.
 
-**Copy resume command** is available on a recoverable row with a validated
+**Resume** opens a saved Claude Code, Codex or Antigravity session in a new
+local tab. **Resume all** opens eligible saved sessions and skips running or
+unavailable ones. These actions use the saved reference, which can be
+historical after a session switch.
+
+**Copy resume command** is available for other recoverable agents with a validated
 exact command once the owner is gone and there is no unresolved attempt or
 conflicting managed owner or reservation. The person runs it after checking
 that the agent has closed.

@@ -121,7 +121,16 @@ exit or a 30-second attention deadline. At that deadline a live unconfirmed
 child keeps its session reservation. A recent interrupted replay can block
 another launch.
 
-**Copy resume command** is offered for an eligible row with a validated exact
+**Resume** and **Resume all** open exact saved Claude Code, Codex and
+Antigravity references in new local tabs. Each explicit launch spends a
+revisioned ticket against the local database, checks competing owners again
+at spawn, and restores the recorded cwd and profile. The staying shell remains
+available after a launch failure. A live launch without recapture holds its
+reservation. A lost owner after possible spawn requires explicit resolution.
+These clicks can reopen an ended conversation on the released core. They do
+not arm native replay.
+
+**Copy resume command** is offered for other eligible agents with a validated exact
 command once its owner is gone and the helper finds no unresolved attempt or
 conflicting managed owner or reservation. The panel rechecks the row before
 copying. The person can run the command after checking that the previous

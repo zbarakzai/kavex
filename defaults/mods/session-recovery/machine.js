@@ -1,4 +1,4 @@
-import { appHome, exec, hc, home, readTextFile, window, writeTextFile } from "herdr";
+import { appHome, exec, hc, home, readTextFile, run, spaces, window, writeTextFile } from "herdr";
 
 const ownerId = /^[a-zA-Z0-9_.:-]{1,200}$/;
 const absolute = (value) => typeof value === "string" && value.length > 0 &&
@@ -18,7 +18,7 @@ const [major, minor] = process.versions.node.split(".").map(Number);
 if (major < 22 || (major === 22 && minor < 13)) throw new Error("Node.js 22.13 or later is required");
 const { DatabaseSync } = require("node:sqlite");
 new DatabaseSync(":memory:").close();
-const [app, coreId] = process.argv.slice(1);
+const [app, coreId, savedDb] = process.argv.slice(1);
 const dir = p.join(app, "mods", "session-recovery");
 const captureAssets = fs.readdirSync(dir).filter(name => /^capture-[a-z-]+\.(?:mjs|js|ts|json)$/.test(name)).sort();
 const assets = Object.fromEntries(["runtime.mjs", "entry.mjs", "owner-lifetime.mjs", "adapters.js", "capture.js", ...captureAssets]
@@ -62,7 +62,7 @@ const home = require("node:os").homedir();
 const state = process.platform === "win32"
   ? process.env.LOCALAPPDATA || p.join(home, "AppData", "Local")
   : p.isAbsolute(process.env.XDG_STATE_HOME || "") ? process.env.XDG_STATE_HOME : p.join(home, ".local", "state");
-const db = process.env.KAVEX_RECOVERY_DB ?? p.join(state, "kavex", "session-recovery", "recovery.sqlite");
+const db = savedDb ?? process.env.KAVEX_RECOVERY_DB ?? p.join(state, "kavex", "session-recovery", "recovery.sqlite");
 const check = spawnSync(process.execPath, [runtime, "status", coreId], {
   env: { ...process.env, KAVEX_RECOVERY_DB: db }, encoding: "utf8", timeout: 6000, windowsHide: true,
 });
@@ -114,6 +114,17 @@ export async function enrollment(id) {
   return (await readEnrollment(id)).entry;
 }
 
+async function stage(programs, id, savedDb) {
+  for (const program of programs) {
+    try {
+      const result = await exec(program, ["-e", install, appHome(), id, ...(savedDb ? [savedDb] : [])]);
+      const found = JSON.parse(result.stdout);
+      if (result.code === 0 && validDescriptor(found)) return found;
+    } catch {}
+  }
+  throw new Error("Recovery setup needs Node.js 22.13 or later with SQLite, the bundled helper files, and a writable local database.");
+}
+
 export async function setEnrollment(id, enabled) {
   const { raw, document, entry } = await readEnrollment(id);
   let next = entry;
@@ -122,18 +133,7 @@ export async function setEnrollment(id, enabled) {
     const programs = win
       ? ["node.exe", "C:/Program Files/nodejs/node.exe", `${home()}/.volta/bin/node.exe`]
       : ["node", "/opt/homebrew/bin/node", "/usr/local/bin/node", `${home()}/.local/bin/node`, `${home()}/.local/share/mise/shims/node`];
-    next = null;
-    for (const program of programs) {
-      try {
-        const result = await exec(program, ["-e", install, appHome(), id]);
-        const found = JSON.parse(result.stdout);
-        if (result.code === 0 && validDescriptor(found)) {
-          next = found;
-          break;
-        }
-      } catch {}
-    }
-    if (!next) throw new Error("Recovery setup needs Node.js 22.13 or later with SQLite, the bundled helper files, and a writable local database.");
+    next = await stage(programs, id);
     // Existing supervisors keep using this database. Switching the runtime is
     // safe, but silently changing the DB would hide their attempts.
     if (entry && entry.db !== next.db) throw new Error("The recovery database path changed. Restore the previous path to enable recovery.");
@@ -142,6 +142,31 @@ export async function setEnrollment(id, enabled) {
   }
   const updated = { ...document, machines: { ...document.machines, [id]: { ...next, enabled } } };
   await writeTextFile(file(), JSON.stringify(updated, null, 2) + "\n", raw);
+}
+
+export async function resumeRuntime(id, previous, ready) {
+  if (ready === 1) return previous;
+  const { raw, document, entry } = await readEnrollment(id);
+  if (!entry || ["node", "runtime", "db", "enabled"].some(key => previous?.[key] !== entry[key])) {
+    throw new Error("Recovery enrollment changed. Refresh and try again.");
+  }
+  const staged = await stage([entry.node], id, entry.db);
+  if (staged.db !== entry.db || (await helper(staged, "status", id)).resumeVersion !== 1) {
+    throw new Error("The current recovery helper could not open the saved sessions.");
+  }
+  const next = { ...staged, enabled: entry.enabled };
+  const updated = { ...document, machines: { ...document.machines, [id]: next } };
+  await writeTextFile(file(), JSON.stringify(updated, null, 2) + "\n", raw);
+  return next;
+}
+
+export function openSavedTab(entry, ticket, name, background) {
+  const local = spaces().filter(space => space.machine === null);
+  const space = local.find(space => space.active) ?? local[0];
+  const argv = [entry.node, entry.runtime, "resume-start", entry.db, ticket];
+  const folder = home();
+  if (space) run("tab.new", { space: space.id, name, folder, argv, background });
+  else run("space.new", { machine: null, name: "Recovered sessions", tab: name, folder, argv, background });
 }
 
 export async function helper(entry, ...args) {

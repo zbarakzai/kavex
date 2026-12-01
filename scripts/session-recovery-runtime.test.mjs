@@ -8,6 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import './session-recovery-click-cases.mjs';
 
 const runtimeUrl = new URL('../defaults/mods/session-recovery/runtime.mjs', import.meta.url);
 const runtime = fileURLToPath(runtimeUrl);

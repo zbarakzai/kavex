@@ -337,7 +337,13 @@ path. On Windows, a CMD launch also uses that path if capture arguments would
 push the command over CMD's length limit. The agent command registry is broader
 than managed capture.
 
-**Copy resume command** appears on a recoverable row with a validated exact
+For saved Claude Code, Codex and Antigravity sessions, **Resume** opens the
+exact saved reference in a new local tab. **Resume all** opens eligible saved
+sessions and skips ones that are running or unavailable. A saved reference
+can be historical after a session switch. Click-to-resume works with the
+released core and can reopen an ended conversation by request.
+
+**Copy resume command** appears for other recoverable agents with a validated exact
 command once the owner is gone and there is no unresolved attempt or
 conflicting managed owner or reservation. Run the command yourself after
 checking that the agent has closed. **Clear stalled attempt** appears for a
