@@ -77,13 +77,6 @@ mock.module("herdr", () => ({
       return ok(resumeTickets.get(argv[5]!) === resumeFailure
         ? { ok: true, state: "failed", detail: "program-unavailable" } : { ok: true, state: "opened" });
     }
-    if (action === "probe") {
-      if (argv[7] === "pi") return fail("capture-unavailable", "Managed Pi capture requires Pi 1.7.0.");
-      if (argv[7] === "claude") return fail("capture-unavailable", "Claude launched with hooks disabled.");
-      if (argv[7] === "codex") return fail("capture-unavailable", "The installed Kavex Codex hook script needs the recovery-capable update.");
-      if (argv[7] === "agy") return fail("capture-unavailable", "The effective Antigravity profile needs the recovery-capable Kavex title bridge.");
-      return ok({ ok: true, agent: "opencode" });
-    }
     if (argv.length === 5 && argv[2] === "/app") return ok(installed);
     return ok(descriptor);
   },
@@ -250,53 +243,6 @@ test("policy changes use the displayed revision and refresh a stale choice witho
   expect(words(draw())).toContain("changed");
   await click(draw, "recovery-policy-auto");
   expect(calls.filter(args => args[4] === "policy").at(-1)?.slice(4)).toEqual(["policy", "core-one", "auto", "5"]);
-});
-
-test("agent setup reports bridge refusals without changing enrollment or running setup commands", async () => {
-  const saved = disk;
-  const draw = await open(Recovery);
-  expect(calls.filter(args => args[4] === "probe")).toEqual([]);
-  await click(draw, "recovery-details");
-  expect(words(draw())).toContain("OpenCode 1.19.6");
-  expect(words(draw())).toContain("DeepSeek Harness uses its ordinary launch");
-  await click(draw, "recovery-check-setup");
-  expect(calls.filter(args => args[4] === "probe").map(args => args.slice(4))).toEqual([
-    ["probe", "core-one", "--", "pi"],
-    ["probe", "core-one", "--", "claude"],
-    ["probe", "core-one", "--", "codex", "--no-daemon"],
-    ["probe", "core-one", "--", "agy"],
-    ["probe", "core-one", "--", "opencode"],
-  ]);
-  expect(words(draw())).toContain("Codex hook script needs the recovery-capable update");
-  expect(words(draw())).toContain("needs the recovery-capable Kavex title bridge");
-  expect(words(draw())).toContain("Managed Pi capture requires Pi 1.7.0");
-  expect(words(draw())).toContain("Claude launched with hooks disabled");
-  expect(words(draw())).toContain("OpenCode · Ready for a supported launch");
-  expect(disk).toBe(saved);
-  expect(commands).toEqual([]);
-});
-
-test("Details starts collapsed and toggling it keeps recovery actions available", async () => {
-  status.invocations = [pending];
-  const draw = await open(Recovery);
-  expect(words(draw())).toContain("Automatic Pi · setup required");
-  expect(words(draw())).toContain("Click to resume Claude, Codex, Antigravity");
-  expect(words(draw())).toContain("Copy command OpenCode");
-  expect(words(draw())).not.toContain("Pi 1.7.0");
-  expect(button(draw(), "recovery-check-setup")).toBeUndefined();
-  expect(button(draw(), "recovery-resume-a1")).toBeDefined();
-  const reads = calls.length;
-  await click(draw, "recovery-details");
-  expect(words(draw())).toContain("Pi 1.7.0");
-  expect(words(draw())).toContain("Ask and Automatic require a compatible core.");
-  expect(words(draw())).toContain("shutdown signal");
-  expect(words(draw())).toContain("Pi, Crush, and Hermes");
-  expect(button(draw(), "recovery-check-setup")).toBeDefined();
-  expect(button(draw(), "recovery-resume-a1")).toBeDefined();
-  await click(draw, "recovery-details");
-  expect(button(draw(), "recovery-check-setup")).toBeUndefined();
-  expect(button(draw(), "recovery-resume-a1")).toBeDefined();
-  expect(calls).toHaveLength(reads);
 });
 
 test("Ask uses the displayed attempt and revision, and a stale click does not send terminal input", async () => {

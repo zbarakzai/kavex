@@ -99,8 +99,6 @@ From any layout, go to **Settings > Recovery > Open Recovery** or use
 **Enable recovery** on this computer. Supported new launches through
 Kavex commands can enroll. Launches typed directly in a shell use their
 ordinary behavior. The machine-side helper runs independently of the window.
-Use **Details > Check agent setup** in Recovery for Pi, Claude Code, Codex, Antigravity
-CLI and OpenCode.
 
 **Ask** (default), **Automatic** and **Workspace only** are per-core choices
 for Kavex-managed sessions. **Ask** offers **Resume** or **Skip** for a live,

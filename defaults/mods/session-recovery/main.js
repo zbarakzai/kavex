@@ -1,4 +1,4 @@
-import { View, div, svg } from "gpui-kit";
+import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { terminals, theme, window } from "herdr";
 import { coreId, enrollment, helper, openSavedTab, resumeRuntime, setEnrollment, terminalOnCore } from "./machine.js";
@@ -7,14 +7,6 @@ const MODES = [
   ["ask", "Ask", "Ask before resuming an eligible session."],
   ["auto", "Automatic", "Resume eligible sessions when the terminal is restored."],
   ["workspace-only", "Workspace only", "Restore the workspace for manual recovery."],
-];
-
-const SETUP_CHECKS = [
-  ["Pi", "pi"],
-  ["Claude Code", "claude"],
-  ["Codex", "codex", "--no-daemon"],
-  ["Antigravity CLI", "agy"],
-  ["OpenCode", "opencode"],
 ];
 
 const AGENT_NAMES = {
@@ -174,8 +166,6 @@ export default class SessionRecovery extends View {
     this.error = null;
     this.notice = null;
     this.confirmResolve = null;
-    this.setup = null;
-    this.detailsOpen = false;
     this.refresh(cx);
     cx.timer.every(2500, cx => {
       if (this.entry && !this.busy) this.refresh(cx, false);
@@ -202,7 +192,6 @@ export default class SessionRecovery extends View {
         this.id = await coreId();
       }
       const entry = await enrollment(this.id);
-      if (entry?.runtime !== this.entry?.runtime) this.setup = null;
       this.entry = entry;
       const status = this.entry && await helper(this.entry, "status", this.id);
       if (status && (!status.ok || !Array.isArray(status.invocations) ||
@@ -269,54 +258,6 @@ export default class SessionRecovery extends View {
           (_e, cx) => this.change(cx, (id, entry) => helper(entry, "policy", id, mode, String(policy.revision))),
           policy.mode === mode, disabled || policy.mode === mode))))
         .child(text(t, MODES.find(([mode]) => mode === policy.mode)[2])));
-  }
-
-  checkSetup(cx) {
-    this.change(cx, async (id, entry) => {
-      this.setup = await Promise.all(SETUP_CHECKS.map(async ([name, ...argv]) => {
-        try {
-          const reply = await helper(entry, "probe", id, "--", ...argv);
-          if (reply.ok) return [name, "Ready for a supported launch."];
-          const reason = typeof reply.reason === "string" && reply.reason.length <= 400 && !/[\x00-\x1f]/.test(reply.reason) ? reply.reason : null;
-          return [name, reason ?? REASONS[reply.code] ?? "Kavex could not verify this launch."];
-        } catch {
-          return [name, "Kavex could not check this launch."];
-        }
-      }));
-    });
-  }
-
-  agents(t) {
-    const row = (kind, agents) => h_flex().gap(8).items_start()
-      .child(div().w(92).flex_none().text_size(11).line_height("16px").font_medium().text_color(t.muted).child(kind))
-      .child(agents);
-    return card(t).gap(5)
-      .child(row("Automatic", h_flex().gap(5).flex_wrap().text_size(12).line_height("16px")
-        .child(div().font_medium().child("Pi"))
-        .child(text(t, "· setup required"))))
-      .child(row("Click to resume", div().min_w(0).text_size(12).line_height("16px").child("Claude, Codex, Antigravity")))
-      .child(row("Copy command", div().min_w(0).text_size(12).line_height("16px").child("OpenCode")));
-  }
-
-  details(t) {
-    return v_flex().flex_none().gap(5)
-      .child(h_flex().id("recovery-details").gap(6).h(26).px(6).items_center().rounded(7)
-        .cursor_pointer().hover(el => el.bg(t.hover)).text_size(12).font_medium()
-        .on_click((_e, cx) => { this.detailsOpen = !this.detailsOpen; cx.notify(); })
-        .child(svg(`mods/workspace-chrome/icons/chevron-${this.detailsOpen ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.muted))
-        .child("Details"))
-      .when(this.detailsOpen, el => el.child(card(t).gap(6)
-        .when(Boolean(this.status), content => content.child(h_flex().child(button(t, "recovery-check-setup", "Check agent setup",
-          (_e, cx) => this.checkSetup(cx), false, this.busy || this.reading))))
-        .when(Boolean(this.setup), content => content.children(this.setup.map(([name, result]) => text(t, `${name} · ${result}`))))
-        .child(text(t, "Pi 1.7.0 · Interactive TUI. Ask and Automatic require a compatible core. A shutdown signal can prevent replay if Pi exits as if you quit."))
-        .child(text(t, "Claude Code 2.1.332+ in the 2.1 series · Interactive with hooks. Windows needs a direct executable."))
-        .child(text(t, "Codex 0.172.0 · Use --no-daemon and approve the current Kavex hook in /hooks."))
-        .child(text(t, "Antigravity CLI 1.4.4+ in the 1.x series · Enable titles and use the current Kavex title bridge."))
-        .child(text(t, "OpenCode 1.19.6 · Private interactive TUI with the Kavex capture plugin."))
-        .child(text(t, "Resume opens the saved reference in a new tab. It can point to an earlier session after you switch. DeepSeek Harness uses its ordinary launch."))
-        .child(text(t, "Setup uses Node.js 22.13+ with SQLite. Added machines need an installed and verified helper. The usage setup updates the Codex hook and Antigravity bridge."))
-        .child(text(t, "Pi, Crush, and Hermes can also report directly to the core, which handles their recovery independently."))));
   }
 
   copyResume(row, cx) {
@@ -440,7 +381,7 @@ export default class SessionRecovery extends View {
       .when(Boolean(this.notice), el => el.child(text(t, this.notice).flex_none()))
       .child(v_flex().id("recovery-body").gap(8)
         // A scroller needs an explicit viewport in a content-fit window.
-        .when(this.detailsOpen || rows.length > 2, el => el.h(312).min_h(0).overflow_y_scrollbar())
+        .when(rows.length > 2, el => el.h(312).min_h(0).overflow_y_scrollbar())
         .child(this.controls(t))
         .when(Boolean(showSessions), el => el.child(v_flex().flex_none().gap(5)
           .child(h_flex().gap(6).items_center().justify_between()
@@ -450,7 +391,6 @@ export default class SessionRecovery extends View {
               .child(button(t, "recovery-resume-all", "Resume all", (_e, cx) => this.resumeSaved(saved, true, cx), false, this.busy || this.reading)))))
           .when(!rows.length, list => list.child(text(t, "Open a supported agent through Kavex to save a session.")))
           .children(rows.map(row => this.session(t, row, addresses.get(row.terminalId))))))
-        .child(this.agents(t))
-        .child(this.details(t)));
+      );
   }
 }

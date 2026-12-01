@@ -318,9 +318,7 @@ example, Pi can handle Unix `SIGTERM` and report the same successful exit as
 an intentional quit. Kavex disarms replay on observed exits and shutdown
 signals to keep closed sessions from reopening.
 
-After enabling recovery, use **Check agent setup** under **Details**
-to check the Pi, Claude Code, Codex, Antigravity CLI and OpenCode profiles
-visible to Kavex. The following launches save one exact manual reference,
+The following launches save one exact session reference,
 which can become historical after a session switch.
 
 - Claude Code 2.1.332 or later in the 2.1 series, with supported interactive
