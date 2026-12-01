@@ -1,6 +1,6 @@
 import { PathBuilder, View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { exec, props, setShared, settings, shared, systemSnapshot, terminals, theme, window as appWindow } from "herdr";
+import { appHome, exec, props, setShared, settings, shared, systemSnapshot, terminals, theme, window as appWindow } from "herdr";
 import { readSnapshot } from "./collect.js";
 import { measure } from "./measure.js";
 import { look, MONO, soft } from "./look.js";
@@ -178,7 +178,7 @@ export default class SystemMonitor extends View {
     this.pending = true;
     cx.spawn(async (cx) => {
       try {
-        const snapshot = await readSnapshot(host.platform, exec, systemSnapshot);
+        const snapshot = await readSnapshot(host.platform, exec, systemSnapshot, `${appHome()}/cache/system-monitor`);
         if (this.closed || !window.is_window_active()) return;
         const at = Date.now();
         const previous = this.previous && at - this.previousAt < MAX_DELTA_GAP ? this.previous : null;

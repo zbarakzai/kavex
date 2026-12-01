@@ -458,6 +458,12 @@ process tree. Shared pages can appear in more than one resident memory figure.
 RAM appears on the first reading. CPU arrives after a short sampling interval.
 The monitor samples locally while its popup is open and the window is active,
 and keeps recent readings briefly when closed so reopening shows them while refreshing.
+On Windows it prefers the app's native counters, with no subprocess or compilation.
+If those are unavailable, a helper is cached under `$HERDR_APP_HOME/cache/system-monitor`
+(or the normal app home). First fallback use compiles it with Windows PowerShell;
+later fallback readings run it directly, without PowerShell or WMI queries.
+The cache is disposable and regenerated if missing. The fallback cannot inspect
+processes that Windows denies the current user access to.
 
 Use `mod.open {name: "system-monitor"}` to open it from any layout. Personal
 layouts can set `monitor: true` in the `workspace-status` mod's props to show

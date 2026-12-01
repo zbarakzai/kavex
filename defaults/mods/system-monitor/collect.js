@@ -1,4 +1,5 @@
 import { Buffer } from "buffer";
+import { readWindows } from "./windows.js";
 
 // These commands collect only numeric counters and process identity. They run locally
 // as children of the desktop, which also gives us the exact desktop PID.
@@ -43,29 +44,6 @@ fi
 /usr/bin/vm_stat
 printf '%s\n' --
 /bin/ps -ax -o pid=,ppid=,rss=,time=,lstart=
-`;
-
-// CIM class names and raw counters work regardless of the display language.
-const WINDOWS = String.raw`
-$ErrorActionPreference = 'Stop'
-$system = Get-CimInstance Win32_OperatingSystem -Property TotalVisibleMemorySize,FreePhysicalMemory
-$cpus = @(Get-CimInstance Win32_PerfRawData_Counters_ProcessorInformation -Property Name,Timestamp_Sys100NS,PercentProcessorTime)
-$total = $cpus | Where-Object Name -eq '_Total'
-$processes = @(Get-CimInstance Win32_PerfRawData_PerfProc_Process -Property IDProcess,CreatingProcessID,ElapsedTime,PercentProcessorTime,WorkingSet,Timestamp_Sys100NS)
-$self = $processes | Where-Object IDProcess -eq $PID | Select-Object -First 1
-@{
-  appPid = $self.CreatingProcessID
-  cores = @($cpus | Where-Object Name -match '^\d+,\d+$').Count
-  total = [double]$system.TotalVisibleMemorySize * 1024
-  available = [double]$system.FreePhysicalMemory * 1024
-  clock = $total.Timestamp_Sys100NS
-  processClock = $self.Timestamp_Sys100NS
-  idle = $total.PercentProcessorTime
-  processes = @($processes | Where-Object IDProcess -gt 0 | ForEach-Object {
-    @{ pid = $_.IDProcess; parent = $_.CreatingProcessID; start = $_.ElapsedTime;
-       cpu = $_.PercentProcessorTime; memory = $_.WorkingSet }
-  })
-} | ConvertTo-Json -Compress -Depth 4
 `;
 
 const fields = (text) => text.trim().split(/\s+/);
@@ -136,18 +114,17 @@ export function parseWindows(text) {
     memory: memory(total, available), processes };
 }
 
-export async function readSnapshot(platform, exec, nativeSnapshot) {
+export async function readSnapshot(platform, exec, nativeSnapshot, cacheDir) {
   if (typeof nativeSnapshot === "function") {
     try {
       const snapshot = await nativeSnapshot();
       if (snapshot) return snapshot;
     } catch {
-      // Fall through to the shell probe if the native collector fails.
+      // Keep the mod-owned collector available when the native one fails.
     }
   }
   if (platform === "windows") {
-    const { code, stdout } = await exec("powershell", ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", WINDOWS]);
-    if (code === 0) return parseWindows(stdout);
+    return parseWindows(await readWindows(exec, cacheDir));
   } else if (platform === "linux" || platform === "macos") {
     const args = platform === "linux" ? ["-c", LINUX, PROBE] : ["-c", MACOS, PROBE, MACH_CPU];
     const { code, stdout } = await exec("/bin/sh", args);
