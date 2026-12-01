@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join, relative, resolve } from "node:path";
 
-type Element = { id?: string; click?: (e: unknown, cx: unknown) => void; children: unknown[] };
+type Element = { id?: string; click?: (e: unknown, cx: unknown) => void; keyDown?: (e: unknown, cx: unknown) => void; children: unknown[] };
 function element(): any {
   const data: Element = { children: [] };
   const view: any = new Proxy({}, { get: (_, key) => {
@@ -11,6 +11,7 @@ function element(): any {
     return (...args: any[]) => {
       if (key === "id") data.id = args[0];
       if (key === "on_click") data.click = args[0];
+      if (key === "on_key_down") data.keyDown = args[0];
       if (key === "child") data.children.push(args[0]);
       if (key === "children") data.children.push(...args[0]);
       if (key === "when" && args[0]) args[1](view);
@@ -49,6 +50,9 @@ let resumeTickets: Map<string, string>;
 let resumeFailure: string | null;
 let observeResume: () => void;
 let installed: typeof descriptor;
+let closed: string[];
+let timers: number[];
+let writeFailure: boolean;
 
 mock.module("gpui-kit", () => ({ View: class {}, div: element, svg: element, image: element }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: { new: () => ({ on() {} }) }, Input: { new: element } }));
@@ -78,13 +82,14 @@ mock.module("herdr", () => ({
       return ok(resumeTickets.get(argv[5]!) === resumeFailure
         ? { ok: true, state: "failed", detail: "program-unavailable" } : { ok: true, state: "opened" });
     }
-    if (argv.length === 5 && argv[2] === "/app") return ok(installed);
+    if (argv[2] === "/app") return ok({ ...installed, status });
     return ok(descriptor);
   },
   appHome: () => "/app",
   home: () => "/home/person",
   readTextFile: async (path: string) => path.endsWith("recovery-machines.json") ? disk : null,
   writeTextFile: async (path: string, text: string, expected: string | null) => {
+    if (writeFailure) throw new Error("The recovery setting could not be saved.");
     expect(path).toBe("/app/recovery-machines.json");
     expect(expected).toBe(disk);
     disk = text;
@@ -105,15 +110,15 @@ mock.module("herdr", () => ({
   playSound: () => {},
   props: () => ({ overlay: "overlay", section }),
   run: (name: string, args: unknown) => commands.push([name, args]),
-  closeOverlay: () => {},
+  closeOverlay: (id: string) => closed.push(id),
 }));
 
 const { default: Settings } = await import("../defaults/frame/settings/main.js");
-const { default: Recovery, copyCommand } = await import("../defaults/mods/session-recovery/main.js");
+const { default: Recovery, copyCommand } = await import("../defaults/frame/settings/recovery.js");
 const cx = {
   notify() {},
   spawn(task: (cx: unknown) => Promise<unknown>) { tasks.push(task(cx)); },
-  timer: { every() {} },
+  timer: { every(ms: number) { timers.push(ms); } },
   async sleep() {},
   focus_handle: () => ({ focus() { focuses++; } }),
   write_to_clipboard(text: string) { clipboard.push(text); },
@@ -153,6 +158,9 @@ beforeEach(() => {
   resumeFailure = null;
   observeResume = () => {};
   installed = descriptor;
+  closed = [];
+  timers = [];
+  writeFailure = false;
 });
 
 test("Resume all uses one ticket per eligible session and continues after a failed launch", async () => {
@@ -176,7 +184,7 @@ test("Resume all uses one ticket per eligible session and continues after a fail
   expect(calls.filter(args => args[4] === "resume-claim").map(args => args.slice(5))).toEqual([
     ["core-one", "rc", "8"], ["core-one", "rx", "8"], ["core-one", "alias", "8"],
   ]);
-  expect(commands).toEqual(["Claude Code", "Codex", "Antigravity CLI"].map((name, index) => ["tab.new", {
+  expect(commands).toEqual(["Claude Code", "Codex", "Antigravity"].map((name, index) => ["tab.new", {
     name, space: "local-space", folder: "/home/person", background: index > 0,
     argv: [descriptor.node, descriptor.runtime, "resume-start", descriptor.db, String(index + 1).repeat(64)],
   }]));
@@ -185,7 +193,7 @@ test("Resume all uses one ticket per eligible session and continues after a fail
   expect(progress).toHaveLength(3);
   expect(progress[0]).toContain("Resuming Claude Code");
   expect(progress[1]).toContain("Resuming Codex");
-  expect(progress[2]).toContain("Resuming Antigravity CLI");
+  expect(progress[2]).toContain("Resuming Antigravity");
   expect(words(draw())).toContain("Kavex could not find this command");
   expect(clipboard).toEqual([]);
 });
@@ -226,35 +234,139 @@ test("an explicit Resume stages the current helper without enabling new launches
   expect(clipboard).toEqual([]);
 });
 
-test("frame Settings opens Recovery through mod.open only on explicit click", async () => {
+test("Recovery stays in Settings, supports navigation and closes without a second overlay", async () => {
   for (const layout of ["main", "terminals", "custom"]) {
     layoutName = layout;
     const draw = await open(Settings);
     expect(button(draw(), "st-s-recovery")).toBeDefined();
+    expect(button(draw(), "recovery-disable")).toBeDefined();
+    expect(button(draw(), "st-recovery-open")).toBeUndefined();
+    expect(button(draw(), "recovery-refresh")).toBeUndefined();
+    expect(timers).not.toContain(2500);
+    await click(draw, "st-s-look");
+    expect(button(draw(), "recovery-disable")).toBeUndefined();
+    await click(draw, "st-s-recovery");
+    expect(button(draw(), "recovery-disable")).toBeDefined();
     expect(commands).toEqual([]);
-    await click(draw, "st-recovery-open");
-    expect(commands).toEqual([["mod.open", { name: "session-recovery" }]]);
-    commands = [];
+    expect(closed).toEqual([]);
+    await click(draw, "st-close");
+    expect(closed).toEqual(["overlay"]);
+    closed = [];
   }
-  const manifest = JSON.parse(readFileSync("defaults/mods/session-recovery/mod.json", "utf8"));
-  expect(manifest.place).toBe("none");
-  expect(manifest.overlay.height).toBeUndefined();
 });
 
 test("opening Recovery reads but does not enroll, focus or open another overlay", async () => {
   disk = null;
   const draw = await open(Recovery);
   expect(button(draw(), "recovery-enable")).toBeDefined();
-  expect(words(draw())).toContain("This computer · Off");
-  expect(words(draw())).toContain("Enable recovery");
+  expect(words(draw())).toContain("Save sessions");
+  expect(button(draw(), "recovery-refresh")).toBeUndefined();
+  expect(timers).toEqual([]);
   expect(words(draw())).not.toContain("After interruption");
   expect([disk, focuses, calls.length, commands.length]).toEqual([null, 0, 0, 0]);
   await click(draw, "recovery-enable");
   expect(JSON.parse(disk!).machines["core-one"]).toEqual(descriptor);
-  expect(words(draw())).toContain("This computer · On");
+  expect(button(draw(), "recovery-disable")).toBeDefined();
   expect(words(draw())).toContain("After interruption");
   expect(words(draw())).toContain("Ask");
-  expect(words(draw())).toContain("Open a supported agent through Kavex to save a session.");
+  expect(words(draw())).toContain("New sessions will appear here.");
+});
+
+test("Recovery reloads on entry, stays idle on render, and Escape closes Settings", async () => {
+  section = "look";
+  const draw = await open(Settings);
+  expect(calls).toEqual([]);
+  await click(draw, "st-s-recovery");
+  const reads = () => calls.filter(args => args[4] === "status").length;
+  expect(reads()).toBe(1);
+  for (let i = 0; i < 20; i++) draw();
+  await settle();
+  expect(reads()).toBe(1);
+  await click(draw, "st-s-look");
+  await click(draw, "st-s-recovery");
+  expect(reads()).toBe(2);
+  draw().data.keyDown({ key: "escape" }, cx);
+  expect(closed).toEqual(["overlay"]);
+  expect(commands).toEqual([]);
+});
+
+test("disposing replaced Settings cannot close its replacement", async () => {
+  const previous: any = new Settings();
+  previous.init({}, cx);
+  await settle();
+  const draw = await open(Settings);
+  // The native runtime calls an optional close hook while disposing the old
+  // view, after app.settings has opened the replacement under the same ID.
+  if (typeof previous.close === "function") previous.close(cx);
+  await settle();
+  expect(closed).toEqual([]);
+  expect(button(draw(), "recovery-disable")).toBeDefined();
+  await click(draw, "st-close");
+  expect(closed).toEqual(["overlay"]);
+});
+
+test("the existing recovery command redirects to Settings without its own panel", async () => {
+  const { default: Shortcut } = await import("../defaults/mods/session-recovery/main.js");
+  const draw = await open(Shortcut);
+  expect(closed).toEqual(["overlay"]);
+  expect(commands).toEqual([["app.settings", { section: "recovery" }]]);
+  expect(words(draw())).toBe("");
+});
+
+test("the Settings copy of recovery validation stays identical to the runtime's", () => {
+  // The frame and user mods have separate import roots.
+  expect(readFileSync("defaults/frame/settings/recovery-shared.js", "utf8"))
+    .toBe(readFileSync("defaults/mods/session-recovery/shared.js", "utf8"));
+});
+
+test("toggles reuse verified setup and do not launch redundant status processes", async () => {
+  const draw = await open(Recovery);
+  calls = [];
+  await click(draw, "recovery-disable");
+  expect(calls).toEqual([]);
+  await click(draw, "recovery-enable");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]![2]).toBe("/app");
+  expect(calls[0]!.at(-1)).toBe(descriptor.db);
+  await click(draw, "recovery-disable");
+  await click(draw, "recovery-enable");
+  expect(calls).toHaveLength(1);
+  expect(JSON.parse(disk!).machines["core-one"]).toEqual(descriptor);
+});
+
+test("a toggle shows saving immediately and rolls back if persistence fails", async () => {
+  const draw = await open(Recovery);
+  writeFailure = true;
+  button(draw(), "recovery-disable")!.click!({}, cx);
+  expect(words(draw())).toContain("Saving…");
+  expect(button(draw(), "recovery-enable")).toBeDefined();
+  expect(button(draw(), "recovery-enable")!.click).toBeUndefined();
+  await settle();
+  expect(words(draw())).not.toContain("Saving…");
+  expect(words(draw())).toContain("could not be saved");
+  expect(button(draw(), "recovery-disable")).toBeDefined();
+  expect(JSON.parse(disk!).machines["core-one"]).toEqual(descriptor);
+});
+
+test("failed saves and replaced descriptors invalidate verified setup", async () => {
+  for (const replace of [false, true]) {
+    disk = JSON.stringify({ version: 1, machines: { "core-one": descriptor } });
+    calls = [];
+    const draw = await open(Recovery);
+    await click(draw, "recovery-disable");
+    await click(draw, "recovery-enable");
+    const setups = () => calls.filter(args => args[2] === "/app").length;
+    expect(setups()).toBe(1);
+    if (replace) {
+      disk = JSON.stringify({ version: 1, machines: { "core-one": { ...descriptor, runtime: "/app/recovery-runtimes/replaced/runtime.mjs" } } });
+    } else writeFailure = true;
+    await click(draw, "recovery-disable");
+    expect(words(draw())).toContain(replace ? "enrollment changed" : "could not be saved");
+    writeFailure = false;
+    await click(draw, "recovery-disable");
+    await click(draw, "recovery-enable");
+    expect(setups()).toBe(2);
+  }
 });
 
 test("policy changes use the displayed revision and refresh a stale choice without retrying it", async () => {
@@ -310,7 +422,7 @@ test("live unconfirmed, unknown, failed and old-core lost states offer only safe
     { ...pending, terminalId: "t5", enrollmentId: "e5", phase: "active", automatic: true, recordId: "r2", manualCommand: command },
   ];
   const draw = await open(Recovery);
-  for (const text of ["Unconfirmed", "Session unknown", "Resume failed", "Automatic recovery needs setup", "Eligible for automatic recovery"]) {
+  for (const text of ["Unconfirmed", "Session unknown", "Resume failed", "Automatic recovery needs setup"]) {
     expect(words(draw())).toContain(text);
   }
   expect(words(draw())).not.toContain("token");
@@ -457,6 +569,8 @@ test("the real machine installer stages the bundled files and operates on a scra
   const draw = await open(Recovery);
   await click(draw, "recovery-enable");
   const setup = calls[0]!;
+  const { helper } = await import("../defaults/frame/settings/recovery-machine.js");
+  await helper(descriptor, "status", "core-one");
   const query = calls.find(args => args[4] === "status")!;
   const root = resolve(".scratch/session-recovery/runtime");
   mkdirSync(root, { recursive: true });
@@ -480,6 +594,7 @@ test("the real machine installer stages the bundled files and operates on a scra
     expect(first.stderr).not.toContain("Error:");
     expect(first.status).toBe(0);
     const saved = JSON.parse(first.stdout);
+    expect(saved.status).toMatchObject({ ok: true, policy: { mode: "ask", revision: 0 }, invocations: [] });
     expect(saved.db).toBe(db);
     expect(saved.runtime).toContain(join(app, "recovery-runtimes"));
     expect(JSON.parse(readFileSync(join(dirname(saved.runtime), "capture-opencode.json"), "utf8"))).toEqual({
@@ -531,7 +646,11 @@ test("the real machine installer stages the bundled files and operates on a scra
     expect(readdirSync(profile)).toEqual([]);
     expect(JSON.parse(call("status", "core-one").stdout).invocations).toEqual([]);
     const again = spawnSync(saved.node, [setup[0]!, setup[1]!, app, "core-one"], options);
-    expect(JSON.parse(again.stdout)).toEqual(saved);
+    const { status: currentStatus, ...currentEntry } = JSON.parse(again.stdout);
+    const { status: initialStatus, ...initialEntry } = saved;
+    expect(currentEntry).toEqual(initialEntry);
+    expect(currentStatus).toMatchObject({ ok: true, policy: { mode: "auto", revision: 1 } });
+    expect(initialStatus.policy).toMatchObject({ mode: "ask", revision: 0 });
     appendFileSync(join(shipped, "capture-pi.ts"), "\n// A new shipped bundle.\n");
     const updated = spawnSync(saved.node, [setup[0]!, setup[1]!, app, "core-one"], options);
     expect(updated.status).toBe(0);

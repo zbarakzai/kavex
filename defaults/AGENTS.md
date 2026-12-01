@@ -288,18 +288,18 @@ on this screen in `shared("spaces.recent")`.
 
 ## Session recovery
 
-**Settings > Recovery > Open Recovery** (or `mod.open {name: "session-recovery"}`),
-then **Enable recovery**: this computer only, with Node.js 22.13 or later and
+**Settings > Recovery** (or `app.settings {section: "recovery"}`),
+then turn on **Save sessions**: this computer only, with Node.js 22.13 or later and
 SQLite. Agents started by Kavex commands (`space.new`, `tab.new`, `pane.split`,
 `terminal.open` with the agent in `argv`) can enroll; an agent typed in a
 shell keeps its ordinary behavior, and a split still closes when its agent
-exits. **Disable for new launches** stops enrolling. A machine-side helper
+exits. Turning off **Save sessions** stops new enrollment and keeps saved sessions. A machine-side helper
 keeps exact session records in its own SQLite database (not the
 `kavex.session` labels), in any layout and with the window closed.
 
 - **After an interruption**, per core: **Ask** (default) offers **Resume** or
   **Skip** for a live pending attempt in its terminal, **Automatic** resumes
-  eligible sessions, **Workspace only** leaves the shell for manual recovery.
+  eligible sessions, **Manual** leaves the shell for manual recovery.
   Same-terminal replay covers Pi 1.7.0 and needs a core with native recovery
   (released core 0.1.22 has none). Kavex never reopens a session whose exit it
   saw, so a graceful shutdown can end recovery. Pi, Crush and Hermes can also
@@ -315,10 +315,11 @@ keeps exact session records in its own SQLite database (not the
   local tab, even one that ended. **Resume all** reopens only sessions an
   interruption left in a tab that is still open: a clean exit or a closed tab
   needs its own **Resume**.
-- **Updating the helper**: after a Kavex update, **Disable for new launches**
-  then **Enable recovery**. A **Resume** with a helper too old for it stages
+- **Updating the helper**: after a Kavex update, turn **Save sessions** off
+  and on. Setup is verified once per Settings visit and reused for later
+  toggles while the saved runtime and database match. A **Resume** with a helper too old for it stages
   the current one by itself, keeping the database and the on/off choice.
-- **Copy resume command** (other agents) and **Clear stalled attempt** appear
+- **Copy command** (other agents) and **Clear attempt** appear
   once the owning process is gone. Check that the agent has closed first.
 
 ## Layouts: `layouts/<name>.json`
@@ -906,8 +907,10 @@ The main ones:
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}`, `overlay.close {id?}`, `app.help`, `app.palette`, `app.settings {section?}`
   (sections include `look`, `machines`, `alerts`, `recovery`, `updates`, `privacy`).
   Settings edits the app's files for you. Machines lists, updates, renames and
-  removes ssh machines. Open the Recovery summary from any layout with
-  `mod.open {name:"session-recovery"}`.
+  removes ssh machines. Recovery stays inside Settings and loads on entry and
+  after actions, without polling or a Refresh button. Open it from any layout
+  with `app.settings {section:"recovery"}`; the existing
+  `mod.open {name:"session-recovery"}` shortcut redirects there.
   `app.check_updates`, `app.update_core` (a newer herdr-core of this generation, terminals kept;
   never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; never sends until the person clicks Send), `app.reset`,
   `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
