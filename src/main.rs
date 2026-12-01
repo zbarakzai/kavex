@@ -30,6 +30,7 @@ mod setup;
 mod sound;
 mod spawn;
 mod sprites;
+mod system_snapshot;
 mod telemetry;
 mod feedback;
 mod terminal;

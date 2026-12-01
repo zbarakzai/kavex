@@ -158,6 +158,7 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
     module = module.async_function("knownAgents", |_| Ok(async { Ok(HostValue::Array(vec![])) }));
     module = module.async_function("pickFolder", |_| Ok(async { Ok(HostValue::Null) }));
     module = module.async_function("revealTerminalNote", |_| Ok(async { Ok(HostValue::Bool(false)) }));
+    module = module.async_function("systemSnapshot", |_| Ok(async { Ok(HostValue::Null) }));
     for name in ["nextCommand", "watchFolder"] {
         module = module.async_function(name, |_| Ok(std::future::pending::<gpui_shell::HostResult>()));
     }
@@ -596,6 +597,92 @@ export default class Fixture extends Monitor {
     context.deactivate_window();
     context.executor().advance_clock(Duration::from_secs(2));
     assert!(describe(context).contains("Samples: 2"));
+}
+
+#[gpui::test]
+fn system_monitor_uses_native_snapshot_and_keeps_recent_readings_on_reopen(cx: &mut TestAppContext) {
+    use std::sync::{Arc, atomic::AtomicUsize};
+    use std::time::Duration;
+
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    std::fs::write(staged.0.join("main.js"), r#"
+import { div } from "gpui-kit";
+import { props } from "herdr";
+import Monitor from "./mods/system-monitor/main.js";
+export default class Fixture extends Monitor {
+    init(p, cx) {
+        super.init(p, cx);
+        if (props()?.closeAfterMs) cx.timer.after(props().closeAfterMs, () => this.close());
+    }
+    render() {
+        return div()
+            .child(`Samples: ${this.history.length}`)
+            .child(super.render());
+    }
+}"#).unwrap();
+
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let count = Arc::new(AtomicUsize::new(0));
+    let build_policy = |calls: Rc<RefCell<Calls>>, count: Arc<AtomicUsize>, p: Value| {
+        let mut values = fixture(false, p, updates("current", "current"));
+        values.insert("window".into(), json!({"platform":"windows","titlebar":"none","buttons":true,"maximized":false,"fullscreen":false,"active":true}));
+        let m = module(values, calls).async_function("systemSnapshot", move |_| {
+            let n = count.fetch_add(1, Ordering::Relaxed) as u64;
+            let snap = json!({
+                "appPid": 10,
+                "cores": 8,
+                "capacity": 1000 + n * 400,
+                "cpu": { "total": 1000 + n * 400, "busy": 500 + n * 200 },
+                "memory": { "total": 16_000_000_000u64, "available": 4_000_000_000u64 },
+                "processes": [{ "pid": 10, "parent": 1, "start": 100, "cpu": 200 + n * 40, "memory": 256_000_000u64 }],
+            });
+            Ok(std::future::ready(Ok(to_host(&snap))))
+        });
+        Policy::new().with_host_module(m).unwrap()
+    };
+
+    let context = cx.add_empty_window();
+    context.update(|window, _| window.activate_window());
+    context.run_until_parked();
+    let mut session = context.update(|window, cx| {
+        DescriptionSession::load(
+            ShellRuntime::new_isolated().unwrap(),
+            &staged.0,
+            build_policy(calls.clone(), count.clone(), json!({"closeAfterMs": 1000})),
+            window,
+            cx,
+        ).unwrap()
+    });
+    context.run_until_parked();
+    context.executor().advance_clock(Duration::from_millis(250));
+    context.run_until_parked();
+    let first = context.update(|window, cx| session.describe(window, cx).unwrap());
+    assert!(first.contains("Samples: 2"), "{first}");
+    assert!(first.contains("50%"), "expected live CPU reading: {first}");
+    assert!(first.contains("75%"), "expected live Memory reading: {first}");
+    assert!(calls.borrow().unexpected.is_empty(), "native snapshot must not call exec: {:?}", calls.borrow().unexpected);
+
+    // Trigger close(), which saves recent readings into shared storage.
+    context.executor().advance_clock(Duration::from_millis(750));
+    context.run_until_parked();
+    assert!(calls.borrow().shared.contains_key("system-monitor.recent"));
+
+    // Reopening in a deactivated window (before any new sample runs) shows the recent reading immediately, not "Sampling…".
+    context.deactivate_window();
+    let mut reopened = context.update(|window, cx| {
+        DescriptionSession::load(
+            ShellRuntime::new_isolated().unwrap(),
+            &staged.0,
+            build_policy(calls.clone(), count.clone(), props()),
+            window,
+            cx,
+        ).unwrap()
+    });
+    context.run_until_parked();
+    let immediate = context.update(|window, cx| reopened.describe(window, cx).unwrap());
+    assert!(!immediate.contains("Sampling"), "reopen should not regress to Sampling…: {immediate}");
+    assert!(immediate.contains("50%") && immediate.contains("75%"), "reopen should restore recent readings: {immediate}");
 }
 
 #[gpui::test]
