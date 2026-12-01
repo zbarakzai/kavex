@@ -139,7 +139,7 @@ export default class Settings extends View {
     });
   }
 
-  close() {
+  dismiss() {
     closeOverlay(props().overlay);
   }
 
@@ -900,7 +900,7 @@ export default class Settings extends View {
         .child(div().text_size(15).font_medium().text_color(t.foreground).child("Settings"))
         .child(h_flex().id("st-close").size(28).items_center().justify_center().rounded(7)
           .cursor_pointer().text_color(t.muted).hover(s => s.bg(t.hover_strong).text_color(t.foreground))
-          .tooltip("Close settings (Esc)").on_click(() => this.close())
+          .tooltip("Close settings (Esc)").on_click(() => this.dismiss())
           .child(svg(I("close")).size(16))))
       .children(
         SECTIONS.map((s) =>
@@ -940,7 +940,7 @@ export default class Settings extends View {
         }
         if (k === "escape") {
           if (this.picking) this.picking = null;
-          else return this.close();
+          else return this.dismiss();
           this.handle.focus();
         } else return;
         cx.stop_propagation();

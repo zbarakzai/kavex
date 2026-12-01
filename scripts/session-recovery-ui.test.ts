@@ -290,6 +290,21 @@ test("Recovery reloads on entry, stays idle on render, and Escape closes Setting
   expect(commands).toEqual([]);
 });
 
+test("disposing replaced Settings cannot close its replacement", async () => {
+  const previous: any = new Settings();
+  previous.init({}, cx);
+  await settle();
+  const draw = await open(Settings);
+  // The native runtime calls an optional close hook while disposing the old
+  // view, after app.settings has opened the replacement under the same ID.
+  if (typeof previous.close === "function") previous.close(cx);
+  await settle();
+  expect(closed).toEqual([]);
+  expect(button(draw(), "recovery-disable")).toBeDefined();
+  await click(draw, "st-close");
+  expect(closed).toEqual(["overlay"]);
+});
+
 test("the existing recovery command redirects to Settings without its own panel", async () => {
   const { default: Shortcut } = await import("../defaults/mods/session-recovery/main.js");
   const draw = await open(Shortcut);
