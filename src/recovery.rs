@@ -132,6 +132,7 @@ const POWERSHELL_BOOTSTRAP: &str = r#"const payload=process.env.KAVEX_RECOVERY_S
 delete process.env.KAVEX_RECOVERY_START_ARGV;
 const end=payload.indexOf('\n');
 const words=JSON.parse(payload.slice(end+1));
+if(process.argv[1]==='probe') words[1]='probe';
 words[4]=payload.slice(0,end);
 process.argv=[process.execPath,...words];
 import(require('node:url').pathToFileURL(process.argv[1]).href)"#;
@@ -142,17 +143,29 @@ pub(crate) fn powershell_start(argv: &[String]) -> String {
     let name = powershell_line(&original[..1]);
     let payload = powershell_line(&[serde_json::to_string(&argv[1..]).expect("argv serializes")]);
     let bootstrap = powershell_line(&[argv[0].clone(), "-e".into(), POWERSHELL_BOOTSTRAP.into()]);
+    let probe = powershell_line(&[argv[0].clone(), "--no-warnings".into(), "-e".into(), POWERSHELL_BOOTSTRAP.into(), "probe".into()]);
+    // The staying shell can select a longer CMD launcher than the app probe saw.
+    // Check its exact argv before any start so a decline can use PowerShell's
+    // ordinary quoting and budget, without treating a child exit as a decline.
     format!(
         "$kavexRecoveryName = [System.Management.Automation.WildcardPattern]::Escape({}); \
          $kavexRecoveryProgram = Microsoft.PowerShell.Core\\Get-Command -Name $kavexRecoveryName -ErrorAction SilentlyContinue; \
+         $kavexRecoveryManaged = $false; \
          if ($null -ne $kavexRecoveryProgram -and $kavexRecoveryProgram.CommandType -in @('Application','ExternalScript')) {{ \
              $kavexRecoveryPrevious = $env:KAVEX_RECOVERY_START_ARGV; \
              try {{ \
                  $env:KAVEX_RECOVERY_START_ARGV = $kavexRecoveryProgram.Path + [char]10 + {}; \
-                 {} \
+                 if ([IO.Path]::GetExtension($kavexRecoveryProgram.Path) -in @('.cmd','.bat')) {{ \
+                     try {{ \
+                         $kavexRecoveryProbe = {probe}; \
+                         $kavexRecoveryManaged = $LASTEXITCODE -eq 0 -and '{{\"ok\":true}}' -ceq $kavexRecoveryProbe; \
+                     }} catch {{}} \
+                 }} else {{ $kavexRecoveryManaged = $true }}; \
+                 if ($kavexRecoveryManaged) {{ {bootstrap} }} \
              }} finally {{ $env:KAVEX_RECOVERY_START_ARGV = $kavexRecoveryPrevious }} \
-         }} else {{ {} }}",
-        &name[2..], &payload[2..], bootstrap, powershell_line(original),
+         }}; \
+         if (-not $kavexRecoveryManaged) {{ {} }}",
+        &name[2..], &payload[2..], powershell_line(original),
     )
 }
 
@@ -312,6 +325,78 @@ mod tests {
         assert_eq!(words[4..], task.map(|word| json!(word)));
         assert_eq!(received["payload"], Value::Null);
         assert_eq!(lines.next(), Some("restored: previous"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_51_keeps_the_ordinary_cmd_launch_at_the_helper_boundary() {
+        let Ok(node) = crate::spawn::command("node.exe")
+            .args(["-e", "require('node:sqlite'); console.log(process.execPath)"]).output() else { return };
+        if !node.status.success() { return; } // The runtime requires Node with SQLite.
+        let node = String::from_utf8(node.stdout).unwrap().trim().to_owned();
+        let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let fixture = std::env::temp_dir().join(format!("kv-{stamp:x}"));
+        let padding = 224_usize.saturating_sub(fixture.to_string_lossy().encode_utf16().count());
+        let shell_bin = fixture.join(format!("shell {}", "x".repeat(padding)));
+        std::fs::create_dir_all(&shell_bin).unwrap();
+        let launcher = shell_bin.join("pi.cmd");
+        std::fs::write(&launcher, concat!(
+            "@if \"%~1\"==\"--version\" (echo 1.7.0& exit /b 0)\r\n",
+            "@if \"%~1\"==\"--extension\" goto managed\r\n",
+            "@>>received.txt echo ordinary:%~1\r\n@exit /b 23\r\n",
+            ":managed\r\n@>>received.txt echo managed:%~3\r\n@exit /b 23\r\n",
+        )).unwrap();
+        let system_root = std::env::var("SystemRoot").unwrap();
+        let system32 = Path::new(&system_root).join("System32");
+        let powershell = system32.join("WindowsPowerShell/v1.0/powershell.exe");
+        let runtime = Path::new(env!("CARGO_MANIFEST_DIR")).join("defaults/mods/session-recovery/runtime.mjs");
+        let entry = Descriptor { enabled: true, node, runtime: runtime.to_string_lossy().into_owned(), db: fixture.join("recovery.sqlite").to_string_lossy().into_owned() };
+        let receiver = fixture.join("received.txt");
+        let env = |command: &mut std::process::Command| {
+            command.env_clear().current_dir(&fixture)
+                .env("SystemRoot", &system_root).env("ComSpec", system32.join("cmd.exe"))
+                .env("Path", &shell_bin).env("PATHEXT", ".CMD;.BAT;.EXE")
+                .env("HC_SESSION", "kavex-cmd-boundary-fixture").env("HC_TERMINAL_ID", "t-fixture")
+                .env("HOME", &fixture).env("USERPROFILE", &fixture).env("APPDATA", &fixture).env("LOCALAPPDATA", &fixture)
+                .env("HERDR_APP_HOME", &fixture).env("TEMP", &fixture).env("TMP", &fixture)
+                .env("KAVEX_FIXTURE_LAUNCHER", &launcher).env("KAVEX_RECOVERY_DB", &entry.db);
+        };
+        let status = || {
+            let mut command = crate::spawn::command(&entry.node);
+            env(&mut command);
+            let reply = command.args([entry.runtime.as_str(), "status", "fixture-core"]).output().unwrap();
+            assert!(reply.status.success(), "{}", String::from_utf8_lossy(&reply.stderr));
+            serde_json::from_slice::<Value>(&reply.stdout).unwrap()
+        };
+        let run = |script: &str| {
+            let guard = "$selected = Microsoft.PowerShell.Core\\Get-Command -Name 'pi.cmd'; \
+                         if ($selected.Path -cne $env:KAVEX_FIXTURE_LAUNCHER -or \
+                             $PSVersionTable.PSVersion.Major -ne 5 -or $PSVersionTable.PSVersion.Minor -ne 1) { exit 77 }";
+            let command = format!("{guard}; {script}; exit $LASTEXITCODE");
+            let mut shell = crate::spawn::command(&powershell);
+            env(&mut shell);
+            shell.envs(entry.launch("fixture-core", "0".repeat(32), "pi", &[]).env);
+            let result = shell.args(["-NoLogo", "-NoProfile", "-Command", &command]).output().unwrap();
+            assert_eq!(result.status.code(), Some(23), "{}", String::from_utf8_lossy(&result.stderr));
+        };
+
+        let shell_overhead = format!("{} /d /v:off /s /c \"\"{}\" \"\"\"", system32.join("cmd.exe").display(), launcher.display());
+        let task = "x".repeat(8192 - shell_overhead.encode_utf16().count());
+        let original = ["pi.cmd".into(), task.clone()];
+        assert_eq!(status()["invocations"], json!([]));
+        run(&crate::programs::powershell_line(&original));
+        assert_eq!(std::fs::read_to_string(&receiver).unwrap().trim_end(), format!("ordinary:{task}"));
+        std::fs::remove_file(&receiver).unwrap();
+        let launch = |argv| powershell_start(&entry.launch("fixture-core", "0".repeat(32), "pi", argv).argv);
+        run(&launch(&original));
+        assert_eq!(std::fs::read_to_string(&receiver).unwrap().trim_end(), format!("ordinary:{task}"));
+        assert_eq!(status()["invocations"], json!([]));
+        std::fs::remove_file(&receiver).unwrap();
+
+        run(&launch(&["pi.cmd".into(), "short".into()]));
+        assert_eq!(std::fs::read_to_string(&receiver).unwrap().trim_end(), "managed:short");
+        assert_eq!(status()["invocations"].as_array().unwrap().len(), 1);
+        std::fs::remove_dir_all(&fixture).unwrap();
     }
 
     #[cfg(windows)]
