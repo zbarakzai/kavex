@@ -1,5 +1,5 @@
 import { appHome, exec, hc, home, readTextFile, run, spaces, window, writeTextFile } from "herdr";
-import { hostPath } from "./shared.js";
+import { hostPath } from "./recovery-shared.js";
 
 const ownerId = /^[a-zA-Z0-9_.:-]{1,200}$/;
 // Node reports these paths itself. Like the app's launch seam, accept any absolute form.
@@ -66,7 +66,7 @@ const check = spawnSync(process.execPath, [runtime, "status", coreId], {
   env: { ...process.env, KAVEX_RECOVERY_DB: db }, encoding: "utf8", timeout: 6000, windowsHide: true,
 });
 if (check.status !== 0 || JSON.parse(check.stdout).ok !== true) throw new Error("Database or helper is unavailable");
-console.log(JSON.stringify({ enabled: true, node: process.execPath, runtime, db }));
+console.log(JSON.stringify({ enabled: true, node: process.execPath, runtime, db, status: JSON.parse(check.stdout) }));
 `;
 
 // exec takes argv. Set the DB in the helper process without interpreting any
@@ -124,15 +124,19 @@ async function stage(programs, id, savedDb) {
   throw new Error("Recovery setup needs Node.js 22.13 or later with SQLite, the bundled helper files, and a writable local database.");
 }
 
-export async function setEnrollment(id, enabled) {
+export async function setEnrollment(id, enabled, prepared = null) {
   const { raw, document, entry } = await readEnrollment(id);
   let next = entry;
-  if (enabled) {
+  let status;
+  // A bundle is immutable. Reuse only one verified in this open Settings page,
+  // and only while the saved descriptor still names that exact bundle and DB.
+  const verified = entry && prepared && ["node", "runtime", "db"].every(key => entry[key] === prepared[key]);
+  if (enabled && !verified) {
     const win = window()?.platform === "windows";
     const programs = win
       ? ["node.exe", "C:/Program Files/nodejs/node.exe", `${home()}/.volta/bin/node.exe`]
       : ["node", "/opt/homebrew/bin/node", "/usr/local/bin/node", `${home()}/.local/bin/node`, `${home()}/.local/share/mise/shims/node`];
-    next = await stage(programs, id);
+    ({ status, ...next } = await stage([...new Set([...(entry ? [entry.node] : []), ...programs])], id, entry?.db));
     // Existing supervisors keep using this database. Switching the runtime is
     // safe, but silently changing the DB would hide their attempts.
     if (entry && entry.db !== next.db) throw new Error("The recovery database path changed. Restore the previous path to enable recovery.");
@@ -141,15 +145,16 @@ export async function setEnrollment(id, enabled) {
   }
   const updated = { ...document, machines: { ...document.machines, [id]: { ...next, enabled } } };
   await writeTextFile(file(), JSON.stringify(updated, null, 2) + "\n", raw);
+  return { entry: updated.machines[id], status };
 }
 
 export async function resumeRuntime(id, previous, ready) {
   if (ready === 1) return previous;
   const { raw, document, entry } = await readEnrollment(id);
   if (!entry || ["node", "runtime", "db", "enabled"].some(key => previous?.[key] !== entry[key])) {
-    throw new Error("Recovery enrollment changed. Refresh and try again.");
+    throw new Error("Recovery enrollment changed. Reopen Recovery and try again.");
   }
-  const staged = await stage([entry.node], id, entry.db);
+  const { status: _status, ...staged } = await stage([entry.node], id, entry.db);
   if (staged.db !== entry.db || (await helper(staged, "status", id)).resumeVersion !== 1) {
     throw new Error("The current recovery helper could not open the saved sessions.");
   }

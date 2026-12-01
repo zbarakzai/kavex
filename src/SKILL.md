@@ -94,13 +94,16 @@ gets its own row. Use app commands when the user wants a new tab or split.
 
 ## Session recovery
 
-From any layout, go to **Settings > Recovery > Open Recovery** or use
-`kavex do mod.open --name session-recovery`. The person can opt in with
-**Enable recovery** on this computer. Supported new launches through
+From any layout, go to **Settings > Recovery** or use
+`kavex do app.settings --section recovery`. The existing
+`kavex do mod.open --name session-recovery` shortcut redirects there.
+Turn on **Save sessions** on this computer. Recovery stays in Settings;
+Escape or the close button dismisses Settings. It loads on entry and after
+actions, without polling or a Refresh button. Supported new launches through
 Kavex commands can enroll. Launches typed directly in a shell use their
 ordinary behavior. The machine-side helper runs independently of the window.
 
-**Ask** (default), **Automatic** and **Workspace only** are per-core choices
+**Ask** (default), **Automatic** and **Manual** are per-core choices
 for Kavex-managed sessions. **Ask** offers **Resume** or **Skip** for a live,
 pending attempt in the matching enrolled terminal after a compatible core
 replays an eligible record. Native Pi, Crush and Hermes recovery follows the
@@ -117,11 +120,11 @@ interruption left in a tab that is still open: a clean exit or a closed tab
 needs its own **Resume**. These actions use the saved reference, which can be
 historical after a session switch.
 
-**Copy resume command** is available for other recoverable agents with a validated
+**Copy command** is available for other recoverable agents with a validated
 exact command once the owner is gone and there is no unresolved attempt or
 conflicting managed owner or reservation. The person runs it after checking
 that the agent has closed.
-**Clear stalled attempt** is available for a resolvable attempt once its
+**Clear attempt** is available for a resolvable attempt once its
 supervisor is gone. It releases the reservation after the person confirms the
 former agent is closed. The installed guide lists supported profiles and how
 to refresh the helper for future launches.

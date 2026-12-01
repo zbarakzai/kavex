@@ -5,6 +5,7 @@ import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { hc, run, theme, themes, fonts, updates, telemetry, settings, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay } from "herdr";
 import { look, sectionLabel, MONO } from "./look.js";
 import { loader } from "./loader.js";
+import SessionRecovery from "./recovery.js";
 
 const I = (name) => `mods/workspace-chrome/icons/${name}.svg`;
 
@@ -67,6 +68,8 @@ export default class Settings extends View {
     this.machineNotice = null;
     this.handle = cx.focus_handle();
     this.handle.focus();
+    this.recoveryPage = null;
+    if (this.section === "recovery") this.openRecovery(cx);
     cx.spawn(async (cx) => {
       await this.load();
       if (this.section === "machines") await this.loadMachines();
@@ -140,13 +143,12 @@ export default class Settings extends View {
     closeOverlay(props().overlay);
   }
 
-  recovery(t) {
-    return this.group(t, "Session recovery", this.card(t, this.row(t, "Agent sessions",
-      "Enable managed recovery, choose when agents resume, and review recovery attempts.",
-      this.button(t, "st-recovery-open", "Open Recovery", () => {
-        this.close();
-        run("mod.open", { name: "session-recovery" });
-      }))));
+  openRecovery(cx) {
+    if (this.recoveryPage) this.recoveryPage.refresh(cx);
+    else {
+      this.recoveryPage = new SessionRecovery();
+      this.recoveryPage.init({}, cx);
+    }
   }
 
   // Pieces ---------------------------------------------------------------
@@ -894,7 +896,12 @@ export default class Settings extends View {
       .px(4)
       .pb(2)
       .gap(2)
-      .child(h_flex().h(44).flex_none().px(10).items_center().text_size(15).font_medium().text_color(t.foreground).child("Settings"))
+      .child(h_flex().h(44).flex_none().pl(10).pr(4).items_center().justify_between()
+        .child(div().text_size(15).font_medium().text_color(t.foreground).child("Settings"))
+        .child(h_flex().id("st-close").size(28).items_center().justify_center().rounded(7)
+          .cursor_pointer().text_color(t.muted).hover(s => s.bg(t.hover_strong).text_color(t.foreground))
+          .tooltip("Close settings (Esc)").on_click(() => this.close())
+          .child(svg(I("close")).size(16))))
       .children(
         SECTIONS.map((s) =>
           this.navRow(t, `st-s-${s.id}`, s.icon, s.title, s.id === this.section, (_e, cx) => {
@@ -903,6 +910,7 @@ export default class Settings extends View {
             this.machineEdit = null;
             this.handle.focus();
             if (s.id === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
+            if (s.id === "recovery") this.openRecovery(cx);
             cx.notify();
           }, s.id === "updates" && waiting),
         ),
@@ -965,7 +973,7 @@ export default class Settings extends View {
                       : this.section === "machines"
                         ? this.machines(t)
                       : this.section === "recovery"
-                        ? this.recovery(t)
+                        ? this.recoveryPage?.render()
                       : this.section === "alerts"
                         ? this.alerts(t)
                         : this.section === "privacy"
