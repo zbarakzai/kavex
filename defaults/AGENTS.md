@@ -288,13 +288,13 @@ on this screen in `shared("spaces.recent")`.
 
 ## Session recovery
 
-Go to **Settings > Recovery > Open Recovery** and select **Enable managed
-recovery**. Setup needs Node.js 22.13 or later with SQLite and is available on
+Go to **Settings > Recovery > Open Recovery** and select **Enable recovery**.
+Setup needs Node.js 22.13 or later with SQLite and is available on
 this computer only. New agent launches through Kavex can enroll, including
 `tab.new` and `terminal.open` with the agent in `argv`. Launches typed directly
 in a shell use the agent's ordinary behavior. **Disable for new launches**
 stops future enrollment. After a Kavex update, select **Disable for new
-launches**, then **Enable managed recovery**, to stage the current helper for
+launches**, then **Enable recovery**, to stage the current helper for
 future launches. Existing supervisors and replay records keep their original
 bundle.
 
@@ -318,7 +318,7 @@ example, Pi can handle Unix `SIGTERM` and report the same successful exit as
 an intentional quit. Kavex disarms replay on observed exits and shutdown
 signals to keep closed sessions from reopening.
 
-After enabling recovery, use **Check agent setup** under **Supported agents**
+After enabling recovery, use **Check agent setup** under **Details**
 to check the Pi, Claude Code, Codex, Antigravity CLI and OpenCode profiles
 visible to Kavex. The following launches save one exact manual reference,
 which can become historical after a session switch.

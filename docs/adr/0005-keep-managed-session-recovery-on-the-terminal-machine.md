@@ -9,7 +9,7 @@ can restart the supervisor in the same kept terminal.
 ## Enrollment and ownership
 
 **Settings > Recovery > Open Recovery** opens a shipped mod that reads status
-and records the person's decisions. **Enable managed recovery** opts this
+and records the person's decisions. **Enable recovery** opts this
 computer's connected core into new supported Kavex launches. Added machines
 need an installed and verified helper on that machine and have no managed setup
 in this change. Existing commands such as `space.new`, `tab.new`, `pane.split`
@@ -23,7 +23,7 @@ runtime and database paths per core ID. Setup verifies Node.js 22.13 or later
 with `node:sqlite` and stages an immutable, content-addressed bundle under
 `<appHome>/recovery-runtimes/`. New launches keep using the enrolled helper
 after the shipped mod is replaced. To stage the current helper for future
-launches, choose **Disable for new launches**, then **Enable managed recovery**.
+launches, choose **Disable for new launches**, then **Enable recovery**.
 Existing supervisors and replay records keep referring to their original bundle.
 
 The machine-local `kavex/session-recovery/recovery.sqlite` database lives under

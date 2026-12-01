@@ -96,10 +96,10 @@ gets its own row. Use app commands when the user wants a new tab or split.
 
 From any layout, go to **Settings > Recovery > Open Recovery** or use
 `kavex do mod.open --name session-recovery`. The person can opt in with
-**Enable managed recovery** on this computer. Supported new launches through
+**Enable recovery** on this computer. Supported new launches through
 Kavex commands can enroll. Launches typed directly in a shell use their
 ordinary behavior. The machine-side helper runs independently of the window.
-Use **Check agent setup** in Recovery for Pi, Claude Code, Codex, Antigravity
+Use **Details > Check agent setup** in Recovery for Pi, Claude Code, Codex, Antigravity
 CLI and OpenCode.
 
 **Ask** (default), **Automatic** and **Workspace only** are per-core choices

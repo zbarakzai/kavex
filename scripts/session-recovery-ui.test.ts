@@ -147,21 +147,25 @@ test("frame Settings opens Recovery through mod.open only on explicit click", as
     expect(commands).toEqual([["mod.open", { name: "session-recovery" }]]);
     commands = [];
   }
-  expect(JSON.parse(readFileSync("defaults/mods/session-recovery/mod.json", "utf8")).place).toBe("none");
+  const manifest = JSON.parse(readFileSync("defaults/mods/session-recovery/mod.json", "utf8"));
+  expect(manifest.place).toBe("none");
+  expect(manifest.overlay.height).toBeUndefined();
 });
 
 test("opening Recovery reads but does not enroll, focus or open another overlay", async () => {
   disk = null;
   const draw = await open(Recovery);
   expect(button(draw(), "recovery-enable")).toBeDefined();
-  expect(words(draw())).toContain("Added machines");
+  expect(words(draw())).toContain("This computer · Off");
+  expect(words(draw())).toContain("Enable recovery");
+  expect(words(draw())).not.toContain("After interruption");
   expect([disk, focuses, calls.length, commands.length]).toEqual([null, 0, 0, 0]);
   await click(draw, "recovery-enable");
   expect(JSON.parse(disk!).machines["core-one"]).toEqual(descriptor);
+  expect(words(draw())).toContain("This computer · On");
+  expect(words(draw())).toContain("After interruption");
   expect(words(draw())).toContain("Ask");
-  expect(words(draw())).toContain("These choices apply to Kavex-managed sessions.");
-  expect(words(draw())).toContain("Pi, Crush, and Hermes");
-  expect(words(draw())).toContain("independently");
+  expect(words(draw())).toContain("Open a supported agent through Kavex to save a session.");
 });
 
 test("policy changes use the displayed revision and refresh a stale choice without retrying it", async () => {
@@ -179,9 +183,9 @@ test("agent setup reports bridge refusals without changing enrollment or running
   const saved = disk;
   const draw = await open(Recovery);
   expect(calls.filter(args => args[4] === "probe")).toEqual([]);
-  expect(words(draw())).toContain("Pi 1.7.0");
+  await click(draw, "recovery-details");
   expect(words(draw())).toContain("OpenCode 1.19.6");
-  expect(words(draw())).toContain("DeepSeek Harness capture is unavailable");
+  expect(words(draw())).toContain("DeepSeek Harness uses its ordinary launch");
   await click(draw, "recovery-check-setup");
   expect(calls.filter(args => args[4] === "probe").map(args => args.slice(4))).toEqual([
     ["probe", "core-one", "--", "pi"],
@@ -197,6 +201,28 @@ test("agent setup reports bridge refusals without changing enrollment or running
   expect(words(draw())).toContain("OpenCode · Ready for a supported launch");
   expect(disk).toBe(saved);
   expect(commands).toEqual([]);
+});
+
+test("Details starts collapsed and toggling it keeps recovery actions available", async () => {
+  status.invocations = [pending];
+  const draw = await open(Recovery);
+  expect(words(draw())).toContain("Automatic Pi · setup required");
+  expect(words(draw())).toContain("Manual Claude, Codex, Antigravity, OpenCode");
+  expect(words(draw())).not.toContain("Pi 1.7.0");
+  expect(button(draw(), "recovery-check-setup")).toBeUndefined();
+  expect(button(draw(), "recovery-resume-a1")).toBeDefined();
+  const reads = calls.length;
+  await click(draw, "recovery-details");
+  expect(words(draw())).toContain("Pi 1.7.0");
+  expect(words(draw())).toContain("Ask and Automatic require a compatible core.");
+  expect(words(draw())).toContain("shutdown signal");
+  expect(words(draw())).toContain("Pi, Crush, and Hermes");
+  expect(button(draw(), "recovery-check-setup")).toBeDefined();
+  expect(button(draw(), "recovery-resume-a1")).toBeDefined();
+  await click(draw, "recovery-details");
+  expect(button(draw(), "recovery-check-setup")).toBeUndefined();
+  expect(button(draw(), "recovery-resume-a1")).toBeDefined();
+  expect(calls).toHaveLength(reads);
 });
 
 test("Ask uses the displayed attempt and revision, and a stale click does not send terminal input", async () => {
@@ -241,7 +267,7 @@ test("live unconfirmed, unknown, failed and old-core lost states offer only safe
     { ...pending, terminalId: "t5", enrollmentId: "e5", phase: "active", automatic: true, recordId: "r2", manualCommand: command },
   ];
   const draw = await open(Recovery);
-  for (const text of ["Unconfirmed", "Session unknown", "Resume failed", "Automatic recovery requires a compatible core", "Eligible for automatic recovery", "You can resume this saved session manually"]) {
+  for (const text of ["Unconfirmed", "Session unknown", "Resume failed", "Automatic recovery needs setup", "Eligible for automatic recovery"]) {
     expect(words(draw())).toContain(text);
   }
   expect(words(draw())).not.toContain("token");
@@ -282,7 +308,7 @@ test("blocked and cleared attempts can copy only a validated and unreserved sess
   ];
   const draw = await open(Recovery);
   expect(words(draw())).toContain("Attempt cleared");
-  expect(words(draw())).toContain("shutdown signal");
+  expect(words(draw())).toContain("This exact session is open or has an unresolved recovery attempt.");
   for (const enrollmentId of ["cutoff", "unavailable", "cleared"]) {
     expect(button(draw(), `recovery-copy-${enrollmentId}`)).toBeDefined();
   }
