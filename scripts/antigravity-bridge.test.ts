@@ -63,6 +63,32 @@ test("installation preserves settings and the original title command without sta
   expect(JSON.parse(readFileSync(backup, "utf8"))).toEqual(original);
 });
 
+test("upgrading the released Antigravity bridge leaves replaced or removed titles alone", async () => {
+  for (const title of [undefined, false, { type: "command", command: "echo new title" }, { command: "../other --kavex-antigravity" }]) {
+    const fixture = installation(JSON.stringify({ title, model: "custom" }));
+    const before = readFileSync(fixture.path, "utf8");
+    expect(await antigravity.install(fixture.files, fixture.machine, { previousSetup: 2 })).toBe(true);
+    expect(fixture.writes).toEqual([]);
+    expect(fixture.runs).toEqual([]);
+    expect(readFileSync(fixture.path, "utf8")).toBe(before);
+  }
+});
+
+test("upgrading the released Antigravity bridge refreshes only its still referenced payload", async () => {
+  const fixture = installation('{"title":{"command":"echo original"}}');
+  expect(await antigravity.install(fixture.files, fixture.machine)).toBe(true);
+  const bridge = fixture.home + "/.kavex/antigravity/title.cjs";
+  writeFileSync(bridge, "// released version 2 payload");
+  const before = readFileSync(fixture.path, "utf8");
+  fixture.writes.length = 0;
+  fixture.runs.length = 0;
+  expect(await antigravity.install(fixture.files, fixture.machine, { previousSetup: 2 })).toBe(true);
+  expect(fixture.writes).toEqual([bridge]);
+  expect(fixture.runs).toEqual([]);
+  expect(readFileSync(fixture.path, "utf8")).toBe(before);
+  expect(readFileSync(bridge, "utf8")).toContain("KAVEX_RECOVERY_ANTIGRAVITY_V1");
+});
+
 test("unreadable or disabled title settings are left untouched, and the row says why", async () => {
   const why: [string, RegExp][] = [
     ["{broken", /can't read/], ["null", /can't read/], ["[]", /can't read/],
@@ -107,7 +133,7 @@ test("the live payload keeps only documented numbers and never invents cached or
 
 // Only the hc boundary is replaced. The installed script, JSON stdin, title command and
 // platform shell all run in real child processes, with no connection to a person's core.
-function callback(fixture: ReturnType<typeof installation>, payload: unknown, terminal: string | null, configured = false, cwd?: string, path = process.env.PATH) {
+function callback(fixture: ReturnType<typeof installation>, payload: unknown, terminal: string | null, configured = false, cwd?: string, path = process.env.PATH, recovery: NodeJS.ProcessEnv = {}) {
   const trace = join(fixture.home, "hc.json");
   const preload = join(fixture.home, "hc-fixture.cjs");
   writeFileSync(preload, `const cp = require('node:child_process'); const real = cp.spawnSync;
@@ -117,8 +143,9 @@ cp.spawnSync = (program, args, options) => {
 };`);
   const script = fixture.home + "/.kavex/antigravity/title.cjs";
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: fixture.home, USERPROFILE: fixture.home, HC_TERMINAL_ID: terminal ?? "", NODE_OPTIONS: "--require " + JSON.stringify(preload) };
-  for (const key of Object.keys(env)) if (key.toUpperCase() === "PATH") delete env[key];
+  for (const key of Object.keys(env)) if (key.toUpperCase() === "PATH" || /^KAVEX_RECOVERY_/i.test(key)) delete env[key];
   env.PATH = path;
+  Object.assign(env, recovery);
   // Bun does not implement NODE_OPTIONS --require, so explicitly preload for both runtimes.
   const command = JSON.parse(readFileSync(fixture.path, "utf8")).title.command;
   const reply = configured
@@ -152,6 +179,33 @@ test("outside Kavex the title still works but the bridge never contacts hc", asy
   const result = callback(fixture, state(), null);
   expect(result.stdout.trim()).toBe("Existing title");
   expect(result.labels).toEqual([]);
+});
+
+test("managed identity delivery is separate from the title and usage label", async () => {
+  const fixture = installation('{"title":{"command":"echo Existing title"}}');
+  expect(await antigravity.install?.(fixture.files, fixture.machine)).toBe(true);
+  const trace = join(fixture.home, "recovery.json");
+  const release = join(fixture.home, "release");
+  writeFileSync(join(fixture.home, "capture-more-report.mjs"), `
+import { existsSync, writeFileSync } from "node:fs";
+import { setTimeout as delay } from "node:timers/promises";
+for (let i = 0; i < 150 && !existsSync(${JSON.stringify(release)}); i++) await delay(20);
+if (existsSync(${JSON.stringify(release)})) writeFileSync(${JSON.stringify(trace)}, JSON.stringify(process.argv.slice(2)));
+`);
+  const payload = state({ cwd: fixture.home });
+  const result = callback(fixture, payload, "t1", false, undefined, undefined, {
+    KAVEX_RECOVERY_REPORT_TOKEN: "a".repeat(64),
+    KAVEX_RECOVERY_NODE: process.execPath,
+    KAVEX_RECOVERY_RUNTIME: join(fixture.home, "runtime.mjs"),
+  });
+  expect(result.stdout.trim()).toBe("Existing title");
+  expect(result.labels.slice(0, 2)).toEqual(["label", "t1"]);
+  expect(existsSync(trace)).toBe(false);
+  writeFileSync(release, "");
+  for (let i = 0; i < 100 && !existsSync(trace); i++) await Bun.sleep(25);
+  const [agent, identity] = JSON.parse(readFileSync(trace, "utf8"));
+  expect(agent).toBe("antigravity");
+  expect(JSON.parse(identity)).toEqual({ product: "antigravity", cwd: fixture.home, conversation_id: payload.conversation_id });
 });
 
 test.skipIf(!Bun.which("node"))("the configured command works through the real platform shell and Node.js", async () => {

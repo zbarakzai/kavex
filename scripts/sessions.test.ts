@@ -1799,8 +1799,8 @@ test("a session with no helpers looks for none", async () => {
 });
 
 // Setting up. All of it stays in the scratch home: the fake writer refuses anything else.
-const hooksPath = () => join(home, ".codex", "hooks.json");
-const scriptPath = () => join(home, ".kavex", "codex-session.sh");
+const hooksPath = () => `${home}/.codex/hooks.json`;
+const scriptPath = () => `${home}/.kavex/codex-session.sh`;
 const hookCommand = () => `sh '${scriptPath()}'`;
 const hooksFile = (text: string) => {
   mkdirSync(dirname(hooksPath()), { recursive: true });
@@ -1823,8 +1823,48 @@ test("the hook goes in when Kavex first sees Codex, as a group of its own, with 
   expect(groups[0].hooks[0]).toMatchObject({ type: "command", command: hookCommand(), timeout: 10 });
   expect(groups[0].hooks[0].commandWindows).toContain(".kavex/codex-session.ps1");
   expect(existsSync(scriptPath())).toBe(true);
-  expect(state.shared["agents.setup"]).toEqual({ codex: 1 });
+  expect(state.shared["agents.setup"]).toEqual({ codex: 2 });
 });
+
+test.skipIf(!Bun.which("node"))("the Codex hook preserves usage and sends managed JSON with no hook output", async () => {
+  await seesCodex();
+  const windows = process.platform === "win32";
+  const cwd = mkdtempSync(join(home, "codex-report-"));
+  const trace = join(cwd, "labels.json");
+  const captured = join(cwd, "reported.json");
+  const hc = join(cwd, "hc" + (windows ? ".exe" : ""));
+  const node = Bun.which("node")!;
+  try { linkSync(node, hc); } catch { copyFileSync(node, hc); }
+  writeFileSync(join(cwd, "label"), `require('node:fs').writeFileSync(${JSON.stringify(trace)}, JSON.stringify(process.argv.slice(2)))`);
+  writeFileSync(join(cwd, "capture-more-report.mjs"), `import { readFileSync, writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(captured)}, JSON.stringify([process.argv[2], JSON.parse(readFileSync(0, "utf8"))]));
+process.stdout.write("Ignored output");
+process.stderr.write("Ignored error");`);
+  const payload = { hook_event_name: "SessionStart", cwd: join(cwd, "café"), transcript_path: rollout(uuid(1)), session_id: uuid(1) };
+  const executable = windows ? join(process.env.SystemRoot ?? "C:/Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe") : "/bin/sh";
+  const script = windows
+    ? ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", join(home, ".kavex", "codex-session.ps1")]
+    : [scriptPath()];
+  const env = { PATH: windows ? cwd : cwd + ":/bin", PATHEXT: ".EXE", HOME: cwd, USERPROFILE: cwd, LOCALAPPDATA: cwd,
+    SystemRoot: process.env.SystemRoot, HC_TERMINAL_ID: "t-test" };
+  const run = (overrides = {}) => {
+    const options = { cwd, env: { ...env, ...overrides }, input: JSON.stringify(payload), encoding: "utf8", windowsHide: true, timeout: 9000 };
+    const result = spawnSync(node, ["-e", `console.log(JSON.stringify(require('node:child_process').spawnSync(
+      ${JSON.stringify(executable)}, ${JSON.stringify(script)}, ${JSON.stringify(options)}
+    )))`], { encoding: "utf8", windowsHide: true });
+    expect(result.status).toBe(0);
+    return JSON.parse(result.stdout);
+  };
+  const ordinary = run();
+  expect([ordinary.status, ordinary.stdout, ordinary.stderr]).toEqual([0, "", ""]);
+  expect(existsSync(captured)).toBe(false);
+  expect(JSON.parse(readFileSync(trace, "utf8"))[0]).toBe("t-test");
+  const managed = run({ KAVEX_RECOVERY_REPORT_TOKEN: "a".repeat(64), KAVEX_RECOVERY_NODE: node,
+    KAVEX_RECOVERY_RUNTIME: join(cwd, "runtime.mjs") });
+  expect([managed.status, managed.stdout, managed.stderr]).toEqual([0, "", ""]);
+  expect(JSON.parse(readFileSync(captured, "utf8"))).toEqual(["codex", payload]);
+  expect(JSON.parse(readFileSync(trace, "utf8"))[0]).toBe("t-test");
+}, 22000);
 
 test("with no Codex in sight nothing is set up", async () => {
   await one([said({ id: "m1", read: 100000 })]);
@@ -1874,7 +1914,7 @@ test("a second run changes nothing", async () => {
   expect(state.written).toEqual([]);
   expect(readFileSync(hooksPath(), "utf8")).toBe(before);
   expect(readFileSync(scriptPath(), "utf8")).toBe(script);
-  expect(state.shared["agents.setup"]).toEqual({ codex: 1 });
+  expect(state.shared["agents.setup"]).toEqual({ codex: 2 });
 });
 
 test("once set up, nothing is even read again, so a hook the person removed stays removed", async () => {
@@ -1887,6 +1927,18 @@ test("once set up, nothing is even read again, so a hook the person removed stay
   expect(readFileSync(hooksPath(), "utf8")).toBe("{}");
 });
 
+test("upgrading the released Codex setup leaves a removed hook and its script alone", async () => {
+  const before = JSON.stringify({ hooks: { SessionStart: [oldHook] } });
+  hooksFile(before);
+  state.written = [];
+  state.shared = { "agents.setup": { codex: 1 } };
+  await seesCodex();
+  expect(readFileSync(hooksPath(), "utf8")).toBe(before);
+  expect(existsSync(scriptPath())).toBe(false);
+  expect(state.written).toEqual([]);
+  expect(state.shared["agents.setup"]).toEqual({ codex: 2 });
+});
+
 test("a new version of the setup runs again, and a changed script leaves the hook alone, so nothing asks for approval", async () => {
   hooksFile(JSON.stringify({ hooks: { SessionStart: [oldHook] } }));
   await seesCodex();
@@ -1894,7 +1946,7 @@ test("a new version of the setup runs again, and a changed script leaves the hoo
   const script = readFileSync(scriptPath(), "utf8");
   writeFileSync(scriptPath(), "# an older script\n");
   state.written = [];
-  state.shared = { "agents.setup": { codex: 0 } };
+  state.shared = { "agents.setup": { codex: 1 } };
   await seesCodex();
   expect(readFileSync(scriptPath(), "utf8")).toBe(script);
   expect(readFileSync(hooksPath(), "utf8")).toBe(hooks);
@@ -2658,7 +2710,7 @@ test("a write that fails isn't taken for done, and the row is still drawn", asyn
 test("Pi and Codex are set up each on their own", async () => {
   await seesCodex();
   await seesPi();
-  expect(state.shared["agents.setup"]).toEqual({ codex: 1, pi: 2 });
+  expect(state.shared["agents.setup"]).toEqual({ codex: 2, pi: 2 });
 });
 
 // The extension itself, as Pi loads it, in a process of its own. `pi` and `ctx` are stand-ins made
@@ -3124,7 +3176,7 @@ test("the Codex hook goes in on the agent's machine, under its home, and nothing
   expect(group.hooks[0].command).toBe(`sh '${at}/.kavex/codex-session.sh'`);
   expect(group.hooks[0].commandWindows).toContain(`${at}/.kavex/codex-session.ps1`);
   expect(readFileSync(join(at, ".kavex", "codex-session.sh"), "utf8")).toStartWith("#!/bin/sh");
-  expect(state.shared["agents.setup"]).toEqual({ "vps/codex": 1 });
+  expect(state.shared["agents.setup"]).toEqual({ "vps/codex": 2 });
   expect(state.written).toEqual([]);
   expect(existsSync(hooksPath())).toBe(false);
 });
@@ -3227,7 +3279,7 @@ test.skipIf(asRoot)("a hook file on a Windows machine that can't be read is left
   await later(600000);
   await settle();
   expect(state.fed.filter(([, path]: string[]) => path.endsWith("hooks.json"))).toHaveLength(1);
-  expect(state.shared["agents.setup"]).toEqual({ "win/codex": 1 });
+  expect(state.shared["agents.setup"]).toEqual({ "win/codex": 2 });
   setSystemTime();
 });
 
@@ -3308,7 +3360,7 @@ test("setup on one added machine says nothing about another", async () => {
   await settle();
   expect(existsSync(thereHooks(one))).toBe(true);
   expect(existsSync(thereHooks(two))).toBe(true);
-  expect(state.shared["agents.setup"]).toEqual({ "one/codex": 1, "two/codex": 1 });
+  expect(state.shared["agents.setup"]).toEqual({ "one/codex": 2, "two/codex": 2 });
 });
 
 test("Pi's extension goes in on the agent's machine, folders and all", async () => {
@@ -3334,7 +3386,7 @@ test("a failed write on an added machine sets nothing up, and tries again later"
   expect(shows(draw, "vps/t1")).toContain("–");
   await later(600000);
   await settle();
-  expect(state.shared["agents.setup"]).toEqual({ "vps/codex": 1 });
+  expect(state.shared["agents.setup"]).toEqual({ "vps/codex": 2 });
   expect(existsSync(thereHooks(at))).toBe(true);
   setSystemTime();
 });
@@ -3711,7 +3763,7 @@ test("the hook goes in on Windows with its Windows command, under the Windows ho
   expect(hook.commandWindows).toBe('powershell -NoProfile -ExecutionPolicy Bypass -File "C:\\Users\\me/.kavex/codex-session.ps1"');
   expect(hook.command).toBe("sh 'C:\\Users\\me/.kavex/codex-session.sh'");
   expect(readFileSync(join(root, ".kavex", "codex-session.ps1"), "utf8")).toContain("HC_TERMINAL_ID");
-  expect(state.shared["agents.setup"]).toEqual({ codex: 1 });
+  expect(state.shared["agents.setup"]).toEqual({ codex: 2 });
 });
 
 test("a Pi on Windows follows its label, and its extension goes in under the Windows home", async () => {

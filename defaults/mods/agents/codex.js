@@ -31,8 +31,14 @@ function dollars(model, tier, prompt, tokens) {
 const SCRIPT = `#!/bin/sh
 # Kavex's Codex hook: labels this terminal with its session file, so Kavex shows the right numbers.
 # Kavex writes this file. It does nothing outside a Kavex terminal.
+# KAVEX_RECOVERY_CODEX_V1
 [ -n "$HC_TERMINAL_ID" ] || exit 0
-IFS= read -r hook
+if [ -n "$KAVEX_RECOVERY_REPORT_TOKEN" ] && [ -x "$KAVEX_RECOVERY_NODE" ] && [ -n "$KAVEX_RECOVERY_RUNTIME" ]; then
+  hook=$(cat)
+  printf '%s' "$hook" | "$KAVEX_RECOVERY_NODE" "\${KAVEX_RECOVERY_RUNTIME%/*}/capture-more-report.mjs" codex >/dev/null 2>&1
+else
+  IFS= read -r hook
+fi
 case "$hook" in *'"transcript_path":"'*) ;; *) exit 0 ;; esac
 file=\${hook#*\\"transcript_path\\":\\"}
 file=\${file%%\\"*}
@@ -47,10 +53,19 @@ exit 0
 
 const WINDOWS_SCRIPT = `# Kavex's Codex hook: labels this terminal with its session file, so Kavex shows the right numbers.
 # Kavex writes this file. It does nothing outside a Kavex terminal.
+# KAVEX_RECOVERY_CODEX_V1
 if (-not $env:HC_TERMINAL_ID) { exit 0 }
 try {
   $hook = New-Object IO.StreamReader([Console]::OpenStandardInput(), [Text.Encoding]::UTF8)
-  $file = ($hook.ReadToEnd() | ConvertFrom-Json).transcript_path
+  $raw = $hook.ReadToEnd()
+  if ($env:KAVEX_RECOVERY_REPORT_TOKEN -and $env:KAVEX_RECOVERY_NODE -and $env:KAVEX_RECOVERY_RUNTIME) {
+    try {
+      $OutputEncoding = New-Object Text.UTF8Encoding $false
+      $reporter = Join-Path (Split-Path -LiteralPath $env:KAVEX_RECOVERY_RUNTIME) 'capture-more-report.mjs'
+      $raw | & $env:KAVEX_RECOVERY_NODE $reporter codex *> $null
+    } catch {}
+  }
+  $file = ($raw | ConvertFrom-Json).transcript_path
   if (-not $file) { exit 0 }
   $hc = (Get-Command hc -ErrorAction SilentlyContinue).Source
   foreach ($usual in @("$env:LOCALAPPDATA\\Programs\\herdr-core\\hc.exe", "$env:USERPROFILE\\.cargo\\bin\\hc.exe")) {
@@ -90,16 +105,31 @@ const helpersMissing = ({ kids, reviewed }, { id, files }) => reviewed || [...ki
 
 export const codex = {
   // Goes up when what `install` puts on a machine changes.
-  setup: 1,
+  setup: 2,
 
   // Script first, so the hook never points at nothing.
-  async install(files) {
+  async install(files, _machine, { previousSetup } = {}) {
     const { home, read, write, keep } = files;
+    const path = `${home}/.codex/hooks.json`;
+    const ours = hook(home);
+    if (previousSetup !== undefined) {
+      const file = settingsIn(await read(path));
+      if (!file) return false;
+      const groups = file.hooks?.SessionStart;
+      if (groups !== undefined && !Array.isArray(groups)) return false;
+      const hooks = (groups ?? []).flatMap(group => Array.isArray(group?.hooks) ? group.hooks : []);
+      if (hooks.some(one => one?.type === "command" && one.command === ours.command)) {
+        await keep(`${home}/.kavex/codex-session.sh`, SCRIPT);
+      }
+      if (hooks.some(one => one?.type === "command" && one.commandWindows === ours.commandWindows)) {
+        await keep(`${home}/.kavex/codex-session.ps1`, WINDOWS_SCRIPT);
+      }
+      return true;
+    }
     await keep(`${home}/.kavex/codex-session.sh`, SCRIPT);
     await keep(`${home}/.kavex/codex-session.ps1`, WINDOWS_SCRIPT);
-    const path = `${home}/.codex/hooks.json`;
     const text = await read(path);
-    const edited = withHook(text, hook(home));
+    const edited = withHook(text, ours);
     if (edited === null) return false;
     if (edited !== text) await write(path, edited, text);
     return true;

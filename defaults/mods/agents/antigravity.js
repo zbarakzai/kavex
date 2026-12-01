@@ -33,21 +33,28 @@ const wrappable = (title) => title === undefined || title === true
 
 export const antigravity = {
   // Goes up when what `install` puts on a machine changes.
-  setup: 2,
+  setup: 3,
 
   // True once set up, or what the row says when it can't be.
-  async install({ home, read, write, keep }, machine) {
+  async install({ home, read, write, keep }, machine, { previousSetup } = {}) {
     const path = `${home}/.gemini/antigravity-cli/settings.json`;
     const before = await read(path);
     const settings = settingsIn(before);
     if (!settings) return WHY.unreadable;
     const { title } = settings;
+    const launch = launchOn(machine);
+    const folder = `${home}/.kavex/antigravity`;
+    const launcher = `${folder}/${launch.file}`;
+    if (previousSetup !== undefined) {
+      if (!launch.unsafe(folder) && wrappable(title) && title?.command === launch.command(launcher)) {
+        await keep(`${folder}/title.cjs`, BRIDGE);
+      }
+      return true;
+    }
     if (title === false || title?.enabled === false) return WHY.off;
     if (!wrappable(title)) return WHY.other;
-    const launch = launchOn(machine);
     const runtime = await runtimeOn(machine, launch.programs);
     if (!runtime) return WHY.runtime;
-    const folder = `${home}/.kavex/antigravity`;
     if (launch.unsafe(folder)) return WHY.path;
     // Set up before, the person's own title is the one saved then.
     const backup = `${folder}/title-original.json`;
@@ -58,7 +65,6 @@ export const antigravity = {
       if (saved === null) return WHY.lost;
       try { original = JSON.parse(saved); } catch { return WHY.lost; }
     }
-    const launcher = `${folder}/${launch.file}`;
     await keep(`${folder}/title.cjs`, BRIDGE);
     await keep(launcher, launch.launcher(runtime));
     if (!ours) await keep(backup, `${JSON.stringify(title ?? null, null, 2)}\n`);

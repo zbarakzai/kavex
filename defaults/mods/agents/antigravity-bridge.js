@@ -5,6 +5,7 @@ import { HC_PLACES, hcPrograms } from "./machine.js";
 // Runs under Node.js or Bun on the agent's machine. Title stdout belongs to the person;
 // the small allowlisted snapshot goes straight to that terminal's existing session label.
 export const BRIDGE = `// Kavex's Antigravity title bridge. Kavex writes this file.
+// KAVEX_RECOVERY_ANTIGRAVITY_V1
 const sessionReport = ${sessionReport.toString()};
 const liveReport = ${liveReport.toString()};
 const hcPrograms = ${hcPrograms.toString()};
@@ -13,12 +14,36 @@ const DEFAULT_TITLE = ${JSON.stringify(DEFAULT_TITLE)};
 ` + String.raw`
 const { readFileSync } = require("node:fs");
 const { homedir } = require("node:os");
-const { join } = require("node:path");
-const { spawnSync } = require("node:child_process");
+const { dirname, isAbsolute, join } = require("node:path");
+const { spawn, spawnSync } = require("node:child_process");
 
 // Whatever stops the input being read, the person's own title still runs.
 let raw = "";
 try { raw = readFileSync(0, "utf8"); } catch {}
+
+// Start a best-effort historical report before the title consumes its time
+// budget. The independent process owns the SQLite deadline and no title fds.
+try {
+  const { KAVEX_RECOVERY_NODE: node, KAVEX_RECOVERY_RUNTIME: runtime, KAVEX_RECOVERY_REPORT_TOKEN: token } = process.env;
+  if (/^[a-f0-9]{64}$/.test(token || "") && node && runtime && isAbsolute(node) && isAbsolute(runtime)) {
+    const { product, cwd, conversation_id, session_id } = JSON.parse(raw);
+    if (product === "antigravity" && typeof cwd === "string" && cwd.length <= 4096 &&
+        typeof conversation_id === "string" && conversation_id.length === 36 &&
+        (session_id === undefined || session_id === conversation_id)) {
+      const env = {};
+      for (const key of ["HC_TERMINAL_ID", "SYSTEMROOT", "KAVEX_RECOVERY_NODE", "KAVEX_RECOVERY_RUNTIME",
+        "KAVEX_RECOVERY_DB", "KAVEX_RECOVERY_REPORT_TOKEN", "KAVEX_RECOVERY_CAPTURE_CONTEXT",
+        "KAVEX_RECOVERY_CORE_ID", "KAVEX_RECOVERY_ENROLLMENT_ID"]) {
+        if (process.env[key] !== undefined) env[key] = process.env[key];
+      }
+      const report = spawn(node, [join(dirname(runtime), "capture-more-report.mjs"), "antigravity",
+        JSON.stringify({ product, cwd, conversation_id, session_id })],
+      { env, detached: true, windowsHide: true, stdio: "ignore" });
+      report.on("error", () => {});
+      report.unref();
+    }
+  }
+} catch {}
 
 // The original command, saved ready for this system's shell, still gets the unmodified input, in
 // the same working directory. agy stops a title command after five seconds; the label below needs
