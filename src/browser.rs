@@ -1,0 +1,775 @@
+//! The app's Browser surface and its private helper transport. Browser policy,
+//! navigation chrome, notes and agent handoff stay in the Browser mod.
+
+mod surface;
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use gpui::{AnyElement, App, Window, div, prelude::*};
+use gpui_shell::{ComponentArgs, HostError, HostModule, HostValue};
+use serde_json::{Value, json};
+
+const MAX_LINE: u64 = 8 * 1024 * 1024;
+const MAX_SIDE: u32 = 4096;
+const METHODS: &[&str] = &[
+    "state",
+    "navigate",
+    "back",
+    "forward",
+    "reload",
+    "history",
+    "stop",
+    "restart",
+    "close",
+    "inspect",
+    "pick",
+    "screenshot",
+    "snapshot",
+    "console",
+    "network",
+    "pointer",
+    "key",
+    "text",
+];
+
+type Reply = Result<Value, String>;
+type Sender = async_channel::Sender<Reply>;
+type Acquired = (gpui::Entity<surface::Surface>, Arc<Session>);
+
+static SERVICE: Mutex<Option<Arc<Service>>> = Mutex::new(None);
+static SESSIONS: Mutex<Vec<Weak<Session>>> = Mutex::new(Vec::new());
+static RECENCY: AtomicU64 = AtomicU64::new(1);
+static OPEN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static SERVICE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static OPEN: std::cell::RefCell<Option<(u64, Value)>> = const { std::cell::RefCell::new(None) };
+    static VIEWS: std::cell::RefCell<HashMap<String, Acquired>> = Default::default();
+}
+
+pub fn open(copy: u64, url: &str, local_startup: bool) {
+    let value = json!({"url":url,"serial":OPEN_SEQUENCE.fetch_add(1, Relaxed) + 1,"localStartup":local_startup});
+    OPEN.with_borrow_mut(|open| *open = Some((copy, value.clone())));
+    // A new copy reads the snapshot at startup; an existing copy handles the
+    // signal in its async event callback rather than mutating state in render.
+    for session in all_sessions().into_iter().filter(|s| s.copy == copy) {
+        session.event("open", value.clone());
+    }
+}
+
+pub fn opening(copy: u64) -> Option<Value> {
+    OPEN.with_borrow(|open| {
+        open.as_ref()
+            .filter(|(owner, _)| *owner == copy)
+            .map(|(_, v)| v.clone())
+    })
+}
+
+pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
+    module
+        .component("BrowserSurface", move |args, _window, cx| {
+            if !allowed {
+                return div().into_any_element();
+            }
+            view(copy, args, cx)
+        })
+        .function("browserFocus", move |args| {
+            if allowed {
+                crate::mods::request(crate::mods::Request::BrowserFocus {
+                    copy,
+                    id: args.string(0)?.to_owned(),
+                });
+            }
+            Ok(HostValue::Null)
+        })
+        .function("browserRegion", move |args| {
+            if !allowed {
+                return Err(HostError::new("Browser is available to the Browser mod."));
+            }
+            let session = get(copy, args.string(0)?).map_err(HostError::new)?;
+            let enabled = args
+                .get(1)
+                .and_then(HostValue::as_bool)
+                .ok_or_else(|| HostError::new("Browser region mode needs a boolean"))?;
+            session.region.store(enabled, Relaxed);
+            *session.highlight.lock().unwrap() = None;
+            let _ = session.frames.0.try_send(FrameUpdate::Redraw);
+            Ok(HostValue::Null)
+        })
+        .async_function("browserRequest", move |args| {
+            if !allowed {
+                return Err(HostError::new("Browser is available to the Browser mod."));
+            }
+            let session = get(copy, args.string(0)?).map_err(HostError::new)?;
+            let method = args.string(1)?.to_owned();
+            validate_method(&method).map_err(HostError::new)?;
+            let params = args
+                .get(2)
+                .map(crate::mods::from_host)
+                .unwrap_or(Value::Null);
+            Ok(async move {
+                session
+                    .request(&method, params)
+                    .await
+                    .map(|v| crate::mods::to_host(&v))
+                    .map_err(HostError::new)
+            })
+        })
+        .async_function("browserNextEvent", move |args| {
+            if !allowed {
+                return Err(HostError::new("Browser is available to the Browser mod."));
+            }
+            let session = get(copy, args.string(0)?).map_err(HostError::new)?;
+            Ok(async move {
+                session
+                    .events
+                    .1
+                    .recv()
+                    .await
+                    .map(|v| crate::mods::to_host(&v))
+                    .map_err(|_| HostError::new("the browser preview closed"))
+            })
+        })
+}
+
+pub fn focus(copy: u64, id: &str, window: &mut Window, cx: &mut App) {
+    if !crate::mods::copy_is_shown(copy) {
+        return;
+    }
+    if let Some(view) = VIEWS.with_borrow(|views| {
+        views
+            .get(&format!("{copy}-{id}"))
+            .map(|(view, _)| view.clone())
+    }) {
+        view.update(cx, |surface, cx| surface.focus(window, cx));
+    }
+}
+
+fn view(copy: u64, args: ComponentArgs<'_>, cx: &mut App) -> AnyElement {
+    let Ok(session) = get(copy, args.id()) else {
+        return div().into_any_element();
+    };
+    VIEWS.with_borrow_mut(|views| {
+        let (entity, _) = views.entry(session.key.clone()).or_insert_with(|| {
+            let state = session.clone();
+            (cx.new(|cx| surface::Surface::new(state, cx)), session)
+        });
+        entity.clone().into_any_element()
+    })
+}
+
+fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
+    if id.is_empty()
+        || id.len() > 64
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err("invalid browser preview ID".into());
+    }
+    let key = format!("{copy}-{id}");
+    let mut sessions = SESSIONS.lock().unwrap();
+    sessions.retain(|s| s.strong_count() != 0);
+    if let Some(found) = sessions
+        .iter()
+        .filter_map(Weak::upgrade)
+        .find(|s| s.key == key)
+    {
+        return Ok(found);
+    }
+    let session = Arc::new(Session {
+        key,
+        copy,
+        shown: AtomicBool::new(crate::mods::copy_is_shown(copy)),
+        generation: AtomicU64::new(0),
+        recent: AtomicU64::new(0),
+        viewport: Mutex::new(None),
+        events: async_channel::bounded(64),
+        frames: async_channel::bounded(1),
+        state: Mutex::new(Value::Null),
+        highlight: Mutex::new(None),
+        region: AtomicBool::new(false),
+    });
+    sessions.push(Arc::downgrade(&session));
+    Ok(session)
+}
+
+pub fn visible(copies: &std::collections::HashSet<u64>) {
+    for session in all_sessions() {
+        let shown = copies.contains(&session.copy);
+        if session.shown.swap(shown, Relaxed) != shown {
+            session.input("visibility", json!({"visible":shown}));
+        }
+    }
+}
+
+fn all_sessions() -> Vec<Arc<Session>> {
+    SESSIONS
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .collect()
+}
+
+pub fn close_copy(copy: u64, window: &mut Window, cx: &mut App) {
+    VIEWS.with_borrow_mut(|views| {
+        views.retain(|_, (view, session)| {
+            if session.copy != copy {
+                return true;
+            }
+            view.update(cx, |view, _| view.release_frame(window));
+            false
+        })
+    });
+    for session in all_sessions().into_iter().filter(|s| s.copy == copy) {
+        session.input("close", Value::Null);
+        session.generation.store(0, Relaxed);
+        session.events.0.close();
+        session.frames.0.close();
+    }
+}
+
+pub fn shutdown() {
+    if let Some(service) = SERVICE.lock().unwrap().take() {
+        service.write.close();
+        std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let mut child = service.child.lock().unwrap();
+            while Instant::now() < deadline {
+                if child.try_wait().ok().flatten().is_some() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        });
+    }
+}
+
+pub async fn agent(method: &str, params: Value) -> Reply {
+    let sessions = all_sessions();
+    let usable = |s: &&Arc<Session>| s.generation.load(Relaxed) != 0 && s.shown.load(Relaxed);
+    if method == "list" {
+        return Ok(Value::Array(
+            sessions
+                .iter()
+                .filter(usable)
+                .filter_map(|s| {
+                    let state = s.state.lock().unwrap().clone();
+                    local_address(state["url"].as_str()?)
+                        .then(|| json!({"session":s.key,"state":state}))
+                })
+                .collect(),
+        ));
+    }
+    validate_method(method)?;
+    let session = agent_target(&sessions, params["session"].as_str())
+        .ok_or("no active Browser preview; open a local page in Kavex first")?;
+    if method == "navigate" && !params["url"].as_str().is_some_and(local_address) {
+        return Err("agent browser commands are limited to visible localhost previews".into());
+    }
+    let mut params = params.as_object().cloned().unwrap_or_default();
+    params.remove("session");
+    params.insert("localOnly".into(), Value::Bool(true));
+    session.request(method, Value::Object(params)).await
+}
+
+fn agent_target<'a>(sessions: &'a [Arc<Session>], asked: Option<&str>) -> Option<&'a Session> {
+    sessions
+        .iter()
+        .map(Arc::as_ref)
+        .filter(|session| {
+            session.shown.load(Relaxed)
+                && session.generation.load(Relaxed) != 0
+                && asked.is_none_or(|key| key == session.key)
+                && session.state.lock().unwrap()["url"]
+                    .as_str()
+                    .is_some_and(local_address)
+        })
+        .max_by_key(|session| session.recent.load(Relaxed))
+}
+
+pub fn local_address(url: &str) -> bool {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return false;
+    };
+    if !matches!(scheme, "http" | "https") {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    if authority.contains(['@', '\\']) {
+        return false;
+    }
+    let (host, suffix) = if let Some(suffix) = authority.strip_prefix("[::1]") {
+        ("[::1]", suffix)
+    } else {
+        let split = authority.find(':').unwrap_or(authority.len());
+        authority.split_at(split)
+    };
+    (host.eq_ignore_ascii_case("localhost") || matches!(host, "127.0.0.1" | "[::1]"))
+        && (suffix.is_empty()
+            || suffix
+                .strip_prefix(':')
+                .is_some_and(|port| port.parse::<u16>().is_ok()))
+}
+
+fn validate_method(method: &str) -> Result<(), String> {
+    METHODS
+        .contains(&method)
+        .then_some(())
+        .ok_or_else(|| format!("unknown browser operation {method:?}"))
+}
+
+#[derive(Clone)]
+struct Frame(Arc<gpui::RenderImage>);
+
+enum FrameUpdate {
+    Image(Frame),
+    Redraw,
+    Clear,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Viewport {
+    width: u32,
+    height: u32,
+    scale: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Rect {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+}
+
+struct Session {
+    key: String,
+    copy: u64,
+    recent: AtomicU64,
+    shown: AtomicBool,
+    generation: AtomicU64,
+    viewport: Mutex<Option<Viewport>>,
+    events: (async_channel::Sender<Value>, async_channel::Receiver<Value>),
+    frames: (
+        async_channel::Sender<FrameUpdate>,
+        async_channel::Receiver<FrameUpdate>,
+    ),
+    state: Mutex<Value>,
+    highlight: Mutex<Option<Rect>>,
+    region: AtomicBool,
+}
+
+impl Session {
+    fn touched(&self) {
+        self.recent.store(RECENCY.fetch_add(1, Relaxed), Relaxed);
+    }
+
+    async fn request(&self, method: &str, params: Value) -> Reply {
+        let service = service(true)?.ok_or("browser helper unavailable")?;
+        if self.generation.swap(service.generation, Relaxed) != service.generation {
+            if let Some(viewport) = *self.viewport.lock().unwrap() {
+                self.send_viewport(&service, viewport);
+            }
+            service.send(
+                &self.key,
+                "visibility",
+                json!({"visible": self.shown.load(Relaxed)}),
+                None,
+            )?;
+        }
+        if method == "navigate" {
+            self.touched();
+        }
+        let (sender, recv) = async_channel::bounded(1);
+        service.send(&self.key, method, params, Some(sender))?;
+        let reply = recv
+            .recv()
+            .await
+            .map_err(|_| "browser helper disconnected".to_owned())?;
+        if method == "close" {
+            let _ = self
+                .generation
+                .compare_exchange(service.generation, 0, Relaxed, Relaxed);
+            *self.state.lock().unwrap() = Value::Null;
+            let _ = self.frames.0.force_send(FrameUpdate::Clear);
+        }
+        reply
+    }
+
+    fn input(&self, method: &str, params: Value) {
+        if let Some(service) = self.connected() {
+            let _ = service.send(&self.key, method, params, None);
+        }
+    }
+
+    fn connected(&self) -> Option<Arc<Service>> {
+        service(false)
+            .ok()
+            .flatten()
+            .filter(|service| service.generation == self.generation.load(Relaxed))
+    }
+
+    fn resize(&self, viewport: Viewport) {
+        let mut current = self.viewport.lock().unwrap();
+        if *current == Some(viewport) {
+            return;
+        }
+        *current = Some(viewport);
+        if let Some(service) = self.connected() {
+            self.send_viewport(&service, viewport);
+        }
+    }
+
+    fn send_viewport(&self, service: &Service, viewport: Viewport) {
+        let _ = service.send(
+            &self.key,
+            "resize",
+            json!({"width":viewport.width,"height":viewport.height,"scale":viewport.scale}),
+            None,
+        );
+    }
+
+    fn event(&self, event: &str, data: Value) {
+        if event == "state" {
+            let mut state = self.state.lock().unwrap();
+            if data["url"] != state["url"] || data["loading"] == true || data["inspecting"] == false
+            {
+                *self.highlight.lock().unwrap() = None;
+            }
+            if data["url"] != state["url"] || data["loading"] == true {
+                self.region.store(false, Relaxed);
+            }
+            *state = data.clone();
+        }
+        if matches!(event, "selection" | "hover") {
+            let r = &data["element"]["rect"];
+            let rect = || {
+                Some(Rect {
+                    x: r["x"].as_f64()? as f32,
+                    y: r["y"].as_f64()? as f32,
+                    width: r["width"].as_f64()? as f32,
+                    height: r["height"].as_f64()? as f32,
+                })
+            };
+            *self.highlight.lock().unwrap() = rect();
+        }
+        let _ = self.events.0.force_send(json!({"event":event,"data":data}));
+        // There may be no new pixels on an inspector-only event.
+        if matches!(event, "state" | "selection" | "hover") {
+            // A zero-payload event wakes the view without replacing a newer frame.
+            let _ = self.frames.0.try_send(FrameUpdate::Redraw);
+        }
+    }
+}
+
+struct Service {
+    generation: u64,
+    child: Mutex<Child>,
+    write: async_channel::Sender<Value>,
+    pending: Mutex<HashMap<u64, Sender>>,
+    next: AtomicU64,
+    alive: AtomicBool,
+}
+
+fn service(start: bool) -> Result<Option<Arc<Service>>, String> {
+    let mut current = SERVICE.lock().unwrap();
+    if let Some(service) = current.as_ref().filter(|s| s.alive.load(Relaxed)) {
+        return Ok(Some(service.clone()));
+    }
+    if !start {
+        return Ok(None);
+    }
+    let service = Service::start()?;
+    *current = Some(service.clone());
+    Ok(Some(service))
+}
+
+impl Service {
+    fn start() -> Result<Arc<Self>, String> {
+        let mut cmd = helper_command()?;
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("cannot start Browser helper: {e}"))?;
+        let out = child.stdout.take().ok_or("Browser helper has no stdout")?;
+        let mut input = child.stdin.take().ok_or("Browser helper has no stdin")?;
+        let (write, messages) = async_channel::bounded::<Value>(128);
+        let service = Arc::new(Self {
+            generation: SERVICE_SEQUENCE.fetch_add(1, Relaxed),
+            child: Mutex::new(child),
+            write,
+            pending: Mutex::new(HashMap::new()),
+            next: AtomicU64::new(1),
+            alive: AtomicBool::new(true),
+        });
+        let receiver = service.clone();
+        std::thread::spawn(move || {
+            let mut reader = BufReader::new(out);
+            let mut bytes = Vec::new();
+            loop {
+                bytes.clear();
+                let Ok(size) = (&mut reader)
+                    .take(MAX_LINE + 1)
+                    .read_until(b'\n', &mut bytes)
+                else {
+                    break;
+                };
+                if size == 0 || size as u64 > MAX_LINE {
+                    break;
+                }
+                if let Ok(message) = serde_json::from_slice::<Value>(&bytes) {
+                    receiver.receive(message);
+                }
+            }
+            receiver.disconnect();
+        });
+        let writer = service.clone();
+        std::thread::spawn(move || {
+            while let Ok(message) = messages.recv_blocking() {
+                if serde_json::to_writer(&mut input, &message).is_err()
+                    || input.write_all(b"\n").is_err()
+                {
+                    break;
+                }
+            }
+            drop(input);
+            writer.disconnect();
+        });
+        Ok(service)
+    }
+
+    fn send(
+        &self,
+        session: &str,
+        method: &str,
+        params: Value,
+        sender: Option<Sender>,
+    ) -> Result<(), String> {
+        if !self.alive.load(Relaxed) {
+            return Err("browser helper disconnected".into());
+        }
+        let id = self.next.fetch_add(1, Relaxed);
+        if let Some(sender) = sender {
+            self.pending.lock().unwrap().insert(id, sender);
+        }
+        let params = if params.is_object() {
+            params
+        } else {
+            json!({})
+        };
+        if self
+            .write
+            .try_send(json!({"id":id,"session":session,"method":method,"params":params}))
+            .is_err()
+        {
+            self.pending.lock().unwrap().remove(&id);
+            return Err("browser helper is busy".into());
+        }
+        Ok(())
+    }
+
+    fn receive(&self, mut message: Value) {
+        if let Some(id) = message["id"].as_u64() {
+            if let Some(sender) = self.pending.lock().unwrap().remove(&id) {
+                let result = if message["ok"] == true {
+                    Ok(message["result"].take())
+                } else {
+                    Err(message["error"]
+                        .as_str()
+                        .unwrap_or("browser operation failed")
+                        .to_owned())
+                };
+                let _ = sender.try_send(result);
+            }
+            return;
+        }
+        let Some(key) = message["session"].as_str() else {
+            return;
+        };
+        let Some(session) = all_sessions()
+            .into_iter()
+            .find(|s| s.key == key && s.generation.load(Relaxed) == self.generation)
+        else {
+            return;
+        };
+        let data = message["data"].take();
+        let event = message["event"].as_str().unwrap_or_default();
+        if event == "frame" {
+            if session.shown.load(Relaxed)
+                && let Some(frame) = frame(&data)
+            {
+                let _ = session.frames.0.force_send(FrameUpdate::Image(frame));
+            }
+        } else if !event.is_empty() {
+            session.event(event, data);
+        }
+    }
+
+    fn disconnect(&self) {
+        if !self.alive.swap(false, Relaxed) {
+            return;
+        }
+        self.write.close();
+        for (_, sender) in self.pending.lock().unwrap().drain() {
+            let _ = sender.try_send(Err("browser helper disconnected".into()));
+        }
+        for session in all_sessions().into_iter().filter(|s| {
+            s.generation
+                .compare_exchange(self.generation, 0, Relaxed, Relaxed)
+                .is_ok()
+        }) {
+            let mut state = session.state.lock().unwrap().clone();
+            if !state.is_object() {
+                state = json!({});
+            }
+            state["error"] = json!("Browser helper disconnected. Reload to restart it.");
+            state["loading"] = json!(false);
+            state["inspecting"] = json!(false);
+            session.event("state", state);
+        }
+    }
+}
+
+fn frame(data: &Value) -> Option<Frame> {
+    let width = u32::try_from(data["width"].as_u64()?).ok()?;
+    let height = u32::try_from(data["height"].as_u64()?).ok()?;
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        return None;
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data["png"].as_str()?)
+        .ok()?;
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(width);
+    limits.max_image_height = Some(height);
+    limits.max_alloc = Some(u64::from(width) * u64::from(height) * 8 + 4 * 1024 * 1024);
+    reader.limits(limits);
+    let mut rgba = reader.decode().ok()?.into_rgba8();
+    if rgba.dimensions() != (width, height) {
+        return None;
+    }
+    for pixel in rgba.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(Frame(Arc::new(gpui::RenderImage::new(
+        smallvec::smallvec![image::Frame::new(rgba)],
+    ))))
+}
+
+fn helper_command() -> Result<Command, String> {
+    let executable = std::env::current_exe().ok();
+    let helper = std::env::var_os("KAVEX_BROWSER_HELPER")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let parent = executable.as_ref()?.parent()?;
+            let candidates = [
+                parent.join("browser-helper/main.mjs"),
+                parent.join("../Resources/browser-helper/main.mjs"),
+                parent.join("../../browser-helper/main.mjs"),
+            ];
+            candidates.into_iter().find(|p| p.is_file())
+        })
+        .ok_or("Browser helper is not installed. See the Kavex Browser setup guide.")?;
+    let dir = helper.parent().unwrap_or(Path::new(".")).to_owned();
+    let node_name = if cfg!(windows) { "node.exe" } else { "node" };
+    let packaged = dir.join(node_name);
+    let node = std::env::var_os("KAVEX_BROWSER_NODE")
+        .map(PathBuf::from)
+        .or_else(|| {
+            if packaged.is_file() {
+                return Some(packaged);
+            }
+            std::env::split_paths(&std::env::var_os("PATH")?)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(node_name))
+                .find(|p| p.is_file())
+        })
+        .ok_or("Browser needs Node.js 20 or later. See the Kavex Browser setup guide.")?;
+    if !dir
+        .join("node_modules/playwright-core/package.json")
+        .is_file()
+    {
+        return Err(
+            "Browser dependencies are not installed. See the Kavex Browser setup guide.".into(),
+        );
+    }
+    let profile =
+        std::path::absolute(crate::mods::app_dir().join("browser")).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&profile).map_err(|e| format!("cannot create Browser profile: {e}"))?;
+    let mut command = crate::spawn::command(node);
+    command.arg(helper).arg("--profile").arg(profile);
+    if let Some(chromium) = std::env::var_os("KAVEX_BROWSER_CHROMIUM") {
+        command.arg("--chromium").arg(chromium);
+    } else if dir.join("browsers").is_dir() {
+        command.env("PLAYWRIGHT_BROWSERS_PATH", dir.join("browsers"));
+    }
+    Ok(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn agent_only_navigates_to_local_address_without_ambiguous_host() {
+        for url in [
+            "http://localhost:5173/x",
+            "https://127.0.0.1/",
+            "http://[::1]:8000/",
+        ] {
+            assert!(local_address(url), "{url}");
+        }
+        for url in [
+            "file://localhost/",
+            "http://localhost.example/",
+            "http://localhost@remote/",
+            "http://remote@localhost/",
+            "http://localhost\\@remote/",
+            "https://[::1]evil/",
+        ] {
+            assert!(!local_address(url), "{url}");
+        }
+    }
+
+    #[test]
+    fn invalid_or_oversized_frames_are_not_decoded() {
+        assert!(frame(&json!({"width":4097,"height":10,"png":""})).is_none());
+        assert!(frame(&json!({"width":10,"height":10,"png":"not a png"})).is_none());
+    }
+
+    #[test]
+    fn agent_defaults_to_the_latest_eligible_local_preview() {
+        let older = get(0, "test-local-preview").unwrap();
+        let latest = get(0, "test-remote-preview").unwrap();
+        for (session, url, order) in [
+            (&older, "http://localhost:3000/", 1),
+            (&latest, "https://example.test/", 2),
+        ] {
+            session.shown.store(true, Relaxed);
+            session.generation.store(1, Relaxed);
+            session.recent.store(order, Relaxed);
+            *session.state.lock().unwrap() = json!({"url":url});
+        }
+        let sessions = [older.clone(), latest.clone()];
+        assert_eq!(
+            agent_target(&sessions, None).map(|s| s.key.as_str()),
+            Some(older.key.as_str())
+        );
+        assert!(agent_target(&sessions, Some(&latest.key)).is_none());
+    }
+}

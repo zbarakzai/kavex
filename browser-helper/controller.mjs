@@ -1,0 +1,413 @@
+import { chromium } from 'playwright-core'
+import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { PageContext, viewportSize } from './page-context.mjs'
+
+const defaultViewport = { width: 1000, height: 700 }
+const navigationTimeout = 12_000
+const knownMethods = new Set([
+  'state', 'navigate', 'back', 'forward', 'reload', 'stop', 'restart', 'close', 'history',
+  'resize', 'visibility', 'pointer', 'key', 'text', 'inspect', 'pick', 'screenshot', 'snapshot', 'console', 'network',
+])
+const localMethods = new Set([...knownMethods].filter(method => method !== 'resize' && method !== 'visibility'))
+const manualNetworkActions = new Set(['navigate', 'back', 'forward', 'reload', 'restart', 'pointer', 'key'])
+
+function localUrl(value) {
+  try {
+    const url = new URL(value)
+    return (url.protocol === 'http:' || url.protocol === 'https:') &&
+      ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)
+  } catch {
+    return false
+  }
+}
+
+const localError = 'Browser agent actions are limited to visible loopback pages (localhost, 127.0.0.1 or [::1]).'
+
+
+export function normalizeUrl(input) {
+  if (typeof input !== 'string' || input.length > 8192) throw new Error('A valid browser URL is required.')
+  const value = input.trim()
+  if (!value || value === 'about:blank') return 'about:blank'
+  const local = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])(?=[:/?#]|$)/i.test(value)
+  const withScheme = /^[a-z][a-z\d+.\-]*:/i.test(value) && !/^[^/?#]+:\d+(?:[/?#]|$)/.test(value)
+  try {
+    const url = new URL(withScheme ? value : `${local ? 'http' : 'https'}://${value}`)
+    if (['http:', 'https:'].includes(url.protocol) && !url.username && !url.password) return url.href
+  } catch {}
+  throw new Error('Enter a valid HTTP or HTTPS URL.')
+}
+
+export class BrowserController {
+  #profile
+  #executable
+  #emit
+  #entries = new Map()
+  #prepared = new Map()
+  #queues = new Map()
+  #saved = new Map()
+  #context
+  #starting
+  #loading
+  #writing = Promise.resolve()
+  #closing = false
+
+  constructor({ profile, chromium: executable, emit }) {
+    this.#profile = profile
+    this.#executable = executable
+    this.#emit = emit
+  }
+
+  async #readSaved() {
+    if (!this.#loading) this.#loading = (async () => {
+      const data = await readFile(join(this.#profile, 'tabs.json'), 'utf8').catch(error => {
+        if (error.code !== 'ENOENT') throw error
+      })
+      if (!data) return
+      let value
+      try { value = JSON.parse(data) } catch { return }
+      if (!Array.isArray(value)) return
+      for (const entry of value.slice(-100)) {
+        if (Array.isArray(entry) && entry.length === 2 &&
+          typeof entry[0] === 'string' && entry[0].length <= 200 &&
+          typeof entry[1] === 'string') {
+          try { this.#saved.set(entry[0], normalizeUrl(entry[1])) } catch {}
+        }
+      }
+    })()
+    return this.#loading
+  }
+
+  #save(id, url) {
+    const previous = this.#saved.get(id)
+    if ((!url || url === 'about:blank') ? previous === undefined : url === previous) return
+    this.#saved.delete(id)
+    if (url && url !== 'about:blank') this.#saved.set(id, url)
+    if (this.#saved.size > 100) this.#saved.delete(this.#saved.keys().next().value)
+    const data = JSON.stringify([...this.#saved])
+    const path = join(this.#profile, 'tabs.json')
+    this.#writing = this.#writing.catch(() => {}).then(async () => {
+      await writeFile(path + '.tmp', data, { mode: 0o600 })
+      await rename(path + '.tmp', path)
+    })
+    this.#writing.catch(error => process.stderr.write(`Browser tab persistence: ${error.message}\n`))
+  }
+
+  async #start() {
+    if (this.#context) return this.#context
+    if (!this.#starting) this.#starting = (async () => {
+      await mkdir(this.#profile, { recursive: true, mode: 0o700 })
+      const context = await chromium.launchPersistentContext(join(this.#profile, 'chromium'), {
+        headless: true,
+        chromiumSandbox: true,
+        ...(this.#executable ? { executablePath: this.#executable } : {}),
+        viewport: defaultViewport,
+        acceptDownloads: false,
+        timeout: navigationTimeout,
+      })
+      for (const page of context.pages()) await page.close()
+      context.once('close', () => { if (this.#context === context) this.#context = undefined })
+      this.#context = context
+      return context
+    })()
+    try { return await this.#starting } finally { this.#starting = undefined }
+  }
+
+  async #create(id, initialUrl, options = {}) {
+    await this.#readSaved()
+    const context = await this.#start()
+    const page = await context.newPage()
+    const cdp = await context.newCDPSession(page)
+    const view = new PageContext(page, cdp, this.#profile, (event, data) =>
+      !this.#closing && this.#entries.get(id)?.page === page && this.#emit(id, event, data))
+    const tab = {
+      id, page, cdp, view, loading: false, error: null, requested: null,
+      visible: options.visible ?? false, localOnly: false, policyError: null,
+    }
+    this.#entries.set(id, tab)
+    if (options.viewport) await view.resize(options.viewport.width, options.viewport.height)
+    view.visibility(tab.visible)
+    if (options.localOnly) await this.#restrict(tab, true)
+    const mainNavigation = request => {
+      try { return request.isNavigationRequest() && request.frame() === page.mainFrame() }
+      catch { return false }
+    }
+    page.on('request', request => {
+      if (!mainNavigation(request)) return
+      const url = request.url()
+      if (tab.localOnly && !localUrl(url)) return
+      tab.loading = true
+      tab.requested = url
+      tab.error = null
+      this.#changed(tab)
+    })
+    page.on('requestfailed', request => {
+      if (!mainNavigation(request)) return
+      const reason = request.failure()?.errorText
+      if (reason && reason !== 'net::ERR_ABORTED') tab.error = tab.policyError ?? reason
+      tab.loading = false
+      this.#changed(tab)
+    })
+    page.on('framenavigated', frame => {
+      if (frame !== page.mainFrame()) return
+      const url = frame.url()
+      if (tab.view.inspecting) tab.view.clearPick()
+      if (url === 'about:blank' || /^https?:/i.test(url)) this.#save(id, url)
+      this.#changed(tab)
+    })
+    page.on('popup', popup => { void popup.close().catch(() => {}) })
+    page.on('domcontentloaded', () => { tab.loading = false; this.#changed(tab) })
+    page.on('load', () => { tab.loading = false; this.#changed(tab) })
+    page.on('crash', () => {
+      view.visibility(false)
+      tab.loading = false
+      tab.error = 'This browser page crashed. Restart it to continue.'
+      this.#changed(tab)
+    })
+    page.on('close', () => {
+      view.dispose()
+      if (this.#entries.get(id) !== tab || this.#closing) return
+      tab.loading = false
+      tab.error = 'This browser page closed unexpectedly. Restart it to continue.'
+      this.#changed(tab)
+    })
+    const target = initialUrl ?? this.#saved.get(id)
+    if (target && target !== 'about:blank') await this.#navigation(tab, () => page.goto(target, this.#navigateOptions()), target)
+    return tab
+  }
+
+  #navigateOptions() {
+    return { waitUntil: 'domcontentloaded', timeout: navigationTimeout }
+  }
+
+  #tabUrl(tab) {
+    const url = tab.page.url()
+    return (!url || url.startsWith('chrome-error:')) ? tab.requested ?? 'about:blank' : url
+  }
+
+  async #history(tab, localOnly = false) {
+    if (tab.page.isClosed()) return { entries: [], currentIndex: -1 }
+    const result = await tab.cdp.send('Page.getNavigationHistory').catch(() => null)
+    if (!result) return { entries: [], currentIndex: -1 }
+    const start = Math.max(0, result.entries.length - 200)
+    const entries = []
+    let currentIndex = -1
+    for (let i = start; i < result.entries.length; i++) {
+      const { url, title } = result.entries[i]
+      if (localOnly && !localUrl(url)) continue
+      if (i === result.currentIndex) currentIndex = entries.length
+      entries.push({ url, title })
+    }
+    return { entries, currentIndex }
+  }
+
+  async #state(tab) {
+    const [title, history] = await Promise.all([
+      tab.page.isClosed() || tab.error && tab.page.url().startsWith('chrome-error:') ? '' : tab.page.title().catch(() => ''),
+      this.#history(tab),
+    ])
+    return {
+      url: this.#tabUrl(tab),
+      title,
+      loading: tab.loading,
+      canBack: history.currentIndex > 0,
+      canForward: history.currentIndex >= 0 && history.currentIndex + 1 < history.entries.length,
+      error: tab.error,
+      inspecting: tab.view.inspecting,
+    }
+  }
+
+  #changed(tab) {
+    if (tab.stateTimer || this.#closing) return
+    tab.stateTimer = setTimeout(async () => {
+      tab.stateTimer = undefined
+      if (this.#entries.get(tab.id) !== tab || this.#closing) return
+      const next = await this.#state(tab)
+      const serialized = JSON.stringify(next)
+      if (this.#entries.get(tab.id) === tab && tab.lastState !== serialized && !this.#closing) {
+        tab.lastState = serialized
+        this.#emit(tab.id, 'state', next)
+      }
+    }, 15)
+  }
+
+  async #navigation(tab, action, requested) {
+    tab.loading = true
+    tab.error = null
+    tab.policyError = null
+    tab.requested = requested ?? this.#tabUrl(tab)
+    this.#changed(tab)
+    try {
+      const response = await action()
+      if (response?.status() >= 400) tab.error = `HTTP ${response.status()}: ${response.statusText()}`.trimEnd()
+    } catch (error) {
+      tab.error = tab.policyError ?? String(error.message).split('\n')[0].slice(0, 500)
+    } finally {
+      tab.loading = false
+      this.#changed(tab)
+    }
+    return this.#state(tab)
+  }
+
+  async #close(tab) {
+    this.#entries.delete(tab.id)
+    clearTimeout(tab.stateTimer)
+    tab.view.dispose()
+    await tab.page.close({ runBeforeUnload: false }).catch(() => {})
+  }
+
+  async #restrict(tab, enabled) {
+    if (tab.localOnly === enabled) return
+    if (!enabled) {
+      await tab.cdp.send('Fetch.disable')
+      tab.localOnly = false
+      return
+    }
+    if (!tab.guardInstalled) {
+      const { frameTree } = await tab.cdp.send('Page.getFrameTree')
+      tab.guardInstalled = true
+      const mainFrame = frameTree.frame.id
+      tab.cdp.on('Fetch.requestPaused', ({ requestId, request, frameId }) => {
+        const blocked = frameId === mainFrame && !localUrl(request.url)
+        if (blocked) {
+          tab.policyError = localError
+          tab.error = localError
+          tab.loading = false
+          this.#changed(tab)
+        }
+        const command = blocked ? 'Fetch.failRequest' : 'Fetch.continueRequest'
+        const params = { requestId, ...(blocked ? { errorReason: 'BlockedByClient' } : {}) }
+        void tab.cdp.send(command, params).catch(() => {})
+      })
+    }
+    await tab.cdp.send('Fetch.enable', { patterns: [{ resourceType: 'Document', requestStage: 'Request' }] })
+    tab.localOnly = true
+  }
+
+  #remember(id, settings) {
+    this.#prepared.delete(id)
+    this.#prepared.set(id, settings)
+    if (this.#prepared.size > 200) this.#prepared.delete(this.#prepared.keys().next().value)
+  }
+
+  async #run(id, method, params) {
+    if (this.#closing) throw new Error('The browser helper is closing.')
+    const existing = this.#entries.get(id)
+    const settings = this.#prepared.get(id)
+    const local = params.localOnly === true
+    const startup = params.localStartup === true
+    if (local && (!localMethods.has(method) || !existing?.visible || !localUrl(this.#tabUrl(existing)))) {
+      throw new Error(localError)
+    }
+    const url = method === 'navigate' ? normalizeUrl(params.url) : undefined
+    if (local && url !== undefined && !localUrl(url)) throw new Error(localError)
+    if (startup && (method !== 'navigate' || local || !(existing?.visible ?? settings?.visible) || !localUrl(url))) {
+      throw new Error(localError)
+    }
+    if (method === 'close') {
+      await this.#readSaved()
+      if (existing) await this.#close(existing)
+      this.#save(id, null)
+      this.#remember(id, { closed: true })
+      return null
+    }
+    if (!existing && method === 'resize') {
+      const viewport = viewportSize(params.width, params.height)
+      this.#remember(id, { ...settings, viewport })
+      return viewport
+    }
+    if (!existing && method === 'visibility') {
+      this.#remember(id, { ...settings, visible: params.visible === true })
+      return null
+    }
+    if (settings?.closed && !['state', 'navigate', 'restart'].includes(method)) {
+      throw new Error('This browser tab has closed. Open it again to continue.')
+    }
+    this.#prepared.delete(id)
+
+    const restricted = local || startup
+    const options = {
+      ...(existing ? { visible: existing.visible, viewport: existing.page.viewportSize() } : settings),
+      localOnly: restricted,
+    }
+    if (method === 'restart') {
+      const previousUrl = existing ? this.#tabUrl(existing) : undefined
+      if (existing) await this.#close(existing)
+      return this.#state(await this.#create(id, previousUrl, options))
+    }
+    const reusable = existing && !existing.page.isClosed() ? existing : null
+    if (existing && !reusable) await this.#close(existing)
+    const tab = reusable ?? await this.#create(id, url, options)
+    if (restricted) await this.#restrict(tab, true)
+    else if (tab.localOnly && manualNetworkActions.has(method) && !(method === 'pointer' && params.kind === 'move')) {
+      await this.#restrict(tab, false)
+    }
+    switch (method) {
+      case 'state': return this.#state(tab)
+      case 'navigate':
+        return reusable ? this.#navigation(tab, () => tab.page.goto(url, this.#navigateOptions()), url) : this.#state(tab)
+      case 'back':
+      case 'forward': {
+        if (local) {
+          const { entries, currentIndex } = await this.#history(tab)
+          const next = entries[currentIndex + (method === 'back' ? -1 : 1)]
+          if (next && !localUrl(next.url)) throw new Error(localError)
+        }
+        return this.#navigation(tab, () => method === 'back' ?
+          tab.page.goBack(this.#navigateOptions()) : tab.page.goForward(this.#navigateOptions()))
+      }
+      case 'reload': return this.#navigation(tab, () => tab.page.reload(this.#navigateOptions()))
+      case 'history': return this.#history(tab, local)
+      case 'stop':
+        await tab.cdp.send('Page.stopLoading')
+        tab.loading = false
+        this.#changed(tab)
+        return this.#state(tab)
+      case 'resize': return tab.view.resize(params.width, params.height)
+      case 'visibility':
+        tab.visible = params.visible === true
+        tab.view.visibility(tab.visible)
+        this.#changed(tab)
+        return null
+      case 'pointer': return tab.view.pointer(params)
+      case 'key': {
+        const result = await tab.view.key(params)
+        this.#changed(tab)
+        return result
+      }
+      case 'text': return tab.view.text(params.text)
+      case 'inspect':
+        if (typeof params.enabled !== 'boolean') throw new Error('Inspection mode requires an enabled flag.')
+        tab.view.inspect(params.enabled)
+        this.#changed(tab)
+        return this.#state(tab)
+      case 'pick': return tab.view.pick(params.x, params.y)
+      case 'screenshot': return tab.view.screenshot(params.rect)
+      case 'snapshot': return tab.view.snapshot()
+      case 'console': return tab.view.console().filter(entry => !local || localUrl(entry.url))
+      case 'network': return tab.view.network().filter(entry => !local || localUrl(entry.url))
+    }
+  }
+
+  request(id, method, params) {
+    if (!knownMethods.has(method)) throw new Error(`Unknown browser method: ${method}`)
+    if (method === 'stop' && this.#entries.has(id)) return this.#run(id, method, params)
+    const pending = this.#queues.get(id) ?? Promise.resolve()
+    const request = pending.catch(() => {}).then(() => this.#run(id, method, params))
+    this.#queues.set(id, request)
+    request.finally(() => {
+      if (this.#queues.get(id) === request) this.#queues.delete(id)
+    }).catch(() => {})
+    return request
+  }
+
+  async dispose() {
+    this.#closing = true
+    for (const tab of this.#entries.values()) { clearTimeout(tab.stateTimer); tab.view.dispose() }
+    const context = this.#context ?? await this.#starting?.catch(() => undefined)
+    if (context) await context.close()
+    await Promise.allSettled(this.#queues.values())
+    await this.#writing
+    this.#entries.clear()
+  }
+}

@@ -1,0 +1,50 @@
+#!/bin/bash
+# Stage a private, relocatable runtime. No global npm install or browser cache.
+set -euo pipefail
+root=$(cd "$(dirname "$0")/.." && pwd)
+destination=${1:?usage: provision-browser destination [target]}
+case $(uname -s) in
+  Linux) os=linux ;;
+  Darwin) os=macos ;;
+  MINGW* | MSYS* | CYGWIN*) os=windows ;;
+  *) echo 'provision-browser: unsupported OS' >&2; exit 1 ;;
+esac
+case $(uname -m) in
+  x86_64 | amd64) arch=x86_64 ;;
+  arm64 | aarch64) arch=aarch64 ;;
+  *) echo 'provision-browser: unsupported CPU' >&2; exit 1 ;;
+esac
+native=$os-$arch
+target=${2:-$native}
+if [[ $target != "$native" && !( $os == linux && $target == linux-* ) ]]; then
+  echo "provision-browser: build the $target browser runtime on its native platform (this is $native)" >&2
+  exit 1
+fi
+if [[ $os == windows ]]; then
+  powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -aw "$root/scripts/provision-browser.ps1")" -Destination "$(cygpath -aw "$destination")"
+  exit
+fi
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+node_archive() {
+  local archive want version actual
+  if ! read -r archive want < <(awk -v target="$1" '$1 == target { print $2, $3 }' "$root/distribution/browser-node.tsv"); then
+    echo "provision-browser: unsupported Node target $1" >&2; return 1
+  fi
+  version=${archive#node-}
+  version=${version%%-*}
+  curl -fsSL --retry 3 "https://nodejs.org/dist/$version/$archive" -o "$work/$archive" || return
+  if command -v sha256sum >/dev/null; then
+    actual=$(sha256sum "$work/$archive") || return
+  else
+    actual=$(shasum -a 256 "$work/$archive") || return
+  fi
+  [[ ${actual%% *} == "$want" ]] || { echo "provision-browser: Node checksum mismatch ($archive)" >&2; return 1; }
+  tar -xf "$work/$archive" -C "$work" || return
+  echo "$work/${archive%.tar.*}"
+}
+node_home=$(node_archive "$native")
+target_node_home=$node_home
+if [[ $target != "$native" ]]; then target_node_home=$(node_archive "$target"); fi
+"$node_home/bin/node" "$root/scripts/stage-browser.mjs" stage "$destination" "$target" "$node_home" "$target_node_home"

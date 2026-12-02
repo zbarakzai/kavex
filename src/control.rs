@@ -44,7 +44,7 @@ fn serve(stream: UnixStream, tx: async_channel::Sender<Request>) {
     let reply = match serde_json::from_str::<Value>(&line) {
         Ok(cmd) => {
             crate::bench::mark("control");
-            let timeout = Duration::from_secs(if cmd.get("shot").is_some() { 30 } else { 5 });
+            let timeout = Duration::from_secs(if cmd.get("shot").is_some() || cmd.get("browser").is_some() { 30 } else { 5 });
             let (reply_tx, reply_rx) = std::sync::mpsc::channel();
             let _ = tx.send_blocking(Request::Control { cmd, reply: reply_tx });
             reply_rx.recv_timeout(timeout).unwrap_or_else(|_| json!({ "error": "the window did not answer" }))
@@ -91,11 +91,15 @@ pub fn client(args: &[String]) -> i32 {
         [verb] if verb == "status" => json!({ "status": true }),
         [verb] if verb == "ls" => json!({ "ls": true }),
         [verb, message] if verb == "feedback" => json!({ "do": "app.feedback", "args": { "message": message, "from": "agent" } }),
+        [verb, method, rest @ ..] if verb == "browser" => match parse_args(rest) {
+            Ok(args) => json!({"browser":method,"args":args}),
+            Err(e) => return fail(&e),
+        },
         [verb, command, rest @ ..] if verb == "do" => match parse_args(rest) {
             Ok(a) => json!({ "do": command, "args": from_here(command, a) }),
             Err(e) => return fail(&e),
         },
-        _ => return fail("usage: kavex ls | kavex commands | kavex status | kavex shot [file.png] | kavex do <command> [--arg value ... | json]"),
+        _ => return fail("usage: kavex ls | kavex commands | kavex status | kavex shot [file.png] | kavex do <command> [--arg value ... | json] | kavex browser <step> [json]"),
     };
     let mut stream = match UnixStream::connect(socket()) {
         Ok(s) => s,
@@ -124,7 +128,7 @@ pub fn client(args: &[String]) -> i32 {
     } else {
         println!("{}", serde_json::to_string_pretty(&reply).unwrap_or_default());
     }
-    if reply.get("error").is_some() { 1 } else { 0 }
+    if reply.get("error").is_some_and(|error| !error.is_null()) { 1 } else { 0 }
 }
 
 /// A shell runs where it runs, whichever terminal has the focus: a file it names

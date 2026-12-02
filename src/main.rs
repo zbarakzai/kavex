@@ -3,6 +3,7 @@
 
 mod awake;
 mod bench;
+mod browser;
 mod commands;
 mod control;
 mod core_bin;
@@ -51,6 +52,7 @@ Usage:
   kavex                        open the window
   kavex ls                     spaces, their tabs and terminals, in the open window
   kavex do <command> [args]    run a command: --name api --argv '[\"pi\"]', or one JSON object
+  kavex browser <step> [args]  drive a visible local Browser preview, with JSON results
   kavex feedback <text>        draft feedback for the person to review and send
   kavex commands               every command, its arguments, what it does
   kavex status                 what the window shows, and any errors
@@ -91,7 +93,7 @@ fn main() {
         gpui_shell::host::main_with_components(gpui_shell::FrozenComponentRegistry::default());
         return;
     }
-    if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot")) {
+    if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot" | "browser")) {
         std::process::exit(control::client(&args[1..]));
     }
     // Anything else from a shell answers in the shell; only a bare launch opens the window.

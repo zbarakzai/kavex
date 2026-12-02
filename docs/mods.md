@@ -7,6 +7,7 @@ It covers layouts, settings, keys, overlays, mod code and the app API.
 The generated `herdr.d.ts` and `gpui-kit.d.ts` beside your installed guide describe the full API for your version.
 
 Start with Settings for fonts, colors and sounds.
+The [Browser panel](browser.md) previews a running development server and attaches element notes to a local agent.
 For deeper changes, duplicate a shipped layout or mod from the command palette, then edit the copy.
 Shipped files update on start; personal copies do not.
 Save to reload. Check for errors, even when the old screen still looks fine.

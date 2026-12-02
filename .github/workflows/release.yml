@@ -29,6 +29,10 @@ on:
       - vendor/**
       - crates/**
       - scripts/package
+      - scripts/provision-browser*
+      - scripts/stage-browser.mjs
+      - distribution/browser-node.tsv
+      - browser-helper/**
       - scripts/notices.*
       - tests/notices.rs
       - about.toml
@@ -134,6 +138,24 @@ jobs:
           tar -xOf "$archive" "$prefix/THIRD-PARTY-NOTICES" | cmp - THIRD-PARTY-NOTICES
           tar -xOf "$archive" "$prefix/LICENSE" | cmp - LICENSE
           tar -xOf "$archive" "$prefix/NOTICE" | cmp - NOTICE
+      - name: Verify the packaged browser runtime
+        run: |
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          tar -xzf "dist/kavex-${{ matrix.target }}.tar.gz" -C "$work"
+          if [[ '${{ runner.os }}' == macOS ]]; then
+            helper="$work/Kavex.app/Contents/Resources/browser-helper"
+          else
+            helper="$work/kavex/browser-helper"
+          fi
+          node="$helper/node"
+          if [[ '${{ runner.os }}' == Windows ]]; then node="$node.exe"; fi
+          "$node" scripts/stage-browser.mjs verify "$helper" "${{ matrix.target }}"
+          PLAYWRIGHT_BROWSERS_PATH="$helper/browsers" "$node" "$helper/main.mjs" --profile "$work/profile" </dev/null
+          if [[ '${{ runner.os }}' == Linux ]]; then
+            "$node" "$helper/node_modules/playwright-core/cli.js" install-deps chromium
+          fi
+          "$node" scripts/stage-browser.mjs smoke "$helper" "${{ matrix.target }}" "$work/smoke-profile"
       - name: Note the sources the cache was built from
         if: github.ref == 'refs/heads/master'
         run: scripts/ci-sources record
