@@ -32,7 +32,7 @@ function control(t, id, label, action, opts = {}) {
     .items_center().justify_center().rounded(6).text_size(11.5).font_medium()
     .text_color(disabled ? t.dim : active ? t.accent_foreground : t.foreground)
     .when(active, (el) => el.bg(t.accent))
-    .when(!disabled, (el) => el.cursor_pointer().hover(s => active ? s.opacity(0.88) : s.bg(t.hover)).on_click(action))
+    .when(!disabled, (el) => el.cursor_pointer().hover(s => active ? s.opacity(0.88) : s.bg(t.hover)).on_click((_event, cx) => action(cx)))
     .child(icon ? svg(ICONS + icon + ".svg").size(15) : label);
 }
 
@@ -420,26 +420,26 @@ export default class Browser extends View {
     cx.notify();
   }
 
-  toolbar(t, cx) {
+  toolbar(t) {
     const button = (id, label, action, opts) => control(t, id, label, action, opts);
     return v_flex().gap(4).p(6).flex_none().bg(t.surface)
       .child(h_flex().gap(5).items_center()
         .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(13).child(this.page.title || "Browser"))
         .when(Boolean(this.page.loading), row => row.child(div().text_size(10.5).text_color(t.dim).child("Loading…")))
-        .child(button("browser-inspect", "Design mode", () => this.command("inspect", cx, { enabled: !this.page.inspecting }), { active: this.page.inspecting, disabled: !this.page.url || this.page.loading }))
-        .child(button("browser-close", "Close Browser", () => this.close(cx), { icon: "x-mark" })))
+        .child(button("browser-inspect", "Design mode", (cx) => this.command("inspect", cx, { enabled: !this.page.inspecting }), { active: this.page.inspecting, disabled: !this.page.url || this.page.loading }))
+        .child(button("browser-close", "Close Browser", (cx) => this.close(cx), { icon: "x-mark" })))
       .child(h_flex().gap(3).items_center()
-        .child(button("browser-back", "Back", () => this.command("back", cx), { icon: "chevron-left", disabled: !this.page.canBack }))
-        .child(button("browser-forward", "Forward", () => this.command("forward", cx), { icon: "chevron-right", disabled: !this.page.canForward }))
+        .child(button("browser-back", "Back", (cx) => this.command("back", cx), { icon: "chevron-left", disabled: !this.page.canBack }))
+        .child(button("browser-forward", "Forward", (cx) => this.command("forward", cx), { icon: "chevron-right", disabled: !this.page.canForward }))
         .child(this.page.loading
-          ? button("browser-stop", "Stop loading", () => this.command("stop", cx), { icon: "x-mark" })
-          : button("browser-reload", "Reload", () => this.retry(cx), { icon: "arrow-path", disabled: !this.started }))
+          ? button("browser-stop", "Stop loading", (cx) => this.command("stop", cx), { icon: "x-mark" })
+          : button("browser-reload", "Reload", (cx) => this.retry(cx), { icon: "arrow-path", disabled: !this.started }))
         .child(Input.new(this.addressInput).h(27).min_w(0).flex_1().px(8).rounded(6).border_1()
           .border_color(this.addressFocused ? t.accent : t.input).bg(t.background).text_size(12).text_color(t.foreground))
-        .child(button("browser-go", "Go", () => this.go(cx))));
+        .child(button("browser-go", "Go", (cx) => this.go(cx))));
   }
 
-  designStrip(t, cx) {
+  designStrip(t) {
     const count = this.pins().length;
     const instruction = this.region ? "Drag a rectangle over the page." : this.capture ? "Capturing region…"
       : this.captureError || (count >= MAX_PINS ? "Queue full. Send or remove a note to continue."
@@ -447,12 +447,12 @@ export default class Browser extends View {
     return h_flex().gap(8).px(10).py(5).items_center().flex_none().bg(t.raised).border_t_1().border_color(t.border)
       .text_size(11).child(div().font_semibold().text_color(t.accent).child("DESIGN"))
       .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(instruction))
-      .child(control(t, "browser-region", this.region ? "Cancel region" : "Region", () => this.toggleRegion(cx), {
+      .child(control(t, "browser-region", this.region ? "Cancel region" : "Region", (cx) => this.toggleRegion(cx), {
         active: this.region, disabled: Boolean(this.draft || this.capture || this.page.loading || count >= MAX_PINS),
       }));
   }
 
-  notes(t, cx) {
+  notes(t) {
     const pins = this.pins(), batch = this.batch(), target = this.recipient(), chosen = this.onlyPinId();
     const label = this.sending ? "Sending…" : target
       ? (chosen ? "Send note to " : "Send to ") + cleanText(agentName(target), 22) : "Send notes";
@@ -460,72 +460,72 @@ export default class Browser extends View {
       .when(this.draft?.space === space(), (el) => el
         .child(div().truncate().text_size(12).font_semibold().child(pinLabel(this.draft.pin)))
         .child(Textarea.new(this.noteInput).w_full().h(49).rounded(6).bg(t.background).text_color(t.foreground).text_size(12))
-        .child(h_flex().gap(4).justify_end().child(control(t, "browser-note-cancel", "Cancel", () => { this.draft = null; this.focusPreview(); cx.notify(); }))
-          .child(control(t, "browser-note-add", this.draft.editing ? "Save note" : "Queue note", () => this.savePin(cx), { active: true }))))
+        .child(h_flex().gap(4).justify_end().child(control(t, "browser-note-cancel", "Cancel", (cx) => { this.draft = null; this.focusPreview(); cx.notify(); }))
+          .child(control(t, "browser-note-add", this.draft.editing ? "Save note" : "Queue note", (cx) => this.savePin(cx), { active: true }))))
       .when(pins.length > 0, (el) => el
         .child(v_flex().id("browser-pin-list").max_h(108).min_h(0).overflow_y_scrollbar().gap(1)
           .children(pins.map((pin, i) => h_flex().id(pin.id).items_center().gap(5).h(27).text_size(11).rounded(5)
             .when(chosen === pin.id, (row) => row.bg(t.raised))
             .child(div().size(17).rounded(4).bg(t.accent).text_color(t.accent_foreground).text_center().child(String(i + 1)))
             .child(div().id("browser-select-" + pin.id).role("button").accessibility_label("Select note " + (i + 1)).flex_1().min_w(0).truncate()
-              .cursor_pointer().on_click(() => this.selectPin(chosen === pin.id ? null : pin.id, cx)).child(pin.note || pinLabel(pin)))
+              .cursor_pointer().on_click((_event, cx) => this.selectPin(chosen === pin.id ? null : pin.id, cx)).child(pin.note || pinLabel(pin)))
             .when(Boolean(pin.screenshot), (el) => el.child(div().text_color(t.dim).child("PNG")))
-            .child(control(t, "browser-edit-" + pin.id, "Edit note " + (i + 1), () => this.editPin(pin.id, cx), { icon: "pencil-square", disabled: Boolean(this.draft) }))
-            .child(control(t, "browser-remove-" + pin.id, "Remove note " + (i + 1), () => this.removePin(pin.id, cx), { icon: "x-mark" })))))
+            .child(control(t, "browser-edit-" + pin.id, "Edit note " + (i + 1), (cx) => this.editPin(pin.id, cx), { icon: "pencil-square", disabled: Boolean(this.draft) }))
+            .child(control(t, "browser-remove-" + pin.id, "Remove note " + (i + 1), (cx) => this.removePin(pin.id, cx), { icon: "x-mark" })))))
         .child(h_flex().items_center().gap(5)
           .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(this.sendError || (target ? (target.tab_name ?? "") : "Start a local agent in this space to send notes.")))
-          .when(Boolean(chosen), row => row.child(control(t, "browser-note-all", "All notes", () => this.selectPin(null, cx))))
-          .when(this.recipients().length > (target ? 1 : 0), row => row.child(control(t, "browser-recipient", target ? "Next agent" : "Choose agent", () => this.nextRecipient(cx))))
-          .child(control(t, "browser-review", "Review draft", () => { this.reviewing = !this.reviewing; cx.notify(); }, { active: this.reviewing, disabled: !batch.length }))
+          .when(Boolean(chosen), row => row.child(control(t, "browser-note-all", "All notes", (cx) => this.selectPin(null, cx))))
+          .when(this.recipients().length > (target ? 1 : 0), row => row.child(control(t, "browser-recipient", target ? "Next agent" : "Choose agent", (cx) => this.nextRecipient(cx))))
+          .child(control(t, "browser-review", "Review draft", (cx) => { this.reviewing = !this.reviewing; cx.notify(); }, { active: this.reviewing, disabled: !batch.length }))
           .child(control(t, "browser-send", label,
-            () => this.send(cx, target?.address, batch.map((pin) => pin.id)), { active: Boolean(target) && !this.sending, disabled: !target || this.sending || !batch.length }))))
-      .when(Boolean(this.reviewing && batch.length), (el) => el.child(this.review(t, cx, batch)));
+            (cx) => this.send(cx, target?.address, batch.map((pin) => pin.id)), { active: Boolean(target) && !this.sending, disabled: !target || this.sending || !batch.length }))))
+      .when(Boolean(this.reviewing && batch.length), (el) => el.child(this.review(t, batch)));
   }
 
-  review(t, cx, batch) {
+  review(t, batch) {
     return v_flex().gap(5).p(7).rounded(7).bg(t.raised)
       .child(h_flex().gap(5).items_center().child(div().flex_1().truncate().text_size(11).text_color(t.muted).child("Nothing has been sent. Copy this to paste it yourself."))
-        .child(control(t, "browser-copy-draft", "Copy draft", () => this.copyDraft(cx))))
+        .child(control(t, "browser-copy-draft", "Copy draft", (cx) => this.copyDraft(cx))))
       .child(v_flex().id("browser-draft-scroll").max_h(92).min_h(0).overflow_y_scrollbar()
         .children(noteMessage(batch).split("\n").map((line) => div().text_size(11).text_color(t.foreground).child(line || " "))));
   }
 
-  diagnostics(t, cx) {
+  diagnostics(t) {
     const kind = this.diagnostic;
     return v_flex().bg(t.surface).border_t_1().border_color(t.border).flex_none().gap(4).p(6)
       .child(h_flex().gap(4)
-        .child(control(t, "browser-console", "Console", () => this.diagnose("console", cx), { active: kind === "console", disabled: !this.started }))
-        .child(control(t, "browser-network", "Network", () => this.diagnose("network", cx), { active: kind === "network", disabled: !this.started }))
+        .child(control(t, "browser-console", "Console", (cx) => this.diagnose("console", cx), { active: kind === "console", disabled: !this.started }))
+        .child(control(t, "browser-network", "Network", (cx) => this.diagnose("network", cx), { active: kind === "network", disabled: !this.started }))
         .child(div().flex_1())
-        .child(control(t, "browser-restart", "Restart preview", () => this.command("restart", cx), { disabled: !this.started })))
+        .child(control(t, "browser-restart", "Restart preview", (cx) => this.command("restart", cx), { disabled: !this.started })))
       .when(Boolean(kind), (el) => el
         .child(h_flex().px(3).items_center().gap(6)
           .child(div().flex_1().min_w(0).truncate().text_color(t.dim).text_size(11).child(this.diagnosticError || (this.logs.length ? "Most recent first" : "No entries")))
-          .child(control(t, "browser-refresh-logs", "Refresh", () => this.diagnose(kind, cx)))
-          .child(control(t, "browser-close-logs", "Close diagnostics", () => { this.diagnostic = null; cx.notify(); }, { icon: "x-mark" })))
+          .child(control(t, "browser-refresh-logs", "Refresh", (cx) => this.diagnose(kind, cx)))
+          .child(control(t, "browser-close-logs", "Close diagnostics", (cx) => { this.diagnostic = null; cx.notify(); }, { icon: "x-mark" })))
         .child(v_flex().id("browser-diagnostics-list").min_h(0).max_h(112).overflow_y_scrollbar()
           .children(this.logs.map((entry, index) => div().id("browser-log-" + index).truncate().px(3).py(2).text_size(10.5).font_family("monospace").text_color(t.muted)
             .child(kind === "console" ? cleanText(entry.level + "  " + entry.text, 220)
               : cleanText([entry.status || entry.error, entry.method, entry.url].filter(Boolean).join("  "), 220))))));
   }
 
-  render(cx) {
+  render() {
     const t = theme(), hasNotes = this.pins().length || this.draft?.space === space();
     const hint = this.page.error ? errorHint(this.page.error) : "";
     return v_flex().id("browser-panel").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
       .size_full().min_h(0).min_w(0).overflow_hidden().rounded(10).bg(t.background).text_color(t.foreground)
-      .child(this.toolbar(t, cx))
-      .when(this.page.inspecting, el => el.child(this.designStrip(t, cx)))
+      .child(this.toolbar(t))
+      .when(this.page.inspecting, el => el.child(this.designStrip(t)))
       .child(v_flex().id("browser-viewport").flex_1().min_h(0).min_w(0).overflow_hidden()
         .child(this.page.error
           ? v_flex().gap(8).p(14).child(div().text_size(14).font_semibold().child("Couldn't open this page"))
             .when(Boolean(hint), el => el.child(div().text_size(12).text_color(t.foreground).child(hint)))
             .child(div().text_size(12).text_color(t.muted).child(this.page.error))
-            .child(h_flex().child(control(t, "browser-retry", "Try again", () => this.retry(cx))))
+            .child(h_flex().child(control(t, "browser-retry", "Try again", (cx) => this.retry(cx))))
           : this.started ? BrowserSurface.new(SESSION).size_full()
             : v_flex().gap(6).p(16).child(div().font_semibold().text_size(14).child("Open a development preview"))
               .child(div().text_size(12).text_color(t.dim).child("Start your server, then enter its address above."))))
-      .when(Boolean(hasNotes), el => el.child(this.notes(t, cx)))
-      .child(this.diagnostics(t, cx));
+      .when(Boolean(hasNotes), el => el.child(this.notes(t)))
+      .child(this.diagnostics(t));
   }
 }
