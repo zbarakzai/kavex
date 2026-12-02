@@ -124,6 +124,22 @@ jobs:
         env:
           HERDR_SHOT_NATIVE_TEST: "1"
         run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' --config 'profile.dev.package.quickjs-jit-sys.opt-level=2' --test shot_pixels
+      - name: Smoke test Browser in the native Kavex window
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' && matrix.platform == 'macos-aarch64' }}
+        timeout-minutes: 8
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/kavex-browser.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          # Cargo already built the standalone app for the CLI integration tests.
+          cp target/debug/kavex "$work/kavex"
+          # Pin a real core without running its installer or using the runner's home.
+          curl -fsSL --retry 3 https://releases.herdr.dev/core/0.1.23/herdr-core-macos-aarch64.tar.gz -o "$work/core.tar.gz"
+          printf '%s  %s\n' 42627cb9328d181b80aaa82f64e4f404fd7df12f9f8c723269d7208d5ea76d09 "$work/core.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$work/core.tar.gz" -C "$work"
+          test -x "$work/herdr-core"
+          # This uses distribution/browser-node.tsv and the helper lockfile.
+          bash scripts/provision-browser "$work/browser-helper" macos-aarch64
+          "$work/browser-helper/node" scripts/browser-app-smoke.mjs "$work/kavex" "$work/herdr-core"
       - name: Check release packaging
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' && matrix.platform == 'linux-x86_64' }}
         run: python3 -m unittest discover -s scripts -p test_distribution.py
