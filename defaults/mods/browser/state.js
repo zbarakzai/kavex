@@ -6,6 +6,12 @@ export function cleanText(value, max) {
   return typeof value === "string" ? value.replace(CONTROL, " ").trim().slice(0, max) : "";
 }
 
+export function errorHint(message) {
+  if (/ERR_CONNECTION_(?:REFUSED|RESET|TIMED_OUT)/.test(message)) return "Check that the server is running, then try again.";
+  if (/ERR_NAME_NOT_RESOLVED/.test(message)) return "Check the hostname in the address.";
+  return "";
+}
+
 export function addressFor(value) {
   const typed = String(value ?? "").trim();
   if (!typed || typed.length > 2048 || /[\u0000-\u0020\u007f\\]/.test(typed)) throw new Error("Enter an HTTP or HTTPS address.");

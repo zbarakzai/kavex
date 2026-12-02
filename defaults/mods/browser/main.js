@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
 import { BrowserSurface, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, focused, spaces, window, props, shared, run, hc, theme, notify } from "herdr";
-import { addressFor, cleanText, eligibleRecipients, evidenceRect, makePin, makeRegionPin, MAX_PINS, noteMessage } from "./state.js";
+import { addressFor, cleanText, eligibleRecipients, errorHint, evidenceRect, makePin, makeRegionPin, MAX_PINS, noteMessage } from "./state.js";
 
 const SESSION = "preview";
 const EMPTY = { url: "", title: "", loading: false, canBack: false, canForward: false, error: null, inspecting: false };
@@ -511,6 +511,7 @@ export default class Browser extends View {
 
   render(cx) {
     const t = theme(), hasNotes = this.pins().length || this.draft?.space === space();
+    const hint = this.page.error ? errorHint(this.page.error) : "";
     return v_flex().id("browser-panel").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
       .size_full().min_h(0).min_w(0).overflow_hidden().rounded(10).bg(t.background).text_color(t.foreground)
       .child(this.toolbar(t, cx))
@@ -518,6 +519,7 @@ export default class Browser extends View {
       .child(v_flex().id("browser-viewport").flex_1().min_h(0).min_w(0).overflow_hidden()
         .child(this.page.error
           ? v_flex().gap(8).p(14).child(div().text_size(14).font_semibold().child("Couldn't open this page"))
+            .when(Boolean(hint), el => el.child(div().text_size(12).text_color(t.foreground).child(hint)))
             .child(div().text_size(12).text_color(t.muted).child(this.page.error))
             .child(h_flex().child(control(t, "browser-retry", "Try again", () => this.retry(cx))))
           : this.started ? BrowserSurface.new(SESSION).size_full()

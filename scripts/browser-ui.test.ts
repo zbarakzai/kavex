@@ -224,4 +224,7 @@ test("edit, copy an individual draft without submitting, then send just that not
   expect(sends[0][2]).not.toContain("Use less padding.");
   expect(view.pins()).toHaveLength(1);
   expect(view.pins()[0].note).toEqual("Use less padding.");
+  view.removePin(view.pins()[0].id, cx);
+  expect(view.pins()).toEqual([]);
+  expect(sends).toHaveLength(1);
 });

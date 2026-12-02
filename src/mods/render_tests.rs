@@ -228,7 +228,8 @@ fn module(values: BTreeMap<String, Value>, calls: Rc<RefCell<Calls>>) -> HostMod
             Ok(std::future::ready(result))
         });
     }
-    module.declarations(DECLARATIONS)
+    // Describe the Browser like an ordinary mod without booting its engine.
+    crate::browser::attach(module, 0, false).declarations(DECLARATIONS)
 }
 
 struct Empty;

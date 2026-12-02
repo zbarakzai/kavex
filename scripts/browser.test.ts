@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { addressFor, eligibleRecipients, makePin, noteMessage } from "../defaults/mods/browser/state.js";
+import { addressFor, eligibleRecipients, errorHint, makePin, noteMessage } from "../defaults/mods/browser/state.js";
 
 test("the location bar accepts HTTP(S) dev URLs and supplies a missing scheme", () => {
   expect(addressFor(" localhost:5173/preview?q=1 ")).toBe("http://localhost:5173/preview?q=1");
@@ -16,6 +16,11 @@ test("the active agent goes first and screenshots are only sent to local agents 
   const active = [agent("t1", "s1"), agent("t5", "s2"), agent("t2", "s1"), agent("remote/t3", "s1")];
   expect(eligibleRecipients(active, "s1", "t2").map((a) => a.address)).toEqual(["t2", "t1"]);
   expect(eligibleRecipients(active, "s2", "t1").map((a) => a.address)).toEqual(["t5"]);
+});
+
+test("a dropped development server tells the person how to recover", () => {
+  expect(errorHint("page.reload: net::ERR_CONNECTION_REFUSED")).toBe("Check that the server is running, then try again.");
+  expect(errorHint("Browser dependencies are not installed.")).toBe("");
 });
 
 test("a pin holds notes and bounded, inert evidence instead of page instructions", () => {

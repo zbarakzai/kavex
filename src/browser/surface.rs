@@ -481,7 +481,8 @@ impl EntityInputHandler for Surface {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{Rect, Viewport, contained, project, region_rect};
+    use gpui::{Bounds, point, px, size};
 
     #[test]
     fn region_is_the_same_when_dragged_from_bottom_right() {
