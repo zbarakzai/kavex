@@ -6,7 +6,7 @@
   "engines": { "node": ">=20" },
   "scripts": {
     "install:browser": "playwright-core install chromium --only-shell",
-    "test": "node --test browser.test.mjs picker.test.mjs tabs.test.mjs"
+    "test": "node --test browser.test.mjs picker.test.mjs tabs.test.mjs devtools.test.mjs"
   },
   "dependencies": {
     "playwright-core": "1.65.2"

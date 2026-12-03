@@ -14,6 +14,37 @@ Reference build: Windows **3.33.7**, commit `1b891570ede51665b204184a2e0bdb3a558
 - **Check the actual payload.** A picked element carries identity/path, text, attributes, bounds, six computed styles and optional framework/frame metadata. The producer takes 200 characters of text and 100 attributes; the return path takes up to 512 element descriptions. A region adds an anchor, crop and markup. A menu screenshot is a plain PNG attachment. The agent's accessibility snapshot supplies action references, and its screenshot tool offers viewport, element or full page.
 - **Check agent operations and retained state.** Shipped tools cover tabs/navigation, snapshot, click/hover, text/forms, keypress, scrolling, drag, measurement/highlight, dialogs, screenshot and turn control. The web-data partition persists. History policy governs recording and saved view metadata. Known views can restore URL/find/responsive settings; closing a tab can dispose its live DOM.
 
+### Responsive preview and Chromium DevTools in 3.33.7
+
+A fresh browser view starts with device mode off. The first time you enable it, **Responsive** opens at **412 × 915 CSS px, DPR 2, touch enabled, Fit**. The presets below come from the installed Agents Window. A DPR value of 0 leaves Chromium’s device scale factor at its default.
+
+| Device | CSS viewport | DPR | Touch |
+| --- | --- | --- | --- |
+| Responsive (initial) | 412 × 915 | 2 | Yes |
+| iPhone 16e | 390 × 844 | 3 | Yes |
+| iPhone 17 | 402 × 874 | 3 | Yes |
+| iPhone 17 Pro Max | 440 × 956 | 3 | Yes |
+| iPhone Duo (Closed) | 466 × 678 | 3 | Yes |
+| iPhone Duo (Open) | 951 × 669 | 3 | Yes |
+| Pixel 10 | 412 × 923 | 2.625 | Yes |
+| Galaxy S25 Ultra | 384 × 832 | 2.8125 | Yes |
+| iPad mini | 744 × 1133 | 2 | Yes |
+| iPad Air 11″ | 820 × 1180 | 2 | Yes |
+| iPad Pro 13″ | 1032 × 1376 | 2 | Yes |
+| Laptop | 1366 × 768 | 0 (no override) | No |
+| Desktop | 1920 × 1080 | 0 (no override) | No |
+
+- **Resize and rotate.** Responsive accepts dimensions from 50 to 9999 CSS px and has eight centered resize grips. Named presets display their dimensions. Rotate swaps width and height. Switching named presets preserves rotation relative to the preset’s native dimensions. Returning to Responsive keeps the current dimensions. Touch-enabled presets request five touch points.
+- **Fit and clip.** Fit uses the space left for the stage after the dock takes its width. It subtracts 24 CSS px from each available axis, divides by the corresponding device dimension and takes the smaller ratio, capped at `10 / shellZoomFactor`. It rounds down to hundredths with a 0.10 minimum. Fixed zoom offers 50%, 75%, 100%, 125% and 150%. The centered visible frame is capped at the stage size minus 20 px on each axis. Overflow clips while the emulated viewport keeps its requested size. Each frame offset is half the remaining space. Chromium’s emulated screen origin stays at (0, 0).
+- **Rulers and X-ray.** The top and left strips occupy 12 CSS px inside the page. Ticks at 5, 50 and 100 px have increasing lengths. Labels start at 100 and repeat every 100 px, vertically on the left. Drag from the top for a horizontal guide or the left for a vertical guide. X-ray outlines page elements in blue, 1 px wide with a −1 px offset. Both controls start off, reapply on document load while active, and reset when device mode closes.
+- **Navigate and restore.** Same-view navigation keeps device settings. Turning device mode off clears Chromium’s overrides. Re-enabling it in the same retained view recalls the previous dimensions, preset and zoom. With history enabled, a known view can restore saved responsive settings. Turning the mode off saves an empty responsive state, so the last disabled preset has only an in-memory lifetime.
+- **Open and size DevTools.** **Show Console**, F12 and Ctrl+Shift+I toggle Chromium DevTools for that browser tab. **Inspect Element** opens the tools at the clicked coordinates. The right-hand dock starts at a shared saved width, default 500 CSS px. The divider allows a 200 px minimum and reserves 200 px for the page when space permits. Arrow keys resize by 10 px. Opening via keyboard requests focus. Shift+Tab on the divider targets the last control in the page. Switching browser tabs hides the inactive dock while its page is retained. Disposing that view closes its DevTools.
+- **Inspect CSS.** The supplied dock screenshot shows Chromium’s **Elements** tab selected, `body` highlighted and **Styles** below. The opener leaves panel selection to Chromium. Annotate’s CSS inspector operates on the picked element and previews its draft edits in the page.
+
+The supplied portrait and landscape images show **Fit 66%** at 412 × 915 and **Fit 53%** at 915 × 412. The dock image shows the same landscape dimensions beside Elements, with a smaller preview. These frames establish three visible states. Focus, persistence and resize behavior above are static findings. See the [local seven-image index](../.scratch/device-review/reference.md).
+
+To verify against the installed build, start with `startup-packages-CQPVqRmL.js` near character 2207018 for presets and 2208558 for Fit, `device-stage-CMJUa9X6.js` near 14520 for frame placement, `startup-shared-vAlHACJW.js` near 1134069 for view state and `devtools-dock-uZ0C71rU.js` near 940 for the divider. Guest ruler drawing and DevTools ownership are in `browser-views.cjs` near 313487 and 330273 respectively. The [bundle inventory](browser-reference-evidence.md) gives the installed paths.
+
 ### Visible in the supplied Agents Window images
 
 Image #2 shows **1 Send** while an open draft contains **p**, the words **change the color**, then **main**. Image #3 shows **2 Send**, badge **2** and a fresh **main** prompt. Image #4 shows two image thumbnails above two numbered rows. These frames establish the visible result. Mouse modifiers and provider receipt remain unknown.

@@ -42,6 +42,8 @@ const METHODS: &[&str] = &[
     "key",
     "text",
 ];
+const DEVTOOLS_SUFFIX: &str = ":devtools";
+const DEVTOOLS_MOD_METHODS: &[&str] = &["devtoolsOpen", "devtoolsClose", "devtoolsInspect"];
 
 type Reply = Result<Value, String>;
 type Sender = async_channel::Sender<Reply>;
@@ -137,9 +139,12 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
             if !allowed {
                 return Err(HostError::new("Browser is available to the Browser mod."));
             }
-            let session = get(copy, args.string(0)?).map_err(HostError::new)?;
+            let id = args.string(0)?.to_owned();
+            let session = get(copy, &id).map_err(HostError::new)?;
             let method = args.string(1)?.to_owned();
-            if !matches!(method.as_str(), "adopt" | "annotations") {
+            if !matches!(method.as_str(), "adopt" | "annotations" | "emulation")
+                && !DEVTOOLS_MOD_METHODS.contains(&method.as_str())
+            {
                 validate_method(&method).map_err(HostError::new)?;
             }
             let params = args
@@ -147,11 +152,12 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
                 .map(crate::mods::from_host)
                 .unwrap_or(Value::Null);
             Ok(async move {
-                session
-                    .request(&method, params)
-                    .await
-                    .map(|v| crate::mods::to_host(&v))
-                    .map_err(HostError::new)
+                let value = session.request(&method, params).await.map_err(HostError::new)?;
+                if method == "devtoolsOpen" {
+                    let surface_id = format!("{id}{DEVTOOLS_SUFFIX}");
+                    return Ok(crate::mods::to_host(&json!({"surfaceId":surface_id})));
+                }
+                Ok(crate::mods::to_host(&value))
             })
         })
         .async_function("browserNextEvent", move |args| {
@@ -178,7 +184,10 @@ pub fn focus(copy: u64, id: &str, window: &mut Window, cx: &mut App) {
     if let Some(view) = VIEWS.with_borrow(|views| {
         views
             .get(&format!("{copy}-{id}"))
-            .filter(|(_, session)| session.shown.load(Relaxed))
+            .filter(|(_, session)| {
+                session.shown.load(Relaxed)
+                    && (!id.ends_with(DEVTOOLS_SUFFIX) || session.dock.open.load(Relaxed))
+            })
             .map(|(view, _)| view.clone())
     }) {
         view.update(cx, |surface, cx| surface.focus(window, cx));
@@ -186,13 +195,28 @@ pub fn focus(copy: u64, id: &str, window: &mut Window, cx: &mut App) {
 }
 
 fn view(copy: u64, args: ComponentArgs<'_>, cx: &mut App) -> AnyElement {
-    let Ok(session) = get(copy, args.id()) else {
+    let dock_id = args.id().strip_suffix(DEVTOOLS_SUFFIX);
+    let dock = dock_id.is_some();
+    let session = if let Some(owner) = dock_id {
+        session_key(copy, owner)
+            .ok()
+            .and_then(|key| find(&key))
+            .filter(|session| session.dock.open.load(Relaxed))
+    } else {
+        get(copy, args.id()).ok()
+    };
+    let Some(session) = session else {
         return div().into_any_element();
     };
+    let view_key = if dock {
+        format!("{}{DEVTOOLS_SUFFIX}", session.key)
+    } else {
+        session.key.clone()
+    };
     VIEWS.with_borrow_mut(|views| {
-        let (entity, _) = views.entry(session.key.clone()).or_insert_with(|| {
+        let (entity, _) = views.entry(view_key).or_insert_with(|| {
             let state = session.clone();
-            (cx.new(|cx| surface::Surface::new(state, cx)), session)
+            (cx.new(|cx| surface::Surface::new(state, dock, cx)), session)
         });
         entity.clone().into_any_element()
     })
@@ -225,8 +249,16 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
         generation: AtomicU64::new(0),
         recent: AtomicU64::new(0),
         viewport: Mutex::new(None),
+        emulation: Mutex::new(Value::Null),
+        emulation_layout: Mutex::new(None),
+        ruler_guides: Mutex::new(surface::RulerGuides::default()),
         events: async_channel::bounded(64),
         frames: async_channel::bounded(1),
+        dock: Dock {
+            open: AtomicBool::new(false),
+            viewport: Mutex::new(None),
+            frames: async_channel::bounded(1),
+        },
         state: Mutex::new(Value::Null),
         highlight: Mutex::new(surface::Highlight::default()),
         region: AtomicBool::new(false),
@@ -282,12 +314,16 @@ fn release(session: &Session) {
     session.generation.store(0, Relaxed);
     session.events.0.close();
     session.frames.0.close();
+    session.dock.open.store(false, Relaxed);
+    session.dock.frames.0.close();
     SESSIONS.lock().unwrap().retain(|s| s.key != session.key);
 }
 
 pub fn release_view(key: &str, window: &mut Window, cx: &mut App) {
-    if let Some((view, _)) = VIEWS.with_borrow_mut(|views| views.remove(key)) {
-        view.update(cx, |view, _| view.release_frame(window));
+    for key in [key, &format!("{key}{DEVTOOLS_SUFFIX}")] {
+        if let Some((view, _)) = VIEWS.with_borrow_mut(|views| views.remove(key)) {
+            view.update(cx, |view, _| view.release_frame(window));
+        }
     }
 }
 
@@ -407,6 +443,8 @@ fn validate_method(method: &str) -> Result<(), String> {
 struct Frame {
     image: Arc<gpui::RenderImage>,
     css_size: (u32, u32),
+    emulated: bool,
+    visual_scale: f32,
 }
 
 enum FrameUpdate {
@@ -422,7 +460,7 @@ struct Viewport {
     scale: f32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Rect {
     x: f32,
     y: f32,
@@ -439,14 +477,27 @@ struct Session {
     retired: Mutex<bool>,
     generation: AtomicU64,
     viewport: Mutex<Option<Viewport>>,
+    emulation: Mutex<Value>,
+    emulation_layout: Mutex<Option<(Viewport, Rect)>>,
+    ruler_guides: Mutex<surface::RulerGuides>,
     events: (async_channel::Sender<Value>, async_channel::Receiver<Value>),
     frames: (
         async_channel::Sender<FrameUpdate>,
         async_channel::Receiver<FrameUpdate>,
     ),
     state: Mutex<Value>,
+    dock: Dock,
     highlight: Mutex<surface::Highlight>,
     region: AtomicBool,
+}
+
+struct Dock {
+    open: AtomicBool,
+    viewport: Mutex<Option<Viewport>>,
+    frames: (
+        async_channel::Sender<FrameUpdate>,
+        async_channel::Receiver<FrameUpdate>,
+    ),
 }
 
 impl Session {
@@ -469,6 +520,12 @@ impl Session {
             if self.generation.swap(service.generation, Relaxed) != service.generation {
                 if let Some(viewport) = *self.viewport.lock().unwrap() {
                     self.send_viewport(&service, viewport);
+                }
+                if method != "emulation" {
+                    let emulation = self.emulation.lock().unwrap().clone();
+                    if emulation["enabled"] == true {
+                        service.send(&self.key, "emulation", emulation, None)?;
+                    }
                 }
                 service.send_control(
                     &self.key,
@@ -507,6 +564,23 @@ impl Session {
         }
     }
 
+    fn surface_input(&self, dock: bool, method: &str, params: Value) {
+        let method = if dock {
+            if !self.dock.open.load(Relaxed) {
+                return;
+            }
+            match method {
+                "pointer" => "devtoolsPointer",
+                "key" => "devtoolsKey",
+                "text" => "devtoolsText",
+                _ => return,
+            }
+        } else {
+            method
+        };
+        self.input(method, params);
+    }
+
     fn update_visibility(&self, copy_shown: bool) {
         let retired = self.retired.lock().unwrap();
         let shown = !*retired && copy_shown && self.selected.load(Relaxed);
@@ -517,6 +591,11 @@ impl Session {
             }
             if let Some(service) = self.connected() {
                 let _ = service.send_control(&self.key, "visibility", json!({"visible":shown}));
+                if shown && self.dock.open.load(Relaxed)
+                    && let Some(viewport) = *self.dock.viewport.lock().unwrap()
+                {
+                    self.send_dock_viewport(&service, viewport);
+                }
             }
         }
     }
@@ -539,6 +618,28 @@ impl Session {
         }
     }
 
+    fn resize_dock(&self, viewport: Viewport) {
+        let mut current = self.dock.viewport.lock().unwrap();
+        if *current == Some(viewport) {
+            return;
+        }
+        *current = Some(viewport);
+        if self.dock.open.load(Relaxed) && self.shown.load(Relaxed)
+            && let Some(service) = self.connected()
+        {
+            self.send_dock_viewport(&service, viewport);
+        }
+    }
+
+    fn send_dock_viewport(&self, service: &Service, viewport: Viewport) {
+        let _ = service.send(
+            &self.key,
+            "devtoolsResize",
+            json!({"width":viewport.width,"height":viewport.height,"scale":viewport.scale}),
+            None,
+        );
+    }
+
     fn send_viewport(&self, service: &Service, viewport: Viewport) {
         let _ = service.send(
             &self.key,
@@ -553,11 +654,51 @@ impl Session {
         let _ = self.frames.0.try_send(FrameUpdate::Redraw);
     }
 
+    fn report_emulation_layout(&self, viewport: Viewport, frame: Rect) {
+        let mut current = self.emulation_layout.lock().unwrap();
+        if *current != Some((viewport, frame)) {
+            *current = Some((viewport, frame));
+            self.event("emulation-layout", json!({
+                "width":viewport.width,"height":viewport.height,"scale":viewport.scale,
+                "frame":{"x":frame.x,"y":frame.y,"width":frame.width,"height":frame.height},
+            }));
+        }
+    }
+
     fn inspecting(&self) -> bool {
         self.shown.load(Relaxed) && ready_to_inspect(&self.state.lock().unwrap())
     }
 
     fn event(&self, event: &str, data: Value) {
+        if event == "devtools" {
+            let open = data["open"] == true;
+            self.dock.open.store(open, Relaxed);
+            if open {
+                if let Some(viewport) = *self.dock.viewport.lock().unwrap()
+                    && let Some(service) = self.connected()
+                {
+                    self.send_dock_viewport(&service, viewport);
+                }
+            } else {
+                let _ = self.dock.frames.0.force_send(FrameUpdate::Clear);
+            }
+        }
+        if event == "emulation-state" {
+            let mut current = self.emulation.lock().unwrap();
+            if *current != data {
+                if data["enabled"] != true || data["rulers"] != true {
+                    *self.ruler_guides.lock().unwrap() = surface::RulerGuides::default();
+                }
+                if ["enabled", "width", "height"].iter().any(|key| current[*key] != data[*key]) {
+                    self.region.store(false, Relaxed);
+                    self.highlight.lock().unwrap().apply(&json!({"kind":"leave"}), true);
+                    *self.emulation_layout.lock().unwrap() = None;
+                }
+                *current = data;
+                let _ = self.frames.0.try_send(FrameUpdate::Redraw);
+            }
+            return;
+        }
         if event == "state" {
             let mut state = self.state.lock().unwrap();
             if data["url"] != state["url"]
@@ -763,7 +904,13 @@ impl Service {
         };
         let data = message["data"].take();
         let event = message["event"].as_str().unwrap_or_default();
-        if event == "frame" {
+        if event == "devtoolsFrame" {
+            if session.shown.load(Relaxed) && session.dock.open.load(Relaxed)
+                && let Some(frame) = frame(&data)
+            {
+                let _ = session.dock.frames.0.force_send(FrameUpdate::Image(frame));
+            }
+        } else if event == "frame" {
             if session.shown.load(Relaxed)
                 && let Some(frame) = frame(&data)
             {
@@ -787,6 +934,9 @@ impl Service {
                 .compare_exchange(self.generation, 0, Relaxed, Relaxed)
                 .is_ok()
         }) {
+            if session.dock.open.load(Relaxed) {
+                session.event("devtools", json!({"open":false}));
+            }
             let mut state = session.state.lock().unwrap().clone();
             if !state.is_object() {
                 state = json!({});
@@ -805,10 +955,12 @@ fn frame(data: &Value) -> Option<Frame> {
     if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
         return None;
     }
+    let emulated = data["emulated"] == true;
     let css_size = if let Some(viewport) = data.get("viewport") {
         let w = u32::try_from(viewport["width"].as_u64()?).ok()?;
         let h = u32::try_from(viewport["height"].as_u64()?).ok()?;
-        if !(1..=MAX_CSS_WIDTH).contains(&w) || !(1..=MAX_CSS_HEIGHT).contains(&h) {
+        let (max_width, max_height) = if emulated { (MAX_SIDE, MAX_SIDE) } else { (MAX_CSS_WIDTH, MAX_CSS_HEIGHT) };
+        if !(1..=max_width).contains(&w) || !(1..=max_height).contains(&h) {
             return None;
         }
         (w, h)
@@ -838,6 +990,9 @@ fn frame(data: &Value) -> Option<Frame> {
             image::Frame::new(rgba),
         ])),
         css_size,
+        emulated,
+        visual_scale: data["visualScale"].as_f64().filter(|scale| (0.01..=100.).contains(scale))
+            .map_or(1., |scale| scale as f32),
     })
 }
 
@@ -896,6 +1051,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn devtools_lifecycle_stays_with_the_preview_and_out_of_the_agent_api() {
+        for method in DEVTOOLS_MOD_METHODS {
+            assert!(validate_method(method).is_err());
+        }
+        assert!(session_key(7, "test:devtools").is_err());
+        let session = get(78004, "dock-lifecycle").unwrap();
+        session.event("devtools", json!({"open":true}));
+        assert!(session.dock.open.load(Relaxed));
+        session.event("devtools", json!({"open":false}));
+        assert!(!session.dock.open.load(Relaxed));
+        assert!(matches!(
+            session.dock.frames.1.try_recv(),
+            Ok(FrameUpdate::Clear)
+        ));
+        assert!(session.frames.1.try_recv().is_err());
+        session.event("devtools", json!({"open":true}));
+        assert!(session.dock.open.load(Relaxed));
+        release(&session);
+        assert!(!session.dock.open.load(Relaxed));
+        assert!(session.dock.frames.0.is_closed());
+    }
+
+    #[test]
     fn agent_only_navigates_to_local_address_without_ambiguous_host() {
         for url in [
             "http://localhost:5173/x",
@@ -946,6 +1124,13 @@ mod tests {
         );
         data["viewport"]["width"] = json!(1601);
         assert!(frame(&data).is_none());
+        data["emulated"] = json!(true);
+        data["viewport"] = json!({"width":1920,"height":1080});
+        data["visualScale"] = json!(0.5);
+        let device = frame(&data).unwrap();
+        assert!(device.emulated);
+        assert_eq!(device.css_size, (1920, 1080));
+        assert_eq!(device.visual_scale, 0.5);
     }
 
     #[test]

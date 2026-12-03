@@ -1,0 +1,81 @@
+import { createRequire } from 'node:module'
+import { readFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
+import { brotliDecompressSync, gunzipSync } from 'node:zlib'
+import { firstResource, frontendPaths } from './devtools-resource-map.mjs'
+
+const require = createRequire(import.meta.url)
+const mime = new Map(Object.entries({
+  css: 'text/css', gif: 'image/gif', html: 'text/html', ico: 'image/x-icon',
+  js: 'text/javascript', json: 'application/json', png: 'image/png',
+  svg: 'image/svg+xml', wasm: 'application/wasm', webp: 'image/webp',
+  woff2: 'font/woff2', avif: 'image/avif',
+}))
+
+export function chromiumExecutable(explicit) {
+  // Playwright's public executablePath() resolves full Chrome, not the headless
+  // shell Kavex stages. Keep this lookup with the matching asset/runtime pin.
+  return explicit ?? require('playwright-core/lib/coreBundle').registry.registry
+    .findExecutable('chromium-headless-shell').executablePath()
+}
+
+function readPack(bytes, resources) {
+  if (bytes.length < 12 || bytes.readUInt32LE(0) !== 5) throw new Error('Unsupported Chromium resource pack.')
+  const count = bytes.readUInt16LE(8)
+  const aliases = bytes.readUInt16LE(10)
+  const aliasStart = 12 + (count + 1) * 6
+  if (aliasStart + aliases * 4 > bytes.length) throw new Error('Invalid Chromium resource index.')
+  const entry = index => {
+    const offset = 12 + index * 6
+    const start = bytes.readUInt32LE(offset + 2)
+    const end = bytes.readUInt32LE(offset + 8)
+    if (start > end || end > bytes.length) throw new Error('Invalid Chromium resource bounds.')
+    return bytes.subarray(start, end)
+  }
+  for (let index = 0; index < count; ++index) {
+    const id = bytes.readUInt16LE(12 + index * 6)
+    if (id >= firstResource && id < firstResource + frontendPaths.length) resources.set(id, entry(index))
+  }
+  for (let index = 0; index < aliases; ++index) {
+    const offset = aliasStart + index * 4
+    const id = bytes.readUInt16LE(offset)
+    const target = bytes.readUInt16LE(offset + 2)
+    if (id >= firstResource && id < firstResource + frontendPaths.length && target < count) resources.set(id, entry(target))
+  }
+}
+
+const cache = new Map()
+
+export async function bundledFrontend(executablePath) {
+  const dir = dirname(chromiumExecutable(executablePath))
+  if (cache.has(dir)) return await cache.get(dir)
+  const load = (async () => {
+    const resources = new Map()
+    for (const name of ['headless_lib_strings.pak', 'headless_lib_data.pak', 'resources.pak']) {
+      const bytes = await readFile(join(dir, name)).catch(error => {
+        if (error.code !== 'ENOENT') throw error
+        return null
+      })
+      if (bytes) readPack(bytes, resources)
+      if (resources.size === frontendPaths.length) break
+    }
+    const paths = new Map(frontendPaths.map((name, index) => [name, firstResource + index]))
+    const assets = path => {
+      const encoded = resources.get(paths.get(path))
+      if (!encoded) return null
+      const contentType = mime.get(path.split('.').at(-1)) ?? 'application/octet-stream'
+      const body = encoded[0] === 0x1e && encoded[1] === 0x9b
+        ? brotliDecompressSync(encoded.subarray(8), { maxOutputLength: 32 * 1024 * 1024 })
+        : encoded[0] === 0x1f && encoded[1] === 0x8b
+          ? gunzipSync(encoded, { maxOutputLength: 32 * 1024 * 1024 }) : encoded
+      return { body, contentType }
+    }
+    if (resources.size !== frontendPaths.length ||
+        !assets('devtools_app.html')?.body.includes('src="./entrypoints/devtools_app/devtools_app.js"')) {
+      throw new Error('This Chromium runtime does not have the matching bundled DevTools frontend.')
+    }
+    return assets
+  })()
+  cache.set(dir, load)
+  try { return await load } catch (error) { cache.delete(dir); throw error }
+}

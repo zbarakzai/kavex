@@ -35,7 +35,7 @@ async function run() {
   const args = options(process.argv.slice(2))
   const browser = new BrowserController({
     ...args,
-    emit: (session, event, data) => send({ event, session, data }, ['frame', 'console', 'network'].includes(event)),
+    emit: (session, event, data) => send({ event, session, data }, ['frame', 'devtoolsFrame', 'console', 'network'].includes(event)),
   })
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false })
   let closing = false

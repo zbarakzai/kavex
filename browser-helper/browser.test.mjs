@@ -9,6 +9,7 @@ import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
+import { BrowserController } from './controller.mjs'
 
 const helperFile = fileURLToPath(new URL('./main.mjs', import.meta.url))
 const helpers = new Map()
@@ -27,13 +28,36 @@ async function profile(t) {
 
 async function fixture(t, observe = () => {}) {
   const server = createServer((req, res) => {
-    observe(req.url)
+    observe(req.url, req.headers)
     if (req.url === '/startup-redirect') {
       res.writeHead(302, { Location: `http://outside.localhost:${server.address().port}/unexpected` })
       return res.end()
     }
     if (req.url === '/ping') return res.end('pong')
     res.setHeader('content-type', 'text/html; charset=utf-8')
+    if (req.url.startsWith('/device-')) {
+      const landscape = req.url === '/device-landscape'
+      const noMeta = req.url === '/device-no-meta'
+      return res.end(`${noMeta ? '' : '<meta name="viewport" content="width=device-width, initial-scale=1">'}
+        <style>body{margin:0;min-height:160vh}button{position:absolute;left:40px;top:70px;width:100px;height:44px}
+        @media(orientation:landscape){button{left:170px}}
+        @media(min-resolution:2dppx){button{width:120px}}</style>
+        <button id="${landscape ? 'landscape' : 'portrait'}" onclick="this.textContent='Clicked'">Device target</button>
+        <output style="position:absolute;top:180px"></output>
+        <script>
+          const output = document.querySelector('output');
+          if (!['/device-portrait', '/device-landscape', '/device-no-meta'].includes(location.pathname)) {
+            document.body.append(Object.assign(document.createElement('p'), {textContent: navigator.userAgent}));
+          }
+          const update = () => {
+            const metrics = [innerWidth,innerHeight,screen.width,screen.height,devicePixelRatio,navigator.maxTouchPoints,
+              matchMedia('(pointer: coarse)').matches,screen.orientation.type].join('/');
+            if (output.textContent !== metrics) output.textContent = metrics;
+          };
+          update(); setInterval(update, 100);
+          document.querySelector('button').addEventListener('pointerdown', e => console.info('device pointer: ' + e.pointerType));
+        </script>`)
+    }
     if (req.url === '/second') return res.end('<title>Second page</title><h1>Second</h1>')
     if (req.url === '/cookie') {
       const saved = /(?:^|; )kavex_browser_smoke=1(?:;|$)/.test(req.headers.cookie ?? '')
@@ -81,7 +105,8 @@ async function fixture(t, observe = () => {}) {
 }
 
 function launch(dir) {
-  const proc = spawn(process.execPath, [helperFile, '--profile', dir], {
+  const runtime = process.env.KAVEX_TEST_CHROMIUM
+  const proc = spawn(process.execPath, [helperFile, '--profile', dir, ...(runtime ? ['--chromium', runtime] : [])], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
   })
@@ -158,6 +183,171 @@ async function waitFor(get) {
   }
   throw new Error('browser event/observation did not arrive')
 }
+
+test('emulation prepares a tab without starting Chromium and is not an agent operation', async t => {
+  const events = []
+  const browser = new BrowserController({ profile: await profile(t), emit: (...args) => events.push(args) })
+  t.after(() => browser.dispose())
+  const desktop = { enabled: true, width: 1920, height: 1080, scale: 'fit' }
+  const normalized = {
+    ...desktop, dpr: 0, uaProfile: 'none', touch: false, mobile: false, xray: false, rulers: false,
+  }
+  assert.deepEqual(await browser.request('tab-a', 'emulation', desktop), normalized)
+  assert.deepEqual(events, [['tab-a', 'emulation-state', normalized]])
+  await assert.rejects(browser.request('tab-a', 'emulation', { ...desktop, localOnly: true }), /visible loopback/)
+  await assert.rejects(browser.request('tab-a', 'emulation', { ...desktop, width: 4097 }), /whole CSS pixels/)
+  await assert.rejects(browser.request('tab-a', 'emulation', { ...desktop, uaProfile: 'custom UA' }), /profile/)
+  assert.deepEqual(await browser.request('tab-a', 'emulation', { enabled: false }), { enabled: false })
+  assert.equal(events.some(([, event]) => event === 'state' || event === 'frame'), false)
+})
+
+test('responsive emulation retains a CSS viewport, native touch and clean X-ray evidence across rotation and navigation', async t => {
+  const base = await fixture(t)
+  const child = launch(await profile(t))
+  const portrait = { width: 390, height: 844 }
+  const landscape = { width: 844, height: 390 }
+  const desktop = { width: 700, height: 540 }
+  const url = base + '/device-portrait'
+  const settings = { enabled: true, ...portrait, scale: 0.5, dpr: 2, uaProfile: 'android-mobile',
+    touch: true, mobile: true, xray: false, rulers: true }
+  const frame = (start, check) => waitFor(() => child.events.slice(start).find(e => e.session === 'tab-a' && e.event === 'frame' && check(e.data))?.data)
+  const metrics = value => waitFor(async () => (await child.call('snapshot')).text.includes(value))
+  const rect = { x: 40, y: 70, width: 120, height: 44 }
+  assert.deepEqual(await child.call('emulation', settings), settings)
+  assert.equal(child.events.some(e => e.event === 'state'), false)
+  assert.equal((await child.send('emulation', { ...settings, localOnly: true })).ok, false)
+  await child.call('visibility', { visible: true })
+  await child.call('resize', { ...desktop, scale: 1 })
+  await child.call('navigate', { url })
+  await metrics('390/844/390/844/2/5/true/')
+  const orientation = (await child.call('snapshot')).text.match(/true\/([\w-]+)/)[1]
+  const firstDocument = child.events.length
+  await child.call('resize', { ...desktop, scale: 1.25 })
+  const before = await frame(firstDocument, f => f.viewport.width === 390 && f.viewport.height === 844 && f.width > 390)
+  assert.equal(before.xray, undefined)
+  const evidence = await child.call('screenshot', { rect })
+  assert.deepEqual([evidence.width, evidence.height], [120, 44])
+
+  const toggled = child.events.length
+  await child.call('emulation', { ...settings, xray: true })
+  const outlined = await frame(toggled, f => f.png !== before.png)
+  assert.equal(outlined.xray, undefined)
+  const picked = await child.call('pick', { x: 41, y: 71 })
+  assert.deepEqual(picked.element.rect, rect)
+  assert.equal(picked.element.styles['outline-color'], 'rgba(58, 150, 221, 0.72)')
+  assert.equal(picked.element.styles['outline-offset'], '-1px')
+  assert.deepEqual(await readFile(picked.screenshot.path), await readFile(evidence.path))
+
+  await child.call('inspect', { enabled: true })
+  const inspection = await child.call('pointer', { kind: 'click', x: 41, y: 71, viewport: portrait })
+  const selected = [{ selector: inspection.element.selector, selectionId: inspection.id }]
+  const selection = await child.call('screenshot', { url, selected })
+  assert.deepEqual(await readFile(selection.path), await readFile(evidence.path))
+  await child.call('emulation', { ...settings, scale: 1.5, xray: true })
+  const manuallyScaled = await child.call('screenshot', { url, selected })
+  assert.deepEqual(await readFile(manuallyScaled.path), await readFile(evidence.path))
+  assert.equal((await child.call('snapshot')).elements[0].text, 'Device target')
+  await child.call('inspect', { enabled: false })
+  await child.call('pointer', { kind: 'down', x: 41, y: 71, viewport: portrait })
+  await child.call('pointer', { kind: 'up', x: 41, y: 71, viewport: portrait })
+  await waitFor(async () => (await child.call('snapshot')).elements[0].text === 'Clicked')
+  assert.ok((await child.call('console')).some(e => e.text === 'device pointer: touch'))
+
+  const rotated = child.events.length
+  await child.call('emulation', { ...settings, ...landscape, scale: 'fit', xray: true })
+  await child.call('navigate', { url: base + '/device-landscape' })
+  await metrics(`844/390/844/390/2/5/true/${orientation}`)
+  const fresh = await frame(rotated, f => f.viewport.width === 844)
+  assert.deepEqual(fresh.viewport, landscape)
+  assert.equal(fresh.visualScale, 1)
+  const landscapePick = await child.call('pick', { x: 171, y: 71 })
+  assert.equal(landscapePick.element.selector, '#landscape')
+  assert.equal(landscapePick.element.styles['outline-style'], 'solid')
+  assert.equal((await child.send('screenshot', { url, selected })).ok, false)
+
+  await child.call('emulation', { ...settings, xray: true })
+  const noMeta = child.events.length
+  await child.call('navigate', { url: base + '/device-no-meta' })
+  assert.ok((await frame(noMeta, f => f.viewport.width === portrait.width && f.visualScale < 1)).visualScale > 0)
+  const afterNoMeta = (await child.call('snapshot')).elements[0]
+  // Chromium shrinks a 980 CSS px layout to the screen on a mobile page
+  // without a viewport meta tag. All preview tools follow that visual result.
+  assert.ok(afterNoMeta.rect.width < 60)
+  const point = { x: afterNoMeta.rect.x + 3, y: afterNoMeta.rect.y + 3 }
+  assert.equal((await child.call('pick', point)).element.selector, '#portrait')
+  const mobileCrop = await child.call('screenshot', { rect: { ...point, width: 20, height: 10 } })
+  assert.ok(mobileCrop.width >= 20 && mobileCrop.width <= 21)
+  await child.call('pointer', { kind: 'click', ...point, viewport: portrait })
+  await waitFor(async () => (await child.call('snapshot')).elements[0].text === 'Clicked')
+  await child.call('emulation', { ...settings, ...landscape, xray: true })
+  await child.call('navigate', { url: base + '/device-landscape' })
+
+  await child.call('visibility', { visible: false })
+  const hidden = child.events.length
+  await child.call('visibility', { visible: true }, 'tab-b')
+  await child.call('navigate', { url }, 'tab-b')
+  await waitFor(() => child.events.slice(hidden).find(e => e.session === 'tab-b' && e.event === 'frame'))
+  assert.equal(child.events.slice(hidden).some(e => e.session === 'tab-a' && e.event === 'frame'), false)
+  assert.notEqual((await child.call('pick', { x: 41, y: 71 }, 'tab-b')).element.styles['outline-style'], 'solid')
+  await child.call('visibility', { visible: false }, 'tab-b')
+  const resumed = child.events.length
+  await child.call('visibility', { visible: true })
+  await frame(resumed, f => f.viewport.width === 844)
+  assert.equal((await child.call('pick', { x: 171, y: 71 })).element.styles['outline-style'], 'solid')
+
+  const disabled = child.events.length
+  await child.call('emulation', { enabled: false })
+  const normal = await frame(disabled, f => f.viewport.width === desktop.width)
+  assert.deepEqual(normal.viewport, desktop)
+  assert.equal(normal.xray, undefined)
+  await metrics('700/540/700/540/1/0/false/')
+  assert.notEqual((await child.call('pick', { x: 171, y: 71 })).element.styles['outline-style'], 'solid')
+})
+
+test('device presets change request and navigator UA, preserve exact DPR, and restore Chromium defaults', async t => {
+  const headers = new Map()
+  const base = await fixture(t, (url, requestHeaders) => headers.set(url, requestHeaders['user-agent']))
+  const child = launch(await profile(t))
+  const desktop = { width: 700, height: 540 }
+  const settings = { enabled: true, width: 412, height: 923, mobile: true, touch: true }
+  await child.call('visibility', { visible: true })
+  await child.call('resize', desktop)
+  const navigate = async path => {
+    await child.call('navigate', { url: base + path })
+    const result = await waitFor(async () => {
+      const { text } = await child.call('snapshot')
+      return text.includes('Device target') && text
+    })
+    return [headers.get(path), result]
+  }
+  const [nativeUA, nativeText] = await navigate('/device-native')
+  assert.ok(nativeUA)
+  const check = async (profile, dpr, ua, input = {}) => {
+    await child.call('emulation', { ...settings, uaProfile: profile, dpr, ...input })
+    const [requestUA, text] = await navigate('/device-' + profile)
+    assert.match(requestUA, ua)
+    assert.ok(text.includes(requestUA), 'navigator and HTTP UA should agree')
+    assert.match(text, new RegExp(`/${dpr || 1}/${input.touch === false ? 0 : 5}/`))
+  }
+  await check('pixel-10', 2.625, /Android 16; Pixel 10.*Mobile/)
+  await check('galaxy-s25-ultra', 2.8125, /Android 16; SM-S938B.*Mobile/)
+  await check('iphone-17', 3, /iPhone.*Mobile.*Safari/)
+  await check('ipad-mini', 2, /iPad.*Mobile.*Safari/)
+  await check('ipad-air-11', 2, /Macintosh.*Safari/)
+  await check('none', 0, new RegExp(nativeUA.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')), { mobile: false, touch: false })
+  await child.call('emulation', { ...settings, uaProfile: 'android-mobile', dpr: 2 })
+  await child.call('emulation', { enabled: false })
+  const [restored, restoredText] = await navigate('/device-restored')
+  assert.equal(restored, nativeUA)
+  assert.equal(restoredText, nativeText)
+  await child.call('emulation', { ...settings, uaProfile: 'android-mobile', dpr: 2 })
+  await child.call('close')
+  await child.call('visibility', { visible: true })
+  await child.call('resize', desktop)
+  const [reopened, reopenedText] = await navigate('/device-reopened')
+  assert.equal(reopened, nativeUA)
+  assert.equal(reopenedText, nativeText)
+})
 
 test('display raster follows fractional and 2x monitor scale without changing CSS picks or evidence', async t => {
   const base = await fixture(t)
@@ -351,7 +541,7 @@ test('design hover, nested selection, and live geometry stay on the page without
   await child.call('key', { kind: 'press', key: 'Escape' })
   assert.equal((await child.call('state')).inspecting, false)
   await pointer('click', 140, 58)
-  assert.ok((await child.call('console')).some(e => e.text === 'clicked: leaf'))
+  await waitFor(async () => (await child.call('console')).some(e => e.text === 'clicked: leaf'))
 })
 
 test('leaving, hiding, and replacing a design session retire its old geometry', async t => {

@@ -155,9 +155,16 @@ remembers the selected address after restarting, but not the tabs or history.
 
 The docked Browser can expand and restore its width, or hide without closing
 its pages. Edit the address and press Enter. **Browser options** contains
-**Design mode**, **Network**, and **Restart preview**. The toolbar has **Device
-preview** (a phone-sized live viewport, not device emulation) and an on-demand
-**Console**. In narrow panels both move into Browser options.
+**Design mode**, **Console** and **Network** snapshots, and **Restart preview**.
+**Device preview** adds device presets, rotation, and Fit or fixed zoom.
+Choose **Responsive** to edit dimensions or drag a preview edge or corner.
+**X-ray** outlines elements and **Rulers** show CSS pixels. In wide panels,
+open the **DPR · Touch** readout for both settings. **DevTools** opens Chromium's
+inspector beside the selected live HTTP(S) page. Drag the divider to resize it. Switch
+tabs and return to restore the same inspector. On Windows, use F12 or
+Ctrl+Shift+I to toggle it. DevTools is a manual Browser control and does not
+extend the loopback-only agent commands.
+In narrow panels, Device preview and DevTools move into Browser options.
 
 **Design mode** opens an annotation bar. Click an element to write a comment
 beside it, or drag to capture a region. Plain click replaces an empty pick or

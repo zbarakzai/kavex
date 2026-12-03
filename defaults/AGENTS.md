@@ -337,11 +337,20 @@ a fresh blank tab. Hiding the panel keeps the live tabs. Kavex remembers the
 selected address after restart, but not the tab set or history. Reload retries
 a lost server at the same URL.
 In browsing mode, the top row has page tabs, **+** and panel controls. Edit the
-address in the second row and press Enter. **Device preview** narrows the live
-viewport without emulating a phone. **Console** opens only on demand. **Browser
-options** contains **Design mode**, **Network**, and **Restart preview**, plus
-Console and Device preview in narrow panels. Network shows metadata, not bodies
-or headers.
+address in the second row and press Enter. **Device preview** adds a row with
+device presets and rotation. Choose **Responsive** to edit the CSS dimensions
+or drag the preview edges and corners. **Fit** shows the calculated zoom, or
+pick a fixed percentage without changing the page's layout size. **X-ray**
+outlines elements and **Rulers** show CSS pixels. In wider panels, open the
+**DPR · Touch** readout to change the pixel ratio or toggle touch.
+
+**DevTools** docks Chromium's inspector to the right of the selected live
+HTTP(S) preview. Drag the divider to resize it. Switching tabs hides the
+inspector without closing it. On Windows use F12 or Ctrl+Shift+I to toggle
+DevTools. This is a manual Browser control and does not extend agent access.
+**Browser options** contains **Design mode**, **Console** and **Network** snapshots, and
+**Restart preview**, plus Device preview and DevTools in narrow panels. The
+Network snapshot shows metadata, not bodies or headers.
 
 The browsing toolbar shows **Design mode** (a picker icon in narrow panels)
 until notes are queued, when that slot shows the counted **Send** button.

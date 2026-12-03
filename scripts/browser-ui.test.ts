@@ -1,5 +1,16 @@
 import { beforeEach, expect, mock, test } from "bun:test";
 import { noteMessage, screenshotPaths } from "../defaults/mods/browser/state.js";
+import { deviceGrips } from "../defaults/mods/browser/device.js";
+
+test("responsive grips use the clipped native projection for the matching viewport", () => {
+  const stage = { width: 600, height: 400 }, device = { width: 412, height: 915 };
+  const frame = { x: 95, y: 10, width: 410, height: 380 };
+  const layout = { ...device, scale: 1, frame };
+  const grips = deviceGrips(stage, device, 1, layout);
+  expect(grips).toHaveLength(8);
+  expect(grips.find(grip => grip.id === "e")).toMatchObject({ x: 505, y: 10, h: 380 });
+  expect(deviceGrips(stage, device, 1, { ...layout, height: 412 }).find(grip => grip.id === "e")?.x).toBe(506);
+});
 
 type Call = { method: string; params?: unknown };
 let calls: Call[], commands: unknown[], sends: string[][], tasks: Promise<unknown>[];
@@ -23,6 +34,12 @@ let overlayPointerHandlers: Map<string, ClickHandler>;
 let keyHandlers: Map<string, ClickHandler>;
 let focusedHandle: object | undefined;
 let renderedSvg: Set<string>;
+let dockRequests: { tab: string; method: string }[];
+let openDevTools: (tab: string) => Promise<{ surfaceId: string }>;
+let setEmulation: (params: unknown) => Promise<unknown>;
+let surfaceIds: string[];
+let browserFocusIds: string[];
+let moveHandlers: Map<string, ClickHandler>;
 let renderedText: Set<string>;
 let renderedIds: Set<string>;
 let renderedLabels: Map<string, string>;
@@ -31,14 +48,23 @@ let renderedSizing: Map<string, Record<string, unknown>>;
 let keyBindings: {keystroke: string; action: string; context?: string}[];
 let actionHandlers: Map<string, ClickHandler>;
 let noteKeyContext: string | undefined;
+// Only use cursor styles exposed by the Browser mod's GPUI shell bindings.
+// Rust CursorStyle variants are not automatically exposed as builder methods.
+const browserCursorMethods = new Set([
+  "cursor_pointer", "cursor_col_resize", "cursor_row_resize", "cursor_nwse_resize", "cursor_nesw_resize",
+]);
 function element(initialId?: string) {
   let id = initialId ?? "";
   const node: any = new Proxy({}, {
     get(_, key) {
+      if (typeof key === "string" && key.startsWith("cursor_") && !browserCursorMethods.has(key)) {
+        throw new TypeError(`unknown element method \`${key}\``);
+      }
       if (key === "when") return (s: boolean, f: (el: any) => any) => s ? f(node) : node;
       if (key === "id") return (value: string) => { id = value; renderedIds.add(value); return node; };
       if (key === "accessibility_label") return (label: string) => { renderedLabels.set(id, label); return node; };
       if (key === "on_click") return (handler: ClickHandler) => { clickHandlers.set(id, handler); return node; };
+      if (key === "on_mouse_move") return (handler: ClickHandler) => { moveHandlers.set(id, handler); return node; };
       if (key === "on_mouse_down" || key === "on_mouse_up") return (button: string, handler: ClickHandler) => {
         overlayPointerHandlers.set(`${id}:${key}:${button}`, handler);
         return node;
@@ -51,7 +77,7 @@ function element(initialId?: string) {
       if (key === "on_action") return (action: string, handler: ClickHandler) => { actionHandlers.set(action, handler); return node; };
       if (key === "key_context") return (context: string) => { noteKeyContext = context; return node; };
       if (key === "child") return (value: unknown) => { if (typeof value === "string") renderedText.add(value); return node; };
-      if (typeof key === "string" && ["bg", "border_1", "h", "max_w", "max_h", "size_full", "flex_none", "tab_index", "text_color", "overflow_y_scrollbar"].includes(key)) {
+      if (typeof key === "string" && ["absolute", "bg", "border_1", "w", "h", "max_w", "max_h", "size_full", "flex_none", "tab_index", "text_color", "overflow_y_scrollbar"].includes(key)) {
         return (value: unknown = true) => {
           if (id) renderedSizing.set(id, { ...renderedSizing.get(id), [key]: value });
           return node;
@@ -116,11 +142,15 @@ mock.module("gpui-kit", () => ({ View: class {}, div: element, svg: (path: strin
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: Field, TextareaState: InlineField,
   Input: { new: () => element("web-address-field") }, Textarea: { new: element } }));
 mock.module("herdr", () => ({
-  theme: () => ({}), BrowserSurface: { new: element },
+  theme: () => ({}), BrowserSurface: { new: (id: string) => { surfaceIds.push(id); return element(id); } },
   browserActivate: () => {}, browserRelease: () => {},
-  browserFocus: () => { focusCount++; },
+  browserFocus: (id: string) => { focusCount++; browserFocusIds.push(id); },
   browserRegion: (_id: string, active: boolean) => { regionMode.push(active); },
   browserRequest: async (_id: string, method: string, params: unknown) => {
+    if (method === "devtoolsOpen" || method === "devtoolsClose") {
+      dockRequests.push({ tab: _id, method });
+      return method === "devtoolsOpen" ? openDevTools(_id) : null;
+    }
     if (method === "screenshot" && (params as GroupRequest)?.selected) {
       groupRequests.push({ tab: _id, params: params as GroupRequest });
       return groupCapture(params as GroupRequest);
@@ -131,6 +161,7 @@ mock.module("herdr", () => ({
     }
     calls.push({ method, params });
     if (bridgeError) throw bridgeError;
+    if (method === "emulation") return setEmulation(params);
     if (method === "screenshot") return {path: "C:/scratch/region.png"};
     return method === "console" || method === "network" ? [] : state;
   },
@@ -175,6 +206,8 @@ function withCallContext<T>(run: (context: typeof cx) => T, base = cx): T {
 }
 function render(view: any) {
   clickHandlers.clear();
+  moveHandlers.clear();
+  surfaceIds.length = 0;
   overlayPointerHandlers.clear();
   keyHandlers.clear();
   actionHandlers.clear();
@@ -253,6 +286,12 @@ beforeEach(() => {
   hostPanel = { id: "panel", size: { px: 680 } };
   regionMode = []; copies = [];
   clickHandlers = new Map();
+  moveHandlers = new Map();
+  surfaceIds = [];
+  browserFocusIds = [];
+  dockRequests = [];
+  openDevTools = async tab => ({ surfaceId: `${tab}:devtools` });
+  setEmulation = async () => null;
   overlayPointerHandlers = new Map();
   keyHandlers = new Map(); focusedHandle = undefined; renderedSvg = new Set();
   actionHandlers = new Map(); keyBindings = [];
@@ -409,7 +448,7 @@ test("normal browsing can reopen and save a queued note without sending it", () 
   expect(sends).toEqual([]);
 });
 
-test("expand restores the panel width and narrow chrome keeps real preview and console actions in overflow", async () => {
+test("expand restores the panel width and narrow chrome keeps preview, DevTools, and console actions in overflow", async () => {
   const view = open();
   view.tab.started = true;
   view.receive({ event: "state", data: state }, cx);
@@ -422,12 +461,16 @@ test("expand restores the panel width and narrow chrome keeps real preview and c
   render(view);
   expect(renderedIds.has("browser-address")).toBe(true);
   expect(renderedIds.has("browser-device")).toBe(false);
+  expect(renderedIds.has("browser-devtools")).toBe(false);
   expect(renderedIds.has("browser-console")).toBe(false);
   click(view, "browser-overflow");
   click(view, "browser-device");
   render(view);
-  expect(renderedSizing.get("browser-page-frame")).toMatchObject({ max_w: 390, max_h: 844 });
+  expect(renderedIds.has("browser-device-toolbar")).toBe(true);
+  expect(renderedSizing.get("browser-page-frame")?.max_w).toBeUndefined();
   click(view, "browser-overflow");
+  render(view);
+  expect(renderedLabels.get("browser-devtools")).toBe("DevTools");
   click(view, "browser-console");
   await tasks.at(-1);
   expect(calls.at(-1)).toMatchObject({ method: "console" });
@@ -436,7 +479,263 @@ test("expand restores the panel width and narrow chrome keeps real preview and c
   expect(renderedIds.has("browser-diagnostics")).toBe(false);
   click(view, "browser-new-tab");
   render(view);
-  expect(renderedSizing.get("browser-page-frame")?.max_w).toBeUndefined();
+  expect(renderedIds.has("browser-device-toolbar")).toBe(false);
+});
+
+function liveBrowser() {
+  const view = open();
+  view.tab.started = true;
+  view.receive({ event: "state", data: state }, cx);
+  return view;
+}
+
+test("responsive toolbar applies CSS dimensions and toggles native display overlays independently", async () => {
+  const view = liveBrowser();
+  view.chromeWidth = 660;
+  click(view, "browser-device");
+  await tasks.at(-1);
+  const last = () => calls.filter(call => call.method === "emulation").at(-1)?.params;
+  expect(last()).toEqual({ enabled: true, width: 412, height: 915, scale: "fit", dpr: 2, touch: true, mobile: true, uaProfile: "android-mobile", xray: false, rulers: false });
+  render(view);
+  expect(renderedIds.has("browser-device-toolbar")).toBe(true);
+  expect(renderedText.has("DPR 2 · Touch")).toBe(true);
+  expect(renderedIds.has("browser-device-touch")).toBe(false);
+  expect(renderedSizing.get("browser-device-dpr")?.bg).toBeUndefined();
+  view.chromeWidth = 540;
+  render(view);
+  expect(renderedSizing.get("browser-device-preset")?.w).toBe(83);
+  expect(renderedText.has("DPR 2 · Touch")).toBe(true);
+  expect(renderedLabels.get("browser-device-rulers")).toBe("Rulers");
+  expect(surfaceIds).toEqual(["preview"]);
+  click(view, "browser-device-xray");
+  await tasks.at(-1);
+  expect(last()).toMatchObject({ xray: true, rulers: false });
+  click(view, "browser-device-rulers");
+  await tasks.at(-1);
+  expect(last()).toMatchObject({ xray: true, rulers: true });
+  render(view);
+  expect(renderedSizing.get("browser-device-xray")?.bg).toBe("#3697df");
+  expect(renderedSizing.get("browser-device-rulers")?.bg).toBe("#3697df");
+  click(view, "browser-device-dpr");
+  click(view, "browser-device-dpr-touch");
+  await tasks.at(-1);
+  expect(last()).toMatchObject({ touch: false, mobile: true });
+  expect(render(view).has("DPR 2 · Touch off")).toBe(true);
+  click(view, "browser-device-dpr");
+  click(view, "browser-device-dpr-3");
+  await tasks.at(-1);
+  expect(last()).toMatchObject({ dpr: 3 });
+  click(view, "browser-device");
+  await tasks.at(-1);
+  expect(last()).toEqual({ enabled: false });
+  click(view, "browser-device");
+  await tasks.at(-1);
+  expect(last()).toMatchObject({ enabled: true, dpr: 3, xray: false, rulers: false });
+});
+
+test("presets, rotated and edited viewports, and Fit use CSS units independently of zoom", async () => {
+  const view = liveBrowser();
+  click(view, "browser-device");
+  await tasks.at(-1);
+  click(view, "browser-device-preset");
+  const presets = ["390 × 844", "402 × 874", "440 × 956", "466 × 678", "951 × 669", "412 × 923", "384 × 832",
+    "744 × 1133", "820 × 1180", "1032 × 1376", "1366 × 768", "1920 × 1080"];
+  expect([...render(view)].filter(text => presets.includes(text))).toEqual(presets);
+  click(view, "browser-device-preset-iphone-duo-open");
+  await tasks.at(-1);
+  const last = () => calls.filter(call => call.method === "emulation").at(-1)?.params;
+  expect(last()).toMatchObject({ width: 951, height: 669, dpr: 3, mobile: true, uaProfile: "iphone-duo" });
+  render(view);
+  expect(renderedLabels.has("browser-device-width")).toBe(false);
+  expect(renderedLabels.has("browser-device-height")).toBe(false);
+  click(view, "browser-device-rotate");
+  await tasks.at(-1);
+  expect(last()).toMatchObject({ width: 669, height: 951 });
+  click(view, "browser-device-preset");
+  click(view, "browser-device-preset-responsive");
+  await tasks.at(-1);
+  expect(last()).toMatchObject({ width: 669, height: 951, uaProfile: "android-mobile" });
+  view.deviceInputs.width.set_value("infinite");
+  withCallContext(cx => view.deviceInputs.width.listeners.get("submit")({}, cx));
+  expect(view.deviceInputs.width.value()).toBe("669");
+  view.deviceInputs.width.set_value("427.6");
+  withCallContext(cx => view.deviceInputs.width.listeners.get("blur")({}, cx));
+  await tasks.at(-1);
+  expect(last()).toMatchObject({ width: 428, height: 951 });
+  view.receive({ event: "emulation-layout", data: { width: 428, height: 951, scale: 0.6638 } }, cx);
+  click(view, "browser-device-scale");
+  expect(render(view).has("66%")).toBe(true);
+  expect(renderedSizing.get("browser-device-menu-scale")).toMatchObject({ absolute: true });
+  expect(renderedSizing.get("browser-device-menu-scale")?.overflow_y_scrollbar).toBeUndefined();
+  expect(renderedSizing.get("browser-device-menu-list-scale")).toMatchObject({ overflow_y_scrollbar: true });
+  expect(["50%", "75%", "100%", "125%", "150%"].every(label => renderedText.has(label))).toBe(true);
+  click(view, "browser-device-scale-125");
+  await tasks.at(-1);
+  expect(last()).toMatchObject({ width: 428, height: 951, scale: 1.25 });
+  click(view, "browser-device-preset");
+  click(view, "browser-device-preset-desktop");
+  await tasks.at(-1);
+  expect(last()).toMatchObject({ width: 1080, height: 1920, scale: 1.25, dpr: 0, uaProfile: "none", mobile: false, touch: false });
+  for (const [id, dpr, uaProfile] of [["pixel-10", 2.625, "pixel-10"], ["galaxy-s25-ultra", 2.8125, "galaxy-s25-ultra"], ["ipad-air-11", 2, "ipad-air-11"], ["ipad-pro-13", 2, "ipad-pro-13"]]) {
+    click(view, "browser-device-preset");
+    click(view, "browser-device-preset-" + id);
+    await tasks.at(-1);
+    expect(last()).toMatchObject({ dpr, uaProfile, touch: true });
+  }
+});
+
+test("DevTools keeps the same surface when switching tabs and resizes from the 500 px default", async () => {
+  const view = liveBrowser();
+  view.chromeWidth = 900;
+  click(view, "browser-device");
+  await tasks.at(-1);
+  click(view, "browser-devtools");
+  await tasks.at(-1);
+  render(view);
+  expect(surfaceIds).toEqual(["preview", "preview:devtools"]);
+  const width = renderedSizing.get("browser-devtools-dock")?.w as number;
+  expect(width).toBe(500);
+  const start = overlayPointerHandlers.get("browser-devtools-splitter:on_mouse_down:left")!;
+  withCallContext(cx => start({ position: { x: 300 } }, cx));
+  render(view);
+  const drag = moveHandlers.get("browser-devtools-drag")!;
+  withCallContext(cx => drag({ position: { x: 450 } }, cx));
+  render(view);
+  expect(renderedSizing.get("browser-devtools-dock")?.w).toBe(width - 150);
+  withCallContext(cx => overlayPointerHandlers.get("browser-devtools-drag:on_mouse_up:left")!({}, cx));
+  const key = (key: string) => {
+    render(view);
+    withCallContext(cx => keyHandlers.get("browser-devtools-splitter")!({ key }, cx));
+    render(view);
+    return renderedSizing.get("browser-devtools-dock")?.w;
+  };
+  expect(key("left")).toBe(360);
+  expect(key("right")).toBe(350);
+  expect(key("home")).toBe(200);
+  expect(key("end")).toBe(694);
+  expect(open().dockWidth).toBe(694);
+  view.receive({ event: "emulation-layout", data: { width: 412, height: 915, scale: 0.43 } }, cx);
+  click(view, "browser-device-scale");
+  expect(render(view).has("43%")).toBe(true);
+  click(view, "browser-new-tab");
+  await Promise.resolve();
+  expect(dockRequests).toEqual([{ tab: "preview", method: "devtoolsOpen" }]);
+  render(view);
+  expect(surfaceIds).toEqual([]);
+  click(view, "browser-tab-preview");
+  render(view);
+  expect(surfaceIds).toEqual(["preview", "preview:devtools"]);
+  expect(renderedIds.has("browser-device-toolbar")).toBe(true);
+});
+
+test("a late or failed DevTools open never mounts on another tab, and frontend close removes the dock", async () => {
+  const view = liveBrowser();
+  let finish!: (value: { surfaceId: string }) => void;
+  openDevTools = () => new Promise(resolve => { finish = resolve; });
+  click(view, "browser-devtools");
+  const opening = tasks.at(-1);
+  click(view, "browser-new-tab");
+  finish({ surfaceId: "preview:devtools" });
+  await opening;
+  render(view);
+  expect(surfaceIds).toEqual([]);
+  click(view, "browser-tab-preview");
+  render(view);
+  expect(surfaceIds).toEqual(["preview", "preview:devtools"]);
+  click(view, "browser-devtools");
+  await tasks.at(-1);
+  openDevTools = async () => { throw new Error("DevTools cannot attach"); };
+  click(view, "browser-devtools");
+  await tasks.at(-1);
+  expect(render(view).has("DevTools cannot attach")).toBe(true);
+  expect(surfaceIds).toEqual(["preview"]);
+  openDevTools = async tab => ({ surfaceId: `${tab}:devtools` });
+  click(view, "browser-devtools");
+  await tasks.at(-1);
+  view.receive({ event: "devtools", data: { open: false } }, cx);
+  render(view);
+  expect(surfaceIds).toEqual(["preview"]);
+});
+
+test("chrome and guest DevTools shortcuts toggle the active inspector and focus a keyboard open", async () => {
+  const view = liveBrowser();
+  withCallContext(cx => view.key({ key: "F12", modifiers: {} }, cx));
+  await tasks.at(-1);
+  timers.at(-1)!();
+  expect(browserFocusIds.at(-1)).toBe("preview:devtools");
+  view.receive({ event: "shortcut", data: { key: "devtools" } }, cx);
+  await tasks.at(-1);
+  render(view);
+  expect(surfaceIds).toEqual(["preview"]);
+  withCallContext(cx => view.key({ key: "I", modifiers: { control: true, shift: true } }, cx));
+  await tasks.at(-1);
+  render(view);
+  expect(surfaceIds).toEqual(["preview", "preview:devtools"]);
+});
+
+test("Responsive has eight grips and dragging a corner resizes both CSS axes around the center", async () => {
+  const view = liveBrowser();
+  view.previewSize = { width: 900, height: 1000 };
+  click(view, "browser-device");
+  await tasks.at(-1);
+  view.receive({ event: "emulation-layout", data: { width: 412, height: 915, scale: 1 } }, cx);
+  render(view);
+  const axes = ["n", "ne", "e", "se", "s", "sw", "w", "nw"];
+  expect(axes.every(axis => renderedIds.has("browser-device-grip-" + axis))).toBe(true);
+  withCallContext(cx => overlayPointerHandlers.get("browser-device-grip-se:on_mouse_down:left")!({ position: { x: 600, y: 900 } }, cx));
+  render(view);
+  withCallContext(cx => moveHandlers.get("browser-device-drag")!({ position: { x: 615, y: 920 } }, cx));
+  await tasks.at(-1);
+  expect(calls.at(-1)?.params).toMatchObject({ width: 442, height: 955 });
+  render(view);
+  withCallContext(cx => overlayPointerHandlers.get("browser-device-drag:on_mouse_up:left")!({}, cx));
+  view.deviceInputs.width.set_value("-500");
+  withCallContext(cx => view.deviceInputs.width.listeners.get("submit")({}, cx));
+  await tasks.at(-1);
+  expect(calls.at(-1)?.params).toMatchObject({ width: 50, height: 955 });
+  click(view, "browser-device-preset");
+  click(view, "browser-device-preset-ipad-mini");
+  render(view);
+  expect(axes.some(axis => renderedIds.has("browser-device-grip-" + axis))).toBe(false);
+});
+
+test("manual emulation projects a Design Mode card into the visible preview, never its clipped content", () => {
+  const view = liveBrowser();
+  const device = view.tab.device;
+  view.tab.device = { ...device, width: 600, height: 800, scale: 1.25 };
+  view.tab.devicePreview = true;
+  view.previewSize = { width: 460, height: 500 };
+  view.page.inspecting = true;
+  view.receive({ event: "selection", data: {
+    kind: "pick", url: state.url, viewport: { width: 600, height: 800 },
+    element: { tag: "button", selector: "#offscreen", rect: { x: 550, y: 100, width: 40, height: 32 } },
+  } }, cx);
+  render(view);
+  expect(renderedIds.has("browser-note-dock")).toBe(true);
+  view.receive({ event: "selection", data: {
+    kind: "anchor", viewport: { width: 600, height: 800 },
+    element: { tag: "button", selector: "#offscreen", rect: { x: 105, y: 160, width: 40, height: 32 } },
+  } }, cx);
+  render(view);
+  expect(renderedIds.has("browser-anchored-editor")).toBe(true);
+});
+
+test("rapid responsive changes apply the latest full profile after a slow request", async () => {
+  const view = liveBrowser();
+  let finish!: (value: unknown) => void;
+  setEmulation = () => new Promise(resolve => { finish = resolve; });
+  click(view, "browser-device");
+  const applying = tasks.at(-1);
+  click(view, "browser-device-rotate");
+  click(view, "browser-device-rulers");
+  click(view, "browser-device");
+  expect(calls.filter(call => call.method === "emulation")).toHaveLength(1);
+  setEmulation = async () => null;
+  finish(null);
+  await applying;
+  expect(calls.filter(call => call.method === "emulation").map(call => call.params)).toEqual([
+    expect.objectContaining({ enabled: true, width: 412, height: 915 }), { enabled: false },
+  ]);
 });
 
 test("direct filing takes one fresh crop after resize and debounces duplicate Enter", async () => {
@@ -1438,6 +1737,7 @@ test("diagnostic buttons load, refresh and close logs, and restart the preview",
   view.addressInput.set_value("localhost:5173");
   submitAddress(view);
   await tasks.at(-1);
+  openMenu(view, "browser");
   click(view, "browser-console");
   await tasks.at(-1);
   expect(view.diagnostic).toBe("console");

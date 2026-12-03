@@ -82,6 +82,23 @@ It requires a visible tab and a loopback destination, but not a previously
 local page. The redirect guard is installed before navigating. Resize and
 visibility can configure an unopened tab without restoring its last address.
 
+## Private DevTools dock
+
+The shipped Browser mod can open Chromium DevTools for the selected live
+HTTP(S) tab. `devtoolsOpen` returns `{surfaceId: "<tab>:devtools"}` after the
+bundled frontend receives its first document from Chromium. The surface ID is
+for rendering and focus, not a session ID. `devtoolsFrame` events and the
+`devtoolsResize`, `devtoolsPointer`, `devtoolsKey`, and `devtoolsText` methods
+use the owner tab ID. Switching tabs pauses frames and input without closing
+the inspector. `devtoolsClose`, owner teardown, or navigation away from an
+eligible HTTP(S) page closes the dock.
+
+The frontend runs in a separate Chromium context. Its resources come from the
+matching Chromium pack, and Playwright intercepts its WebSocket locally. No
+debugging port or generic CDP method is exposed. The bridge attaches to the
+owner page, never a sibling tab or the browser itself. Local agent and CLI
+commands cannot open or drive the dock and keep their loopback-only scope.
+
 ## Platform integration
 
 - The matching runtime is Playwright Core 1.65.2 and Chromium Headless
@@ -96,10 +113,9 @@ visibility can configure an unopened tab without restoring its last address.
 
 - Chromium's sandbox is enabled. Device permissions, downloads and external
   protocols are not bridged through this helper.
-- The snapshot and picker cover the top-level document using fixed code in
-  a Chromium isolated world. No caller-supplied JavaScript is run, and no
-  API is injected into the website. A nested frame is represented by its
-  iframe element.
+- The agent snapshot and Design Mode picker cover the top-level document using
+  fixed code in a Chromium isolated world. They do not run caller-supplied
+  JavaScript or inject an API into the website. A nested frame is represented
+  by its iframe element.
 - The browser service is not a replacement for an OS browser. OS file dialogs,
-  browser extensions and Chromium's top-level developer-tools UI are not
-  provided by this helper.
+  browser extensions and a separate native Chromium window are not provided.

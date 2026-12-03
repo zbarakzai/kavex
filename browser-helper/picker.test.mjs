@@ -14,10 +14,12 @@ async function fixture(t, react = false) {
   const url = 'http://localhost/example'
   let viewport = { width: 480, height: 300 }
   let scroll = 0
+  let dpr = 1
+  let pageScale = 1
   let duringCrop
   let duringDisplay
   let displayPngSize = () => 24
-  const events = [], pageInput = [], frames = [], displayClips = [], metrics = []
+  const events = [], pageInput = [], frames = [], displayClips = [], metrics = [], touchEvents = []
   const element = (localName, id, parentElement, x, y, width, height) => {
     const node = {
       localName, id, parentElement, innerText: 'Fixture', children: [], attributes: [],
@@ -30,7 +32,7 @@ async function fixture(t, react = false) {
   const body = element('body', '', null, 0, 0, 500, 800)
   const container = element('button', 'outer', body, 20, 60, 180, 64)
   let leaf = element('span', 'leaf', container, 40, 80, 45, 24)
-  const world = createContext({ CSS: { escape: text => text }, scrollX: 0, scrollY: 0,
+  const world = createContext({ CSS: { escape: text => text }, scrollX: 0, scrollY: 0, devicePixelRatio: 1,
     getComputedStyle: () => ({ visibility: 'visible', getPropertyValue: name => name === 'display' ? 'block' : '' }), document: {
     body, documentElement: body,
     elementFromPoint: (x, y) => [leaf, container].find(el => {
@@ -58,15 +60,22 @@ async function fixture(t, react = false) {
   })
   page.mainFrame = () => page
   const cdp = { send: async (method, params) => {
-    if (method === 'Emulation.setDeviceMetricsOverride') { metrics.push(params); return {} }
-    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { pageX: 0, pageY: scroll, scale: 1 } }
+    if (method === 'Emulation.setDeviceMetricsOverride') {
+      metrics.push(params)
+      world.devicePixelRatio = dpr = params.deviceScaleFactor || 1
+      return {}
+    }
+    if (method === 'Emulation.clearDeviceMetricsOverride') { world.devicePixelRatio = dpr = 1; return {} }
+    if (method === 'Emulation.setTouchEmulationEnabled') return {}
+    if (method === 'Input.dispatchTouchEvent') { touchEvents.push(params); return {} }
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { pageX: 0, pageY: scroll, scale: pageScale } }
     if (method === 'Page.captureScreenshot') {
       const { clip } = params
       displayClips.push(clip)
       await duringDisplay?.(clip)
       const png = Buffer.alloc(displayPngSize(clip))
-      png.writeUInt32BE(Math.round(clip.width * clip.scale), 16)
-      png.writeUInt32BE(Math.round(clip.height * clip.scale), 20)
+      png.writeUInt32BE(Math.round(clip.width * clip.scale * dpr), 16)
+      png.writeUInt32BE(Math.round(clip.height * clip.scale * dpr), 20)
       return { data: png.toString('base64') }
     }
     if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } }
@@ -96,7 +105,11 @@ async function fixture(t, react = false) {
   })
   t.after(async () => { view.dispose(); await rm(profile, { recursive: true, force: true }) })
   return {
-    view, page, url, events, overlays, pageInput, leaf, frames, displayClips, metrics,
+    view, page, url, events, overlays, pageInput, leaf, frames, displayClips, metrics, touchEvents,
+    visualScale: value => {
+      pageScale = value
+      world.visualViewport = { scale: value, offsetLeft: 0, offsetTop: 0 }
+    },
     duringCrop: hook => { duringCrop = hook },
     duringDisplay: hook => { duringDisplay = hook },
     displayPngSize: sizeFor => { displayPngSize = sizeFor },
@@ -104,6 +117,60 @@ async function fixture(t, react = false) {
     replaceLeaf: () => { leaf.isConnected = false; leaf = element('em', 'leaf', container, 44, 80, 45, 24) },
   }
 }
+
+test('responsive device chrome, pointer and annotation crops use different scale domains', async t => {
+  const { view, page, frames, displayClips, metrics, touchEvents, visualScale } = await fixture(t)
+  const desktop = { width: 740, height: 600 }
+  await view.resize(desktop.width, desktop.height, 1.25)
+  visualScale(0.5)
+  const device = { width: 380, height: 850 }
+  await view.emulate({ enabled: true, ...device, scale: 0.5, dpr: 2, mobile: true, touch: true })
+  await view.resize(730, 610, 1.25)
+  assert.deepEqual(page.viewportSize(), device)
+  assert.equal(metrics.at(-1).deviceScaleFactor, 2)
+  assert.equal(metrics.at(-1).mobile, true)
+  assert.equal(metrics.at(-1).screenOrientation, undefined)
+  view.visibility(true)
+  await wait(200)
+  assert.deepEqual([frames[0].width, frames[0].height], [475, 1063])
+  assert.deepEqual(frames[0].viewport, device)
+  assert.equal(frames[0].visualScale, 0.5)
+  await view.pointer({ kind: 'down', x: 44, y: 43, viewport: device })
+  assert.deepEqual(touchEvents.at(-1).touchPoints, [{ x: 88, y: 86 }])
+  view.visibility(false)
+  assert.equal(touchEvents.at(-1).type, 'touchCancel')
+  view.visibility(true)
+  view.inspect(true)
+  const selection = await view.pointer({ kind: 'click', x: 44, y: 43, viewport: device })
+  assert.equal(selection.element.selector, '#leaf')
+  assert.deepEqual({ ...selection.element.rect }, { x: 40, y: 40, width: 22.5, height: 12 })
+  assert.deepEqual([selection.screenshot.width, selection.screenshot.height], [23, 12])
+  assert.ok(displayClips.some(clip => clip.x === 80 && clip.y === 80 && clip.scale === 0.25))
+  await view.emulate({ enabled: false })
+  assert.deepEqual(page.viewportSize(), { width: 730, height: 610 })
+  assert.equal(metrics.at(-1).deviceScaleFactor, 0)
+  assert.equal(metrics.at(-1).mobile, false)
+})
+
+test('a page click waits until Chromium restores its temporary capture surface', async t => {
+  const { view, pageInput, duringDisplay } = await fixture(t)
+  let captureStarted, finishCapture
+  const started = new Promise(resolve => { captureStarted = resolve })
+  const release = new Promise(resolve => { finishCapture = resolve })
+  duringDisplay(() => { captureStarted(); return release })
+  await view.resize(480, 300, 2)
+  view.visibility(true)
+  await started
+  const click = view.pointer({ kind: 'click', x: 100, y: 100 })
+  try {
+    await wait(0)
+    assert.deepEqual(pageInput, [])
+  } finally {
+    finishCapture()
+    await click
+  }
+  assert.deepEqual(pageInput, ['click'])
+})
 
 test('display scale is independent of CSS geometry and respects the frame dimension cap', async t => {
   const { view, page, frames, displayClips, metrics } = await fixture(t)
@@ -116,7 +183,7 @@ test('display scale is independent of CSS geometry and respects the frame dimens
   await view.resize(480, 300, 2)
   await eventually(() => frames.at(-1).width === 960)
   assert.deepEqual(page.viewportSize(), viewport)
-  assert.deepEqual(metrics.map(m => [m.width, m.height, m.deviceScaleFactor]), [[480, 300, 1]])
+  assert.deepEqual(metrics.map(m => [m.width, m.height, m.deviceScaleFactor]), [[480, 300, 0]])
   assert.deepEqual(displayClips.at(-1), { x: 0, y: 0, width: 480, height: 300, scale: 2 })
   await view.pointer({ kind: 'wheel', x: 50, y: 90, deltaY: 24 })
   await eventually(() => displayClips.at(-1).y === 24)
@@ -129,7 +196,7 @@ test('display scale is independent of CSS geometry and respects the frame dimens
   await view.resize(1600, 1000, 4)
   await eventually(() => frames.at(-1).width === 4096)
   assert.deepEqual([frames.at(-1).height, frames.at(-1).viewport], [2560, { width: 1600, height: 1000 }])
-  assert.deepEqual(metrics.map(m => [m.width, m.height, m.deviceScaleFactor]), [[480, 300, 1], [1600, 1000, 1]])
+  assert.deepEqual(metrics.map(m => [m.width, m.height, m.deviceScaleFactor]), [[480, 300, 0], [1600, 1000, 0]])
 })
 
 test('a monitor change discards the in-flight raster and hidden resizes do not capture', async t => {

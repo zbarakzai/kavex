@@ -5,18 +5,21 @@ import { addressFor, cleanText, eligibleRecipients, errorHint, evidenceRect, fil
 import { noteAnchor } from "./note-anchor.js";
 import { insertChip, readComment, removeChip, seedComment } from "./note-runs.js";
 import { submitBrowserNotes } from "./delivery.js";
+import { clampDimension, cssDimension, DEVICE_DPRS, DEVICE_SCALES, DEVICES, deviceGrips, dockWidth, dprLabel, fitDevice, initialDevice, percent } from "./device.js";
 
 const EMPTY = { url: "", title: "", loading: false, canBack: false, canForward: false, error: null, inspecting: false };
 const ICONS = "mods/workspace-chrome/icons/heroicons/";
 const ADDRESS = "browser.last-address";
 const QUEUE = "browser.notes";
 const BATCH_MODE = "browser.batch-edits";
+const DEVTOOLS_WIDTH = "browser.devtools-width";
 const DESIGN = { surface: "#142531", accent: "#3697df", accent_foreground: "#ffffff", foreground: "#b4d5ef", hover: "#244256", dim: "#7994a7" };
 const CHROME = { tabs: "#141414", surface: "#191919", raised: "#262626", border: "#2c2c2c",
   foreground: "#e9e9e9", address: "#a6a6a6", muted: "#aaaaaa", dim: "#686868", hover: "#303030" };
 const CHROME_ICONS = "mods/workspace-chrome/icons/";
 const BROWSER_ICONS = "mods/browser/icons/";
-const PHONE = { width: 390, height: 844 };
+const deviceLabel = tab => tab.devicePreview ? "Return to desktop preview" : "Device preview";
+const devtoolsLabel = tab => tab.devtoolsWanted ? "Close DevTools" : "DevTools";
 const MAX_ELEMENTS = 12;
 const evidenceFor = (pin) => pin.kind === "element" ? (Array.isArray(pin.elements) && pin.elements.length ? pin.elements : [pin]) : [];
 const sameElement = (a, b) => a.selectionId && b.selectionId ? a.selectionId === b.selectionId
@@ -41,7 +44,8 @@ const saveValue = (key, value) => {
 };
 const makeTab = (id, lastAddress = "", saved = {}) => ({
   id, lastAddress, address: lastAddress, displayedAddress: lastAddress, editingAddress: false,
-  started: false, ...saved, page: { ...EMPTY, ...saved.page }, commandId: 0, diagnosticId: 0, filingRevision: 0,
+  started: false, devicePreview: false, ...saved, device: { ...initialDevice(), ...saved.device },
+  page: { ...EMPTY, ...saved.page }, commandId: 0, diagnosticId: 0, filingRevision: 0,
   // Browser session IDs may be reused after restart. Note scopes may not.
   noteScope: saved.noteScope ?? (Date.now().toString(36) + "-" + Math.random().toString(36).slice(2)),
   noteContexts: new Map(Object.entries(saved.noteTargets ?? {}).map(([space, target]) => [space, { target }])),
@@ -72,6 +76,21 @@ function pageOverlay(el) {
     el = el.on_mouse_down(button, stop).on_mouse_up(button, stop);
   }
   return el.on_scroll_wheel(stop);
+}
+
+function dragLayer(id, style, move, finish) {
+  const stop = (_event, cx) => { cx.stop_propagation(); finish(cx); };
+  return style(div().id(id).absolute().inset(0))
+    .on_mouse_move((event, cx) => { cx.stop_propagation(); move(event, cx); })
+    .on_mouse_up("left", stop).on_mouse_down("left", stop)
+    .on_hover((hovered, cx) => { if (!hovered) finish(cx); })
+    .on_mouse_down_out((_event, cx) => finish(cx));
+}
+
+function gripCursor(el, dx, dy) {
+  if (!dx) return el.cursor_row_resize();
+  if (!dy) return el.cursor_col_resize();
+  return dx === dy ? el.cursor_nwse_resize() : el.cursor_nesw_resize();
 }
 
 const RECIPIENT_ROW = 24, RECIPIENT_GAP = 2, RECIPIENT_PADDING = 3, RECIPIENT_MAX = 110;
@@ -116,13 +135,24 @@ export default class Browser extends View {
     this.handle = cx.focus_handle();
     this.browserOptionsFocus = cx.focus_handle();
     this.browserMenuFocus = cx.focus_handle();
+    this.deviceMenuFocus = cx.focus_handle();
+    this.deviceTriggerFocus = Object.fromEntries(["preset", "scale", "dpr"].map(key => [key, cx.focus_handle()]));
     const saved = readTabs();
     this.nextTabId = saved?.next ?? 0;
     this.tabs = saved?.tabs.map((tab) => makeTab(tab.id, tab.lastAddress, tab)) ?? [makeTab("preview", savedValue(ADDRESS))];
     this.tab = this.tabs.find((tab) => tab.id === saved?.active) ?? this.tabs[0];
+    this.deviceInputs = Object.fromEntries(["width", "height"].map(axis => {
+      const input = InputState.new({ value: String(this.tab.device[axis]) });
+      input.on("focus", (_e, cx) => this.closeDeviceMenu(cx));
+      input.on("submit", (_e, cx) => this.commitDeviceDimension(axis, cx));
+      input.on("blur", (_e, cx) => this.commitDeviceDimension(axis, cx));
+      return [axis, input];
+    }));
     this.queue = readQueue();
     this.pendingPins = new Set();
     this.batchEdits = savedValue(BATCH_MODE) === "true";
+    const dockWidth = Number(savedValue(DEVTOOLS_WIDTH));
+    this.dockWidth = Number.isFinite(dockWidth) && dockWidth > 0 ? dockWidth : undefined;
     this.designAnchor = null;
     this.region = false;
     this.addressFocused = false;
@@ -161,8 +191,8 @@ export default class Browser extends View {
   get sending() { return Boolean(noteBusy(this.noteContext())); }
 
   saveTabs() {
-    const tabs = this.tabs.map(({ id, lastAddress, address, displayedAddress, editingAddress, started, page, noteScope, noteContexts }) =>
-      ({ id, lastAddress, address, displayedAddress, editingAddress, started, page, noteScope,
+    const tabs = this.tabs.map(({ id, lastAddress, address, displayedAddress, editingAddress, started, page, noteScope, noteContexts, device, devicePreview }) =>
+      ({ id, lastAddress, address, displayedAddress, editingAddress, started, page, noteScope, device, devicePreview,
         noteTargets: Object.fromEntries([...noteContexts].filter(([, context]) => context.target).map(([id, context]) => [id, context.target])) }));
     try { sessionStorage.setItem("browser.tabs", JSON.stringify({ next: this.nextTabId, active: this.tab.id, tabs })); } catch {}
   }
@@ -172,6 +202,7 @@ export default class Browser extends View {
     this.watching = true;
     browserActivate(this.tab.id);
     for (const tab of this.tabs) this.watch(tab, cx);
+    this.restoreDevice(this.tab, cx);
     const open = this.readOpen(cx);
     if (open === "navigate") return;
     if (this.started) this.restore(cx);
@@ -212,8 +243,11 @@ export default class Browser extends View {
     this.cancelRegion();
     this.designAnchor = null;
     this.captureError = null;
+    this.deviceMenu = this.deviceDrag = this.dockDrag = null;
     this.tab = tab;
     browserActivate(tab.id);
+    this.refreshDeviceInputs();
+    this.restoreDevice(tab, cx);
     tab.annotations = undefined;
     this.restoreDesignAnchor(tab);
     this.syncAnnotations(cx, tab);
@@ -234,6 +268,8 @@ export default class Browser extends View {
       else this.addTab(cx);
     }
     tab.closed = true;
+    tab.devtoolsWanted = false;
+    tab.devtoolsSurface = null;
     for (const context of tab.noteContexts.values()) {
       if (!noteBusy(context)) context.draft?.input.release?.();
     }
@@ -344,6 +380,23 @@ export default class Browser extends View {
       }
       return this.command("adopt", cx, { token: event.data.token }, popup);
     }
+    if (event?.event === "devtools") {
+      if (event.data?.open === false && tab.devtoolsSurface && tab.devtoolsPending !== "close") {
+        tab.devtoolsSurface = null;
+        tab.devtoolsWanted = false;
+        if (tab === this.tab) { this.dockDrag = null; cx.notify(); }
+      }
+      return;
+    }
+    if (event?.event === "emulation-layout") {
+      const { width, height, scale } = event.data ?? {};
+      if (tab === this.tab && tab.devicePreview && tab.device.width === width && tab.device.height === height
+        && Number.isFinite(scale) && scale > 0) {
+        tab.deviceLayout = event.data;
+        if (tab.device.scale === "fit" || this.draft) cx.notify();
+      }
+      return;
+    }
     if (event?.event === "state") {
       this.applyPage(event.data, tab);
       if (tab === this.tab) {
@@ -357,6 +410,7 @@ export default class Browser extends View {
       if (event.data?.key === "l" && !this.page.inspecting) this.focusAddress();
       else if (event.data?.key === "r" && this.started) this.retry(cx);
       else if (event.data?.key === "design") this.toggleDesign(cx);
+      else if (event.data?.key === "devtools") return this.toggleDevtools(cx, true);
       else return;
     } else if (event?.event === "region") return this.captureRegion(event.data?.rect, cx, event.data?.implicit);
     else if (event?.event === "annotation-open" && this.page.inspecting) return this.editPin(event.data?.id, cx, true);
@@ -442,6 +496,8 @@ export default class Browser extends View {
 
   close(cx) {
     this.cancelRegion();
+    this.deviceDrag = null;
+    this.closeDevtools(this.tab, cx);
     this.handle.focus();
     const p = props();
     if (p?.overlay) run("overlay.close", { id: p.overlay });
@@ -914,12 +970,20 @@ export default class Browser extends View {
   key(e, cx) {
     const cmd = window()?.platform === "macos" ? e.modifiers?.platform : e.modifiers?.control;
     const shortcut = cmd && !e.modifiers?.shift && !e.modifiers?.alt;
-    if (cmd && e.modifiers?.shift && !e.modifiers?.alt && e.key.toLowerCase() === "d") this.toggleDesign(cx);
+    const key = e.key.toLowerCase();
+    if ((key === "f12" && !e.modifiers?.shift && !e.modifiers?.alt && !e.modifiers?.control && !e.modifiers?.platform)
+      || (key === "i" && (cmd || e.modifiers?.control) && e.modifiers?.shift && !e.modifiers?.alt)) {
+      if (this.devtoolsDisabled) return;
+      this.toggleDevtools(cx, true);
+    }
+    else if (cmd && e.modifiers?.shift && !e.modifiers?.alt && key === "d") this.toggleDesign(cx);
     else if (shortcut && e.key === "l" && !this.page.inspecting) this.focusAddress();
     else if (shortcut && e.key === "r" && this.started) this.retry(cx);
     else if (e.key === "escape") {
       const context = this.noteContext();
-      if (context.picker) {
+      if (this.deviceDrag || this.dockDrag) this.deviceDrag = this.dockDrag = null;
+      else if (this.deviceMenu) this.closeDeviceMenu(cx, true);
+      else if (context.picker) {
         context.picker = false;
         if (context.menu === "browser") this.browserMenuFocus.focus();
       }
@@ -984,8 +1048,153 @@ export default class Browser extends View {
   }
 
   toggleDevice(cx) {
-    this.tab.devicePreview = !this.tab.devicePreview;
+    const tab = this.tab;
+    tab.devicePreview = !tab.devicePreview;
+    if (!tab.devicePreview) tab.device = { ...tab.device, xray: false, rulers: false };
+    tab.deviceLayout = null;
+    this.deviceMenu = this.deviceDrag = null;
     this.dismissChromeMenu(cx);
+    this.syncDevice(tab, cx);
+  }
+
+  restoreDevice(tab, cx) {
+    if (tab.devicePreview && !tab.deviceRequested) this.syncDevice(tab, cx);
+  }
+
+  syncDevice(tab, cx) {
+    tab.deviceRequested = true;
+    tab.deviceDirty = true;
+    tab.deviceError = null;
+    this.saveTabs();
+    cx.notify();
+    if (tab.devicePending) return;
+    tab.devicePending = true;
+    cx.spawn(async cx => {
+      // Repeated edits send the latest complete settings in order. A slow
+      // enable cannot land after a later disable or reapply an older preset.
+      while (tab.deviceDirty && !tab.closed) {
+        tab.deviceDirty = false;
+        const { preset, rotated, ...options } = tab.device;
+        try {
+          await browserRequest(tab.id, "emulation", tab.devicePreview ? { enabled: true, ...options } : { enabled: false });
+        } catch (error) {
+          if (!tab.deviceDirty && !tab.closed) tab.deviceError = prettyError(error);
+        }
+      }
+      tab.devicePending = false;
+      if (tab === this.tab) cx.notify();
+    });
+  }
+
+  refreshDeviceInputs() {
+    for (const axis of ["width", "height"]) {
+      const value = String(this.tab.device[axis]);
+      if (this.deviceInputs[axis].value() !== value) this.deviceInputs[axis].set_value(value);
+    }
+  }
+
+  commitDeviceDimension(axis, cx) {
+    const tab = this.tab;
+    const value = cssDimension(this.deviceInputs[axis].value());
+    if (!tab.devicePreview || tab.device.preset !== "responsive" || value === null || tab.device[axis] === value) {
+      this.refreshDeviceInputs();
+      return;
+    }
+    this.changeDevice({ [axis]: value }, cx);
+  }
+
+  changeDevice(options, cx) {
+    const tab = this.tab;
+    if (["width", "height", "scale"].some(key => key in options && options[key] !== tab.device[key])) tab.deviceLayout = null;
+    tab.device = { ...tab.device, ...options };
+    this.refreshDeviceInputs();
+    this.syncDevice(tab, cx);
+  }
+
+  pickDevice(entry, cx) {
+    const { id, name, width, height, ...profile } = entry;
+    const current = this.tab.device;
+    this.closeDeviceMenu(cx, true);
+    if (id === current.preset) return;
+    const dimensions = id === "responsive" ? { width: current.width, height: current.height }
+      : current.rotated ? { width: height, height: width } : { width, height };
+    this.changeDevice({ ...profile, ...dimensions, preset: id }, cx);
+  }
+
+  toggleDeviceMenu(menu, cx) {
+    if (this.deviceMenu === menu) return this.closeDeviceMenu(cx, true);
+    this.dismissChromeMenu(cx);
+    this.deviceMenu = menu;
+    cx.notify();
+    cx.timer.after(0, () => { if (this.deviceMenu === menu) this.deviceMenuFocus.focus(); });
+  }
+
+  closeDeviceMenu(cx, focus = false) {
+    if (!this.deviceMenu) return;
+    const menu = this.deviceMenu;
+    this.deviceMenu = null;
+    if (focus) this.deviceTriggerFocus[menu].focus();
+    cx.notify();
+  }
+
+  get devtoolsSurface() { return this.tab.devtoolsWanted ? this.tab.devtoolsSurface : null; }
+  get devtoolsDisabled() { return !this.tab.devtoolsWanted && (!this.started || !this.page.url || this.page.url === "about:blank" || Boolean(this.page.error)); }
+
+  toggleDevtools(cx, keyboard = false) {
+    if (this.devtoolsDisabled) return;
+    const tab = this.tab;
+    this.closeDeviceMenu(cx);
+    this.dismissChromeMenu(cx);
+    if (tab.devtoolsWanted) {
+      this.closeDevtools(tab, cx);
+      if (keyboard) cx.timer.after(0, () => { if (tab === this.tab) this.focusPreview(); });
+      return;
+    }
+    tab.devtoolsError = null;
+    tab.devtoolsWanted = true;
+    tab.devtoolsFocus = keyboard;
+    this.syncDevtools(tab, cx);
+  }
+
+  closeDevtools(tab, cx) {
+    this.dockDrag = null;
+    tab.devtoolsWanted = false;
+    tab.devtoolsFocus = false;
+    tab.devtoolsError = null;
+    this.syncDevtools(tab, cx);
+  }
+
+  syncDevtools(tab, cx) {
+    cx.notify();
+    if (tab.devtoolsPending || Boolean(tab.devtoolsWanted) === Boolean(tab.devtoolsSurface)) return;
+    tab.devtoolsPending = tab.devtoolsWanted ? "open" : "close";
+    cx.spawn(async cx => {
+      while (!tab.closed && Boolean(tab.devtoolsWanted) !== Boolean(tab.devtoolsSurface)) {
+        if (tab.devtoolsWanted) {
+          tab.devtoolsPending = "open";
+          try {
+            const { surfaceId } = await browserRequest(tab.id, "devtoolsOpen");
+            if (tab.closed) break;
+            if (typeof surfaceId !== "string" || !surfaceId || surfaceId === tab.id) throw new Error("Couldn't open the DevTools surface.");
+            tab.devtoolsSurface = surfaceId;
+            if (tab.devtoolsWanted && tab.devtoolsFocus && tab === this.tab) {
+              cx.timer.after(0, () => { if (tab === this.tab && this.devtoolsSurface === surfaceId) browserFocus(surfaceId); });
+            }
+            tab.devtoolsFocus = false;
+          } catch (error) {
+            if (tab.devtoolsWanted && !tab.closed) tab.devtoolsError = prettyError(error);
+            tab.devtoolsWanted = false;
+          }
+        } else {
+          tab.devtoolsPending = "close";
+          try { await browserRequest(tab.id, "devtoolsClose"); }
+          catch (error) { if (tab === this.tab && !tab.closed) tab.devtoolsError = prettyError(error); }
+          tab.devtoolsSurface = null;
+        }
+        if (tab === this.tab) cx.notify();
+      }
+      tab.devtoolsPending = null;
+    });
   }
 
   toggleConsole(cx) {
@@ -995,6 +1204,7 @@ export default class Browser extends View {
   }
 
   toggleBrowserMenu(cx) {
+    this.closeDeviceMenu(cx);
     const context = this.noteContext();
     if (context.menu === "browser") return this.dismissChromeMenu(cx);
     this.annotationMenu("browser", cx);
@@ -1034,12 +1244,166 @@ export default class Browser extends View {
       .child(annotation)
       .when(!narrow, el => el
         .child(div().w(1).h(27).flex_none().mx(4).bg(CHROME.border))
-        .child(button("browser-device", this.tab.devicePreview ? "Return to desktop preview" : "Device preview", browserIcon("device"),
+        .child(button("browser-device", deviceLabel(this.tab), browserIcon("device"),
           cx => this.toggleDevice(cx), { active: this.tab.devicePreview, disabled: !this.started }))
-        .child(button("browser-console", "Console", browserIcon("console"), cx => this.toggleConsole(cx),
-          { active: this.diagnostic === "console", disabled: !this.started })))
+        .child(button("browser-devtools", devtoolsLabel(this.tab), browserIcon("console"), cx => this.toggleDevtools(cx),
+          { active: this.tab.devtoolsWanted, disabled: this.devtoolsDisabled })))
       .child(button("browser-overflow", "Browser options", chromeIcon("heroicons/ellipsis-horizontal"),
         cx => this.toggleBrowserMenu(cx), { active: this.noteContext().menu === "browser", focus: this.browserOptionsFocus }));
+  }
+
+  get deviceBarSize() {
+    const width = this.chromeWidth ?? 512;
+    const wide = width >= 530;
+    return { wide, compact: width < 475 || (wide && width < 610), iconsOnly: width < 385, wrap: width < 330 };
+  }
+
+  get fitZoom() {
+    const tab = this.tab;
+    return (tab.device.scale === "fit" && tab.deviceLayout?.scale)
+      || fitDevice(this.previewSize, tab.device);
+  }
+
+  get deviceZoom() { return this.tab.device.scale === "fit" ? this.fitZoom : this.tab.device.scale; }
+
+  gripElements() {
+    const { width, height } = this.tab.device, zoom = this.deviceZoom;
+    return deviceGrips(this.previewSize, this.tab.device, zoom, this.tab.deviceLayout).map(({ id, dx, dy, x, y, w, h }) =>
+      gripCursor(h_flex().id("browser-device-grip-" + id).absolute().left(x).top(y).w(w).h(h)
+        .items_center().justify_center().hover(s => s.bg(CHROME.raised)), dx, dy)
+        .child(div().w(dx === 0 ? 24 : 3).h(dy === 0 ? 24 : 3).rounded(2).bg(CHROME.dim))
+        .on_mouse_down("left", (event, cx) => {
+          cx.stop_propagation();
+          this.deviceDrag = { x: event.position.x, y: event.position.y, width, height, zoom, dx, dy };
+          cx.notify();
+        }));
+  }
+
+  deviceDragLayer() {
+    const drag = this.deviceDrag;
+    return dragLayer("browser-device-drag", el => gripCursor(el, drag.dx, drag.dy), (event, cx) => {
+      if (this.deviceDrag !== drag) return;
+      const width = clampDimension(drag.width + 2 * drag.dx * (event.position.x - drag.x) / drag.zoom);
+      const height = clampDimension(drag.height + 2 * drag.dy * (event.position.y - drag.y) / drag.zoom);
+      if (width !== this.tab.device.width || height !== this.tab.device.height) this.changeDevice({ width, height }, cx);
+    }, cx => { if (this.deviceDrag === drag) { this.deviceDrag = null; cx.notify(); } });
+  }
+
+  deviceToolbar() {
+    const { wide, compact, iconsOnly, wrap } = this.deviceBarSize;
+    const device = this.tab.device;
+    const label = DEVICES.find(entry => entry.id === device.preset)?.name ?? "Responsive";
+    const choose = (id, text, width, summary = false) => activateButton(
+      h_flex().id("browser-device-" + id).role("button").accessibility_label(text).tooltip(summary ? "Device pixel ratio and touch" : text)
+        .track_focus(this.deviceTriggerFocus[id]).w(width).h(24).flex_none().px(4).gap(2).items_center().rounded(4)
+        .text_size(11).text_color(summary ? CHROME.muted : CHROME.foreground).cursor_pointer().hover(s => s.bg(CHROME.hover))
+        .when(this.deviceMenu === id, el => el.bg(CHROME.raised))
+        .child(div().flex_1().min_w(0).truncate().child(text))
+        .when(!summary, el => el.child(chromeIcon("heroicons/chevron-down", 10))),
+      cx => this.toggleDeviceMenu(id, cx), CHROME.hover);
+    const field = (axis, label) => device.preset === "responsive"
+      ? div().w(compact ? 38 : 48).h(24).flex_none().rounded(4).border_1().border_color(CHROME.border)
+        .child(Input.new(this.deviceInputs[axis]).id("browser-device-" + axis).accessibility_label(label)
+          .size_full().px(4).text_size(11).text_color(CHROME.foreground))
+      : div().w(compact ? 38 : 48).flex_none().text_center().text_size(11).text_color(CHROME.foreground).child(String(device[axis]));
+    const tool = (id, text, icon, action, active = false) => activateButton(
+      h_flex().id("browser-device-" + id).role("button").accessibility_label(text).tooltip(text)
+        .h(24).px(5).gap(4).flex_none().items_center().rounded(4).text_size(11)
+        .text_color(active ? DESIGN.accent_foreground : CHROME.muted).cursor_pointer()
+        .when(active, el => el.bg(DESIGN.accent)).hover(s => active ? s.opacity(0.86) : s.bg(CHROME.hover))
+        .child(browserIcon(icon, 14)).when(!iconsOnly, el => el.child(text)), action, active ? DESIGN.accent : CHROME.hover)
+      .when(active, el => el.focus(s => s.border_1().border_color(DESIGN.accent_foreground)));
+    const overlays = h_flex().gap(4).flex_none().items_center()
+      .child(tool("xray", "X-ray", "xray", cx => this.changeDevice({ xray: !device.xray }, cx), device.xray))
+      .child(tool("rulers", "Rulers", "ruler", cx => this.changeDevice({ rulers: !device.rulers }, cx), device.rulers));
+    return v_flex().id("browser-device-toolbar").flex_none().min_w(0).px(compact ? 5 : 8)
+      .bg(CHROME.surface).border_b_1().border_color(CHROME.border)
+      .child(h_flex().min_w(0).h(35).gap(compact ? 3 : 5).items_center()
+        .child(choose("preset", label, compact ? 83 : 126))
+        .child(field("width", "Viewport width"))
+        .child(div().flex_none().text_size(11).text_color(CHROME.muted).child("×"))
+        .child(field("height", "Viewport height"))
+        .child(chromeButton("browser-device-rotate", "Rotate viewport", browserIcon("rotate", 14),
+          cx => this.changeDevice({ width: device.height, height: device.width, rotated: !device.rotated }, cx), { width: 24 }))
+        .child(choose("scale", device.scale === "fit" ? "Fit" : percent(device.scale), compact ? 48 : 57))
+        .when(wide, el => el.child(choose("dpr", dprLabel(device.dpr) + (device.touch ? " · Touch" : " · Touch off"), 116, true)))
+        .child(div().flex_1().min_w(0))
+        .when(!wrap, el => el.child(overlays)))
+      .when(wrap, el => el.child(h_flex().h(29).items_center().justify_end().child(overlays)));
+  }
+
+  devicePopup() {
+    const menu = this.deviceMenu, device = this.tab.device, { compact } = this.deviceBarSize;
+    const choices = menu === "preset" ? DEVICES.map(entry => ({
+      id: entry.id, label: entry.name, detail: entry.id === "responsive" ? "" : `${entry.width} × ${entry.height}`,
+      active: entry.id === device.preset, pick: cx => this.pickDevice(entry, cx),
+    })) : menu === "scale" ? DEVICE_SCALES.map(scale => ({
+      id: scale === "fit" ? "fit" : String(scale * 100), label: scale === "fit" ? "Fit" : percent(scale),
+      detail: scale === "fit" ? percent(this.fitZoom) : "",
+      active: scale === device.scale, pick: cx => { this.closeDeviceMenu(cx, true); this.changeDevice({ scale }, cx); },
+    })) : [
+      { id: "touch", label: "Touch", detail: device.touch ? "On" : "Off", active: device.touch,
+        pick: cx => { this.closeDeviceMenu(cx, true); this.changeDevice({ touch: !device.touch }, cx); } },
+      ...DEVICE_DPRS.map(dpr => ({
+        id: String(dpr), label: dprLabel(dpr), active: dpr === device.dpr,
+        pick: cx => { this.closeDeviceMenu(cx, true); this.changeDevice({ dpr }, cx); },
+      })),
+    ];
+    const available = this.bodyWidth ?? this.chromeWidth ?? 512;
+    const width = Math.max(1, Math.min(menu === "preset" ? 232 : 172, available - 12));
+    const left = menu === "preset" ? 6 : menu === "scale" ? (compact ? 212 : 278) : (compact ? 263 : 342);
+    // A GPUI scrollbar wraps its content in a new layout node. Position an
+    // outer popover so the scrollbar can never take space from the preview.
+    const rows = scrollRows("browser-device-menu-list-" + menu, choices.length, 26, Math.max(1, (this.bodyHeight || 410) - 14)).w_full()
+      .children(choices.map(({ id, label, detail, active, pick }) => activateButton(h_flex()
+        .id("browser-device-" + menu + "-" + id).role("button").accessibility_label(detail ? `${label}, ${detail}` : label)
+        .h(26).px(5).gap(5).flex_none().items_center().rounded(4).cursor_pointer().hover(s => s.bg(CHROME.hover))
+        .text_size(11).text_color(CHROME.foreground)
+        .child(div().w(14).flex_none().text_color("#81c7fa").child(active ? "✓" : ""))
+        .child(div().flex_1().min_w(0).truncate().child(label))
+        .when(Boolean(detail), el => el.child(div().flex_none().text_color(CHROME.muted).child(detail))), pick, CHROME.hover)));
+    return pageOverlay(v_flex().id("browser-device-menu-" + menu)
+      .absolute().top(3).left(Math.min(left, Math.max(0, available - width - 6))).w(width).p(4)
+      .rounded(7).bg(CHROME.raised).border_1().border_color(CHROME.border).shadow_md()
+      .track_focus(this.deviceMenuFocus).tab_index(0).accessibility_label(menu === "preset" ? "Device presets" : menu === "scale" ? "Preview zoom" : "Device pixel ratio and touch")
+      .child(rows));
+  }
+
+  get splitWidth() { return this.bodyWidth ?? this.chromeWidth ?? 512; }
+  get toolsWidth() { return dockWidth(this.splitWidth, this.dockWidth); }
+
+  devtoolsSplitter() {
+    return div().id("browser-devtools-splitter").accessibility_label("Resize DevTools dock")
+      .w(6).h_full().flex_none().cursor_col_resize().bg(CHROME.border).hover(s => s.bg(DESIGN.accent))
+      .tab_index(0).focus(s => s.bg(DESIGN.accent))
+      .on_key_down((event, cx) => {
+        const key = event.key.toLowerCase();
+        if (!["left", "right", "home", "end"].includes(key)) return;
+        cx.stop_propagation();
+        const width = key === "home" ? 0 : key === "end" ? this.splitWidth : this.toolsWidth + (key === "left" ? 10 : -10);
+        this.dockWidth = dockWidth(this.splitWidth, width);
+        saveValue(DEVTOOLS_WIDTH, String(this.dockWidth));
+        cx.notify();
+      })
+      .on_mouse_down("left", (event, cx) => {
+        cx.stop_propagation();
+        this.dockDrag = { x: event.position.x, width: this.toolsWidth };
+        cx.notify();
+      });
+  }
+
+  devtoolsDragLayer() {
+    const drag = this.dockDrag;
+    return dragLayer("browser-devtools-drag", el => el.cursor_col_resize(), (event, cx) => {
+      if (this.dockDrag !== drag) return;
+      const width = dockWidth(this.splitWidth, drag.width + drag.x - event.position.x);
+      if (width !== this.dockWidth) { this.dockWidth = width; cx.notify(); }
+    }, cx => {
+      if (this.dockDrag !== drag) return;
+      this.dockDrag = null;
+      if (this.dockWidth != null) saveValue(DEVTOOLS_WIDTH, String(this.dockWidth));
+      cx.notify();
+    });
   }
 
   annotationMenu(mode, cx) {
@@ -1176,7 +1540,7 @@ export default class Browser extends View {
     const pickerHeight = context.picker && all.length ? Math.min(RECIPIENT_MAX, 6 + all.length * (RECIPIENT_ROW + RECIPIENT_GAP)) + 3 : 0;
     const optionsBatch = !draft || !this.composeLayout(draft, context).footer;
     const menuHeight = mode === "queue" ? 101 + Math.min(112, 28 * pending.length) + (context.reviewing ? 112 : 0)
-      : mode === "composer" ? 149 + (optionsBatch ? 29 : 0) : mode === "browser" ? (this.narrowChrome ? 244 : 179) : 245;
+      : mode === "composer" ? 149 + (optionsBatch ? 29 : 0) : mode === "browser" ? (this.narrowChrome ? 268 : 207) : 245;
     const extra = (!target ? 36 : 0) + (this.captureError || context.feedback?.text ? 23 : 0);
     return pageOverlay(v_flex().id("browser-annotation-menu")).absolute().top(6).right(7).w(290).max_w("96%")
       .h(Math.min(Math.max(1, (this.bodyHeight || this.previewSize?.height || 410) - 12), menuHeight + pickerHeight + extra))
@@ -1188,9 +1552,9 @@ export default class Browser extends View {
         .child(control(t, "browser-inspect", "Design mode", cx => this.toggleDesign(cx),
           { disabled: !this.page.url || this.page.url === "about:blank" || this.page.loading || Boolean(this.page.error) }))
         .when(this.narrowChrome, el => el
-          .child(control(t, "browser-device", this.tab.devicePreview ? "Return to desktop preview" : "Device preview",
-            cx => this.toggleDevice(cx), { disabled: !this.started }))
-          .child(control(t, "browser-console", "Console", cx => this.toggleConsole(cx), { disabled: !this.started })))
+          .child(control(t, "browser-device", deviceLabel(this.tab), cx => this.toggleDevice(cx), { disabled: !this.started }))
+          .child(control(t, "browser-devtools", devtoolsLabel(this.tab), cx => this.toggleDevtools(cx), { disabled: this.devtoolsDisabled })))
+        .child(control(t, "browser-console", "Console", cx => this.toggleConsole(cx), { disabled: !this.started }))
         .child(control(t, "browser-network", "Network", cx => {
           this.dismissChromeMenu(cx); this.diagnose("network", cx);
         }, { disabled: !this.started }))
@@ -1320,14 +1684,19 @@ export default class Browser extends View {
   render() {
     const t = theme(), context = this.noteContext(), design = this.page.inspecting;
     const draft = this.draft, hint = this.page.error ? errorHint(this.page.error) : "";
-    const phone = this.tab.devicePreview, chrome = { ...t, ...CHROME };
+    const responsive = this.tab.devicePreview, dock = this.devtoolsSurface, chrome = { ...t, ...CHROME };
+    const toolError = this.tab.devtoolsError || this.tab.deviceError;
     const notice = (design && this.captureError) || ((design || context.feedback?.error) && context.feedback?.text);
     const picked = this.designAnchor, layout = this.composeLayout(draft, context);
+    const vp = picked?.geometry?.viewport, device = this.tab.device;
+    const zoom = responsive ? this.deviceZoom : undefined;
+    const resizeDevice = responsive && device.preset === "responsive" && !this.page.error;
     const anchor = design && !this.page.error && picked?.tab === this.tab && picked.space === space()
-      && picked.pin === draft?.pin.id && noteAnchor(picked.geometry, this.previewSize, layout.height);
+      && picked.pin === draft?.pin.id && (!responsive || (vp?.width === device.width && vp?.height === device.height))
+      && noteAnchor(picked.geometry, this.previewSize, layout.height, zoom);
     const frame = v_flex().id("browser-page-frame").relative().size_full().min_h(0).min_w(0).overflow_hidden()
-      .when(Boolean(phone), el => el.max_w(PHONE.width).max_h(PHONE.height).bg(t.background))
-      .on_size_change((size, cx) => { this.previewSize = size; if (this.draft) cx.notify(); })
+      .when(responsive, el => el.bg(CHROME.tabs))
+      .on_size_change((size, cx) => { this.previewSize = size; if (resizeDevice || this.draft || this.deviceMenu === "scale") cx.notify(); })
       .child(this.page.error
         ? v_flex().gap(8).p(14).child(div().text_size(14).font_semibold().child("Couldn't open this page"))
           .when(Boolean(hint), el => el.child(div().text_size(12).text_color(t.foreground).child(hint)))
@@ -1336,6 +1705,7 @@ export default class Browser extends View {
         : this.started ? BrowserSurface.new(this.tab.id).size_full()
           : v_flex().gap(6).p(16).child(div().text_size(14).font_semibold().child("Open a development preview"))
             .child(div().text_size(12).text_color(t.dim).child("Start your server, then enter its address above.")))
+      .when(resizeDevice, el => el.children(this.gripElements()))
       .when(Boolean(draft && (design || draft.editing)), el => el.child(pageOverlay(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock")).absolute()
         .flex_none().rounded(13).bg("#272a2d").border_1().border_color("#52748d").shadow_md().overflow_hidden()
         .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width).h(anchor.height)
@@ -1347,16 +1717,38 @@ export default class Browser extends View {
       .on_size_change(({ width }, cx) => { if (width !== this.chromeWidth) { this.chromeWidth = width; cx.notify(); } })
       .when(design, el => el.border_1().border_color(DESIGN.accent).child(this.annotationHeader()))
       .when(!design, el => el.child(this.tabStrip()).child(this.toolbar()))
+      .when(responsive, el => el.child(this.deviceToolbar()))
       .child(v_flex().id("browser-viewport").relative().flex_1().min_h(0).min_w(0).overflow_hidden()
-        .on_size_change(({ height }, cx) => { this.bodyHeight = height; if (this.noteContext().menu) cx.notify(); })
-        .when(Boolean(phone), el => el.p(10).items_center().justify_center().bg(CHROME.tabs))
-        .child(frame)
+        .on_size_change(({ width, height }, cx) => {
+          this.bodyWidth = width;
+          this.bodyHeight = height;
+          if (dock || this.deviceMenu || this.noteContext().menu) cx.notify();
+        })
+        .child(h_flex().id("browser-split").size_full().min_w(0).min_h(0).overflow_hidden()
+          .child(div().id("browser-preview-pane").h_full().flex_1().min_w(0).min_h(0).overflow_hidden().child(frame))
+          .when(Boolean(dock), row => row.child(this.devtoolsSplitter())
+            .child(div().id("browser-devtools-dock").accessibility_label("Chromium DevTools")
+              .h_full().w(this.toolsWidth).min_w(0).flex_none().overflow_hidden().bg(CHROME.tabs)
+              .child(BrowserSurface.new(dock).size_full()))))
         // GPUI clips the browser texture to a rectangle. These decorative
         // corners sit below the controls and don't install pointer handlers.
-        .when(!design && !this.diagnostic, el => el
+        .when(!design && !this.diagnostic && !dock, el => el
           .child(browserIcon("corner-left", 8).absolute().bottom(0).left(0).text_color(CHROME.tabs))
           .child(browserIcon("corner-right", 8).absolute().bottom(0).right(0).text_color(CHROME.tabs)))
         .when(Boolean(context.menu), el => el.child(this.inspectorMenu(design ? t : chrome, context)))
+        .when(Boolean(this.deviceMenu), el => el
+          .child(pageOverlay(div().id("browser-device-menu-backdrop").absolute().inset(0))
+            .on_click((_event, cx) => this.closeDeviceMenu(cx)))
+          .child(this.devicePopup()))
+        .when(Boolean(this.dockDrag && dock), el => el.child(this.devtoolsDragLayer()))
+        .when(Boolean(this.deviceDrag && resizeDevice), el => el.child(this.deviceDragLayer()))
+        .when(Boolean(toolError) && !this.deviceMenu, el => el.child(pageOverlay(h_flex().id("browser-tool-error")
+          .absolute().bottom(7).left(7).max_w("95%").px(6).items_center().gap(5).rounded(5).bg(CHROME.raised)
+          .text_size(11).text_color("#ffaf9d").child(div().min_w(0).truncate().tooltip(toolError).child(toolError))
+          .child(chromeButton("browser-tool-dismiss", "Dismiss", chromeIcon("heroicons/x-mark", 12), cx => {
+            this.tab.devtoolsError = this.tab.deviceError = null;
+            cx.notify();
+          }, { width: 21 })))))
         .when(!context.menu && !draft && Boolean(notice), el =>
           el.child(pageOverlay(div().id("browser-note-notice")).absolute().bottom(7).right(7).max_w("95%").p(6).rounded(5).bg(design ? t.surface : chrome.surface)
             .text_size(11).text_color(this.captureError || context.feedback?.error ? t.blocked : (design ? t.muted : chrome.foreground))

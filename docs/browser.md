@@ -30,11 +30,24 @@ Browser without closing its live pages. Kavex remembers the selected tab's
 address across app restarts, but not the tab set or history.
 
 Reload retries the same address, including after a server restart. **Device
-preview** narrows the live page to a phone-sized viewport, not an emulated phone.
-**Console** opens a drawer only when requested. **Network** and **Restart
-preview** are in **Browser options**. **Refresh** updates the selected tab's
-diagnostic list. In a narrow panel, device preview and Console move into the
-same menu.
+preview** opens an emulation toolbar. **Responsive** starts at 412 × 915 CSS px.
+Edit its dimensions or drag an edge or corner to resize about the center.
+Named presets use their own dimensions and device profiles. Rotate swaps the
+axes, and the rotation carries to the next preset. Choosing Responsive keeps
+the current dimensions. **Fit** scales the preview to the available space
+without changing the page's CSS layout size. Pick a fixed percentage when you
+need one. In wider panels, open the **DPR · Touch** readout to change either
+setting. **X-ray** and **Rulers** toggle separately and turn off when you leave
+device preview.
+
+**DevTools** opens Chromium's inspector to the right of the selected live
+HTTP(S) preview. This is a manual Browser control. Agent commands still require
+loopback. Use the divider to resize it. With the divider focused, use Left/Right or
+Home/End. Switching Browser tabs hides the current inspector and brings it
+back when you return. On Windows, F12 or Ctrl+Shift+I also toggles DevTools.
+**Console** and **Network** snapshots and **Restart preview** remain in
+**Browser options**. **Refresh** updates the selected tab's diagnostic list.
+In a narrow panel, Device preview and DevTools move into Browser options.
 
 With Browser focused, use Ctrl+L to select the address and Ctrl+R to reload
 (Cmd on macOS). Escape backs out of an address edit or Design mode before

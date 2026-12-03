@@ -1,17 +1,19 @@
 import { randomUUID } from 'node:crypto'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import { deviceUserAgent, userAgentProfile } from './device.mjs'
 
 const viewMax = { width: 1600, height: 1000 }
 const maxFrameSide = 4096 // Same raster bound as src/browser.rs.
 // Base64 expands by 4/3. Reserve room for the frame's JSON and session ID
 // inside the 8 MiB line shared by main.mjs and the native bridge.
-const maxFramePngBytes = (8 * 1024 * 1024 - 2048) / 4 * 3
+const maxFramePngBytes = (8 * 1024 * 1024 - 64 * 1024) / 4 * 3
 const frameInterval = 125
 const maxAnnotations = 64
 const styleFields = [
   'display', 'position', 'color', 'background-color', 'font-family', 'font-size',
   'font-weight', 'line-height', 'text-align', 'padding', 'margin', 'border-radius',
+  'outline-color', 'outline-style', 'outline-width', 'outline-offset',
 ]
 const inputModifiers = new Map([
   ['alt', 'Alt'], ['control', 'Control'], ['ctrl', 'Control'], ['meta', 'Meta'], ['shift', 'Shift'],
@@ -36,7 +38,35 @@ function record(records, value, max = 150) {
 }
 
 // Evaluated inside Chromium as inert page-side code, never from caller-supplied input.
-function readPage({ point, action, direction, entries, styleFields, documentEpoch, namespace }) {
+function readPage({ point, action, direction, entries, styleFields, documentEpoch, namespace, emulated }) {
+  if (action === 'device-dpr') return devicePixelRatio
+  if (action === 'device-outline') {
+    // The sheet is real CSS (including in DevTools), but has no DOM node
+    // that could appear in picks or intercept page input.
+    let sheet = globalThis.kavexDeviceOutline
+    if (entries === 'off') {
+      if (sheet) document.adoptedStyleSheets = document.adoptedStyleSheets.filter(item => item !== sheet)
+      delete globalThis.kavexDeviceOutline
+    } else if (entries === 'on') {
+      if (!sheet) {
+        sheet = globalThis.kavexDeviceOutline = new CSSStyleSheet()
+        sheet.replaceSync(':root, :root * { outline: 1px solid rgba(58, 150, 221, 0.72) !important; outline-offset: -1px !important; }')
+      }
+      if (!document.adoptedStyleSheets.includes(sheet)) document.adoptedStyleSheets.push(sheet)
+      sheet.disabled = false
+    } else if (sheet) {
+      sheet.disabled = true
+    }
+    return true
+  }
+  const visual = emulated && visualViewport
+  const scale = visual ? visual.scale : 1
+  const offsetX = visual ? visual.offsetLeft : 0
+  const offsetY = visual ? visual.offsetTop : 0
+  const surfaceRect = rect => ({
+    x: (rect.x - offsetX) * scale, y: (rect.y - offsetY) * scale,
+    width: rect.width * scale, height: rect.height * scale,
+  })
   function selectorFor(element) {
     if (element.id && element.id.length <= 128 && document.querySelector('#' + CSS.escape(element.id)) === element) {
       return '#' + CSS.escape(element.id)
@@ -62,8 +92,7 @@ function readPage({ point, action, direction, entries, styleFields, documentEpoc
     return { tag: el.localName, ...(el.id ? { id: el.id.slice(0, 128) } : {}), classes: [...el.classList].slice(0, 5).map(c => c.slice(0, 80)) }
   }
   function rectOf(el) {
-    const rect = el.getBoundingClientRect()
-    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+    return surfaceRect(el.getBoundingClientRect())
   }
   function describe(el, detailed = false) {
     const rect = rectOf(el)
@@ -106,7 +135,7 @@ function readPage({ point, action, direction, entries, styleFields, documentEpoc
       globalThis.kavexPicker = createPicker()
       return { documentChanged: true }
     }
-    const hit = () => point && document.elementFromPoint(point.x, point.y)
+    const hit = () => point && document.elementFromPoint(point.x / scale + offsetX, point.y / scale + offsetY)
     const live = ref => { const node = ref?.deref(); return node?.isConnected ? node : null }
     const reference = item => picker.nodes.get(item.selectionId ?? picker.selectors.get(item.selector))
     const paintable = el => {
@@ -115,12 +144,16 @@ function readPage({ point, action, direction, entries, styleFields, documentEpoc
       return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === 'visible' ? rect : null
     }
     const scroll = () => ({ x: scrollX, y: scrollY })
-    if (action === 'scroll') return scroll()
+    if (action === 'scroll') return { ...scroll(), scale, offsetX, offsetY }
     if (action === 'node') return live(reference(entries))
     if (action === 'live') return entries.every(item => paintable(live(reference(item))))
     if (action === 'geometry') {
       const offset = scroll()
-      const position = ({ rect, origin }) => ({ ...rect, x: rect.x + origin.x - offset.x, y: rect.y + origin.y - offset.y })
+      const position = ({ rect, origin }) => surfaceRect({
+        x: rect.x / origin.scale + origin.offsetX + origin.x - offset.x,
+        y: rect.y / origin.scale + origin.offsetY + origin.y - offset.y,
+        width: rect.width / origin.scale, height: rect.height / origin.scale,
+      })
       const selected = entries.selected.map(item => {
         if (item.origin) return { selector: '', kind: 'region', rect: position(item) }
         const node = live(reference(item))
@@ -219,6 +252,26 @@ export function deviceScale(value) {
   return Number.isFinite(value) ? Math.max(0.5, Math.min(4, value)) : 1
 }
 
+export function emulationSettings(params) {
+  if (params.enabled === false) return { enabled: false }
+  if (params.enabled !== true) throw new Error('Responsive emulation requires an enabled flag.')
+  const { width, height, dpr = 0, scale = 'fit' } = params
+  const uaProfile = userAgentProfile(params.uaProfile ?? 'none')
+  if (![width, height].every(side => Number.isInteger(side) && side >= 1 && side <= maxFrameSide)) {
+    throw new Error('Responsive viewport dimensions must be whole CSS pixels between 1 and 4096.')
+  }
+  if (!(scale === 'fit' || Number.isFinite(scale) && scale >= 0.5 && scale <= 1.5) ||
+      !(dpr === 0 || Number.isFinite(dpr) && dpr >= 0.5 && dpr <= 4)) {
+    throw new Error('Invalid responsive preview scale or device pixel ratio.')
+  }
+  const flags = Object.fromEntries(['touch', 'mobile', 'xray', 'rulers'].map(key => {
+    const value = params[key] ?? false
+    if (typeof value !== 'boolean') throw new Error(`Responsive emulation requires a boolean ${key} setting.`)
+    return [key, value]
+  }))
+  return { enabled: true, width, height, scale, dpr, uaProfile, ...flags }
+}
+
 function originRect(rect, viewport) {
   if (!rect) return undefined
   const left = coordinate(rect.x, 'screenshot x')
@@ -275,6 +328,19 @@ async function captureDisplay(page, cdp, viewport, scale) {
   return Buffer.from(data, 'base64')
 }
 
+async function captureDevice(cdp, clip, scale, dpr) {
+  const { cssVisualViewport: visual } = await cdp.send('Page.getLayoutMetrics')
+  const { data } = await cdp.send('Page.captureScreenshot', {
+    format: 'png', fromSurface: true, captureBeyondViewport: false,
+    clip: {
+      x: visual.pageX + clip.x / visual.scale, y: visual.pageY + clip.y / visual.scale,
+      width: clip.width / visual.scale, height: clip.height / visual.scale,
+      scale: scale * visual.scale / dpr,
+    },
+  })
+  return { png: Buffer.from(data, 'base64'), visualScale: visual.scale }
+}
+
 export class PageContext {
   #page
   #cdp
@@ -284,11 +350,18 @@ export class PageContext {
   #visible = false
   #frameEpoch = 0
   #displayScale = 1
+  #desktopViewport
+  #emulation = { enabled: false }
   #displayMetrics
+  #touchOverride = false
+  #uaProfile = 'none'
+  #nativeDpr
+  #outlineUsed = false
   #rasterScaleLimit = Infinity
   #raster = Promise.resolve()
   #timer
   #lastFrame
+  #lastVisualScale
   #hoverKey = ''
   #anchorKey = ''
   #annotationKey = ''
@@ -307,6 +380,7 @@ export class PageContext {
   #selectionNamespace = randomUUID()
   #space = false
   #pageButtons = new Set()
+  #touching = false
   #pressed = new Set()
   #console = []
   #network = []
@@ -319,6 +393,7 @@ export class PageContext {
   constructor(page, cdp, profile, publish) {
     this.#page = page
     this.#cdp = cdp
+    this.#desktopViewport = page.viewportSize()
     page.on('framenavigated', frame => {
       if (frame === page.mainFrame()) this.resetDocument()
     })
@@ -364,6 +439,9 @@ export class PageContext {
 
   get inspecting() { return this.#inspecting }
   get displayScale() { return this.#displayScale }
+  displayOptions() {
+    return { viewport: this.#desktopViewport, scale: this.#displayScale, emulation: this.#emulation }
+  }
   console() { return [...this.#console] }
   network() { return [...this.#network] }
 
@@ -387,8 +465,11 @@ export class PageContext {
     ++this.#documentEpoch
     ++this.#frameEpoch
     this.#lastFrame = undefined
+    void this.#cancelTouch()
     this.#rasterScaleLimit = Infinity
     this.#world = undefined
+    // This also runs for hidden tabs that have no display capture loop.
+    if (this.#outlineUsed) void this.#withRaster(() => this.#syncOutline()).catch(() => {})
     this.#regionEvidence.clear()
     this.#regionPins.clear()
     if (this.#inspecting) this.#clearAnnotations()
@@ -409,44 +490,86 @@ export class PageContext {
     this.#press = undefined
   }
 
-  // A CDP screenshot temporarily changes the renderer surface. Keep captures
-  // and viewport changes ordered so one never restores another's old surface.
+  // A CDP screenshot temporarily changes the renderer surface. Order capture,
+  // viewport changes and physical input around that transient surface.
   #withRaster(operation) {
     const next = this.#raster.then(operation)
     this.#raster = next.catch(() => {})
     return next
   }
 
+  #syncOutline(mode = this.#emulation.xray ? 'on' : 'off') {
+    if (mode === 'on') this.#outlineUsed = true
+    return this.#readPage(null, 'device-outline', null, mode)
+  }
+
   async #applyDisplayMetrics(viewport) {
-    if (this.#displayMetrics?.width === viewport.width && this.#displayMetrics.height === viewport.height) return
-    // Chromium restores metrics on the CDP session that captures a clip.
-    // Give that session Playwright's same desktop viewport and 1x page DPR
-    // so it never clears or replaces the layout when it restores the view.
-    await this.#cdp.send('Emulation.setDeviceMetricsOverride', {
+    const { enabled, mobile = false, dpr = 0, touch = false, uaProfile = 'none' } = this.#emulation
+    if (touch !== this.#touchOverride) {
+      await this.#cdp.send('Emulation.setTouchEmulationEnabled', touch ? { enabled: true, maxTouchPoints: 5 } : { enabled: false })
+      this.#touchOverride = touch
+    }
+    if (uaProfile !== this.#uaProfile) {
+      await this.#cdp.send('Emulation.setUserAgentOverride', { userAgent: await deviceUserAgent(uaProfile, this.#cdp) })
+      this.#uaProfile = uaProfile
+    }
+    if (!enabled && this.#displayScale === 1) {
+      if (this.#displayMetrics !== undefined) await this.#cdp.send('Emulation.clearDeviceMetricsOverride')
+      this.#displayMetrics = undefined
+      return
+    }
+    const metrics = {
       ...viewport, screenWidth: viewport.width, screenHeight: viewport.height,
-      mobile: false, deviceScaleFactor: 1, dontSetVisibleSize: true,
-      screenOrientation: { angle: 0, type: 'landscapePrimary' },
-    })
-    this.#displayMetrics = viewport
+      mobile, deviceScaleFactor: dpr, dontSetVisibleSize: true,
+    }
+    const key = JSON.stringify(metrics)
+    if (this.#displayMetrics !== key) {
+      // Chromium restores metrics on the CDP session that captures a clip.
+      // Use the same device metrics so capture cannot replace the layout.
+      await this.#cdp.send('Emulation.setDeviceMetricsOverride', metrics)
+      this.#displayMetrics = key
+    }
   }
 
   async resize(width, height, scale = this.#displayScale) {
     const viewport = viewportSize(width, height)
+    this.#desktopViewport = viewport
+    await this.#resizeViewport(this.#emulation.enabled ? this.#page.viewportSize() : viewport, scale)
+    return viewport
+  }
+
+  async emulate(settings) {
+    const previous = this.#emulation
+    if (!previous.enabled && !settings.enabled) return
+    const changed = ['enabled', 'width', 'height', 'dpr', 'mobile', 'touch', 'uaProfile'].some(key => previous[key] !== settings[key])
+    if (changed) await this.#cancelTouch()
+    if (settings.enabled && this.#nativeDpr === undefined) this.#nativeDpr = await this.#readPage(null, 'device-dpr')
+    this.#emulation = settings
+    const viewport = settings.enabled ? { width: settings.width, height: settings.height } : this.#desktopViewport
+    await this.#resizeViewport(viewport, this.#displayScale, changed, previous.xray !== settings.xray)
+  }
+
+  async #resizeViewport(viewport, scale, metricsChanged = false, overlayChanged = false) {
     const previous = this.#page.viewportSize()
     const layoutChanged = previous?.width !== viewport.width || previous?.height !== viewport.height
     scale = deviceScale(scale)
-    if (layoutChanged || scale !== this.#displayScale) {
+    if (layoutChanged || metricsChanged || overlayChanged || scale !== this.#displayScale) {
       this.#displayScale = scale
       this.#rasterScaleLimit = Infinity
       ++this.#frameEpoch
       this.#lastFrame = undefined
-      if (layoutChanged) {
-        ++this.#inspectorEpoch
+      const clearDesktopMetrics = !this.#emulation.enabled && scale === 1 && this.#displayMetrics !== undefined
+      if (layoutChanged || metricsChanged || overlayChanged || clearDesktopMetrics) {
+        this.#leave(true)
         this.#resizing = true
         try {
           await this.#withRaster(async () => {
-            await this.#page.setViewportSize(viewport)
-            if (this.#displayMetrics) await this.#applyDisplayMetrics(viewport)
+            if (layoutChanged) await this.#page.setViewportSize(viewport)
+            // Both sessions own a CDP metrics override. Reassert ours
+            // after Playwright updates the backing viewport.
+            if (layoutChanged && this.#displayMetrics !== undefined) this.#displayMetrics = ''
+            await this.#applyDisplayMetrics(viewport)
+            if (overlayChanged) await this.#syncOutline()
           })
         }
         finally {
@@ -455,12 +578,12 @@ export class PageContext {
         }
       } else this.#scheduleFrame(0)
     }
-    return viewport
   }
 
   visibility(visible) {
     if (this.#visible === visible) return
     this.#visible = visible
+    if (!visible) void this.#cancelTouch()
     if (!visible && this.#inspecting) this.#clearAnnotations()
     ++this.#frameEpoch
     clearTimeout(this.#timer)
@@ -485,19 +608,29 @@ export class PageContext {
       const viewport = this.#page.viewportSize()
       const scale = Math.min(this.#displayScale, this.#rasterScaleLimit, maxFrameSide / Math.max(viewport.width, viewport.height))
       const current = () => this.#visible && epoch === this.#frameEpoch
-      const png = await this.#withRaster(async () => {
+      const image = await this.#withRaster(async () => {
+        if (current() && this.#emulation.enabled) {
+          return captureDevice(this.#cdp, { x: 0, y: 0, ...viewport }, scale, this.#emulation.dpr || this.#nativeDpr || 1)
+        }
         if (current() && scale !== 1) await this.#applyDisplayMetrics(viewport)
-        return current() ? captureDisplay(this.#page, this.#cdp, viewport, scale) : null
+        return current() ? { png: await captureDisplay(this.#page, this.#cdp, viewport, scale) } : null
       })
-      if (!png || !current()) return
+      if (!image || !current()) return
+      const { png, visualScale } = image
       const pixels = dimensions(png)
       if (png.length > maxFramePngBytes || Math.max(pixels.width, pixels.height) > maxFrameSide) {
         // Busy photos/noise can exceed the pipe budget even at a legal size.
         // Back off for this document instead of silently dropping every frame.
-        this.#rasterScaleLimit = Math.max(0.5, scale * Math.min(0.9, Math.sqrt(maxFramePngBytes / png.length) * 0.9))
+        this.#rasterScaleLimit = Math.max(0.1, scale * Math.min(0.9, Math.sqrt(maxFramePngBytes / png.length) * 0.9))
         return
       }
-      if (!this.#lastFrame?.equals(png) && this.#out('frame', { ...pixels, viewport, png: png.toString('base64') })) this.#lastFrame = png
+      if ((!this.#lastFrame?.equals(png) || this.#lastVisualScale !== visualScale) && this.#out('frame', {
+        ...pixels, viewport, ...(this.#emulation.enabled ? { emulated: true, visualScale } : {}),
+        png: png.toString('base64'),
+      })) {
+        this.#lastFrame = png
+        this.#lastVisualScale = visualScale
+      }
       if (this.#inspecting) {
         if (this.#selected.length || this.#pins.length) await this.#refreshGeometry()
         if (this.#point && !this.#space) await this.#hover(this.#walked ? 'current' : 'hover')
@@ -514,7 +647,19 @@ export class PageContext {
     const key = rememberRegion && this.#inspecting && this.#visible && rectKey(rect)
     const document = this.#documentEpoch
     const origin = key ? await this.#readPage(null, 'scroll').catch(() => null) : null
-    const png = await this.#withRaster(() => capture(this.#page, rect))
+    const png = await this.#withRaster(async () => {
+      if (!this.#emulation.enabled) return capture(this.#page, rect)
+      const outline = this.#emulation.xray
+      if (outline) await this.#syncOutline('suspend')
+      try {
+        const viewport = this.#page.viewportSize()
+        const { png } = await captureDevice(this.#cdp, originRect(rect, viewport) ?? { x: 0, y: 0, ...viewport },
+          1, this.#emulation.dpr || this.#nativeDpr || 1)
+        return png
+      } finally {
+        if (outline && document === this.#documentEpoch) await this.#syncOutline()
+      }
+    })
     await mkdir(this.#evidence, { recursive: true, mode: 0o700 })
     const path = join(this.#evidence, randomUUID() + '.png')
     await writeFile(path, png, { flag: 'wx', mode: 0o600 })
@@ -571,7 +716,8 @@ export class PageContext {
         const response = await this.#cdp.send('Runtime.callFunctionOn', {
           functionDeclaration: readPage.toString(),
           executionContextId,
-          arguments: [{ value: { point, action, direction, entries, styleFields, documentEpoch: document, namespace: this.#selectionNamespace } }],
+          arguments: [{ value: { point, action, direction, entries, styleFields, documentEpoch: document,
+            namespace: this.#selectionNamespace, emulated: this.#emulation.enabled } }],
           ...(objectGroup ? { objectGroup, returnByValue: false } : { returnByValue: true }),
         })
         if (response.exceptionDetails) throw new Error('Could not read the browser document.')
@@ -637,7 +783,7 @@ export class PageContext {
   async #hover(action, direction) {
     if (!this.#point || this.#selected.length && !this.#managedAnnotations && !this.#point.additive) return
     const epoch = this.#inspectorEpoch
-    const target = await this.#readPage(this.#point, action, direction)
+    const target = await this.#withRaster(() => this.#readPage(this.#point, action, direction))
     if (epoch !== this.#inspectorEpoch || !this.#point) return
     const data = target && { ...target, viewport: this.#page.viewportSize(), additive: this.#point.additive }
     const key = data ? JSON.stringify([data.label, data.element.selector, data.element.rect, data.viewport]) : ''
@@ -718,7 +864,7 @@ export class PageContext {
     const epoch = this.#inspectorEpoch
     const target = last.origin
       ? { element: selected.findLast(item => item.kind === 'region') }
-      : await this.#readPage(null, 'anchor', null, last)
+      : await this.#withRaster(() => this.#readPage(null, 'anchor', null, last))
     if (epoch !== this.#inspectorEpoch || revision !== this.#annotationRevision) return
     const data = { element: target?.element ?? null, label: target?.label, id: target?.id, viewport: this.#page.viewportSize() }
     const key = JSON.stringify([data.label, data.element?.rect, data.viewport])
@@ -734,7 +880,7 @@ export class PageContext {
     const keepSelection = this.#selected.length > 0 && !additive && !(gesture && this.#managedAnnotations)
     const select = this.#inspecting && !keepSelection
     const epoch = ++this.#inspectorEpoch
-    const target = await this.#readPage(point, !select ? 'evidence' : current ? 'pick-current' : 'pick')
+    const target = await this.#withRaster(() => this.#readPage(point, !select ? 'evidence' : current ? 'pick-current' : 'pick'))
     if (!target || epoch !== this.#inspectorEpoch) {
       if (!target && epoch === this.#inspectorEpoch && this.#inspecting && !this.#selected.length) this.#leave(true)
       return { kind: 'pick', element: null, screenshot: null }
@@ -776,25 +922,58 @@ export class PageContext {
     }
   }
 
+  async #cancelTouch() {
+    if (!this.#touching) return
+    this.#touching = false
+    await this.#cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] }).catch(() => {})
+  }
+
+  async #touch(kind, x, y, modifiers) {
+    const held = new Set(this.#pressed)
+    for (const value of Array.isArray(modifiers) ? modifiers : []) {
+      held.add(inputModifiers.get(String(value).toLowerCase()))
+    }
+    const mask = (held.has('Alt') ? 1 : 0) | (held.has('Control') ? 2 : 0) |
+      (held.has('Meta') ? 4 : 0) | (held.has('Shift') ? 8 : 0)
+    const send = (type, touchPoints) => this.#cdp.send('Input.dispatchTouchEvent', { type, touchPoints, modifiers: mask })
+    if (kind === 'click' || kind === 'down') {
+      await this.#cancelTouch()
+      this.#touching = true
+      try { await send('touchStart', [{ x, y }]) }
+      catch (error) { this.#touching = false; throw error }
+    }
+    if (kind === 'move' && this.#touching) await send('touchMove', [{ x, y }])
+    if ((kind === 'up' || kind === 'click') && this.#touching) {
+      this.#touching = false
+      await send('touchEnd', [])
+    }
+    return null
+  }
+
   async pointer({ kind, x, y, button = 'left', modifiers, deltaX = 0, deltaY = 0, viewport }) {
     coordinate(x, 'pointer x')
     coordinate(y, 'pointer y')
     if (!['move', 'down', 'up', 'click', 'wheel', 'leave', 'clear'].includes(kind)) throw new Error('Unknown pointer action.')
     if (!['left', 'middle', 'right'].includes(button)) throw new Error('Unknown pointer button.')
+    if (kind === 'wheel') { coordinate(deltaX, 'wheel x'); coordinate(deltaY, 'wheel y') }
     if (kind === 'clear') { this.clearPick(); return null }
     if (kind === 'leave') { this.#leave(true); return null }
-    if (this.#inspecting && !this.#space && kind !== 'wheel' && !(kind === 'up' && this.#pageButtons.has(button))) {
+    const size = this.#page.viewportSize()
+    // Reject input through a stale raster while Chromium is resizing.
+    if (viewport && (viewport.width !== size.width || viewport.height !== size.height)) {
+      this.#leave(true)
+      if (kind === 'up') {
+        if (button === 'left') await this.#cancelTouch()
+        if (this.#pageButtons.delete(button)) await this.#page.mouse.up({ button })
+      }
+      return null
+    }
+    if (this.#inspecting && !this.#space && kind !== 'wheel' && !(kind === 'up' &&
+        (this.#pageButtons.has(button) || button === 'left' && this.#touching))) {
       const keys = pickModifiers(modifiers)
       const additive = keys.shift || keys.alt
       const pressed = this.#press?.modifiers
       if (this.#selected.length && !this.#managedAnnotations && !additive && !(kind === 'up' && (pressed?.shift || pressed?.alt))) {
-        this.#leave(true)
-        return null
-      }
-      const size = this.#page.viewportSize()
-      // A resize may reach Chromium before the matching raster reaches GPUI.
-      // Don't pick whatever happens to be under the old frame's coordinates.
-      if (viewport && (viewport.width !== size.width || viewport.height !== size.height)) {
         this.#leave(true)
         return null
       }
@@ -815,13 +994,29 @@ export class PageContext {
       }
       return null
     }
+    return this.#withRaster(async () => {
+      let scale = 1
+      if (this.#emulation.enabled) {
+        // Input CDP applies Chromium's page scale itself. Undo it here so
+        // a mobile page without a viewport meta tag still hits the raster.
+        const { cssVisualViewport: visual } = await this.#cdp.send('Page.getLayoutMetrics')
+        scale = visual.scale
+      }
+      return this.#dispatchPointer(kind, x / scale, y / scale, button, modifiers, deltaX / scale, deltaY / scale)
+    })
+  }
+
+  async #dispatchPointer(kind, x, y, button, modifiers, deltaX, deltaY) {
+    if (this.#emulation.touch && button === 'left' && kind !== 'wheel' && !this.#pageButtons.has(button)) {
+      return this.#touch(kind, x, y, modifiers)
+    }
     await this.#modifiers(modifiers, async () => {
       const mouse = this.#page.mouse
       if (kind === 'click') { await mouse.click(x, y, { button }); return }
       await mouse.move(x, y)
       if (kind === 'down') { await mouse.down({ button }); this.#pageButtons.add(button) }
       if (kind === 'up') { await mouse.up({ button }); this.#pageButtons.delete(button) }
-      if (kind === 'wheel') await mouse.wheel(coordinate(deltaX, 'wheel x'), coordinate(deltaY, 'wheel y'))
+      if (kind === 'wheel') await mouse.wheel(deltaX, deltaY)
     })
     return null
   }

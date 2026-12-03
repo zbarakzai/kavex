@@ -2,16 +2,23 @@ import { chromium } from 'playwright-core'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { PageContext, deviceScale, viewportSize } from './page-context.mjs'
+import { devToolsTarget, openDevTools } from './devtools.mjs'
+import { PageContext, deviceScale, emulationSettings, viewportSize } from './page-context.mjs'
 
 const defaultViewport = { width: 1000, height: 700 }
 const navigationTimeout = 12_000
 const popupTimeout = 5_000
+const devToolsMethods = new Set([
+  'devtoolsOpen', 'devtoolsClose', 'devtoolsInspect', 'devtoolsResize', 'devtoolsPointer', 'devtoolsKey', 'devtoolsText',
+])
 const knownMethods = new Set([
+  ...devToolsMethods,
   'state', 'navigate', 'back', 'forward', 'reload', 'stop', 'restart', 'close', 'history', 'adopt',
   'resize', 'visibility', 'pointer', 'key', 'text', 'inspect', 'pick', 'screenshot', 'snapshot', 'console', 'network', 'annotations',
+  'emulation',
 ])
-const localMethods = new Set([...knownMethods].filter(method => !['resize', 'visibility', 'adopt', 'annotations'].includes(method)))
+const localMethods = new Set([...knownMethods].filter(method =>
+  !devToolsMethods.has(method) && !['resize', 'visibility', 'adopt', 'annotations', 'emulation'].includes(method)))
 const manualNetworkActions = new Set(['navigate', 'back', 'forward', 'reload', 'restart', 'pointer', 'key'])
 
 function localUrl(value) {
@@ -175,6 +182,7 @@ export class BrowserController {
     }
     this.#entries.set(id, tab)
     if (options.viewport) await view.resize(options.viewport.width, options.viewport.height, options.scale)
+    if (options.emulation) await view.emulate(options.emulation)
     view.visibility(this.#visible.has(id))
     if (options.localOnly) await this.#restrict(tab, true)
     const mainNavigation = request => {
@@ -347,6 +355,7 @@ export class BrowserController {
     tab.view.dispose()
     const abandoned = [...this.#popups].filter(([, popup]) => popup.opener === tab)
     await Promise.all([
+      tab.dock?.close(),
       tab.page.close({ runBeforeUnload: false }).catch(() => {}),
       ...abandoned.map(([token]) => this.#discardPopup(token)),
     ])
@@ -386,6 +395,56 @@ export class BrowserController {
     if (this.#prepared.size > 200) this.#prepared.delete(this.#prepared.keys().next().value)
   }
 
+  async #devtools(tab, method, params) {
+    if (method === 'devtoolsClose') {
+      await tab?.dock?.close()
+      return null
+    }
+    if (!tab || !this.#visible.has(tab.id) || tab.page.isClosed() || !devToolsTarget(tab.page.url())) {
+      throw new Error('Open a visible HTTP(S) preview to use Chromium DevTools.')
+    }
+    if (method === 'devtoolsOpen') {
+      if (!tab.dock) {
+        let dock
+        dock = await openDevTools({
+          target: tab.page, profile: this.#profile, executablePath: this.#executable,
+          emit: (_event, data) => !this.#closing && this.#visible.has(tab.id) && tab.dock === dock &&
+            this.#emit(tab.id, 'devtoolsFrame', data),
+          onClose: () => {
+            if (!dock || tab.dock !== dock) return
+            tab.dock = undefined
+            if (!this.#closing) this.#emit(tab.id, 'devtools', { open: false })
+          },
+          onInspect: enabled => {
+            if (enabled && tab.view.inspecting) {
+              tab.view.inspect(false)
+              this.#changed(tab)
+            }
+          },
+        })
+        if (this.#closing || this.#entries.get(tab.id) !== tab || tab.page.isClosed() ||
+            dock.page.isClosed() || !devToolsTarget(tab.page.url())) {
+          await dock.close()
+          throw new Error('Open a visible HTTP(S) preview to use Chromium DevTools.')
+        }
+        tab.dock = dock
+        this.#emit(tab.id, 'devtools', { open: true })
+        // A selection change during startup keeps the new dock with its owner.
+        dock.view.visibility(this.#visible.has(tab.id))
+      }
+      return { surfaceId: `${tab.id}:devtools` }
+    }
+    const dock = tab.dock
+    if (!dock) return null // Queued native input does not reopen a closed dock.
+    switch (method) {
+      case 'devtoolsInspect': await dock.inspect(params.enabled); return null
+      case 'devtoolsResize': return dock.view.resize(params.width, params.height, params.scale)
+      case 'devtoolsPointer': return dock.view.pointer(params)
+      case 'devtoolsKey': return dock.view.key(params)
+      case 'devtoolsText': return dock.view.text(params.text)
+    }
+  }
+
   async #run(id, method, params) {
     if (this.#closing) throw new Error('The browser helper is closing.')
     const existing = this.#entries.get(id)
@@ -394,6 +453,10 @@ export class BrowserController {
     const startup = params.localStartup === true
     if (local && (!localMethods.has(method) || !existing || !this.#visible.has(id) || !localUrl(this.#tabUrl(existing)))) {
       throw new Error(localError)
+    }
+    if (devToolsMethods.has(method)) {
+      if (startup) throw new Error(localError)
+      return this.#devtools(existing, method, params)
     }
     // Annotation data is visual state of an already open human preview.
     if (method === 'annotations') {
@@ -413,16 +476,24 @@ export class BrowserController {
     }
     if (method === 'close') {
       await this.#readSaved()
+      const display = local ? (existing?.view.displayOptions() ?? settings) : undefined
       if (existing) await this.#close(existing)
       if (!local) this.#visible.delete(id)
       this.#save(id, null)
-      this.#remember(id, { closed: true })
+      this.#remember(id, { ...display, closed: true })
       return null
     }
     if (!existing && method === 'resize') {
       const viewport = viewportSize(params.width, params.height)
       this.#remember(id, { ...settings, viewport, scale: deviceScale(params.scale ?? settings?.scale) })
       return viewport
+    }
+    if (method === 'emulation') {
+      const emulation = emulationSettings(params)
+      if (existing && !existing.page.isClosed()) await existing.view.emulate(emulation)
+      else this.#remember(id, { ...settings, emulation })
+      this.#emit(id, 'emulation-state', emulation)
+      return emulation
     }
     if (settings?.closed && !['state', 'navigate', 'restart'].includes(method)) {
       throw new Error('This browser tab has closed. Open it again to continue.')
@@ -435,7 +506,8 @@ export class BrowserController {
 
     const restricted = local || startup
     const options = {
-      ...(existing ? { viewport: existing.page.viewportSize(), scale: existing.view.displayScale } : settings),
+      ...existing?.view.displayOptions(),
+      ...settings,
       localOnly: restricted,
     }
     if (method === 'restart') {
@@ -504,6 +576,7 @@ export class BrowserController {
   }
 
   request(id, method, params) {
+    if (id.endsWith(':devtools')) throw new Error('A DevTools surface is not a browser tab.')
     if (!knownMethods.has(method)) throw new Error(`Unknown browser method: ${method}`)
     if (method === 'visibility') {
       if (this.#closing) throw new Error('The browser helper is closing.')
@@ -514,6 +587,7 @@ export class BrowserController {
       if (shown) this.#visible.add(id)
       else this.#visible.delete(id)
       this.#entries.get(id)?.view.visibility(shown)
+      this.#entries.get(id)?.dock?.view.visibility(shown)
       return Promise.resolve(null)
     }
     if (method === 'stop' && this.#entries.has(id)) return this.#run(id, method, params)
@@ -529,6 +603,7 @@ export class BrowserController {
   async dispose() {
     this.#closing = true
     for (const tab of this.#entries.values()) { clearTimeout(tab.stateTimer); tab.view.dispose() }
+    await Promise.allSettled([...this.#entries.values()].map(tab => tab.dock?.close()))
     for (const token of this.#popups.keys()) await this.#discardPopup(token)
     const context = this.#context ?? await this.#starting?.catch(() => undefined)
     if (context) await context.close()
