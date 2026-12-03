@@ -30,7 +30,8 @@ when a known tab is opened again. It does not restore a running DOM.
 Each request is one line: `{id, session, method, params}`. Each reply has
 `{id, ok: true, result}` or `{id, ok: false, error}`. Events are
 `{event, session, data}`. A session is a single tab ID, scoped to this helper's
-profile. Operations for a tab are sequenced, with visibility taking effect
+profile. Page input and dock input each keep their own order. The page can
+continue receiving input while its dock is opening. Visibility takes effect
 immediately. A helper session can be reopened with the same ID as a fresh
 page. The Kavex Browser mod uses a new ID when a person opens a new tab.
 
