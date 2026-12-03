@@ -57,7 +57,8 @@ async function fixture(t, observe = () => {}) {
         <style>body{margin:0;height:1400px} #outer{position:absolute;left:20px;top:70px;width:180px;height:72px;
         display:grid;place-items:center;border:0;padding:0}
         #leaf{display:block;width:64px;height:28px;margin:auto} input{position:absolute;left:20px;top:8px}
-        @media(max-width:400px){#outer{left:60px}}</style>
+        @media(max-width:400px){#outer{left:60px}}
+        @media(min-resolution:1.1dppx){#outer{width:206px}}</style>
         <input autofocus aria-label="Page input"><button id="outer" onclick="this.dataset.clicked=1">
         <span id="leaf" class="caption emphasis">Pick me</span></button>
         <script>document.addEventListener('click', e => console.info('clicked: ' + e.target.id))</script>`)
@@ -157,6 +158,63 @@ async function waitFor(get) {
   }
   throw new Error('browser event/observation did not arrive')
 }
+
+test('display raster follows fractional and 2x monitor scale without changing CSS picks or evidence', async t => {
+  const base = await fixture(t)
+  const child = launch(await profile(t))
+  const viewport = { width: 321, height: 201 }
+  const bytes = frame => Buffer.from(frame.png, 'base64')
+  const getFrame = (from, width, height) => waitFor(() => child.events.slice(from).find(e =>
+    e.session === 'tab-a' && e.event === 'frame' && e.data.width === width && e.data.height === height)?.data)
+  const assertFrame = (frame, width, height, css = viewport) => {
+    assert.deepEqual(frame.viewport, css)
+    const png = bytes(frame)
+    assert.equal(png.readUInt32BE(16), width)
+    assert.equal(png.readUInt32BE(20), height)
+  }
+  // A resize can precede page creation. Keep its scale through launch and restart.
+  assert.deepEqual(await child.call('resize', { ...viewport, scale: 1.25 }), viewport)
+  await child.call('visibility', { visible: true })
+  await child.call('navigate', { url: base + '/design-targets' })
+  const mark = child.events.length
+  assertFrame(await getFrame(0, 401, 251), 401, 251)
+  const before = (await child.call('snapshot')).elements.find(el => el.selector === '#outer').rect
+  assert.deepEqual(before, { x: 60, y: 70, width: 180, height: 72 })
+  const x = 61, y = 72
+  await child.call('inspect', { enabled: true })
+  const first = await child.call('pointer', { kind: 'click', x, y, viewport })
+  assert.deepEqual(first.element.rect, before)
+  assert.deepEqual(first.viewport, viewport)
+  assert.equal(first.screenshot.width, 180)
+  await child.call('inspect', { enabled: false })
+
+  await child.call('resize', { ...viewport, scale: 2 })
+  assertFrame(await getFrame(mark, 642, 402), 642, 402)
+  const second = await child.call('pick', { x, y })
+  assert.deepEqual(second.element.rect, before)
+  assert.deepEqual(await readFile(second.screenshot.path), await readFile(first.screenshot.path))
+  const clipped = await child.call('screenshot', { rect: { x: -1.25, y: 4.5, width: 41, height: 21 } })
+  assert.deepEqual([clipped.width, clipped.height], [40, 22])
+
+  await child.call('visibility', { visible: false })
+  await child.call('restart')
+  const restarting = child.events.length
+  await child.call('visibility', { visible: true })
+  assertFrame(await getFrame(restarting, 642, 402), 642, 402)
+  const resized = { width: 440, height: 300 }
+  const resizing = child.events.length
+  await child.call('resize', { ...resized, scale: 1.5 })
+  assertFrame(await getFrame(resizing, 660, 450), 660, 450, resized)
+  assert.equal((await child.call('snapshot')).elements.find(el => el.selector === '#outer').rect.x, 20)
+
+  await child.call('visibility', { visible: false })
+  const hidden = child.events.length
+  await child.call('resize', { ...resized, scale: 2 })
+  await delay(300)
+  assert.equal(child.events.slice(hidden).some(e => e.event === 'frame'), false)
+  await child.call('visibility', { visible: true })
+  assertFrame(await getFrame(hidden, 880, 600), 880, 600, resized)
+})
 
 test('navigates local addresses, returns usable history, and isolates tab navigation', async t => {
   const url = await fixture(t)

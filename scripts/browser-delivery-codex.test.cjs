@@ -1,7 +1,7 @@
 const assert = require("node:assert/strict");
 const { createHash } = require("node:crypto");
 const { EventEmitter } = require("node:events");
-const { mkdtemp, rm, writeFile } = require("node:fs/promises");
+const { mkdtemp, rm, truncate, writeFile } = require("node:fs/promises");
 const { tmpdir } = require("node:os");
 const { join } = require("node:path");
 const { PassThrough } = require("node:stream");
@@ -10,6 +10,7 @@ const { deliverCodex } = require("../defaults/mods/browser/codex-delivery.cjs");
 const { proxyWebSocket } = require("../defaults/mods/browser/proxy-websocket.cjs");
 
 const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAIAAAABCAYAAAD0In+KAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAAOSURBVBhXY/jPwABC/wEP+QP98+IdQAAAAABJRU5ErkJggg==", "base64");
+const secondPng = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAAXNSR0IArs4c6QAAAARnQU1BAACxjwv8YQUAAAAJcEhZcwAADsMAAA7DAcdvqGQAAAANSURBVBhXY2BoYPgPAAKEAYDVwPBdAAAAAElFTkSuQmCC", "base64");
 const threadId = "741e1695-03df-4c12-9f82-e5e44e11d621";
 
 async function fixture(t, mode = "idle") {
@@ -19,7 +20,7 @@ async function fixture(t, mode = "idle") {
   const second = join(dir, "second.png");
   const sessionFile = join(dir, "session.jsonl");
   await writeFile(file, png);
-  await writeFile(second, png);
+  await writeFile(second, secondPng);
   const log = [];
   const proxy = () => {
     const client = Object.assign(new EventEmitter(), { stdin: new PassThrough(), stdout: new PassThrough() });
@@ -67,15 +68,25 @@ async function fixture(t, mode = "idle") {
 
 test("a single turn request carries both actual PNG payloads to the already loaded thread", async (t) => {
   const { input, proxy, log } = await fixture(t);
+  const { noteMessage, screenshotPaths } = await import("../defaults/mods/browser/state.js");
+  const notes = [
+    { id: "first", number: 3, tag: "p", note: "First note.", groupScreenshot: input.images[0] },
+    { id: "second", number: 9, tag: "button", note: "Second note.", groupScreenshot: input.images[1] },
+  ];
+  input.text = noteMessage(notes, { screenshots: "inline" });
+  input.images = screenshotPaths(notes);
   assert.deepEqual(await deliverCodex(input, proxy), { status: "sent" });
   assert.deepEqual(log.map(r => r.method), ["initialize", "initialized", "thread/read", "turn/start"]);
   const { params } = log.at(-1);
   assert.equal(params.threadId, threadId);
-  assert.deepEqual(params.input[0], { type: "text", text: "1. First note.\n2. Second note." });
+  assert.deepEqual(params.input[0], { type: "text", text: input.text });
+  assert.match(params.input[0].text, /^3\. First note\.\n\n```browser_element[\s\S]+?```\n\nScreenshot 1 is attached\./);
+  assert.match(params.input[0].text, /\n\n9\. Second note\.\n\n```browser_element[\s\S]+?```\n\nScreenshot 2 is attached\./);
+  assert.ok(input.images.every(path => !params.input[0].text.includes(path)));
   assert.equal(params.input.length, 3);
-  for (const content of params.input.slice(1)) {
+  for (const [index, content] of params.input.slice(1).entries()) {
     assert.equal(content.type, "image");
-    assert.deepEqual(Buffer.from(content.url.split(",")[1], "base64"), png);
+    assert.deepEqual(Buffer.from(content.url.split(",")[1], "base64"), [png, secondPng][index]);
   }
 });
 
@@ -99,4 +110,14 @@ test("invalid screenshot evidence is rejected before any turn request", async (t
   assert.equal(result.status, "not-sent");
   assert.match(result.reason, /screenshot/i);
   assert.equal(launched, false);
+});
+
+test("an oversized local PNG is rejected before the proxy can dispatch a turn", async (t) => {
+  const { input, proxy, log } = await fixture(t);
+  await truncate(input.images[1], 6 * 1024 * 1024 + 1);
+  let launched = false;
+  const result = await deliverCodex(input, () => { launched = true; return proxy(); });
+  assert.equal(result.status, "not-sent");
+  assert.equal(launched, false);
+  assert.deepEqual(log, []);
 });

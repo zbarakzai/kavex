@@ -50,7 +50,7 @@ mock.module("herdr", () => ({
   },
   browserNextEvent: (id: string) => new Promise<Event>(resolve => waiting.set(id, resolve)),
   agents: () => [], focused: () => ({}), spaces: () => [{ active: true, id: "project" }],
-  window: () => ({ platform: "windows" }), props: () => ({}), shared: () => null,
+  window: () => ({ platform: "windows" }), layout: () => null, props: () => ({}), shared: () => null,
   run: () => {}, hc: () => { throw new Error("unexpected send"); }, notify: () => {},
 }));
 const { default: Browser } = await import("../defaults/mods/browser/main.js");
@@ -87,7 +87,12 @@ function click(view: any, id: string) {
 }
 function tabButton(id: string) { return "browser-tab-" + id; }
 function closeButton(id: string) { return "browser-tab-close-" + id; }
-function go(view: any, target: string) { view.addressInput.set_value(target); click(view, "browser-go"); return tasks.at(-1); }
+function go(view: any, target: string) {
+  view.addressInput.set_value(target);
+  view.addressInput.handlers.get("submit")!({}, cx);
+  runTimers();
+  return tasks.at(-1);
+}
 
 test("the blank tab and persistent New tab control work before Chromium starts", () => {
   const view = open();

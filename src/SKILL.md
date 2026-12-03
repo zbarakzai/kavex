@@ -153,6 +153,12 @@ Forward work within each tab. Closing a tab closes its page, and closing the
 last tab leaves a fresh blank tab. Hiding the panel keeps the live tabs. Kavex
 remembers the selected address after restarting, but not the tabs or history.
 
+The docked Browser can expand and restore its width, or hide without closing
+its pages. Edit the address and press Enter. **Browser options** contains
+**Design mode**, **Network**, and **Restart preview**. The toolbar has **Device
+preview** (a phone-sized live viewport, not device emulation) and an on-demand
+**Console**. In narrow panels both move into Browser options.
+
 **Design mode** opens an annotation bar. Click an element to write a comment
 beside it, or drag to capture a region. Plain click replaces an empty pick or
 toggles an element in a typed comment. Shift-click always toggles and Alt/Option
@@ -163,9 +169,10 @@ Escape closes the active menu or draft before leaving Design Mode.
 Enter or the send arrow sends the comment to the named local agent.
 Shift+Enter adds a line. Turn on **Batch edits** to have Enter or **+** save a
 numbered pin instead. Click a pin to reopen it, or use the counted **Send**
-button and its dropdown to inspect, assign, or send queued notes. The dropdown
-opens the queue without sending. Changing the recipient doesn't move queued
-notes. The annotation settings provide recipient selection and browser recovery.
+button and its dropdown in browsing or Design Mode to inspect, assign, or send
+queued notes. The dropdown opens the queue without sending. Changing the
+recipient doesn't move queued notes. Annotation settings provide recipient
+selection and browser recovery.
 Each filed element note has at most one PNG crop, covering the combined visible
 bounds of its chips. Batch Send uses saved images, without retaking them. The
 note batch stays in a single turn. Loaded local Codex app-server sessions can

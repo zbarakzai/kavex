@@ -20,6 +20,8 @@ use serde_json::{Value, json};
 
 const MAX_LINE: u64 = 8 * 1024 * 1024;
 const MAX_SIDE: u32 = 4096;
+const MAX_CSS_WIDTH: u32 = 1600;
+const MAX_CSS_HEIGHT: u32 = 1000;
 const METHODS: &[&str] = &[
     "state",
     "navigate",
@@ -402,7 +404,10 @@ fn validate_method(method: &str) -> Result<(), String> {
 }
 
 #[derive(Clone)]
-struct Frame(Arc<gpui::RenderImage>);
+struct Frame {
+    image: Arc<gpui::RenderImage>,
+    css_size: (u32, u32),
+}
 
 enum FrameUpdate {
     Image(Frame),
@@ -800,6 +805,17 @@ fn frame(data: &Value) -> Option<Frame> {
     if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
         return None;
     }
+    let css_size = if let Some(viewport) = data.get("viewport") {
+        let w = u32::try_from(viewport["width"].as_u64()?).ok()?;
+        let h = u32::try_from(viewport["height"].as_u64()?).ok()?;
+        if !(1..=MAX_CSS_WIDTH).contains(&w) || !(1..=MAX_CSS_HEIGHT).contains(&h) {
+            return None;
+        }
+        (w, h)
+    } else {
+        // Older helpers sent CSS-sized images with no separate viewport.
+        (width, height)
+    };
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data["png"].as_str()?)
         .ok()?;
@@ -817,9 +833,12 @@ fn frame(data: &Value) -> Option<Frame> {
     for pixel in rgba.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
-    Some(Frame(Arc::new(gpui::RenderImage::new(
-        smallvec::smallvec![image::Frame::new(rgba)],
-    ))))
+    Some(Frame {
+        image: Arc::new(gpui::RenderImage::new(smallvec::smallvec![
+            image::Frame::new(rgba),
+        ])),
+        css_size,
+    })
 }
 
 fn helper_command() -> Result<Command, String> {
@@ -901,6 +920,32 @@ mod tests {
     fn invalid_or_oversized_frames_are_not_decoded() {
         assert!(frame(&json!({"width":4097,"height":10,"png":""})).is_none());
         assert!(frame(&json!({"width":10,"height":10,"png":"not a png"})).is_none());
+    }
+
+    #[test]
+    fn dense_frame_decodes_pixels_and_retains_the_independent_css_viewport() {
+        let mut png = Vec::new();
+        let mut encoder = png::Encoder::new(&mut png, 401, 251);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder
+            .write_header()
+            .unwrap()
+            .write_image_data(&vec![0; 401 * 251 * 4])
+            .unwrap();
+        let mut data = json!({"width":401,"height":251,"png":base64::engine::general_purpose::STANDARD.encode(png)});
+        assert_eq!(frame(&data).unwrap().css_size, (401, 251));
+        data["viewport"] = json!({"width":321,"height":201});
+        let decoded = frame(&data).unwrap();
+        assert_eq!(decoded.css_size, (321, 201));
+        assert_eq!(
+            (
+                decoded.image.size(0).width.0,
+                decoded.image.size(0).height.0
+            ),
+            (401, 251)
+        );
+        data["viewport"]["width"] = json!(1601);
+        assert!(frame(&data).is_none());
     }
 
     #[test]

@@ -41,4 +41,21 @@ These Kavex observations are separate from the shipped Grok handlers, the suppli
 
 The December 3, 2026 Windows run verifies receipt by a real local Codex process using an isolated fixture. It does not establish model interpretation or live Grok delivery. See the local [verified delivery](../.scratch/browser-workflow-qa/runs/kbw-f12b70cfe5/verified-delivery.json), [run result](../.scratch/browser-workflow-qa/runs/kbw-f12b70cfe5/result.json), [single-note editor](../.scratch/browser-workflow-qa/runs/kbw-f12b70cfe5/typed-single.png), [mixed chips and TUI receipt](../.scratch/browser-workflow-qa/runs/kbw-f12b70cfe5/multiple-chips.png), [counted Send](../.scratch/browser-workflow-qa/runs/kbw-f12b70cfe5/counted-send.png), and [Linux smoke results](../.scratch/browser-linux-ui/run-20261203T140305Z-bl-2ggap66r/results.txt).
 
+### Kavex agent message
+
+The person's request comes first, followed immediately by its browser evidence. A single request is unnumbered. In a batch, each numbered request stays with its own elements and screenshot. Each DOM pick gets a block like the [message reference](../.scratch/browser-chrome-review/message.png).
+
+```browser_element
+The user selected this node in the browser preview.
+
+tag: p
+dom_path: main > p
+visible_text: Turn on Design mode and click this heading or a button to attach a note.
+bounds_css_px: top=164 left=31 width=449 height=51
+```
+
+The screenshot and secondary context go below the note's blocks. A single sentence distinguishes browser evidence from the person's instructions. The short DOM path is for reading. Separate details preserve the page URL, exact selector, and available computed styles and framework source. Missing fields are omitted. Region notes report bounds without claiming a DOM selection, and page-derived values cannot add fences or field lines.
+
+When a note says `Screenshot N is attached`, the number refers to the corresponding PNG input image, including when two notes share an image. Text-only delivery says the image is not attached and directs the recipient to the local PNG. A note with no image says so. Oversized messages or images leave the notes unsent so the person can split the batch.
+
 **Evidence landmarks.** Under the installed `resources/app`, see `molten/dist/renderer/assets/boot-Zukw2xMM.js` (`apps-tab-strip`), `browser-pane-C6Kc9z7a.js` (toolbar, CSS inspector, queue), `device-stage-CMJUa9X6.js` and `startup-shared-vAlHACJW.js` (chat and retention). Native page handlers and the agent tool list are in `molten/dist/electron-main/browser-views.cjs`. Classic handlers are in `out/vs/workbench/workbench.desktop.main.js`. The [detailed inventory](browser-reference-evidence.md) records the module offsets and REA evidence identifiers.

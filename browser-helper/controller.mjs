@@ -2,7 +2,7 @@ import { chromium } from 'playwright-core'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { PageContext, viewportSize } from './page-context.mjs'
+import { PageContext, deviceScale, viewportSize } from './page-context.mjs'
 
 const defaultViewport = { width: 1000, height: 700 }
 const navigationTimeout = 12_000
@@ -174,7 +174,7 @@ export class BrowserController {
       localOnly: false, policyError: null,
     }
     this.#entries.set(id, tab)
-    if (options.viewport) await view.resize(options.viewport.width, options.viewport.height)
+    if (options.viewport) await view.resize(options.viewport.width, options.viewport.height, options.scale)
     view.visibility(this.#visible.has(id))
     if (options.localOnly) await this.#restrict(tab, true)
     const mainNavigation = request => {
@@ -421,7 +421,7 @@ export class BrowserController {
     }
     if (!existing && method === 'resize') {
       const viewport = viewportSize(params.width, params.height)
-      this.#remember(id, { ...settings, viewport })
+      this.#remember(id, { ...settings, viewport, scale: deviceScale(params.scale ?? settings?.scale) })
       return viewport
     }
     if (settings?.closed && !['state', 'navigate', 'restart'].includes(method)) {
@@ -435,7 +435,7 @@ export class BrowserController {
 
     const restricted = local || startup
     const options = {
-      ...(existing ? { viewport: existing.page.viewportSize() } : settings),
+      ...(existing ? { viewport: existing.page.viewportSize(), scale: existing.view.displayScale } : settings),
       localOnly: restricted,
     }
     if (method === 'restart') {
@@ -480,7 +480,7 @@ export class BrowserController {
         tab.loading = false
         this.#changed(tab)
         return this.#state(tab)
-      case 'resize': return tab.view.resize(params.width, params.height)
+      case 'resize': return tab.view.resize(params.width, params.height, params.scale)
       case 'pointer': return tab.view.pointer(params)
       case 'key': {
         const result = await tab.view.key(params)

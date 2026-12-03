@@ -15,7 +15,9 @@ async function fixture(t, react = false) {
   let viewport = { width: 480, height: 300 }
   let scroll = 0
   let duringCrop
-  const events = [], pageInput = []
+  let duringDisplay
+  let displayPngSize = () => 24
+  const events = [], pageInput = [], frames = [], displayClips = [], metrics = []
   const element = (localName, id, parentElement, x, y, width, height) => {
     const node = {
       localName, id, parentElement, innerText: 'Fixture', children: [], attributes: [],
@@ -56,6 +58,17 @@ async function fixture(t, react = false) {
   })
   page.mainFrame = () => page
   const cdp = { send: async (method, params) => {
+    if (method === 'Emulation.setDeviceMetricsOverride') { metrics.push(params); return {} }
+    if (method === 'Page.getLayoutMetrics') return { cssVisualViewport: { pageX: 0, pageY: scroll, scale: 1 } }
+    if (method === 'Page.captureScreenshot') {
+      const { clip } = params
+      displayClips.push(clip)
+      await duringDisplay?.(clip)
+      const png = Buffer.alloc(displayPngSize(clip))
+      png.writeUInt32BE(Math.round(clip.width * clip.scale), 16)
+      png.writeUInt32BE(Math.round(clip.height * clip.scale), 20)
+      return { data: png.toString('base64') }
+    }
     if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } }
     if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 }
     if (method === 'DOM.describeNode') return { node: { backendNodeId: 1 } }
@@ -78,16 +91,82 @@ async function fixture(t, react = false) {
   const view = new PageContext(page, cdp, profile, (event, data) => {
     if (event === 'selection') events.push(JSON.parse(JSON.stringify(data)))
     if (event === 'annotations') overlays.push(JSON.parse(JSON.stringify(data)))
+    if (event === 'frame') frames.push(data)
     return true
   })
   t.after(async () => { view.dispose(); await rm(profile, { recursive: true, force: true }) })
   return {
-    view, page, url, events, overlays, pageInput, leaf,
+    view, page, url, events, overlays, pageInput, leaf, frames, displayClips, metrics,
     duringCrop: hook => { duringCrop = hook },
+    duringDisplay: hook => { duringDisplay = hook },
+    displayPngSize: sizeFor => { displayPngSize = sizeFor },
     replaceRoot: () => { world.document.documentElement = {} },
     replaceLeaf: () => { leaf.isConnected = false; leaf = element('em', 'leaf', container, 44, 80, 45, 24) },
   }
 }
+
+test('display scale is independent of CSS geometry and respects the frame dimension cap', async t => {
+  const { view, page, frames, displayClips, metrics } = await fixture(t)
+  const viewport = { width: 480, height: 300 }
+  await view.resize(480, 300, 1.25)
+  assert.equal(displayClips.length, 0)
+  view.visibility(true)
+  await eventually(() => frames.length > 0)
+  assert.deepEqual([frames.at(-1).width, frames.at(-1).height, frames.at(-1).viewport], [600, 375, viewport])
+  await view.resize(480, 300, 2)
+  await eventually(() => frames.at(-1).width === 960)
+  assert.deepEqual(page.viewportSize(), viewport)
+  assert.deepEqual(metrics.map(m => [m.width, m.height, m.deviceScaleFactor]), [[480, 300, 1]])
+  assert.deepEqual(displayClips.at(-1), { x: 0, y: 0, width: 480, height: 300, scale: 2 })
+  await view.pointer({ kind: 'wheel', x: 50, y: 90, deltaY: 24 })
+  await eventually(() => displayClips.at(-1).y === 24)
+  view.inspect(true)
+  const picked = await view.pointer({ kind: 'click', x: 50, y: 60, viewport })
+  const pin = makePin(picked, picked.url, 'dpi-pick')
+  assert.match(noteMessage([pin]), /bounds_css_px: top=56 left=40 width=45 height=24/)
+  const evidence = await view.screenshot({ x: 0, y: 0, width: 35, height: 20 })
+  assert.deepEqual([evidence.width, evidence.height], [35, 20])
+  await view.resize(1600, 1000, 4)
+  await eventually(() => frames.at(-1).width === 4096)
+  assert.deepEqual([frames.at(-1).height, frames.at(-1).viewport], [2560, { width: 1600, height: 1000 }])
+  assert.deepEqual(metrics.map(m => [m.width, m.height, m.deviceScaleFactor]), [[480, 300, 1], [1600, 1000, 1]])
+})
+
+test('a monitor change discards the in-flight raster and hidden resizes do not capture', async t => {
+  const { view, frames, displayClips, duringDisplay } = await fixture(t)
+  let release
+  const pending = new Promise(resolve => { release = resolve })
+  t.after(release)
+  duringDisplay(clip => clip.scale === 1.25 ? pending : undefined)
+  await view.resize(480, 300, 1.25)
+  view.visibility(true)
+  await eventually(() => displayClips.length === 1)
+  await view.resize(480, 300, 2)
+  release()
+  await eventually(() => frames.length > 0)
+  assert.deepEqual(frames.map(frame => frame.width), [960])
+  view.visibility(false)
+  const count = displayClips.length
+  await view.resize(480, 300, 1.5)
+  await wait(160)
+  assert.equal(displayClips.length, count)
+  view.visibility(true)
+  await eventually(() => frames.at(-1).width === 720)
+})
+
+test('an oversized display PNG backs off without changing the viewport or filling the wire', async t => {
+  const { view, frames, displayClips, displayPngSize } = await fixture(t)
+  displayPngSize(clip => clip.scale === 2 ? 7 * 1024 * 1024 : 24)
+  await view.resize(480, 300, 2)
+  view.visibility(true)
+  await eventually(() => frames.length > 0)
+  assert.equal(displayClips[0].scale, 2)
+  assert.ok(displayClips[1].scale < 2)
+  assert.ok(frames[0].width < 960)
+  assert.deepEqual(frames[0].viewport, { width: 480, height: 300 })
+  const evidence = await view.screenshot()
+  assert.deepEqual([evidence.width, evidence.height], [480, 300])
+})
 
 async function eventually(check) {
   for (let i = 0; i < 100; i++) {
@@ -274,6 +353,7 @@ test('a pick carries ancestry, styles and explicit React source into a saved not
   const saved = JSON.parse(JSON.stringify(filed))
   assert.deepEqual(saved.elements[0].hierarchy.at(-1), { tag: 'span', id: 'leaf', classes: ['label', 'md:block'] })
   const message = noteMessage([saved])
+  assert.ok(message.includes('```browser_element\nThe user selected this node in the browser preview.\n\ntag: span\ndom_path: button > span\n'))
   assert.ok(message.includes('DOM ancestry: body > button#outer.toolbar > span#leaf.label.md:block'))
   assert.ok(message.includes('Computed styles: display: block'))
   assert.ok(message.includes('Framework: React'))

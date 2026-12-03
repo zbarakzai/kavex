@@ -3,6 +3,10 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 
 const viewMax = { width: 1600, height: 1000 }
+const maxFrameSide = 4096 // Same raster bound as src/browser.rs.
+// Base64 expands by 4/3. Reserve room for the frame's JSON and session ID
+// inside the 8 MiB line shared by main.mjs and the native bridge.
+const maxFramePngBytes = (8 * 1024 * 1024 - 2048) / 4 * 3
 const frameInterval = 125
 const maxAnnotations = 64
 const styleFields = [
@@ -211,6 +215,10 @@ export function viewportSize(width, height) {
   }
 }
 
+export function deviceScale(value) {
+  return Number.isFinite(value) ? Math.max(0.5, Math.min(4, value)) : 1
+}
+
 function originRect(rect, viewport) {
   if (!rect) return undefined
   const left = coordinate(rect.x, 'screenshot x')
@@ -250,6 +258,23 @@ async function capture(page, rect) {
   return page.screenshot({ type: 'png', scale: 'css', timeout: 2500, caret: 'initial', ...(clip ? { clip } : {}) })
 }
 
+async function captureDisplay(page, cdp, viewport, scale) {
+  if (scale === 1) return capture(page)
+  // Match Playwright's viewport crop, but let Chromium render a denser
+  // compositor surface for this capture only. Leave the page's DPR, media
+  // queries, pointer coordinates and CSS evidence capture untouched.
+  const { cssVisualViewport: visual } = await cdp.send('Page.getLayoutMetrics')
+  const { data } = await cdp.send('Page.captureScreenshot', {
+    format: 'png', fromSurface: true, captureBeyondViewport: false,
+    clip: {
+      x: visual.pageX, y: visual.pageY,
+      width: viewport.width / visual.scale, height: viewport.height / visual.scale,
+      scale: scale * visual.scale,
+    },
+  })
+  return Buffer.from(data, 'base64')
+}
+
 export class PageContext {
   #page
   #cdp
@@ -258,6 +283,10 @@ export class PageContext {
   #evidence
   #visible = false
   #frameEpoch = 0
+  #displayScale = 1
+  #displayMetrics
+  #rasterScaleLimit = Infinity
+  #raster = Promise.resolve()
   #timer
   #lastFrame
   #hoverKey = ''
@@ -334,6 +363,7 @@ export class PageContext {
   }
 
   get inspecting() { return this.#inspecting }
+  get displayScale() { return this.#displayScale }
   console() { return [...this.#console] }
   network() { return [...this.#network] }
 
@@ -357,6 +387,7 @@ export class PageContext {
     ++this.#documentEpoch
     ++this.#frameEpoch
     this.#lastFrame = undefined
+    this.#rasterScaleLimit = Infinity
     this.#world = undefined
     this.#regionEvidence.clear()
     this.#regionPins.clear()
@@ -378,19 +409,51 @@ export class PageContext {
     this.#press = undefined
   }
 
-  async resize(width, height) {
+  // A CDP screenshot temporarily changes the renderer surface. Keep captures
+  // and viewport changes ordered so one never restores another's old surface.
+  #withRaster(operation) {
+    const next = this.#raster.then(operation)
+    this.#raster = next.catch(() => {})
+    return next
+  }
+
+  async #applyDisplayMetrics(viewport) {
+    if (this.#displayMetrics?.width === viewport.width && this.#displayMetrics.height === viewport.height) return
+    // Chromium restores metrics on the CDP session that captures a clip.
+    // Give that session Playwright's same desktop viewport and 1x page DPR
+    // so it never clears or replaces the layout when it restores the view.
+    await this.#cdp.send('Emulation.setDeviceMetricsOverride', {
+      ...viewport, screenWidth: viewport.width, screenHeight: viewport.height,
+      mobile: false, deviceScaleFactor: 1, dontSetVisibleSize: true,
+      screenOrientation: { angle: 0, type: 'landscapePrimary' },
+    })
+    this.#displayMetrics = viewport
+  }
+
+  async resize(width, height, scale = this.#displayScale) {
     const viewport = viewportSize(width, height)
     const previous = this.#page.viewportSize()
-    if (previous?.width !== viewport.width || previous?.height !== viewport.height) {
+    const layoutChanged = previous?.width !== viewport.width || previous?.height !== viewport.height
+    scale = deviceScale(scale)
+    if (layoutChanged || scale !== this.#displayScale) {
+      this.#displayScale = scale
+      this.#rasterScaleLimit = Infinity
       ++this.#frameEpoch
-      ++this.#inspectorEpoch
       this.#lastFrame = undefined
-      this.#resizing = true
-      try { await this.#page.setViewportSize(viewport) }
-      finally {
-        this.#resizing = false
-        this.#scheduleFrame(0)
-      }
+      if (layoutChanged) {
+        ++this.#inspectorEpoch
+        this.#resizing = true
+        try {
+          await this.#withRaster(async () => {
+            await this.#page.setViewportSize(viewport)
+            if (this.#displayMetrics) await this.#applyDisplayMetrics(viewport)
+          })
+        }
+        finally {
+          this.#resizing = false
+          this.#scheduleFrame(0)
+        }
+      } else this.#scheduleFrame(0)
     }
     return viewport
   }
@@ -419,9 +482,22 @@ export class PageContext {
     const epoch = this.#frameEpoch
     this.#inFlight = true
     try {
-      const png = await capture(this.#page)
-      if (!this.#visible || epoch !== this.#frameEpoch) return
-      if (!this.#lastFrame?.equals(png) && this.#out('frame', { ...dimensions(png), png: png.toString('base64') })) this.#lastFrame = png
+      const viewport = this.#page.viewportSize()
+      const scale = Math.min(this.#displayScale, this.#rasterScaleLimit, maxFrameSide / Math.max(viewport.width, viewport.height))
+      const current = () => this.#visible && epoch === this.#frameEpoch
+      const png = await this.#withRaster(async () => {
+        if (current() && scale !== 1) await this.#applyDisplayMetrics(viewport)
+        return current() ? captureDisplay(this.#page, this.#cdp, viewport, scale) : null
+      })
+      if (!png || !current()) return
+      const pixels = dimensions(png)
+      if (png.length > maxFramePngBytes || Math.max(pixels.width, pixels.height) > maxFrameSide) {
+        // Busy photos/noise can exceed the pipe budget even at a legal size.
+        // Back off for this document instead of silently dropping every frame.
+        this.#rasterScaleLimit = Math.max(0.5, scale * Math.min(0.9, Math.sqrt(maxFramePngBytes / png.length) * 0.9))
+        return
+      }
+      if (!this.#lastFrame?.equals(png) && this.#out('frame', { ...pixels, viewport, png: png.toString('base64') })) this.#lastFrame = png
       if (this.#inspecting) {
         if (this.#selected.length || this.#pins.length) await this.#refreshGeometry()
         if (this.#point && !this.#space) await this.#hover(this.#walked ? 'current' : 'hover')
@@ -438,7 +514,7 @@ export class PageContext {
     const key = rememberRegion && this.#inspecting && this.#visible && rectKey(rect)
     const document = this.#documentEpoch
     const origin = key ? await this.#readPage(null, 'scroll').catch(() => null) : null
-    const png = await capture(this.#page, rect)
+    const png = await this.#withRaster(() => capture(this.#page, rect))
     await mkdir(this.#evidence, { recursive: true, mode: 0o700 })
     const path = join(this.#evidence, randomUUID() + '.png')
     await writeFile(path, png, { flag: 'wx', mode: 0o600 })

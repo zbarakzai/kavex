@@ -336,9 +336,15 @@ open new Browser tabs. Closing a tab closes its page and closing the last leaves
 a fresh blank tab. Hiding the panel keeps the live tabs. Kavex remembers the
 selected address after restart, but not the tab set or history. Reload retries
 a lost server at the same URL.
-Use **Restart preview** if the browser helper stops responding. **Console** and
-**Network** show recent entries on demand. Network shows metadata, not bodies or headers.
+In browsing mode, the top row has page tabs, **+** and panel controls. Edit the
+address in the second row and press Enter. **Device preview** narrows the live
+viewport without emulating a phone. **Console** opens only on demand. **Browser
+options** contains **Design mode**, **Network**, and **Restart preview**, plus
+Console and Device preview in narrow panels. Network shows metadata, not bodies
+or headers.
 
+The browsing toolbar shows **Design mode** (a picker icon in narrow panels)
+until notes are queued, when that slot shows the counted **Send** button.
 **Design mode** opens a compact blue annotation bar. Click an element to
 write a comment beside it, or drag to capture a region. Plain click replaces
 the pick in an empty comment and toggles it once you've typed. Shift-click
@@ -350,9 +356,10 @@ before leaving Design Mode.
 Enter or the send arrow sends the comment to the named local agent.
 Shift+Enter adds a line. Turn on **Batch edits** to have Enter or **+** save a
 numbered pin instead. Click a pin to reopen it, or use the counted **Send**
-button and its dropdown to inspect, assign, or send queued notes. The dropdown
-opens the queue without sending. Changing the recipient doesn't move queued
-notes. The annotation settings provide recipient selection and browser recovery.
+button and its dropdown in browsing or Design Mode to inspect, assign, or send
+queued notes. The dropdown opens the queue without sending. Changing the
+recipient doesn't move queued notes. Annotation settings provide recipient
+selection and browser recovery.
 Feedback reaches one bound agent in one turn, with ordered comments and DOM
 evidence. Each element note gets one crop of its selected elements when filed,
 if available. Batch Send uses the saved image. A verified, loaded local Codex

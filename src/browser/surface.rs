@@ -1,4 +1,4 @@
-use super::{Frame, Rect, Session, Viewport};
+use super::{Frame, MAX_CSS_HEIGHT, MAX_CSS_WIDTH, Rect, Session, Viewport};
 use gpui::{prelude::*, *};
 use serde_json::{Value, json};
 use std::{
@@ -280,12 +280,12 @@ impl Surface {
                         match event {
                             super::FrameUpdate::Image(frame) => {
                                 if let Some(old) = surface.frame.replace(frame) {
-                                    cx.drop_image(old.0, None);
+                                    cx.drop_image(old.image, None);
                                 }
                             }
                             super::FrameUpdate::Clear => {
                                 if let Some(old) = surface.frame.take() {
-                                    cx.drop_image(old.0, None);
+                                    cx.drop_image(old.image, None);
                                 }
                             }
                             super::FrameUpdate::Redraw => {}
@@ -317,7 +317,7 @@ impl Surface {
 
     pub(super) fn release_frame(&mut self, window: &mut Window) {
         if let Some(frame) = self.frame.take() {
-            let _ = window.drop_image(frame.0);
+            let _ = window.drop_image(frame.image);
         }
     }
 
@@ -501,7 +501,7 @@ impl Render for Surface {
         let session = self.session.clone();
         let paint_session = session.clone();
         let frame = self.frame.clone();
-        let size_hint = frame.as_ref().map(|frame| frame.0.size(0));
+        let css_size = frame.as_ref().map(|frame| frame.css_size);
         let target = self.target.clone();
         let focus = self.focus.clone();
         let focused = focus.is_focused(window);
@@ -736,20 +736,26 @@ impl Render for Surface {
                 move |bounds, window, _| {
                     let scale = window.scale_factor().clamp(0.5, 4.);
                     // Match the helper's bounded CSS viewport, independent of raster scale.
-                    let width = f32::from(bounds.size.width).round().clamp(1., 1600.) as u32;
-                    let height = f32::from(bounds.size.height).round().clamp(1., 1000.) as u32;
+                    let width = f32::from(bounds.size.width)
+                        .round()
+                        .clamp(1., MAX_CSS_WIDTH as f32) as u32;
+                    let height = f32::from(bounds.size.height)
+                        .round()
+                        .clamp(1., MAX_CSS_HEIGHT as f32) as u32;
                     let viewport = Viewport {
                         width,
                         height,
                         scale,
                     };
-                    let fit = size_hint
-                        .map(|s| contained(bounds, s.width.0 as f32, s.height.0 as f32))
-                        .unwrap_or(bounds);
-                    let shown_viewport = size_hint.map_or(viewport, |s| Viewport {
-                        width: s.width.0 as u32,
-                        height: s.height.0 as u32,
+                    // Input and overlays follow the CSS viewport of the frame
+                    // still on screen, not the bitmap or pending resize size.
+                    let shown_viewport = css_size.map_or(viewport, |(width, height)| Viewport {
+                        width,
+                        height,
                         scale,
+                    });
+                    let fit = css_size.map_or(bounds, |(width, height)| {
+                        contained(bounds, width as f32, height as f32)
                     });
                     target.set((!fit.is_empty()).then_some((fit, shown_viewport)));
                     if !bounds.is_empty() {
@@ -763,7 +769,7 @@ impl Render for Surface {
                             bounds,
                             fit,
                             Corners::default(),
-                            frame.0.clone(),
+                            frame.image.clone(),
                             0,
                             false,
                         );

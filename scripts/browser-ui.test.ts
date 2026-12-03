@@ -15,9 +15,14 @@ let state: Record<string, unknown>, storage: Map<string, string>, bridgeError: E
 let sendWait: Promise<void> | null;
 let opening: {url: string; serial: number; localStartup?: boolean} | undefined, activeSpace: string, panelProps: Record<string, unknown>;
 let focusCount: number, timers: (() => void)[];
+let hostPanel: { id: string; size: { px: number } };
 let regionMode: boolean[], copies: string[];
 type ClickHandler = (event: unknown, context: typeof cx) => void;
 let clickHandlers: Map<string, ClickHandler>;
+let overlayPointerHandlers: Map<string, ClickHandler>;
+let keyHandlers: Map<string, ClickHandler>;
+let focusedHandle: object | undefined;
+let renderedSvg: Set<string>;
 let renderedText: Set<string>;
 let renderedIds: Set<string>;
 let renderedLabels: Map<string, string>;
@@ -26,18 +31,27 @@ let renderedSizing: Map<string, Record<string, unknown>>;
 let keyBindings: {keystroke: string; action: string; context?: string}[];
 let actionHandlers: Map<string, ClickHandler>;
 let noteKeyContext: string | undefined;
-function element() {
-  let id: string;
+function element(initialId?: string) {
+  let id = initialId ?? "";
   const node: any = new Proxy({}, {
     get(_, key) {
       if (key === "when") return (s: boolean, f: (el: any) => any) => s ? f(node) : node;
       if (key === "id") return (value: string) => { id = value; renderedIds.add(value); return node; };
       if (key === "accessibility_label") return (label: string) => { renderedLabels.set(id, label); return node; };
       if (key === "on_click") return (handler: ClickHandler) => { clickHandlers.set(id, handler); return node; };
+      if (key === "on_mouse_down" || key === "on_mouse_up") return (button: string, handler: ClickHandler) => {
+        overlayPointerHandlers.set(`${id}:${key}:${button}`, handler);
+        return node;
+      };
+      if (key === "on_scroll_wheel") return (handler: ClickHandler) => {
+        overlayPointerHandlers.set(`${id}:wheel`, handler);
+        return node;
+      };
+      if (key === "on_key_down") return (handler: ClickHandler) => { keyHandlers.set(id, handler); return node; };
       if (key === "on_action") return (action: string, handler: ClickHandler) => { actionHandlers.set(action, handler); return node; };
       if (key === "key_context") return (context: string) => { noteKeyContext = context; return node; };
       if (key === "child") return (value: unknown) => { if (typeof value === "string") renderedText.add(value); return node; };
-      if (typeof key === "string" && ["h", "size_full", "flex_none", "overflow_y_scrollbar"].includes(key)) {
+      if (typeof key === "string" && ["bg", "border_1", "h", "max_w", "max_h", "size_full", "flex_none", "tab_index", "text_color", "overflow_y_scrollbar"].includes(key)) {
         return (value: unknown = true) => {
           if (id) renderedSizing.set(id, { ...renderedSizing.get(id), [key]: value });
           return node;
@@ -98,8 +112,9 @@ class InlineField extends Field {
     this.listeners.get("change")?.({}, cx);
   }
 }
-mock.module("gpui-kit", () => ({ View: class {}, div: element, svg: element }));
-mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: Field, TextareaState: InlineField, Input: { new: element }, Textarea: { new: element } }));
+mock.module("gpui-kit", () => ({ View: class {}, div: element, svg: (path: string) => { renderedSvg.add(path); return element(); } }));
+mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: Field, TextareaState: InlineField,
+  Input: { new: () => element("web-address-field") }, Textarea: { new: element } }));
 mock.module("herdr", () => ({
   theme: () => ({}), BrowserSurface: { new: element },
   browserActivate: () => {}, browserRelease: () => {},
@@ -124,6 +139,7 @@ mock.module("herdr", () => ({
   focused: () => ({ terminal: focusedAddress }),
   agents: () => entries,
   window: () => ({ platform: "windows" }),
+  layout: () => ({ id: "root", children: [hostPanel] }),
   props: () => panelProps,
   shared: () => opening,
   run: (name: string, args: unknown) => { commands.push({ name, args }); },
@@ -140,7 +156,8 @@ mock.module("../defaults/mods/browser/delivery.js", () => ({
 }));
 const { default: Browser } = await import("../defaults/mods/browser/main.js");
 const cx = {
-  focus_handle: () => ({ focus() {} }), spawn: (run: Function) => { tasks.push(run(cx)); },
+  focus_handle: () => { const handle = { focus() { focusedHandle = handle; } }; return handle; },
+  spawn: (run: Function) => { tasks.push(run(cx)); },
   bind_keys: (bindings: typeof keyBindings) => keyBindings.push(...bindings),
   timer: { after: (_ms: number, f: Function) => { timers.push(() => f(cx)); } }, notify() {}, stop_propagation: () => { stopped = true; },
   write_to_clipboard: (value: string) => { copies.push(value); },
@@ -158,12 +175,15 @@ function withCallContext<T>(run: (context: typeof cx) => T, base = cx): T {
 }
 function render(view: any) {
   clickHandlers.clear();
+  overlayPointerHandlers.clear();
+  keyHandlers.clear();
   actionHandlers.clear();
   noteKeyContext = undefined;
   renderedText.clear();
   renderedIds.clear();
   renderedLabels.clear();
   renderedSizing.clear();
+  renderedSvg.clear();
   withCallContext((cx) => view.render(cx));
   return renderedText;
 }
@@ -175,20 +195,24 @@ function click(view: any, id: string) {
   withCallContext((cx) => handler!({}, cx), { ...cx, notify: () => { notifications++; } });
   return notifications;
 }
-function openMenu(view: any, menu: "settings" | "queue" | "composer") {
+function openMenu(view: any, menu: "settings" | "queue" | "composer" | "browser") {
   if (view.noteContext().menu === menu) return;
-  click(view, menu === "settings" ? "browser-annotation-settings" : menu === "queue" ? "browser-annotation-queue" : "browser-note-options");
+  click(view, menu === "browser" ? "browser-overflow" : menu === "settings" ? "browser-annotation-settings"
+    : menu === "queue" ? "browser-annotation-queue" : "browser-note-options");
 }
 function choose(view: any, address: string) {
-  if (view.page.inspecting) openMenu(view, view.draft ? "composer" : "settings");
+  openMenu(view, view.page.inspecting ? view.draft ? "composer" : "settings" : "browser");
   click(view, "browser-recipient");
   click(view, "browser-recipient-" + address);
-  if (view.page.inspecting) openMenuClose(view);
+  openMenuClose(view);
 }
 function openMenuClose(view: any) {
   view.key({ key: "escape", modifiers: {} }, cx);
 }
 function open() { const view = new Browser(); view.init({}, cx); return view; }
+function submitAddress(view: any) {
+  withCallContext(cx => view.addressInput.listeners.get("submit")({}, cx));
+}
 function noteKey(view: any, key: "enter" | "shift-enter") {
   render(view);
   const binding = keyBindings.find((row) => row.keystroke === key && row.context === noteKeyContext + " > Input");
@@ -226,8 +250,11 @@ beforeEach(() => {
   opening = undefined; activeSpace = "project"; panelProps = {};
   focusedAddress = "t2";
   focusCount = 0; timers = [];
+  hostPanel = { id: "panel", size: { px: 680 } };
   regionMode = []; copies = [];
   clickHandlers = new Map();
+  overlayPointerHandlers = new Map();
+  keyHandlers = new Map(); focusedHandle = undefined; renderedSvg = new Set();
   actionHandlers = new Map(); keyBindings = [];
   renderedText = new Set();
   renderedIds = new Set();
@@ -240,6 +267,176 @@ beforeEach(() => {
   Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v) } });
   const session = new Map<string, string>();
   Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: { getItem: (k: string) => session.get(k) ?? null, setItem: (k: string, v: string) => session.set(k, v) } });
+});
+
+test("ordinary browsing has two dark chrome rows and no duplicate title or diagnostic footer", () => {
+  const view = open();
+  view.receive({ event: "state", data: state }, cx);
+  render(view);
+  expect(renderedSizing.get("browser-tabs")).toMatchObject({ h: 45, bg: "#141414" });
+  expect(renderedSizing.get("browser-toolbar")).toMatchObject({ h: 43, bg: "#191919" });
+  expect(renderedIds.has("browser-address")).toBe(true);
+  expect(renderedIds.has("browser-go")).toBe(false);
+  expect(renderedIds.has("browser-diagnostics")).toBe(false);
+  expect(renderedLabels.get("browser-tab-preview")).toBe("Fixture");
+  expect(renderedIds.has("browser-send-split")).toBe(false);
+});
+
+test("the normal toolbar swaps its accessible Design mode action for counted Send", async () => {
+  const view = open(), inspect = "browser-design-mode";
+  render(view);
+  expect(renderedLabels.get(inspect)).toBe("Design mode");
+  expect(keyHandlers.has(inspect)).toBe(false);
+  expect(clickHandlers.has(inspect)).toBe(false);
+
+  const browsing = state;
+  view.receive({ event: "state", data: browsing }, cx);
+  expect(render(view).has("Design mode")).toBe(true);
+  expect(renderedSizing.get(inspect)?.tab_index).toBe(0);
+  view.chromeWidth = 280;
+  expect(render(view).has("Design mode")).toBe(false);
+  expect(renderedSvg.has("mods/browser/icons/pick.svg")).toBe(true);
+  expect(renderedLabels.get(inspect)).toBe("Design mode");
+  expect(renderedSizing.get(inspect)?.tab_index).toBe(0);
+  state = { ...browsing, inspecting: true };
+  withCallContext(cx => keyHandlers.get(inspect)!({ key: "space", modifiers: {} }, cx));
+  await tasks.at(-1);
+  expect(calls.filter(({ method }) => method === "inspect")).toEqual([{ method: "inspect", params: { enabled: true } }]);
+  render(view);
+  expect(renderedIds.has(inspect)).toBe(false);
+
+  pick(view);
+  await tasks.at(-1);
+  view.receive({ event: "state", data: browsing }, cx);
+  view.chromeWidth = 512;
+  expect(render(view).has("Send")).toBe(true);
+  expect(renderedText.has("1")).toBe(true);
+  expect(renderedSizing.get("browser-send-split")).toMatchObject({ h: 24, bg: "#3697df" });
+  expect(renderedIds.has(inspect)).toBe(false);
+  openMenu(view, "browser");
+  render(view);
+  expect(renderedLabels.get("browser-inspect")).toBe("Design mode");
+  openMenuClose(view);
+  withCallContext(cx => view.key({ key: "d", modifiers: { control: true, shift: true } }, cx));
+  await tasks.at(-1);
+  expect(calls.filter(({ method }) => method === "inspect")).toHaveLength(2);
+  expect(sends).toEqual([]);
+});
+
+test("browsing uses Browser-owned outline icons and mutes the URL without changing its value", async () => {
+  const view = open();
+  view.receive({ event: "state", data: state }, cx);
+  render(view);
+  for (const file of ["expand", "console", "device"]) {
+    const path = `mods/browser/icons/${file}.svg`;
+    expect(renderedSvg.has(path)).toBe(true);
+    expect(await Bun.file(new URL(`../defaults/${path}`, import.meta.url)).text()).toContain('stroke="currentColor"');
+  }
+  expect(renderedSizing.get("web-address-field")?.text_color).toBe("#a6a6a6");
+  expect(view.addressInput.value()).toBe(state.url);
+  view.addressInput.listeners.get("focus")({}, cx);
+  render(view);
+  expect(renderedSizing.get("web-address-field")?.text_color).toBe("#e9e9e9");
+  expect(view.addressInput.value()).toBe(state.url);
+});
+
+test("keyboard opens Browser options and toggles Device preview at both widths", () => {
+  const view = open();
+  view.tab.started = true;
+  view.receive({ event: "state", data: state }, cx);
+  const press = (id: string, key: string) => {
+    render(view);
+    expect(renderedSizing.get(id)?.tab_index).toBe(0);
+    const handler = keyHandlers.get(id);
+    expect(handler).toBeDefined();
+    withCallContext(cx => handler!({ key, modifiers: {} }, cx));
+  };
+  press("browser-device", "space");
+  expect(view.tab.devicePreview).toBe(true);
+  view.chromeWidth = 280;
+  press("browser-overflow", "enter");
+  timers.at(-1)!();
+  expect(focusedHandle).toBe(view.browserMenuFocus);
+  view.key({ key: "escape", modifiers: {} }, cx);
+  expect(view.noteContext().menu).toBeNull();
+  expect(focusedHandle).toBe(view.browserOptionsFocus);
+  press("browser-overflow", "enter");
+  press("browser-device", "enter");
+  expect(view.tab.devicePreview).toBe(false);
+  expect(view.noteContext().menu).toBeNull();
+  expect(focusedHandle).toBe(view.browserOptionsFocus);
+});
+
+test("normal Send split opens the queue independently and keeps routing bound to its tab", async () => {
+  const view = open(), first = view.tab;
+  pick(view);
+  view.page.inspecting = false;
+  render(view);
+  expect(renderedIds.has("browser-send-split")).toBe(true);
+  expect(renderedText.has("1")).toBe(true);
+  expect(renderedIds.has("browser-pin-list")).toBe(false);
+  const sendFirst = clickHandlers.get("browser-send")!;
+  click(view, "browser-annotation-queue");
+  expect(render(view).has("1 queued")).toBe(true);
+  expect(sends).toEqual([]);
+  click(view, "browser-new-tab");
+  focusedAddress = "t1";
+  render(view);
+  expect(renderedIds.has("browser-send-split")).toBe(false);
+  withCallContext(cx => sendFirst({}, cx));
+  expect(sends).toEqual([]);
+  click(view, "browser-tab-" + first.id);
+  click(view, "browser-send");
+  await tasks.at(-1);
+  expect(sends.map(send => send[1])).toEqual(["t2"]);
+  expect(view.pins()).toEqual([]);
+});
+
+test("normal browsing can reopen and save a queued note without sending it", () => {
+  const view = open();
+  pick(view);
+  view.page.inspecting = false;
+  const id = view.pins()[0].id;
+  openMenu(view, "queue");
+  click(view, "browser-edit-" + id);
+  expect(render(view).has("Batch edits")).toBe(true);
+  expect(renderedIds.has("browser-note-dock")).toBe(true);
+  expect(renderedIds.has("browser-toolbar")).toBe(true);
+  view.noteInput.writeText("Revised from the browsing queue.");
+  openMenu(view, "composer");
+  click(view, "browser-note-queue-menu");
+  expect(view.pins()).toEqual([expect.objectContaining({ id, note: "Revised from the browsing queue." })]);
+  expect(sends).toEqual([]);
+});
+
+test("expand restores the panel width and narrow chrome keeps real preview and console actions in overflow", async () => {
+  const view = open();
+  view.tab.started = true;
+  view.receive({ event: "state", data: state }, cx);
+  click(view, "browser-expand");
+  expect(commands.at(-1)).toEqual({ name: "layout.resize", args: { id: "panel", px: 900 } });
+  hostPanel.size.px = 900;
+  click(view, "browser-expand");
+  expect(commands.at(-1)).toEqual({ name: "layout.resize", args: { id: "panel", px: 680 } });
+  view.chromeWidth = 280;
+  render(view);
+  expect(renderedIds.has("browser-address")).toBe(true);
+  expect(renderedIds.has("browser-device")).toBe(false);
+  expect(renderedIds.has("browser-console")).toBe(false);
+  click(view, "browser-overflow");
+  click(view, "browser-device");
+  render(view);
+  expect(renderedSizing.get("browser-page-frame")).toMatchObject({ max_w: 390, max_h: 844 });
+  click(view, "browser-overflow");
+  click(view, "browser-console");
+  await tasks.at(-1);
+  expect(calls.at(-1)).toMatchObject({ method: "console" });
+  click(view, "browser-close-logs");
+  render(view);
+  expect(renderedIds.has("browser-diagnostics")).toBe(false);
+  click(view, "browser-new-tab");
+  render(view);
+  expect(renderedSizing.get("browser-page-frame")?.max_w).toBeUndefined();
 });
 
 test("direct filing takes one fresh crop after resize and debounces duplicate Enter", async () => {
@@ -485,6 +682,74 @@ test("a saved mixed comment reopens with the chips in place and can remove one w
   expect(sends).toEqual([]);
 });
 
+test("a Batch edits click over a heading files only the paragraph and its crop", async () => {
+  const view = open();
+  view.previewSize = { width: 512, height: 760 };
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  const viewport = view.previewSize;
+  const paragraph = { kind: "pick", id: "paragraph", viewport, element: {
+    selector: "main > p", tag: "p", rect: { x: 31, y: 171, width: 450, height: 51 },
+  } };
+  const heading = { kind: "pick", id: "heading", viewport, element: {
+    selector: "main > section > h2", tag: "h2", rect: { x: 31, y: 285, width: 450, height: 38 },
+  } };
+  view.receive({ event: "selection", data: paragraph }, cx);
+  view.noteInput.writeText("Change the paragraph color");
+  const bubble = (id: string, event: string, page: () => void) => {
+    const handler = overlayPointerHandlers.get(`${id}:${event}`);
+    let stopped = false;
+    withCallContext(cx => handler?.({}, cx), { ...cx, stop_propagation: () => { stopped = true; } });
+    if (!stopped) page();
+    return stopped;
+  };
+
+  render(view);
+  const editor = "browser-anchored-editor";
+  expect(renderedIds.has(editor)).toBe(true);
+  // GPUI's children handle the interaction first, then the floating card,
+  // then the BrowserSurface behind it if propagation is still enabled.
+  const pagePress = !bubble(editor, "on_mouse_down:left", () => {});
+  click(view, "browser-batch-edits");
+  const pageRelease = !bubble(editor, "on_mouse_up:left", () => {
+    if (pagePress) view.receive({ event: "selection", data: heading }, cx);
+  });
+  expect(bubble(editor, "wheel", () => {})).toBe(true);
+  groupCapture = async ({ selected }) => selected.length === 1
+    ? { ...crop("paragraph"), width: 450, height: 51 }
+    : { ...crop("wrong-union"), width: 451, height: 152 };
+  noteKey(view, "enter");
+  await tasks.at(-1);
+  expect(groupRequests.at(-1)?.params.selected).toEqual([{ selector: "main > p", selectionId: "paragraph" }]);
+  expect(view.pins()).toEqual([expect.objectContaining({
+    note: "Change the paragraph color", elements: [expect.objectContaining({ tag: "p" })],
+    groupScreenshot: { ...crop("paragraph"), width: 450, height: 51 },
+  })]);
+  expect(pagePress).toBe(false);
+  expect(pageRelease).toBe(false);
+
+  openMenu(view, "queue");
+  render(view);
+  for (const button of ["left", "middle", "right"]) {
+    expect(bubble("browser-annotation-menu", `on_mouse_down:${button}`, () => {})).toBe(true);
+    expect(bubble("browser-annotation-menu", `on_mouse_up:${button}`, () => {})).toBe(true);
+  }
+  expect(bubble("browser-annotation-menu", "wheel", () => {})).toBe(true);
+  openMenuClose(view);
+  click(view, "browser-send");
+  await tasks.at(-1);
+  expect(sends).toHaveLength(1);
+  expect(sends[0][2].match(/```browser_element\b/g)).toHaveLength(1);
+  expect(sends[0][2]).not.toContain("Garden journal");
+  expect(screenshotPaths(submitted[0])).toEqual([crop("paragraph").path]);
+  view.receive({ event: "selection", data: paragraph }, cx);
+  view.noteInput.writeText("Align these elements");
+  // A click outside the floating card still reaches the page and adds a chip.
+  render(view);
+  expect(bubble("browser-page-frame", "on_mouse_down:left", () => {})).toBe(false);
+  bubble("browser-page-frame", "on_mouse_up:left", () => view.receive({ event: "selection", data: heading }, cx));
+  expect(view.draft.elements.map((pin: { tag: string }) => pin.tag)).toEqual(["p", "h2"]);
+});
+
 test("clicking Batch edits restores editor focus without moving the caret or selection", async () => {
   const view = open();
   liveDraft(view, "Move the button.");
@@ -549,7 +814,7 @@ test("a blank panel does not start Chromium; navigation buttons use the retained
   tasks.shift(); // the event listener is intentionally still waiting
   expect(calls).toEqual([]);
   view.addressInput.set_value("localhost:5173");
-  click(view, "browser-go");
+  submitAddress(view);
   await tasks.at(-1);
   while (timers.length) timers.shift()!();
   expect(focusCount).toBe(1);
@@ -661,7 +926,7 @@ test("two tabs retain recipients, drafts and queues without cross-tab delivery",
   openMenu(view, "queue");
   expect(render(view).has("Send queued note to t1")).toBe(false);
   expect(renderedText.has("Assign 1 queued note to t1")).toBe(true);
-  if (view.page.inspecting) openMenu(view, "queue");
+  openMenu(view, "queue");
   click(view, "browser-assign-notes");
   render(view);
   const sendFromA = clickHandlers.get("browser-send")!;
@@ -740,11 +1005,11 @@ test("saved legacy notes keep evidence and require explicit assignment before se
   expect(view.pins()).toHaveLength(1);
   render(view);
   expect(clickHandlers.has("browser-send")).toBe(false);
-  if (view.page.inspecting) openMenu(view, "queue");
+  openMenu(view, "queue");
   click(view, "browser-review");
   click(view, "browser-copy-draft");
   expect(copies[0]).toContain("C:/scratch/old.png");
-  if (view.page.inspecting) openMenu(view, "queue");
+  openMenu(view, "queue");
   click(view, "browser-assign-notes");
   expect(sends).toEqual([]);
   click(view, "browser-send");
@@ -770,7 +1035,7 @@ test("a closed tab's failed in-flight queue cannot be assigned until its send se
   expect(view.pins()).toHaveLength(1);
   render(view);
   expect(clickHandlers.has("browser-send")).toBe(false);
-  if (view.page.inspecting) openMenu(view, "queue");
+  openMenu(view, "queue");
   click(view, "browser-assign-notes");
   expect(sends).toHaveLength(1);
   expect(sends[0][1]).toBe("t2");
@@ -795,7 +1060,7 @@ test("a restarted preview can recover saved evidence without claiming its old ta
   expect(view.pins()).toHaveLength(1);
   render(view);
   expect(clickHandlers.has("browser-send")).toBe(false);
-  if (view.page.inspecting) openMenu(view, "queue");
+  openMenu(view, "queue");
   click(view, "browser-review");
   click(view, "browser-copy-draft");
   expect(copies[0]).toContain(crop().path);
@@ -1069,6 +1334,7 @@ test("a native drag makes a queued region screenshot without sending", async () 
   const view = open();
   view.receive({ event: "state", data: state }, cx);
   state.inspecting = true;
+  openMenu(view, "browser");
   click(view, "browser-inspect");
   await tasks.at(-1);
   expect(calls.at(-1)).toEqual({ method: "inspect", params: { enabled: true } });
@@ -1150,7 +1416,7 @@ test("edit, copy an individual draft without submitting, then send just that not
   expect(view.batch()).toHaveLength(2);
   openMenu(view, "queue");
   click(view, "browser-select-" + id);
-  if (view.page.inspecting) openMenu(view, "queue");
+  openMenu(view, "queue");
   click(view, "browser-review");
   click(view, "browser-copy-draft");
   expect(copies[0]).toContain("Change only this one.");
@@ -1170,11 +1436,12 @@ test("edit, copy an individual draft without submitting, then send just that not
 test("diagnostic buttons load, refresh and close logs, and restart the preview", async () => {
   const view = open();
   view.addressInput.set_value("localhost:5173");
-  click(view, "browser-go");
+  submitAddress(view);
   await tasks.at(-1);
   click(view, "browser-console");
   await tasks.at(-1);
   expect(view.diagnostic).toBe("console");
+  openMenu(view, "browser");
   click(view, "browser-network");
   await tasks.at(-1);
   expect(view.diagnostic).toBe("network");
@@ -1182,6 +1449,7 @@ test("diagnostic buttons load, refresh and close logs, and restart the preview",
   await tasks.at(-1);
   click(view, "browser-close-logs");
   expect(view.diagnostic).toBeNull();
+  openMenu(view, "browser");
   click(view, "browser-restart");
   await tasks.at(-1);
   expect(calls.map((call) => call.method)).toEqual(["navigate", "console", "network", "network", "restart"]);

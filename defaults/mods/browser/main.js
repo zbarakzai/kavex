@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
-import { BrowserSurface, browserActivate, browserRelease, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, focused, spaces, window, props, shared, run, theme, notify } from "herdr";
+import { BrowserSurface, browserActivate, browserRelease, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, focused, spaces, window, layout, props, shared, run, theme, notify } from "herdr";
 import { addressFor, cleanText, eligibleRecipients, errorHint, evidenceRect, filingScreenshot, makePin, makeRegionPin, MAX_PINS, noteMessage, withFilingScreenshot } from "./state.js";
 import { noteAnchor } from "./note-anchor.js";
 import { insertChip, readComment, removeChip, seedComment } from "./note-runs.js";
@@ -12,6 +12,11 @@ const ADDRESS = "browser.last-address";
 const QUEUE = "browser.notes";
 const BATCH_MODE = "browser.batch-edits";
 const DESIGN = { surface: "#142531", accent: "#3697df", accent_foreground: "#ffffff", foreground: "#b4d5ef", hover: "#244256", dim: "#7994a7" };
+const CHROME = { tabs: "#141414", surface: "#191919", raised: "#262626", border: "#2c2c2c",
+  foreground: "#e9e9e9", address: "#a6a6a6", muted: "#aaaaaa", dim: "#686868", hover: "#303030" };
+const CHROME_ICONS = "mods/workspace-chrome/icons/";
+const BROWSER_ICONS = "mods/browser/icons/";
+const PHONE = { width: 390, height: 844 };
 const MAX_ELEMENTS = 12;
 const evidenceFor = (pin) => pin.kind === "element" ? (Array.isArray(pin.elements) && pin.elements.length ? pin.elements : [pin]) : [];
 const sameElement = (a, b) => a.selectionId && b.selectionId ? a.selectionId === b.selectionId
@@ -19,6 +24,7 @@ const sameElement = (a, b) => a.selectionId && b.selectionId ? a.selectionId ===
 const elementRefs = (elements) => elements.map(({ selector, selectionId }) => ({ selector, ...(selectionId ? { selectionId } : {}) }));
 const selectionKey = (refs) => JSON.stringify(refs.map(ref => JSON.stringify(ref)).sort());
 const noteBusy = (context) => context.sending || context.filing;
+const findNode = (node, id) => node?.id === id ? node : (node?.children ?? []).reduce((found, child) => found ?? findNode(child, id), null);
 const chipWidth = label => Math.min(104, Math.max(22, 12 + [...label].length * 6.5));
 const NOTE_CONTEXT = "KavexBrowserNote";
 const SEND_NOTE = "kavex-browser-send-note";
@@ -58,7 +64,28 @@ function scrollRows(id, count, rowHeight, maxHeight, gap = 0, padding = 0) {
     .flex_none().overflow_y_scrollbar();
 }
 
+// GPUI bubbles from the frontmost children first. Let the editor, buttons,
+// and scrollers handle input, then stop it before the page beneath the overlay.
+function pageOverlay(el) {
+  const stop = (_event, cx) => cx.stop_propagation();
+  for (const button of ["left", "middle", "right"]) {
+    el = el.on_mouse_down(button, stop).on_mouse_up(button, stop);
+  }
+  return el.on_scroll_wheel(stop);
+}
+
 const RECIPIENT_ROW = 24, RECIPIENT_GAP = 2, RECIPIENT_PADDING = 3, RECIPIENT_MAX = 110;
+
+function activateButton(el, action, focusBackground) {
+  return el.tab_index(0).focus(style => style.bg(focusBackground))
+    .on_key_down((event, cx) => {
+      if (event.key !== "enter" && event.key !== "space") return;
+      if (event.modifiers?.control || event.modifiers?.alt || event.modifiers?.platform) return;
+      cx.stop_propagation();
+      action(cx);
+    })
+    .on_click((_event, cx) => action(cx));
+}
 
 function control(t, id, label, action, opts = {}) {
   const { icon, active = false, disabled = false } = opts;
@@ -67,13 +94,28 @@ function control(t, id, label, action, opts = {}) {
     .when(Boolean(icon), el => el.tooltip(label))
     .text_color(disabled ? t.dim : active ? t.accent_foreground : t.foreground)
     .when(active, (el) => el.bg(t.accent))
-    .when(!disabled, (el) => el.cursor_pointer().hover(s => active ? s.opacity(0.88) : s.bg(t.hover)).on_click((_event, cx) => action(cx)))
+    .when(!disabled, el => activateButton(el.cursor_pointer().hover(s => active ? s.opacity(0.88) : s.bg(t.hover)), action,
+      active ? DESIGN.surface : t.hover))
     .child(icon ? svg(ICONS + icon + ".svg").size(15) : label);
+}
+
+const chromeIcon = (name, size = 16) => svg(CHROME_ICONS + name + ".svg").size(size).flex_none();
+const browserIcon = (name, size = 17) => svg(BROWSER_ICONS + name + ".svg").size(size).flex_none();
+
+function chromeButton(id, label, glyph, action, { width = 30, active = false, disabled = false, focus } = {}) {
+  return h_flex().id(id).role("button").accessibility_label(label).tooltip(label).size(width).flex_none().rounded(6)
+    .items_center().justify_center().text_color(disabled ? CHROME.dim : active ? CHROME.foreground : CHROME.muted)
+    .when(Boolean(focus), el => el.track_focus(focus))
+    .when(active, el => el.bg(CHROME.raised))
+    .when(!disabled, el => activateButton(el.cursor_pointer().hover(style => style.bg(CHROME.hover).text_color(CHROME.foreground)), action, CHROME.hover))
+    .child(glyph);
 }
 
 export default class Browser extends View {
   init(_props, cx) {
     this.handle = cx.focus_handle();
+    this.browserOptionsFocus = cx.focus_handle();
+    this.browserMenuFocus = cx.focus_handle();
     const saved = readTabs();
     this.nextTabId = saved?.next ?? 0;
     this.tabs = saved?.tabs.map((tab) => makeTab(tab.id, tab.lastAddress, tab)) ?? [makeTab("preview", savedValue(ADDRESS))];
@@ -386,6 +428,8 @@ export default class Browser extends View {
 
   toggleDesign(cx) {
     if (this.page.url && !this.page.loading && !this.page.error) {
+      const context = this.noteContext();
+      if (context.menu === "browser") { context.menu = null; context.picker = false; }
       this.command("inspect", cx, { enabled: !this.page.inspecting });
     }
   }
@@ -875,7 +919,11 @@ export default class Browser extends View {
     else if (shortcut && e.key === "r" && this.started) this.retry(cx);
     else if (e.key === "escape") {
       const context = this.noteContext();
-      if (context.picker) context.picker = false;
+      if (context.picker) {
+        context.picker = false;
+        if (context.menu === "browser") this.browserMenuFocus.focus();
+      }
+      else if (context.menu === "browser") this.dismissChromeMenu(cx);
       else if (context.menu) { context.menu = null; context.reviewing = false; }
       else if (this.diagnostic && this.page.inspecting) this.diagnostic = null;
       else if (this.addressFocused && !this.page.inspecting) { this.displayAddress(this.tab.displayedAddress); this.focusPreview(); }
@@ -896,41 +944,102 @@ export default class Browser extends View {
     cx.notify();
   }
 
-  tabStrip(t) {
-    return h_flex().id("browser-tabs").h(34).flex_none().min_w(0).gap(4).px(6).items_center()
-      .bg(t.surface).border_b_1().border_color(t.border)
-      .child(h_flex().id("browser-tab-scroll").flex_1().min_w(0).h_full().gap(3).items_center().overflow_x_scroll()
+  get narrowChrome() { return (this.chromeWidth ?? 512) < 368; }
+
+  tabStrip() {
+    const host = props(), dock = !host?.pane && !host?.browserTab && !host?.overlay && findNode(layout(), "panel");
+    const panelWidth = dock?.size?.px ?? 680, expanded = panelWidth >= 860;
+    const tabWidth = this.narrowChrome ? 105 : 140;
+    const expand = (cx) => {
+      if (host?.pane) run("pane.zoom", { pane: host.pane });
+      else if (dock) {
+        if (!expanded) this.panelRestoreWidth = panelWidth;
+        run("layout.resize", { id: dock.id, px: expanded ? this.panelRestoreWidth ?? 680 : 900 });
+      }
+      cx.notify();
+    };
+    return h_flex().id("browser-tabs").h(45).flex_none().min_w(0).gap(4).px(8).items_center()
+      .bg(CHROME.tabs).border_b_1().border_color(CHROME.border)
+      .child(h_flex().id("browser-tab-scroll").w(this.tabs.length * (tabWidth + 3) - 3).min_w(0).h_full().gap(3)
+        .items_center().overflow_x_scroll()
         .children(this.tabs.map((tab) => {
-          const title = cleanText(tab.page.title, 120) || tab.lastAddress || "New tab";
+          const title = cleanText(tab.page.title, 120) || tab.lastAddress || "Browser";
           const selected = tab === this.tab;
-          return h_flex().h(27).min_w(74).max_w(175).flex_1().items_center().rounded(6)
-            .bg(selected ? t.raised : t.surface)
-            .child(div().id("browser-tab-" + tab.id).role("button").accessibility_label(title).tooltip(title)
-              .flex_1().min_w(0).px(7).truncate().text_size(11.5).font_medium()
-              .text_color(selected ? t.foreground : t.muted).cursor_pointer().hover(s => s.bg(t.hover))
-              .on_click((_event, cx) => this.selectTab(tab, cx)).child(title))
-            .child(control(t, "browser-tab-close-" + tab.id, "Close " + title, (cx) => this.closeTab(tab, cx), { icon: "x-mark" }));
+          return h_flex().w(tabWidth).h(32).flex_none().pr(3).items_center().rounded(8).overflow_hidden()
+            .bg(selected ? CHROME.raised : CHROME.tabs).hover(style => style.bg(CHROME.raised))
+            .child(h_flex().id("browser-tab-" + tab.id).role("button").accessibility_label(title).tooltip(title)
+              .flex_1().min_w(0).h_full().gap(5).pl(9).items_center().text_size(13).font_medium()
+              .text_color(selected ? CHROME.foreground : CHROME.muted).cursor_pointer()
+              .on_click((_event, cx) => this.selectTab(tab, cx))
+              .child(chromeIcon("heroicons/globe-alt", 15)).child(div().min_w(0).truncate().child(title)))
+            .child(chromeButton("browser-tab-close-" + tab.id, "Close " + title, chromeIcon("heroicons/x-mark", 13),
+              cx => this.closeTab(tab, cx), { width: 23 }));
         })))
-      .child(control(t, "browser-new-tab", "+ New tab", (cx) => this.addTab(cx)));
+      .child(chromeButton("browser-new-tab", "New tab", chromeIcon("heroicons/plus"), cx => this.addTab(cx)))
+      .child(div().flex_1().min_w(0))
+      .when(Boolean(dock || host?.pane), row => row.child(chromeButton("browser-expand", expanded ? "Restore browser panel width"
+        : host?.pane ? "Toggle browser pane zoom" : "Expand browser panel", browserIcon(expanded ? "restore" : "expand"), expand)))
+      .child(chromeButton("browser-close", "Close Browser", h_flex().w(13).h(10).rounded(2).border_1().items_center()
+        .border_color(CHROME.muted).child(div().flex_1()).child(div().w(3).h_full().border_l_1().border_color(CHROME.muted)), cx => this.close(cx)));
   }
 
-  toolbar(t) {
-    const button = (id, label, action, opts) => control(t, id, label, action, opts);
-    return v_flex().gap(4).p(6).flex_none().bg(t.surface)
-      .child(h_flex().gap(5).items_center()
-        .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(13).child(this.page.title || "Browser"))
-        .when(Boolean(this.page.loading), row => row.child(div().text_size(10.5).text_color(t.dim).child("Loading…")))
-        .child(button("browser-inspect", "Design mode", (cx) => this.toggleDesign(cx), { active: this.page.inspecting, disabled: !this.page.url || this.page.loading || Boolean(this.page.error) }))
-        .child(button("browser-close", "Close Browser", (cx) => this.close(cx), { icon: "x-mark" })))
-      .child(h_flex().gap(3).items_center()
-        .child(button("browser-back", "Back", (cx) => this.command("back", cx), { icon: "chevron-left", disabled: !this.page.canBack }))
-        .child(button("browser-forward", "Forward", (cx) => this.command("forward", cx), { icon: "chevron-right", disabled: !this.page.canForward }))
-        .child(this.page.loading
-          ? button("browser-stop", "Stop loading", (cx) => this.command("stop", cx), { icon: "x-mark" })
-          : button("browser-reload", "Reload", (cx) => this.retry(cx), { icon: "arrow-path", disabled: !this.started }))
-        .child(Input.new(this.addressInput).h(27).min_w(0).flex_1().px(8).rounded(6).border_1()
-          .border_color(this.addressFocused ? t.accent : t.input).bg(t.background).text_size(12).text_color(t.foreground))
-        .child(button("browser-go", "Go", (cx) => this.go(cx))));
+  toggleDevice(cx) {
+    this.tab.devicePreview = !this.tab.devicePreview;
+    this.dismissChromeMenu(cx);
+  }
+
+  toggleConsole(cx) {
+    this.dismissChromeMenu(cx);
+    if (this.diagnostic !== "console") this.diagnose("console", cx);
+    else { this.diagnostic = null; cx.notify(); }
+  }
+
+  toggleBrowserMenu(cx) {
+    const context = this.noteContext();
+    if (context.menu === "browser") return this.dismissChromeMenu(cx);
+    this.annotationMenu("browser", cx);
+    cx.timer.after(0, () => {
+      if (context === this.noteContext() && context.menu === "browser") this.browserMenuFocus.focus();
+    });
+  }
+
+  dismissChromeMenu(cx) {
+    const context = this.noteContext();
+    const returnFocus = context.menu === "browser";
+    context.menu = null;
+    context.picker = false;
+    context.reviewing = false;
+    if (returnFocus) this.browserOptionsFocus.focus();
+    cx.notify();
+  }
+
+  toolbar() {
+    const narrow = this.narrowChrome, width = narrow ? 24 : 30;
+    const button = (id, label, glyph, action, opts) => chromeButton(id, label, glyph, action, { width, ...opts });
+    const designDisabled = !this.page.url || this.page.url === "about:blank" || this.page.loading || Boolean(this.page.error);
+    const annotation = this.sendSplit((this.chromeWidth ?? 512) < 285) ?? (narrow
+      ? button("browser-design-mode", "Design mode", browserIcon("pick"), cx => this.toggleDesign(cx), { disabled: designDisabled })
+      : control(CHROME, "browser-design-mode", "Design mode", cx => this.toggleDesign(cx), { disabled: designDisabled }));
+    return h_flex().id("browser-toolbar").h(43).flex_none().min_w(0).px(narrow ? 4 : 8).gap(narrow ? 2 : 4)
+      .items_center().bg(CHROME.surface).border_b_1().border_color(CHROME.border)
+      .child(button("browser-back", "Back", div().text_size(17).child("←"), cx => this.command("back", cx), { disabled: !this.page.canBack }))
+      .child(button("browser-forward", "Forward", div().text_size(17).child("→"), cx => this.command("forward", cx), { disabled: !this.page.canForward }))
+      .child(this.page.loading
+        ? button("browser-stop", "Stop loading", chromeIcon("heroicons/x-mark"), cx => this.command("stop", cx))
+        : button("browser-reload", "Reload", chromeIcon("heroicons/arrow-path"), cx => this.retry(cx), { disabled: !this.started }))
+      .child(div().id("browser-address").flex_1().min_w(0).overflow_hidden()
+        .child(Input.new(this.addressInput).accessibility_label("Web address").w_full().h(28).min_w(0)
+          .px(narrow ? 3 : 8).rounded(5).bg(this.addressFocused ? CHROME.raised : CHROME.surface)
+          .text_size(13).text_color(this.addressFocused ? CHROME.foreground : CHROME.address)))
+      .child(annotation)
+      .when(!narrow, el => el
+        .child(div().w(1).h(27).flex_none().mx(4).bg(CHROME.border))
+        .child(button("browser-device", this.tab.devicePreview ? "Return to desktop preview" : "Device preview", browserIcon("device"),
+          cx => this.toggleDevice(cx), { active: this.tab.devicePreview, disabled: !this.started }))
+        .child(button("browser-console", "Console", browserIcon("console"), cx => this.toggleConsole(cx),
+          { active: this.diagnostic === "console", disabled: !this.started })))
+      .child(button("browser-overflow", "Browser options", chromeIcon("heroicons/ellipsis-horizontal"),
+        cx => this.toggleBrowserMenu(cx), { active: this.noteContext().menu === "browser", focus: this.browserOptionsFocus }));
   }
 
   annotationMenu(mode, cx) {
@@ -941,30 +1050,36 @@ export default class Browser extends View {
     cx.notify();
   }
 
-  annotationHeader() {
+  sendSplit(narrow = false) {
     const tab = this.tab, id = space(), context = this.noteContext(tab, id);
     const target = this.recipient(), pending = this.batch();
     const eligible = pending.filter(pin => this.pinMatches(pin, tab, target));
-    const group = h_flex().id("browser-send-split").h(24).flex_none().rounded(13).bg(DESIGN.accent).overflow_hidden();
     const count = eligible.length || pending.length;
+    if (!count) return null;
+    return h_flex().id("browser-send-split").h(24).flex_none().rounded(13).bg(DESIGN.accent).overflow_hidden()
+        .child(h_flex().id("browser-send").role("button").accessibility_label("Send queued notes" + (target ? " to " + agentName(target) : ""))
+          .tooltip("Send queued notes" + (target ? " to " + agentName(target) : ""))
+          .h_full().items_center().gap(4).pl(4).pr(narrow ? 4 : 7).text_size(12).font_semibold().text_color("#ffffff")
+          .child(div().id("browser-send-count").size(16).rounded_full().bg("#67b4ec").text_center().text_size(10).child(String(count)))
+          .when(!narrow, el => el.child(context.sending ? "Sending" : "Send"))
+          .when(eligible.length > 0 && !noteBusy(context) && !context.picker,
+            button => activateButton(button.cursor_pointer().hover(style => style.bg("#2788d0")),
+              cx => this.send(cx, tab, id, target, eligible, eligible), "#206da8")))
+        .child(activateButton(h_flex().id("browser-annotation-queue").role("button").accessibility_label("Show pending annotations")
+          .size(24).items_center().justify_center().border_l_1().border_color("#2788d0").cursor_pointer()
+          .hover(style => style.bg("#2788d0")).tooltip("Show pending annotations")
+          .text_color("#ffffff").child(svg(ICONS + "chevron-down.svg").size(12)),
+          cx => this.annotationMenu("queue", cx), "#206da8"));
+  }
+
+  annotationHeader() {
+    const send = this.sendSplit();
     return h_flex().id("browser-annotation-bar").h(42).px(10).gap(6).flex_none().min_w(0)
       .items_center().bg(DESIGN.surface).border_b_1().border_color(DESIGN.accent)
       .child(control(DESIGN, "browser-exit-design", "Exit Design Mode", cx => this.exitDesign(cx), { icon: "x-mark" }))
       .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(DESIGN.accent)
         .child(this.region ? "Drag a region · Esc to cancel" : this.capture ? "Capturing region…" : "Hold Space to use page · Esc to cancel"))
-      .when(Boolean(count), el => el.child(group
-        .child(h_flex().id("browser-send").role("button").accessibility_label("Send queued notes" + (target ? " to " + agentName(target) : ""))
-          .h_full().items_center().gap(4).pl(4).pr(7).text_size(12).font_semibold().text_color("#ffffff")
-          .child(div().id("browser-send-count").size(16).rounded_full().bg("#67b4ec").text_center().text_size(10).child(String(count)))
-          .child(context.sending ? "Sending" : "Send")
-          .when(eligible.length > 0 && !noteBusy(context) && !context.picker,
-            button => button.cursor_pointer().hover(style => style.bg("#2788d0"))
-              .on_click((_event, cx) => this.send(cx, tab, id, target, eligible, eligible))))
-        .child(h_flex().id("browser-annotation-queue").role("button").accessibility_label("Show pending annotations")
-          .size(24).items_center().justify_center().border_l_1().border_color("#2788d0").cursor_pointer()
-          .hover(style => style.bg("#2788d0")).tooltip("Show pending annotations")
-          .on_click((_event, cx) => this.annotationMenu("queue", cx))
-          .text_color("#ffffff").child(svg(ICONS + "chevron-down.svg").size(12)))))
+      .when(Boolean(send), el => el.child(send))
       .child(control(DESIGN, "browser-annotation-settings", "Annotation settings",
         cx => this.annotationMenu("settings", cx), { icon: "ellipsis-horizontal" }));
   }
@@ -1061,13 +1176,27 @@ export default class Browser extends View {
     const pickerHeight = context.picker && all.length ? Math.min(RECIPIENT_MAX, 6 + all.length * (RECIPIENT_ROW + RECIPIENT_GAP)) + 3 : 0;
     const optionsBatch = !draft || !this.composeLayout(draft, context).footer;
     const menuHeight = mode === "queue" ? 101 + Math.min(112, 28 * pending.length) + (context.reviewing ? 112 : 0)
-      : mode === "composer" ? 149 + (optionsBatch ? 29 : 0) : 245;
+      : mode === "composer" ? 149 + (optionsBatch ? 29 : 0) : mode === "browser" ? (this.narrowChrome ? 244 : 179) : 245;
     const extra = (!target ? 36 : 0) + (this.captureError || context.feedback?.text ? 23 : 0);
-    return v_flex().id("browser-annotation-menu").absolute().top(6).right(7).w(290).max_w("96%")
-      .h(Math.min(Math.max(1, (this.previewSize?.height || 410) - 12), menuHeight + pickerHeight + extra))
+    return pageOverlay(v_flex().id("browser-annotation-menu")).absolute().top(6).right(7).w(290).max_w("96%")
+      .h(Math.min(Math.max(1, (this.bodyHeight || this.previewSize?.height || 410) - 12), menuHeight + pickerHeight + extra))
       .p(8).flex_none().gap(5).rounded(9).bg(t.surface).border_1().border_color(t.border).shadow_md().overflow_y_scrollbar()
-      .on_scroll_wheel((_event, cx) => cx.stop_propagation())
-      .when(mode === "queue", el => el.child(this.notes(t, true)))
+      .when(mode === "browser", el => el.accessibility_label("Browser options").track_focus(this.browserMenuFocus).tab_index(0)
+        .focus(style => style.border_color(DESIGN.accent)))
+      .when(mode === "queue", el => el.child(this.notes(t)))
+      .when(mode === "browser", el => el
+        .child(control(t, "browser-inspect", "Design mode", cx => this.toggleDesign(cx),
+          { disabled: !this.page.url || this.page.url === "about:blank" || this.page.loading || Boolean(this.page.error) }))
+        .when(this.narrowChrome, el => el
+          .child(control(t, "browser-device", this.tab.devicePreview ? "Return to desktop preview" : "Device preview",
+            cx => this.toggleDevice(cx), { disabled: !this.started }))
+          .child(control(t, "browser-console", "Console", cx => this.toggleConsole(cx), { disabled: !this.started })))
+        .child(control(t, "browser-network", "Network", cx => {
+          this.dismissChromeMenu(cx); this.diagnose("network", cx);
+        }, { disabled: !this.started }))
+        .child(control(t, "browser-restart", "Restart preview", cx => {
+          this.dismissChromeMenu(cx); this.command("restart", cx);
+        }, { disabled: !this.started })))
       .when(mode !== "queue", el => el
         .child(this.recipientRow(t, tab, id, all, target))
         .when(optionsBatch, row => row.child(this.batchToggle(t)))
@@ -1123,16 +1252,14 @@ export default class Browser extends View {
         }))));
   }
 
-  notes(t, inAnnotationMenu = false) {
+  notes(t) {
     const tab = this.tab, id = space(), context = this.noteContext(tab, id);
     const all = this.recipients(), target = this.recipient(all, id, tab);
     const pins = this.pins(id, tab), batch = this.batch(), chosen = this.onlyPinId();
     const eligible = batch.filter((pin) => this.pinMatches(pin, tab, target));
     const recovery = batch.filter((pin) => !eligible.includes(pin));
     const { draft, feedback, picker, reviewing, sending } = context;
-    const sendLabel = (what) => sending ? "Sending…" : target
-      ? `${what} to ${cleanText(agentName(target), 26)}` : what;
-    const sendDisabled = !target || sending || picker;
+    const sendDisabled = !target || noteBusy(context) || picker;
     const current = () => this.tab === tab && space() === id;
     return v_flex().flex_none().gap(5).p(7).bg(t.surface).border_t_1().border_color(t.border)
       .child(this.recipientRow(t, tab, id, all, target))
@@ -1160,10 +1287,7 @@ export default class Browser extends View {
           }, { active: reviewing, disabled: !batch.length }))
           .when(Boolean(target && recovery.length), row => row.child(control(t, "browser-assign-notes",
             `Assign ${recovery.length} queued ${recovery.length === 1 ? "note" : "notes"} to ${agentName(target)}`,
-            (cx) => this.assignQueued(cx, tab, id, target, recovery), { disabled: sendDisabled })))
-          .when(!inAnnotationMenu && Boolean(eligible.length), row => row.child(control(t, "browser-send",
-            sendLabel(eligible.length === 1 ? "Send queued note" : `Send ${eligible.length} queued notes`),
-            (cx) => this.send(cx, tab, id, target, eligible, eligible), { active: !sendDisabled, disabled: sendDisabled }))))))
+            (cx) => this.assignQueued(cx, tab, id, target, recovery), { disabled: sendDisabled }))))))
       .when(Boolean(reviewing && batch.length && !draft), (el) => el.child(this.review(t, batch, current)))
       .when(Boolean(feedback), (el) => el.child(div().text_size(11)
         .text_color(feedback.error ? t.blocked : sending ? t.muted : t.done).child(feedback.text)));
@@ -1181,55 +1305,62 @@ export default class Browser extends View {
   diagnostics(t) {
     const kind = this.diagnostic;
     const { logs = [], diagnosticError } = this.tab;
-    return v_flex().bg(t.surface).border_t_1().border_color(t.border).flex_none().gap(4).p(6)
-      .child(h_flex().gap(4)
-        .child(control(t, "browser-console", "Console", (cx) => this.diagnose("console", cx), { active: kind === "console", disabled: !this.started }))
-        .child(control(t, "browser-network", "Network", (cx) => this.diagnose("network", cx), { active: kind === "network", disabled: !this.started }))
-        .child(div().flex_1())
-        .child(control(t, "browser-restart", "Restart preview", (cx) => this.command("restart", cx), { disabled: !this.started })))
-      .when(Boolean(kind), (el) => el
-        .child(h_flex().px(3).items_center().gap(6)
-          .child(div().flex_1().min_w(0).truncate().text_color(t.dim).text_size(11).child(diagnosticError || (logs.length ? "Most recent first" : "No entries")))
-          .child(control(t, "browser-refresh-logs", "Refresh", (cx) => this.diagnose(kind, cx)))
-          .child(control(t, "browser-close-logs", "Close diagnostics", (cx) => { this.diagnostic = null; cx.notify(); }, { icon: "x-mark" })))
-        .when(logs.length > 0, (el) => el.child(scrollRows("browser-diagnostics-list", logs.length, 18, 108)
-          .children(logs.map((entry, index) => div().id("browser-log-" + index).h(18).flex_none().truncate().px(3).py(2).text_size(10.5).font_family("monospace").text_color(t.muted)
-            .child(kind === "console" ? cleanText(entry.level + "  " + entry.text, 220)
-              : cleanText([entry.status || entry.error, entry.method, entry.url].filter(Boolean).join("  "), 220)))))));
+    return v_flex().id("browser-diagnostics").bg(t.surface).border_t_1().border_color(t.border).flex_none().gap(4).p(6)
+      .child(h_flex().px(3).items_center().gap(6)
+        .child(div().flex_none().text_size(12).font_semibold().child(kind === "console" ? "Console" : "Network"))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).text_size(11).child(diagnosticError || (logs.length ? "Most recent first" : "No entries")))
+        .child(control(t, "browser-refresh-logs", "Refresh", (cx) => this.diagnose(kind, cx)))
+        .child(control(t, "browser-close-logs", "Close diagnostics", (cx) => { this.diagnostic = null; cx.notify(); }, { icon: "x-mark" })))
+      .when(logs.length > 0, (el) => el.child(scrollRows("browser-diagnostics-list", logs.length, 18, 108)
+        .children(logs.map((entry, index) => div().id("browser-log-" + index).h(18).flex_none().truncate().px(3).py(2).text_size(10.5).font_family("monospace").text_color(t.muted)
+          .child(kind === "console" ? cleanText(entry.level + "  " + entry.text, 220)
+            : cleanText([entry.status || entry.error, entry.method, entry.url].filter(Boolean).join("  "), 220))))));
   }
 
   render() {
     const t = theme(), context = this.noteContext(), design = this.page.inspecting;
     const draft = this.draft, hint = this.page.error ? errorHint(this.page.error) : "";
+    const phone = this.tab.devicePreview, chrome = { ...t, ...CHROME };
+    const notice = (design && this.captureError) || ((design || context.feedback?.error) && context.feedback?.text);
     const picked = this.designAnchor, layout = this.composeLayout(draft, context);
     const anchor = design && !this.page.error && picked?.tab === this.tab && picked.space === space()
       && picked.pin === draft?.pin.id && noteAnchor(picked.geometry, this.previewSize, layout.height);
+    const frame = v_flex().id("browser-page-frame").relative().size_full().min_h(0).min_w(0).overflow_hidden()
+      .when(Boolean(phone), el => el.max_w(PHONE.width).max_h(PHONE.height).bg(t.background))
+      .on_size_change((size, cx) => { this.previewSize = size; if (this.draft) cx.notify(); })
+      .child(this.page.error
+        ? v_flex().gap(8).p(14).child(div().text_size(14).font_semibold().child("Couldn't open this page"))
+          .when(Boolean(hint), el => el.child(div().text_size(12).text_color(t.foreground).child(hint)))
+          .child(div().text_size(12).text_color(t.muted).child(this.page.error))
+          .child(h_flex().child(control(t, "browser-retry", "Try again", cx => this.retry(cx))))
+        : this.started ? BrowserSurface.new(this.tab.id).size_full()
+          : v_flex().gap(6).p(16).child(div().text_size(14).font_semibold().child("Open a development preview"))
+            .child(div().text_size(12).text_color(t.dim).child("Start your server, then enter its address above.")))
+      .when(Boolean(draft && (design || draft.editing)), el => el.child(pageOverlay(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock")).absolute()
+        .flex_none().rounded(13).bg("#272a2d").border_1().border_color("#52748d").shadow_md().overflow_hidden()
+        .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width).h(anchor.height)
+          .when(anchor.below, el => el.top(anchor.offset)).when(!anchor.below, el => el.bottom(anchor.offset)))
+        .when(!anchor, el => el.right(7).bottom(8).w(320).max_w("95%").h(layout.height))
+        .child(this.compactNote(t, draft, layout))));
     return v_flex().id("browser-panel").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
       .size_full().min_h(0).min_w(0).overflow_hidden().rounded(8).bg(t.background).text_color(t.foreground)
+      .on_size_change(({ width }, cx) => { if (width !== this.chromeWidth) { this.chromeWidth = width; cx.notify(); } })
       .when(design, el => el.border_1().border_color(DESIGN.accent).child(this.annotationHeader()))
-      .when(!design, el => el.child(this.tabStrip(t)).child(this.toolbar(t)))
+      .when(!design, el => el.child(this.tabStrip()).child(this.toolbar()))
       .child(v_flex().id("browser-viewport").relative().flex_1().min_h(0).min_w(0).overflow_hidden()
-        .on_size_change((size, cx) => { this.previewSize = size; if (this.draft || this.noteContext().menu) cx.notify(); })
-        .child(this.page.error
-          ? v_flex().gap(8).p(14).child(div().text_size(14).font_semibold().child("Couldn't open this page"))
-            .when(Boolean(hint), el => el.child(div().text_size(12).text_color(t.foreground).child(hint)))
-            .child(div().text_size(12).text_color(t.muted).child(this.page.error))
-            .child(h_flex().child(control(t, "browser-retry", "Try again", cx => this.retry(cx))))
-          : this.started ? BrowserSurface.new(this.tab.id).size_full()
-            : v_flex().gap(6).p(16).child(div().text_size(14).font_semibold().child("Open a development preview"))
-              .child(div().text_size(12).text_color(t.dim).child("Start your server, then enter its address above.")))
-        .when(design && Boolean(draft), el => el.child(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock").absolute()
-          .flex_none().rounded(13).bg("#272a2d").border_1().border_color("#52748d").shadow_md().overflow_hidden()
-          .on_scroll_wheel((_e, cx) => cx.stop_propagation())
-          .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width).h(anchor.height)
-            .when(anchor.below, el => el.top(anchor.offset)).when(!anchor.below, el => el.bottom(anchor.offset)))
-          .when(!anchor, el => el.right(7).bottom(8).w(320).max_w("95%").h(layout.height))
-          .child(this.compactNote(t, draft, layout))))
-        .when(design && Boolean(context.menu), el => el.child(this.inspectorMenu(t, context)))
-        .when(design && !context.menu && !draft && Boolean(this.captureError || context.feedback?.text), el =>
-          el.child(div().absolute().bottom(7).right(7).max_w("95%").p(6).rounded(5).bg(t.surface)
-            .text_size(11).text_color(this.captureError || context.feedback?.error ? t.blocked : t.muted).child(this.captureError || context.feedback.text))))
-      .when(!design && this.pins().length > 0, el => el.child(this.notes(t)))
-      .when(!design || Boolean(this.diagnostic), el => el.child(this.diagnostics(t)));
+        .on_size_change(({ height }, cx) => { this.bodyHeight = height; if (this.noteContext().menu) cx.notify(); })
+        .when(Boolean(phone), el => el.p(10).items_center().justify_center().bg(CHROME.tabs))
+        .child(frame)
+        // GPUI clips the browser texture to a rectangle. These decorative
+        // corners sit below the controls and don't install pointer handlers.
+        .when(!design && !this.diagnostic, el => el
+          .child(browserIcon("corner-left", 8).absolute().bottom(0).left(0).text_color(CHROME.tabs))
+          .child(browserIcon("corner-right", 8).absolute().bottom(0).right(0).text_color(CHROME.tabs)))
+        .when(Boolean(context.menu), el => el.child(this.inspectorMenu(design ? t : chrome, context)))
+        .when(!context.menu && !draft && Boolean(notice), el =>
+          el.child(pageOverlay(div().id("browser-note-notice")).absolute().bottom(7).right(7).max_w("95%").p(6).rounded(5).bg(design ? t.surface : chrome.surface)
+            .text_size(11).text_color(this.captureError || context.feedback?.error ? t.blocked : (design ? t.muted : chrome.foreground))
+            .child(notice))))
+      .when(Boolean(this.diagnostic), el => el.child(this.diagnostics(design ? t : chrome)));
   }
 }
