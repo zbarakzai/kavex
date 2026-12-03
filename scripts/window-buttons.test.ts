@@ -124,13 +124,17 @@ test("with the Tabs column shown the bar still draws, showing the current tab, w
   expect(holders()).toEqual(["tabs"]);
 });
 
-test("the folder and branch buttons each open, select, and close their own view", () => {
+test("Files, Changes and Browser each open, select, and close their own view", () => {
   const actions = byId(draw(Tabs), "tab-actions")!;
   expect(arg(actions, "gap")).toBe(2);
-  for (const id of ["tab-new", "panel-toggle-files", "panel-toggle-changes"]) {
+  for (const id of ["tab-new", "panel-toggle-files", "panel-toggle-changes", "panel-toggle-browser"]) {
     expect(arg(byId(actions, id)!, "size")).toBe(28);
   }
-  for (const [id, other, label, icon] of [["files", "changes", "Files", "heroicons/folder"], ["changes", "files", "Changes", "git-branch-outline"]]) {
+  for (const [id, other, label, icon] of [
+    ["files", "changes", "Files", "heroicons/folder"],
+    ["changes", "files", "Changes", "git-branch-outline"],
+    ["browser", "files", "Browser", "heroicons/globe-alt"],
+  ]) {
     show({ active: other });
     const button = byId(draw(Tabs), `panel-toggle-${id}`)!;
     expect(arg(button, "accessibility_label")).toBe(label);
@@ -153,7 +157,7 @@ test("the folder and branch buttons each open, select, and close their own view"
 
 test("each toolbar tooltip hangs below its button", () => {
   const tabs = draw(Tabs);
-  for (const [id, name] of [["tab-new", "New tab"], ["panel-files", "Files"], ["panel-changes", "Changes"]]) {
+  for (const [id, name] of [["tab-new", "New tab"], ["panel-files", "Files"], ["panel-changes", "Changes"], ["panel-browser", "Browser"]]) {
     const tip = byId(tabs, `kavex-chrome-tooltip-${id}`)!;
     expect(tip, name).toBeDefined();
     expect(arg(tip, "anchor"), name).toBe("top_right");
@@ -168,6 +172,7 @@ test("settings hide the toolbar button for a disabled view", () => {
   const tabs = draw(Tabs);
   expect(byId(tabs, "panel-toggle-files")).toBeDefined();
   expect(byId(tabs, "panel-toggle-changes")).toBeUndefined();
+  expect(byId(tabs, "panel-toggle-browser")).toBeDefined();
 });
 
 test("the side panel header shows only the current view with its own close button at any width", () => {

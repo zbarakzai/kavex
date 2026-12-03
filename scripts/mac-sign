@@ -4,8 +4,32 @@
 set -euo pipefail
 
 app=${1:?usage: mac-sign app-or-dmg}
+helper="$app/Contents/Resources/browser-helper"
+entitlements="$(dirname "$0")/macos-entitlements.plist"
+
+sign_browser_runtime() {
+  [[ -f $helper/node ]] || return 0
+  local node="$app/Contents/Helpers/kavex-browser-node" file
+  # Put the standalone Node binary in a normal nested-code location. Keep
+  # Chromium's files together so its dylibs and data resolve as upstream ships them.
+  if [[ ! -L $helper/node ]]; then
+    mkdir -p "$(dirname "$node")"
+    mv -f "$helper/node" "$node"
+    ln -s ../../Helpers/kavex-browser-node "$helper/node"
+  fi
+  codesign --force "$@" --entitlements "$entitlements" "$node"
+  while IFS= read -r -d '' file; do
+    codesign --force "$@" "$file"
+  done < <(find "$helper/browsers" -type f -name '*.dylib' -print0)
+  while IFS= read -r -d '' file; do
+    codesign --force "$@" --entitlements "$entitlements" "$file"
+  done < <(find "$helper/browsers" -type f -name 'chrome-headless-shell' -print0)
+}
+
 if [[ $app != *.dmg && -z ${APPLE_CERTIFICATE_P12:-} && -z ${APPLE_CERTIFICATE_PASSWORD:-} ]]; then
+  sign_browser_runtime --sign -
   codesign --force --sign - "$app"
+  codesign --verify --deep --strict "$app"
   exit 0
 fi
 : "${APPLE_CERTIFICATE_P12:?missing certificate}"
@@ -41,6 +65,8 @@ if [[ $app == *.dmg ]]; then
   codesign --force --timestamp --keychain "$keychain" --sign "$identity" "$app"
 else
   # QuickJS uses MAP_JIT; hardened runtime otherwise blocks hot mod code.
-  codesign --force --options runtime --timestamp --entitlements "$(dirname "$0")/macos-entitlements.plist" --keychain "$keychain" --sign "$identity" "$app"
+  options=(--options runtime --timestamp --keychain "$keychain" --sign "$identity")
+  sign_browser_runtime "${options[@]}"
+  codesign --force "${options[@]}" --entitlements "$entitlements" "$app"
 fi
 codesign --verify --deep --strict "$app"

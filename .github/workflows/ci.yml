@@ -34,7 +34,7 @@ jobs:
   platform-tests:
     strategy:
       fail-fast: false
-      matrix:
+      matrix: &supported-platforms
         include:
           # Match release's glibc floor and native platform runners.
           - { platform: linux-x86_64, runner: ubuntu-22.04 }
@@ -124,9 +124,29 @@ jobs:
         env:
           HERDR_SHOT_NATIVE_TEST: "1"
         run: cargo test --locked --config 'profile.dev.package."*".opt-level=0' --config 'profile.dev.package.quickjs-jit-sys.opt-level=2' --test shot_pixels
+      - name: Smoke test Browser in the native Kavex window
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' && matrix.platform == 'macos-aarch64' }}
+        timeout-minutes: 8
+        run: |
+          work=$(mktemp -d "$RUNNER_TEMP/kavex-browser.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          # Cargo already built the standalone app for the CLI integration tests.
+          cp target/debug/kavex "$work/kavex"
+          # Pin a real core without running its installer or using the runner's home.
+          curl -fsSL --retry 3 https://releases.herdr.dev/core/0.1.23/herdr-core-macos-aarch64.tar.gz -o "$work/core.tar.gz"
+          printf '%s  %s\n' 42627cb9328d181b80aaa82f64e4f404fd7df12f9f8c723269d7208d5ea76d09 "$work/core.tar.gz" | shasum -a 256 -c -
+          tar -xzf "$work/core.tar.gz" -C "$work"
+          test -x "$work/herdr-core"
+          # This uses distribution/browser-node.tsv and the helper lockfile.
+          bash scripts/provision-browser "$work/browser-helper" macos-aarch64
+          "$work/browser-helper/node" scripts/browser-app-smoke.mjs "$work/kavex" "$work/herdr-core"
       - name: Check release packaging
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' && matrix.platform == 'linux-x86_64' }}
         run: python3 -m unittest discover -s scripts -p test_distribution.py
+      - name: Check Windows installer replacement
+        if: ${{ !cancelled() && steps.tests.outcome != 'skipped' && runner.os == 'Windows' }}
+        shell: powershell
+        run: ./scripts/test-install-windows.ps1
       - name: Install Bun
         id: bun-unix
         if: ${{ !cancelled() && steps.tests.outcome != 'skipped' && runner.os != 'Windows' }}
@@ -142,6 +162,8 @@ jobs:
           ~/.bun/bin/bun test scripts/files.test.ts scripts/markdown.test.ts scripts/tab-groups.test.ts scripts/changes.test.ts scripts/look.test.ts
           ~/.bun/bin/bun test scripts/tabs-column.test.ts
           ~/.bun/bin/bun test scripts/pointer-moves.test.ts
+          ~/.bun/bin/bun test scripts/browser.test.ts scripts/browser-ui.test.ts
+          ~/.bun/bin/bun test scripts/browser-tabs.test.ts scripts/browser-helper-tabs.test.ts
           ~/.bun/bin/bun test scripts/recent-spaces.test.ts
           ~/.bun/bin/bun test scripts/window-buttons.test.ts
           ~/.bun/bin/bun test scripts/tab-menu.test.ts
@@ -212,11 +234,48 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "$env:RUNNER_TEMP\bun-windows-x64\bun.exe" test --timeout 20000 scripts/session-recovery-ui.test.ts
 
+  browser-helper-tests:
+    strategy:
+      fail-fast: false
+      matrix: *supported-platforms
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the packaged Node.js version
+        id: browser-node
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          archive=$(awk -v platform="$PLATFORM" '$1 == platform {print $2; exit}' distribution/browser-node.tsv)
+          test -n "$archive"
+          version=${archive#node-v}
+          printf 'version=%s\n' "${version%%-*}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
+        with:
+          node-version: ${{ steps.browser-node.outputs.version }}
+          package-manager-cache: false
+      - name: Install and test the Browser helper
+        working-directory: browser-helper
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          deps=()
+          if [ "$RUNNER_OS" = Linux ]; then deps=(--with-deps); fi
+          npm run install:browser -- "${deps[@]}"
+          npm test
+
   # Keep the required check name stable while requiring every platform.
   test:
-    needs: platform-tests
+    needs: [platform-tests, browser-helper-tests]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - run: '[ "${{ needs.platform-tests.result }}" = success ]'
+      - run: |
+          [ "${{ needs.platform-tests.result }}" = success ]
+          [ "${{ needs.browser-helper-tests.result }}" = success ]

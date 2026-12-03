@@ -39,6 +39,15 @@ pre-release: test docs-check
 build:
     cargo build --locked
 
+# Optional for a plain Cargo build. Source installers and packages stage their own copy.
+[unix]
+browser-helper:
+    bash scripts/provision-browser target/debug/browser-helper
+
+[windows]
+browser-helper:
+    powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/provision-browser.ps1 -Destination target/debug/browser-helper
+
 # The session recovery suites use Node.js 24 for TypeScript stripping and SQLite.
 test:
     bun test scripts/files.test.ts scripts/markdown.test.ts scripts/tab-groups.test.ts scripts/changes.test.ts scripts/look.test.ts
@@ -48,6 +57,10 @@ test:
     bun test scripts/window-buttons.test.ts
     bun test scripts/tab-menu.test.ts
     bun test scripts/new-menu.test.ts
+    bun test scripts/browser.test.ts scripts/browser-ui.test.ts
+    bun test scripts/browser-delivery.test.ts
+    node --test --test-isolation=none scripts/browser-delivery-codex.test.cjs
+    bun test scripts/browser-tabs.test.ts scripts/browser-helper-tabs.test.ts
     bun test scripts/settings.test.ts
     bun test scripts/file-menu.test.ts
     bun test scripts/reader.test.ts

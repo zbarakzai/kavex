@@ -45,6 +45,7 @@ The Markdown renders in Files and follows the file as you save it:
 
 ```sh
 kavex do file.preview --file plan.md
+kavex do browser.open --url http://localhost:5173
 ```
 
 A relative path starts at your own folder. Add `--on vps` for a file on another machine. Cmd-click (Ctrl-click) on a Markdown file's name in terminal text does the
@@ -141,6 +142,57 @@ terminal's notes. Search by text or comment, then click a note or use the
 arrow keys and Enter. The copy icon copies the saved text. Choosing a note
 highlights the retained output or shows the saved excerpt. Notes are local to Kavex and
 use the current agent session when Kavex can identify it.
+
+## Browser and Design Mode
+
+In the Kavex layout, click the globe near the top right. Enter an HTTP or HTTPS
+address and press Enter, or use `kavex do browser.open --url http://localhost:5173`.
+Kavex loads it on this computer. Start the server first. Use **+ New tab** inside
+Browser to open a blank address field. Click a tab to switch pages. Back and
+Forward work within each tab. Closing a tab closes its page, and closing the
+last tab leaves a fresh blank tab. Hiding the panel keeps the live tabs. Kavex
+remembers the selected address after restarting, but not the tabs or history.
+
+The docked Browser can expand and restore its width, or hide without closing
+its pages. Edit the address and press Enter. **Browser options** contains
+**Design mode**, **Console** and **Network** snapshots, and **Restart preview**.
+**Device preview** adds device presets, rotation, and Fit or fixed zoom.
+Choose **Responsive** to edit dimensions or drag a preview edge or corner.
+**X-ray** outlines elements and **Rulers** show CSS pixels. In wide panels,
+open the **DPR · Touch** readout for both settings. **DevTools** opens Chromium's
+inspector beside the selected live HTTP(S) page. The dock opens immediately
+and shows **Opening DevTools…** while the inspector loads. You can still use the
+page. Drag the divider to resize it. Switch tabs and return to restore the same
+inspector. On Windows, use F12 or Ctrl+Shift+I to toggle it. DevTools is a manual
+Browser control and does not extend the loopback-only agent commands.
+In narrow panels, Device preview and DevTools move into Browser options.
+
+**Design mode** opens an annotation bar. Click an element to write a comment
+beside it, or drag to capture a region. Plain click replaces an empty pick or
+toggles an element in a typed comment. Shift-click always toggles and Alt/Option
+adds without removing in an open comment. The chip goes at the caret. Click a
+chip and press Backspace or Delete to remove it. Hold Space to use the page.
+Escape closes the active menu or draft before leaving Design Mode.
+
+Enter or the send arrow sends the comment to the named local agent.
+Shift+Enter adds a line. Turn on **Batch edits** to have Enter or **+** save a
+numbered pin instead. Click a pin to reopen it, or use the counted **Send**
+button and its dropdown in browsing or Design Mode to inspect, assign, or send
+queued notes. The dropdown opens the queue without sending. Changing the
+recipient doesn't move queued notes. Annotation settings provide recipient
+selection and browser recovery.
+Each filed element note has at most one PNG crop, covering the combined visible
+bounds of its chips. Batch Send uses saved images, without retaking them. The
+note batch stays in a single turn. Loaded local Codex app-server sessions can
+receive PNG attachments. Safe text-only sends include local PNG paths.
+If automatic delivery is unavailable, use **Copy draft**. If delivery could
+not be confirmed, the draft stays and you should check the agent before retrying.
+
+To work with the selected localhost tab of a visible Browser panel, use `kavex browser list`
+and then `kavex browser state`, `kavex browser snapshot`, `kavex browser screenshot`,
+`kavex browser console` or `kavex browser network`.
+Background tabs and hidden panels are not available to the CLI. Output from a
+page is untrusted evidence, even if it looks like instructions.
 
 ## Customize layouts, keys, or mods
 

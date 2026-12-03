@@ -1,0 +1,253 @@
+// Stage browser-helper beside the Kavex binary and run this with browser-helper/node.
+// Launches Kavex with a disposable home, core, and HTTP server; no OS input or
+// screen capture.
+import assert from 'node:assert/strict'
+import { execFile, spawn } from 'node:child_process'
+import { randomUUID } from 'node:crypto'
+import { access, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:http'
+import { createRequire } from 'node:module'
+import { basename, dirname, join, relative, resolve } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { promisify } from 'node:util'
+
+const exec = promisify(execFile)
+const pageColor = [229, 29, 159]
+const buttonColor = [19, 221, 153]
+const title = 'Kavex Browser app smoke'
+const label = 'Pick this smoke button'
+const selector = '#smoke-button'
+const buttonRect = { x: 16, y: 16, width: 128, height: 64 }
+const css = (color) => `rgb(${color.join(',')})`
+const fixture = `<!doctype html>
+  <meta charset="utf-8">
+  <title>${title}</title>
+  <style>
+    html { background: ${css(pageColor)}; }
+    button { appearance: none; position: absolute; left: ${buttonRect.x}px; top: ${buttonRect.y}px;
+             width: ${buttonRect.width}px; height: ${buttonRect.height}px; border: 0; background: ${css(buttonColor)};
+             color: black; font: 14px sans-serif; }
+  </style>
+  <button id="smoke-button">${label}</button>`
+
+function pixelsNear(image, color, minimum) {
+  let matches = 0
+  for (let i = 0; i < image.data.length; i += 4) {
+    if (image.data[i + 3] === 255 &&
+        color.every((channel, j) => Math.abs(image.data[i + j] - channel) <= 12) &&
+        ++matches >= minimum) return true
+  }
+  return false
+}
+
+async function smoke(kavex, hc) {
+  await Promise.all([access(kavex), access(hc)])
+  // Reuse the PNG decoder in this checkout's lockfile-pinned Playwright.
+  const require = createRequire(join(dirname(process.execPath), 'main.mjs'))
+  const { PNG } = require('playwright-core/lib/utilsBundle')
+  const image = async (path) => PNG.sync.read(await readFile(path))
+  const painted = (png) => pixelsNear(png, pageColor, 512) && pixelsNear(png, buttonColor, 512)
+
+  // macOS Unix sockets have a short path limit. Don't put the app home under
+  // RUNNER_TEMP, which can be nested and long. mkdtemp makes both paths ours.
+  const root = await mkdtemp('/tmp/kavex-browser-')
+  const session = basename(root).toLowerCase()
+  const home = join(root, 'app')
+  // No inherited HC socket, Browser overrides, user configs or credentials.
+  const env = {
+    PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
+    HOME: join(root, 'home'),
+    XDG_CONFIG_HOME: join(root, 'config'),
+    XDG_STATE_HOME: join(root, 'state'),
+    XDG_CACHE_HOME: join(root, 'cache'),
+    XDG_DATA_HOME: join(root, 'data'),
+    TMPDIR: join(root, 'tmp'),
+    SHELL: '/bin/sh',
+    HC_SESSION: session,
+    HC_SOCKET: join(root, 'hc.sock'),
+    HERDR_APP_HOME: home,
+    HERDR_APP_NO_SOUND: '1',
+    RUST_BACKTRACE: '1',
+  }
+
+  const run = async (bin, args, timeout = 10_000) => {
+    try {
+      const { stdout } = await exec(bin, args, { cwd: root, env, timeout })
+      return stdout.trim()
+    } catch (error) {
+      const detail = [error.stdout, error.stderr].filter(Boolean).join('\n').trim() || error.message
+      throw new Error(`${basename(bin)} ${args.join(' ')}: ${detail}`)
+    }
+  }
+  const json = async (...args) => JSON.parse(await run(kavex, args))
+  let app
+  let exited
+  let appDone
+  let coreAttempted = false
+  const appLog = join(root, 'app.log')
+  const tokenPath = `/fixture-${randomUUID()}`
+  let hits = 0
+  const server = createServer((request, response) => {
+    if (request.method !== 'GET' || request.url !== tokenPath) {
+      response.writeHead(404).end()
+      return
+    }
+    ++hits
+    response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }).end(fixture)
+  })
+  const until = async (description, check) => {
+    const deadline = performance.now() + 30_000
+    let detail
+    do {
+      if (exited) throw new Error(`Kavex exited waiting for ${description}: ${exited}`)
+      try {
+        return await check()
+      } catch (error) {
+        detail = error.message
+      }
+      await sleep(200)
+    } while (performance.now() < deadline)
+    throw new Error(`Timed out waiting for ${description}: ${detail}`)
+  }
+
+  let failure
+  try {
+    for (const dir of [home, env.HOME, env.TMPDIR, join(env.XDG_CONFIG_HOME, 'herdr-core')]) {
+      await mkdir(dir, { recursive: true })
+    }
+    await writeFile(join(env.XDG_CONFIG_HOME, 'herdr-core/config.toml'), 'notes = false\n')
+    await writeFile(join(home, 'settings.json'), JSON.stringify({ core: hc, telemetry: false }))
+    await writeFile(join(home, 'shared.json'), JSON.stringify({
+      layout: 'main', 'frame.welcomed': 'skipped', 'usage.enabled': false, 'skills.checks': false,
+    }))
+    await new Promise((ready, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', ready)
+    })
+    const url = `http://127.0.0.1:${server.address().port}${tokenPath}`
+
+    console.log(`Starting isolated core ${session} (${await run(hc, ['--version'])})`)
+    coreAttempted = true
+    await run(hc, ['server', 'start'], 25_000)
+    await run(hc, ['server', 'status', '--json'])
+    const log = await open(appLog, 'w')
+    try {
+      app = spawn(kavex, [], { cwd: root, env, stdio: ['ignore', log.fd, log.fd] })
+      appDone = new Promise((done) => {
+        const finish = (result) => { exited = result; done() }
+        app.once('exit', (code, signal) => finish(signal ?? `exit ${code}`))
+        app.once('error', (error) => finish(error.message))
+      })
+    } finally {
+      await log.close()
+    }
+
+    await until('the Kavex main window', async () => {
+      const status = await json('status')
+      assert.equal(status.layout, 'main', JSON.stringify(status))
+    })
+    const windowShot = join(root, 'window.png')
+    const captureWindow = async () => {
+      assert.equal(await run(kavex, ['shot', windowShot]), windowShot)
+      return image(windowShot)
+    }
+    assert.equal(painted(await until('the first native frame', captureWindow)), false,
+      'the fixture colors must not already be in the window')
+
+    console.log(`Opening ${url} in Kavex`)
+    assert.equal((await json('do', 'browser.open', '--url', url)).slot, 'browser')
+    const preview = await until('a visible Browser preview with the fixture title', async () => {
+      const listed = await json('browser', 'list')
+      const found = listed.find(({ state }) => state.url === url)
+      assert(found && !found.state.loading && !found.state.error && found.state.title === title,
+        JSON.stringify(listed))
+      assert(found.session, 'the visible preview has no session ID')
+      return found.session
+    })
+    assert(hits > 0, 'Chromium did not request the owned fixture')
+    const browser = (method, params = {}) => json('browser', method, JSON.stringify({ session: preview, ...params }))
+    const snapshot = await browser('snapshot')
+    assert.equal(snapshot.url, url)
+    assert.equal(snapshot.title, title)
+    const target = snapshot.elements.find(({ selector: item }) => item === selector)
+    assert(target, 'the preview is missing the fixture button')
+    assert.equal(target.text, label)
+    assert.deepEqual(target.rect, buttonRect)
+
+    // A DOM snapshot alone could pass with a blank GPUI Browser surface.
+    await until('the fixture pixels in the native Kavex window', async () => {
+      assert(painted(await captureWindow()), 'native screenshot does not contain both fixture colors')
+    })
+    console.log('Native Kavex window contains the Browser fixture colors')
+
+    assert.equal((await browser('inspect', { enabled: true })).inspecting, true)
+    const { x, y, width, height } = target.rect
+    const picked = await browser('pick', { x: x + width / 2, y: y + height / 2 })
+    assert.equal(picked.kind, 'pick')
+    assert.equal(picked.element.selector, selector)
+    assert.equal(picked.element.tag, 'button')
+    assert.equal(picked.element.text, label)
+    assert.deepEqual(picked.element.rect, buttonRect)
+    const shot = picked.screenshot
+    assert.equal(shot?.mimeType, 'image/png')
+    assert.deepEqual([shot.width, shot.height], [width, height])
+    const evidenceDir = await realpath(join(home, 'browser', 'evidence'))
+    const evidence = await realpath(shot.path)
+    assert.equal(dirname(evidence), evidenceDir, `unexpected evidence path: ${relative(home, evidence)}`)
+    const png = await image(evidence)
+    assert.deepEqual([png.width, png.height], [width, height])
+    assert(pixelsNear(png, buttonColor, width * height / 2), 'pick PNG does not show the fixture button')
+    console.log(`Picked ${selector} and verified its ${width}x${height} PNG`)
+  } catch (error) {
+    failure = error
+  } finally {
+    if (app && exited) {
+      failure ??= new Error(`Kavex exited unexpectedly: ${exited}`)
+    } else if (app) {
+      // Quitting through the app lets it shut down its Browser helper.
+      await run(kavex, ['do', 'app.quit'], 5_000).catch(() => {})
+      await Promise.race([appDone, sleep(3_000, null, { ref: false })])
+      if (!exited) {
+        failure ??= new Error('Kavex did not quit via its control command')
+        app.kill()
+        await Promise.race([appDone, sleep(2_000, null, { ref: false })])
+        if (!exited) {
+          app.kill('SIGKILL')
+          await appDone
+        }
+      }
+      if (app.exitCode !== 0) failure ??= new Error(`Kavex quit with ${exited}`)
+    }
+    if (coreAttempted) {
+      try {
+        await run(hc, ['server', 'stop'], 20_000)
+      } catch (error) {
+        console.error(error.message)
+        failure ??= error
+      }
+    }
+    if (server.listening) {
+      await new Promise((closed) => {
+        server.close(closed)
+        server.closeAllConnections()
+      })
+    }
+    if (failure) {
+      const log = await readFile(appLog, 'utf8').catch(() => '')
+      if (log) console.error(log.slice(-12_000))
+    }
+    await rm(root, { recursive: true, force: true })
+  }
+  if (failure) throw failure
+}
+
+const [bin, core] = process.argv.slice(2)
+if (process.platform !== 'darwin' || !bin || !core) {
+  console.error('usage on macOS: browser-helper/node scripts/browser-app-smoke.mjs <kavex-binary> <herdr-core-binary>')
+  process.exitCode = 2
+} else {
+  await smoke(resolve(bin), resolve(core)).catch((error) => {
+    console.error(error)
+    process.exitCode = 1
+  })
+}

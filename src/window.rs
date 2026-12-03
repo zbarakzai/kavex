@@ -1406,6 +1406,7 @@ impl AppWindow {
     fn remove_copy(&mut self, slot: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(copy) = self.copies.remove(slot) else { return };
         mods::forget_reads(copy.id);
+        crate::browser::close_copy(copy.id, window, cx);
         if let (Some(runtime), Some(root)) = (&self.runtime, copy.root) {
             runtime.close(&root, std::time::Instant::now() + Duration::from_millis(250), window, cx).detach();
         }
@@ -1418,6 +1419,7 @@ impl AppWindow {
                 runtime.close_now(root, deadline, window, cx);
             }
         });
+        crate::browser::shutdown();
     }
 
     fn shows_tab(&self) -> bool {
@@ -3471,6 +3473,30 @@ impl AppWindow {
                 };
                 self.reply = Some(shown);
             }
+            "browser.open" => {
+                let url = Self::arg(a, "url").unwrap_or_default().trim().to_owned();
+                if !person && !url.is_empty() && !crate::browser::local_address(&url) {
+                    return self.fail("Use an explicit localhost HTTP(S) URL to open a Browser from a shell.");
+                }
+                let slot = if self.chrome.find("panel-body").is_some_and(|panel| panel.children().iter().any(|node| {
+                    node.id == "browser" && matches!(node.content(), Some(Content::Mod { name, .. }) if name == "browser")
+                })) {
+                    self.run_as("layout.select", json!({ "stack": "panel-body", "child": "browser" }), false, window, cx);
+                    let shown = self.run_as("layout.show", json!({ "id": "panel" }), false, window, cx);
+                    if shown.get("error").is_some() { self.reply = Some(shown); return; }
+                    Some("browser".to_owned())
+                } else {
+                    let opened = self.run_as("tab.new", json!({ "name": "Browser", "mod": "browser", "props": {"browserTab": true} }), false, window, cx);
+                    if opened.get("error").is_some() { self.reply = Some(opened); return; }
+                    opened.get("pane").and_then(Value::as_str).map(str::to_owned)
+                };
+                if let Some(copy) = slot.as_ref().and_then(|slot| self.copies.get(slot)) {
+                    crate::browser::open(copy.id, &url, !person);
+                } else {
+                    return self.fail("Browser preview could not be opened");
+                }
+                self.reply = Some(json!({"ok":true,"slot":slot}));
+            }
             "layout.reset" => {
                 let name = Self::owned(a, "name").unwrap_or_else(|| self.layout_name.clone());
                 let Some((_, text)) = LAYOUTS.iter().find(|(n, _)| *n == name) else {
@@ -3797,7 +3823,9 @@ impl AppWindow {
     /// Which copies are on screen, for `<mod>.<command>` (`mods::send_command`).
     fn publish_shown_copies(&self) {
         let (_, shown) = self.visible();
-        mods::set_shown_copies(shown.iter().filter_map(|(s, i)| self.copies.get(s).filter(|c| c.inst == *i)).map(|c| c.id).collect());
+        let copies = shown.iter().filter_map(|(s, i)| self.copies.get(s).filter(|c| c.inst == *i)).map(|c| c.id).collect();
+        crate::browser::visible(&copies);
+        mods::set_shown_copies(copies);
     }
 
     /// Closes an overlay; a kept window stays closed on the next start too.
@@ -3859,6 +3887,8 @@ impl AppWindow {
 
     fn handle(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
         match req {
+            Request::BrowserFocus { copy, id } => crate::browser::focus(copy, &id, window, cx),
+            Request::BrowserRelease { key } => crate::browser::release_view(&key, window, cx),
             Request::Run { name, args } => self.run(&name, args, window, cx),
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
             Request::RevealTerminalNote { terminal, anchor, text, reply } => {
@@ -3880,7 +3910,16 @@ impl AppWindow {
                     self.command(name, args, Caller::Control(reply), window, cx);
                 }
                 None => {
-                    let _ = reply.send(self.control(cmd, window, cx));
+                    if let Some(method) = cmd.get("browser").and_then(Value::as_str) {
+                        let method = method.to_owned();
+                        let params = cmd["args"].clone();
+                        cx.spawn(async move |_, _| {
+                            let value = crate::browser::agent(&method, params).await.unwrap_or_else(|error| json!({"error":error}));
+                            let _ = reply.send(value);
+                        }).detach();
+                    } else {
+                        let _ = reply.send(self.control(cmd, window, cx));
+                    }
                 }
             },
         }

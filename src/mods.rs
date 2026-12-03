@@ -544,6 +544,8 @@ fn scan_dir(root: &Path, prefix: &str) -> Vec<Found> {
 
 /// What mods ask of the window.
 pub enum Request {
+    BrowserFocus { copy: u64, id: String },
+    BrowserRelease { key: String },
     Run { name: String, args: Value },
     OpenOverlay { id: String, spec: Value },
     RevealTerminalNote { terminal: String, anchor: Option<String>, text: String, reply: async_channel::Sender<bool> },
@@ -836,6 +838,11 @@ pub fn set_shown_copies(copies: std::collections::HashSet<u64>) {
     SHOWN_COPIES.with(|s| *s.borrow_mut() = copies);
 }
 
+/// A retained host element can first mount after the layout published visibility.
+pub fn copy_is_shown(copy: u64) -> bool {
+    SHOWN_COPIES.with(|shown| shown.borrow().contains(&copy))
+}
+
 pub fn new_overlay_id() -> String {
     OVERLAY_SEQ.with(|s| {
         s.set(s.get() + 1);
@@ -1040,7 +1047,8 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     let feedback_layout = inst.props.get("layout").and_then(Value::as_str).unwrap_or("other").to_owned();
     let (cmd_tx, commands) = async_channel::unbounded::<String>();
     COMMANDS.with(|c| c.borrow_mut().push((copy, inst.name.clone(), cmd_tx)));
-    HostModule::new("herdr")
+    let browser = inst.name == "browser" || inst.name.starts_with("browser-");
+    let module = HostModule::new("herdr")
         .declarations(DECLARATIONS)
         .async_function("exec", |a| {
             let command = a.string(0)?.to_owned();
@@ -1232,8 +1240,11 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             move |_| Ok(float.as_ref().map_or(HostValue::Null, |id| read(copy, part::FLOATS, |s| s.floats.get(id).unwrap_or(&Value::Null))))
         })
         .function("props", move |_| Ok(to_host(&props)))
-        .function("shared", |a| {
+        .function("shared", move |a| {
             let k = a.string(0)?;
+            if k == "browser.open" {
+                return Ok(crate::browser::opening(copy).as_ref().map(to_host).unwrap_or(HostValue::Null));
+            }
             Ok(with_shared(|s| s.values.get(k).map(to_host).unwrap_or(HostValue::Null)))
         })
         .function("setShared", |a| {
@@ -1247,7 +1258,8 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .async_function("nextCommand", move |_| {
             let rx = commands.clone();
             Ok(async move { rx.recv().await.map(HostValue::Str).map_err(|_| HostError::new("kavex is shutting down")) })
-        })
+        });
+    crate::browser::attach(module, copy, browser)
 }
 
 /// The runtime's base layer, themed from settings.json.
@@ -1337,6 +1349,12 @@ pub fn prepare_load(inst: &Instance) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn browser_host_exports_match_the_installed_type_declarations() {
+        let browser = Instance { name: "browser".into(), props: Value::Null };
+        module(browser, 0).validate().expect("browser imports must be registered and declared");
+    }
 
     #[cfg(unix)]
     #[test]

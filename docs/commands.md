@@ -129,6 +129,14 @@ Show a file in the Files panel, Markdown rendered: its path, absolute or from th
 | `file` | yes |
 | `on` | no |
 
+## `browser.open`
+
+Open Kavex's Browser panel, or a Browser tab in a layout without that panel. Optionally navigate to a local HTTP(S) preview.
+
+| Argument | Required |
+|---|---|
+| `url` | no |
+
 ## `terminal.open`
 
 Start a terminal: as a new tab (place "tab", default), or "right"/"down" of the focused pane.

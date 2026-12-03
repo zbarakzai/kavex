@@ -23,7 +23,11 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const machineOf = (id) => (id.includes("/") ? id.split("/")[0] : null);
 const TOP = 5, CHIP = 34; // the bar's top padding, which levels it with the window buttons, and a chip's height
 const TOOL_BUTTON = 28;
-const PANELS = [["files", "Files", "heroicons/folder"], ["changes", "Changes", "git-branch-outline"]];
+const PANELS = [
+  ["files", "Files", "heroicons/folder"],
+  ["changes", "Changes", "git-branch-outline"],
+  ["browser", "Browser", "heroicons/globe-alt"],
+];
 
 function toolbarTooltip(id, label, button, k) {
   // Align the right edges so a label in the corner can extend inward while its arrow stays centered.
@@ -421,7 +425,9 @@ export default class Tabs extends View {
     this.padding = lightsPadding;
     const available = PANELS.filter(([id]) => panel && body?.children?.some((child) => child.id === id && !child.hidden));
     const chosen = shared("workspace.panels");
-    const panels = chosen ? available.filter(([id]) => chosen.includes(id)) : available;
+    // The existing settings list covers Files and Changes. Browser is also
+    // discoverable on upgrades, without rewriting a person's saved choices.
+    const panels = chosen ? available.filter(([id]) => id === "browser" || chosen.includes(id)) : available;
     const enabled = panels.map(([id]) => id);
     this.syncPanel(space, panel, body, enabled);
     this.syncColumn(column, panel, right);
