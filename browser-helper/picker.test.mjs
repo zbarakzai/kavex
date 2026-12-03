@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { test } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
 import { createContext, runInContext } from 'node:vm'
-import { PageContext } from './page-context.mjs'
+import { emulationSettings, PageContext } from './page-context.mjs'
 import { makePin, noteMessage, withFilingScreenshot } from '../defaults/mods/browser/state.js'
 
 async function fixture(t, react = false) {
@@ -59,7 +59,14 @@ async function fixture(t, react = false) {
     keyboard: { press: async () => pageInput.push('press'), insertText: async () => pageInput.push('text') },
   })
   page.mainFrame = () => page
-  const cdp = { send: async (method, params) => {
+  let screencast, publish = () => true
+  const castSessions = []
+  const cdp = Object.assign(new EventEmitter(), { send: async (method, params) => {
+    if (method === 'Page.startScreencast' || method === 'Page.stopScreencast' || method === 'Page.screencastFrameAck') {
+      if (!screencast) throw new Error('No screencast in this fixture')
+      screencast.push([method, params])
+      return {}
+    }
     if (method === 'Emulation.setDeviceMetricsOverride') {
       metrics.push(params)
       world.devicePixelRatio = dpr = params.deviceScaleFactor || 1
@@ -72,8 +79,8 @@ async function fixture(t, react = false) {
     if (method === 'Page.captureScreenshot') {
       const { clip } = params
       displayClips.push(clip)
-      await duringDisplay?.(clip)
-      const png = Buffer.alloc(displayPngSize(clip))
+      await duringDisplay?.(clip, params)
+      const png = Buffer.alloc(displayPngSize(clip, params))
       png.writeUInt32BE(Math.round(clip.width * clip.scale * dpr), 16)
       png.writeUInt32BE(Math.round(clip.height * clip.scale * dpr), 20)
       return { data: png.toString('base64') }
@@ -95,12 +102,23 @@ async function fixture(t, react = false) {
     world.args = params.arguments[0].value
     const result = await runInContext(`(${params.functionDeclaration})(args)`, world)
     return { result: react && params.returnByValue === false && result ? { objectId: 'isolated-node' } : { value: result } }
-  } }
+  } })
+  page.context = () => ({ newCDPSession: async () => {
+    const session = Object.assign(new EventEmitter(), {
+      send: cdp.send,
+      detach: () => cdp.send('Page.stopScreencast'),
+    })
+    castSessions.push(session)
+    return session
+  } })
   const overlays = []
   const view = new PageContext(page, cdp, profile, (event, data) => {
     if (event === 'selection') events.push(JSON.parse(JSON.stringify(data)))
     if (event === 'annotations') overlays.push(JSON.parse(JSON.stringify(data)))
-    if (event === 'frame') frames.push(data)
+    if (event === 'frame') {
+      if (!publish()) return false
+      frames.push(data)
+    }
     return true
   })
   t.after(async () => { view.dispose(); await rm(profile, { recursive: true, force: true }) })
@@ -113,6 +131,23 @@ async function fixture(t, react = false) {
     duringCrop: hook => { duringCrop = hook },
     duringDisplay: hook => { duringDisplay = hook },
     displayPngSize: sizeFor => { displayPngSize = sizeFor },
+    screencast: () => {
+      screencast = []
+      return {
+        commands: screencast,
+        publish: predicate => { publish = predicate },
+        emit: (sessionId, color, size = viewport, timestamp) => {
+          const png = Buffer.alloc(25)
+          png.writeUInt32BE(size.width, 16)
+          png.writeUInt32BE(size.height, 20)
+          png[24] = color
+          castSessions[sessionId - 1].emit('Page.screencastFrame', {
+            sessionId: 1, data: png.toString('base64'),
+            metadata: { monotonicTimestamp: timestamp, deviceWidth: size.width, deviceHeight: size.height },
+          })
+        },
+      }
+    },
     replaceRoot: () => { world.document.documentElement = {} },
     replaceLeaf: () => { leaf.isConnected = false; leaf = element('em', 'leaf', container, 44, 80, 45, 24) },
   }
@@ -199,6 +234,112 @@ test('display scale is independent of CSS geometry and respects the frame dimens
   assert.deepEqual(metrics.map(m => [m.width, m.height, m.deviceScaleFactor]), [[480, 300, 0], [1600, 1000, 0]])
 })
 
+test('a desktop display follows compositor damage and flushes the newest blocked frame', async t => {
+  const { view, frames, screencast } = await fixture(t)
+  const cast = screencast()
+  view.visibility(true)
+  const command = name => cast.commands.filter(([m]) => m === `Page.${name}`)
+  await eventually(() => command('startScreencast').length === 1)
+  assert.deepEqual(command('startScreencast')[0][1], { format: 'png', maxFramesInFlight: 1, sendLastFrame: true })
+  const color = f => Buffer.from(f.png, 'base64')[24]
+  cast.emit(1, 11, undefined, 1)
+  await eventually(() => frames.length === 1)
+  assert.equal(color(frames[0]), 11)
+  await wait(300)
+  assert.equal(frames.length, 1)
+
+  cast.publish(() => false)
+  cast.emit(1, 13, undefined, 3)
+  cast.emit(1, 12, undefined, 2)
+  assert.equal(frames.length, 1)
+  cast.publish(() => true)
+  await eventually(() => frames.length === 2)
+  assert.equal(color(frames[1]), 13)
+  assert.equal(command('screencastFrameAck').length, 3)
+
+  cast.publish(() => false)
+  cast.emit(1, 14)
+  view.visibility(false)
+  await eventually(() => command('stopScreencast').length === 1)
+  cast.publish(() => true)
+  cast.emit(1, 15)
+  await wait(50)
+  assert.equal(frames.length, 2)
+
+  view.visibility(true)
+  await eventually(() => command('startScreencast').length === 2)
+  cast.emit(2, 16)
+  await eventually(() => frames.length === 3)
+  assert.equal(color(frames[2]), 16)
+  await view.resize(500, 300, 1)
+  await eventually(() => command('startScreencast').length === 3)
+  cast.emit(2, 17) // Even a late, same-size frame from the previous CDP attachment is stale.
+  cast.emit(3, 18)
+  await eventually(() => frames.length === 4)
+  assert.equal(color(frames[3]), 18)
+  assert.deepEqual(frames[3].viewport, { width: 500, height: 300 })
+})
+
+test('a dense display refreshes on compositor damage without polling or reducing PNG quality', async t => {
+  const { view, frames, screencast, displayClips, duringDisplay } = await fixture(t)
+  const cast = screencast()
+  const optimization = []
+  duringDisplay((_clip, params) => {
+    optimization.push(params.optimizeForSpeed)
+    if (optimization.length === 1) cast.emit(1, 10, undefined, 2)
+  })
+  await view.resize(480, 300, 1.5)
+  view.visibility(true)
+  await eventually(() => cast.commands.some(([name]) => name === 'Page.startScreencast'))
+  cast.emit(1, 11, undefined, 1)
+  await eventually(() => frames.length === 1)
+  assert.deepEqual([frames[0].width, frames[0].height], [720, 450])
+  cast.emit(1, 11, undefined, 3)
+  // The restoration frame arrived first. The older, temporary capture
+  // surface must not trigger a new screenshot even if its PNG differs.
+  cast.emit(1, 9, undefined, 2)
+  await wait(200)
+  assert.equal(displayClips.length, 1)
+
+  cast.emit(1, 12, undefined, 4)
+  await eventually(() => displayClips.length === 2)
+  assert.deepEqual(optimization, [true, true])
+  assert.equal(frames.length, 1) // The mocked sharp pixels are identical.
+  const evidence = await view.screenshot()
+  assert.deepEqual([evidence.width, evidence.height], [480, 300])
+})
+
+test('a temporary failure of the first sharp capture recovers on a still page', async t => {
+  const { view, frames, screencast, displayClips, duringDisplay } = await fixture(t)
+  const cast = screencast()
+  duringDisplay(() => { if (displayClips.length === 1) throw new Error('compositor not ready') })
+  await view.resize(480, 300, 1.5)
+  view.visibility(true)
+  await eventually(() => cast.commands.some(([name]) => name === 'Page.startScreencast'))
+  cast.emit(1, 11, undefined, 1)
+  await eventually(() => frames.length === 1)
+  assert.equal(frames[0].width, 720)
+  assert.equal(displayClips.length, 2)
+})
+
+test('queued input gets the raster before a dense refresh and still delivers its last paint', async t => {
+  const { view, frames, screencast, displayClips } = await fixture(t)
+  const cast = screencast()
+  await view.resize(480, 300, 1.5)
+  view.visibility(true)
+  await eventually(() => cast.commands.some(([name]) => name === 'Page.startScreencast'))
+  cast.emit(1, 11, undefined, 1)
+  await eventually(() => frames.length === 1)
+
+  const first = view.queueInput(), second = view.queueInput()
+  cast.emit(1, 12, undefined, 2)
+  await wait(65)
+  assert.equal(displayClips.length, 1)
+  first()
+  second()
+  await eventually(() => displayClips.length === 2)
+})
+
 test('a monitor change discards the in-flight raster and hidden resizes do not capture', async t => {
   const { view, frames, displayClips, duringDisplay } = await fixture(t)
   let release
@@ -221,6 +362,32 @@ test('a monitor change discards the in-flight raster and hidden resizes do not c
   await eventually(() => frames.at(-1).width === 720)
 })
 
+test('navigation waits for a temporary device raster and suspends capture until it commits', async t => {
+  const { view, page, frames, displayClips, duringDisplay } = await fixture(t)
+  const releaseCapture = Promise.withResolvers(), releaseNavigation = Promise.withResolvers()
+  t.after(() => { releaseCapture.resolve(); releaseNavigation.resolve() })
+  duringDisplay(() => displayClips.length === 1 ? releaseCapture.promise : undefined)
+  await view.emulate(emulationSettings({ enabled: true, width: 390, height: 844, dpr: 2 }))
+  view.visibility(true)
+  await eventually(() => displayClips.length === 1)
+  let navigating = false
+  const navigation = view.navigate(async () => {
+    navigating = true
+    page.emit('framenavigated', page.mainFrame())
+    await releaseNavigation.promise
+  })
+  await wait(25)
+  assert.equal(navigating, false)
+  releaseCapture.resolve()
+  await eventually(() => navigating)
+  await wait(160)
+  assert.equal(displayClips.length, 1)
+  assert.equal(frames.length, 0)
+  releaseNavigation.resolve()
+  await navigation
+  await eventually(() => frames.length > 0)
+})
+
 test('an oversized display PNG backs off without changing the viewport or filling the wire', async t => {
   const { view, frames, displayClips, displayPngSize } = await fixture(t)
   displayPngSize(clip => clip.scale === 2 ? 7 * 1024 * 1024 : 24)
@@ -228,11 +395,22 @@ test('an oversized display PNG backs off without changing the viewport or fillin
   view.visibility(true)
   await eventually(() => frames.length > 0)
   assert.equal(displayClips[0].scale, 2)
-  assert.ok(displayClips[1].scale < 2)
+  assert.equal(displayClips[1].scale, 2) // Try stronger lossless compression before reducing resolution.
+  assert.ok(displayClips[2].scale < 2)
   assert.ok(frames[0].width < 960)
   assert.deepEqual(frames[0].viewport, { width: 480, height: 300 })
   const evidence = await view.screenshot()
   assert.deepEqual([evidence.width, evidence.height], [480, 300])
+})
+
+test('stronger PNG compression can keep the full dense raster within the transport limit', async t => {
+  const { view, frames, displayClips, displayPngSize } = await fixture(t)
+  displayPngSize((_clip, params) => params.optimizeForSpeed ? 7 * 1024 * 1024 : 24)
+  await view.resize(480, 300, 2)
+  view.visibility(true)
+  await eventually(() => frames.length > 0)
+  assert.deepEqual(displayClips.map(clip => clip.scale), [2, 2])
+  assert.equal(frames[0].width, 960)
 })
 
 async function eventually(check) {

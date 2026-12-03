@@ -20,6 +20,8 @@ const knownMethods = new Set([
 const localMethods = new Set([...knownMethods].filter(method =>
   !devToolsMethods.has(method) && !['resize', 'visibility', 'adopt', 'annotations', 'emulation'].includes(method)))
 const manualNetworkActions = new Set(['navigate', 'back', 'forward', 'reload', 'restart', 'pointer', 'key'])
+const previewInput = new Set(['pointer', 'key', 'text'])
+const dockInput = new Set(['devtoolsPointer', 'devtoolsKey', 'devtoolsText'])
 
 function localUrl(value) {
   try {
@@ -63,6 +65,7 @@ export class BrowserController {
   #popups = new Map()
   #ownedPages = new WeakSet()
   #queues = new Map()
+  #dockQueues = new Map()
   #saved = new Map()
   #context
   #starting
@@ -336,7 +339,7 @@ export class BrowserController {
     tab.requested = requested ?? this.#tabUrl(tab)
     this.#changed(tab)
     try {
-      const response = await action()
+      const response = await tab.view.navigate(action)
       if (response?.status() >= 400) tab.error = `HTTP ${response.status()}: ${response.statusText()}`.trimEnd()
     } catch (error) {
       tab.error = tab.policyError ?? String(error.message).split('\n')[0].slice(0, 500)
@@ -406,8 +409,10 @@ export class BrowserController {
     if (method === 'devtoolsOpen') {
       if (!tab.dock) {
         let dock
+        const { width, height } = params
+        const viewport = [width, height].every(side => Number.isFinite(side) && side > 0) ? viewportSize(width, height) : undefined
         dock = await openDevTools({
-          target: tab.page, profile: this.#profile, executablePath: this.#executable,
+          target: tab.page, profile: this.#profile, executablePath: this.#executable, viewport,
           emit: (_event, data) => !this.#closing && this.#visible.has(tab.id) && tab.dock === dock &&
             this.#emit(tab.id, 'devtoolsFrame', data),
           onClose: () => {
@@ -445,6 +450,12 @@ export class BrowserController {
     }
   }
 
+  #runDock(id, owner, method, params) {
+    if (this.#closing) throw new Error('The browser helper is closing.')
+    if (params.localOnly === true || params.localStartup === true) throw new Error(localError)
+    return this.#devtools(this.#entries.get(id) === owner ? owner : undefined, method, params)
+  }
+
   async #run(id, method, params) {
     if (this.#closing) throw new Error('The browser helper is closing.')
     const existing = this.#entries.get(id)
@@ -453,10 +464,6 @@ export class BrowserController {
     const startup = params.localStartup === true
     if (local && (!localMethods.has(method) || !existing || !this.#visible.has(id) || !localUrl(this.#tabUrl(existing)))) {
       throw new Error(localError)
-    }
-    if (devToolsMethods.has(method)) {
-      if (startup) throw new Error(localError)
-      return this.#devtools(existing, method, params)
     }
     // Annotation data is visual state of an already open human preview.
     if (method === 'annotations') {
@@ -591,11 +598,28 @@ export class BrowserController {
       return Promise.resolve(null)
     }
     if (method === 'stop' && this.#entries.has(id)) return this.#run(id, method, params)
-    const pending = this.#queues.get(id) ?? Promise.resolve()
-    const request = pending.catch(() => {}).then(() => this.#run(id, method, params))
-    this.#queues.set(id, request)
+    const dock = devToolsMethods.has(method)
+    const queue = dock ? this.#dockQueues : this.#queues
+    const pending = (queue.get(id) ?? Promise.resolve()).catch(() => {})
+    const tab = this.#entries.get(id)
+    const inputView = dockInput.has(method) ? tab?.dock?.view : previewInput.has(method) ? tab?.view : undefined
+    const releaseInput = inputView?.queueInput()
+    // Establish the owner after earlier preview requests, but don't put the
+    // expensive frontend attach on the preview input's serial queue.
+    const request = dock ? Promise.all([
+      pending,
+      (this.#queues.get(id) ?? Promise.resolve()).catch(() => {}).then(() => this.#entries.get(id)),
+    ]).then(([, owner]) => this.#runDock(id, owner, method, params)) :
+      pending.then(() => this.#run(id, method, params))
+    queue.set(id, request)
+    // Closing a live dock or toggling its picker changes how Chromium handles
+    // preview clicks. Preserve that order without gating input on cold opens.
+    const changesPreviewInput = (method === 'devtoolsClose' || method === 'devtoolsInspect') && tab?.dock
+    if (changesPreviewInput) this.#queues.set(id, request)
     request.finally(() => {
-      if (this.#queues.get(id) === request) this.#queues.delete(id)
+      releaseInput?.()
+      if (queue.get(id) === request) queue.delete(id)
+      if (changesPreviewInput && this.#queues.get(id) === request) this.#queues.delete(id)
     }).catch(() => {})
     return request
   }
@@ -607,7 +631,7 @@ export class BrowserController {
     for (const token of this.#popups.keys()) await this.#discardPopup(token)
     const context = this.#context ?? await this.#starting?.catch(() => undefined)
     if (context) await context.close()
-    await Promise.allSettled(this.#queues.values())
+    await Promise.allSettled([...this.#queues.values(), ...this.#dockQueues.values()])
     await this.#writing
     this.#entries.clear()
     this.#visible.clear()

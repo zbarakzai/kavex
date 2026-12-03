@@ -1,3 +1,4 @@
+import { createWriteStream } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { createInterface } from 'node:readline'
 import { BrowserController } from './controller.mjs'
@@ -19,11 +20,11 @@ function options(args) {
 const maxLineBytes = 8 * 1024 * 1024
 const maxRequestBytes = 256 * 1024
 
-function send(message, disposable = false) {
-  if (process.stdout.destroyed || (disposable && process.stdout.writableNeedDrain)) return false
+function send(output, message, disposable = false) {
+  if (output.destroyed || (disposable && output.writableNeedDrain)) return false
   const line = JSON.stringify(message)
   if (Buffer.byteLength(line) + 1 > maxLineBytes) return false
-  process.stdout.write(line + '\n')
+  output.write(line + '\n')
   return true
 }
 
@@ -33,9 +34,12 @@ function errorMessage(error) {
 
 async function run() {
   const args = options(process.argv.slice(2))
+  // Node writes to stdout pipes synchronously on Windows. Use worker-backed
+  // file writes there so a slow frame reader can't block Chromium input too.
+  const output = process.platform === 'win32' ? createWriteStream(null, { fd: 1, autoClose: false }) : process.stdout
   const browser = new BrowserController({
     ...args,
-    emit: (session, event, data) => send({ event, session, data }, ['frame', 'devtoolsFrame', 'console', 'network'].includes(event)),
+    emit: (session, event, data) => send(output, { event, session, data }, ['frame', 'devtoolsFrame', 'console', 'network'].includes(event)),
   })
   const rl = createInterface({ input: process.stdin, crlfDelay: Infinity, terminal: false })
   let closing = false
@@ -50,10 +54,11 @@ async function run() {
       process.stderr.write(errorMessage(error) + '\n')
       process.exitCode = 1
     }
+    if (output !== process.stdout && !output.destroyed) output.end()
   }
   process.once('SIGINT', shutdown)
   process.once('SIGTERM', shutdown)
-  process.stdout.once('error', shutdown)
+  output.once('error', shutdown)
   rl.once('close', shutdown)
   rl.on('line', async line => {
     if (closing) return
@@ -69,11 +74,11 @@ async function run() {
       const params = request.params ?? {}
       if (typeof params !== 'object' || Array.isArray(params)) throw new Error('Browser params must be an object.')
       const result = await browser.request(request.session, request.method, params)
-      if (!closing && !send({ id: request.id, ok: true, result })) {
-        send({ id: request.id, ok: false, error: 'Browser response is too large.' })
+      if (!closing && !send(output, { id: request.id, ok: true, result })) {
+        send(output, { id: request.id, ok: false, error: 'Browser response is too large.' })
       }
     } catch (error) {
-      if (!closing) send({ id: request?.id ?? null, ok: false, error: errorMessage(error) })
+      if (!closing) send(output, { id: request?.id ?? null, ok: false, error: errorMessage(error) })
     }
   })
 }

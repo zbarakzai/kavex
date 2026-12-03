@@ -33,7 +33,7 @@ async function fixture(t, observe = () => {}) {
       res.writeHead(302, { Location: `http://outside.localhost:${server.address().port}/unexpected` })
       return res.end()
     }
-    if (req.url === '/ping') return res.end('pong')
+    if (req.url === '/ping' || req.url === '/ping?pipe-input') return res.end('pong')
     res.setHeader('content-type', 'text/html; charset=utf-8')
     if (req.url.startsWith('/device-')) {
       const landscape = req.url === '/device-landscape'
@@ -59,6 +59,29 @@ async function fixture(t, observe = () => {}) {
         </script>`)
     }
     if (req.url === '/second') return res.end('<title>Second page</title><h1>Second</h1>')
+    if (req.url === '/dock-order') {
+      return res.end(`<title>Preview ready</title><body onkeydown="document.title = event.key">
+        <input style="position:absolute;top:50px;left:50px" value=""><script>
+        const editor = document.querySelector('input'), events = [];
+        for (const name of ['pointerdown','focus','pointerup','click','input','keydown','keyup']) {
+          editor.addEventListener(name, () => events.push(name === 'input' ? editor.value : name));
+        }
+        editor.addEventListener('keyup', () => document.title = events.join('/'));
+        </script></body>`)
+    }
+    if (req.url === '/pipe-input') {
+      return res.end(`<title>Pipe input</title><canvas width="800" height="600"></canvas><script>
+        document.addEventListener('keydown', ({ key }) => {
+          if (key === 'b') { fetch('/ping?pipe-input'); return }
+          const ctx = document.querySelector('canvas').getContext('2d');
+          const pixels = ctx.createImageData(800, 600); let v = 32947;
+          for (let i = 0; i < pixels.data.length; i += 4) {
+            v ^= v << 13; v ^= v >>> 17; v ^= v << 5;
+            pixels.data[i] = v; pixels.data[i + 1] = v >>> 8; pixels.data[i + 2] = v >>> 16; pixels.data[i + 3] = 255;
+          }
+          ctx.putImageData(pixels, 0, 0);
+        });</script>`)
+    }
     if (req.url === '/cookie') {
       const saved = /(?:^|; )kavex_browser_smoke=1(?:;|$)/.test(req.headers.cookie ?? '')
       return res.end(saved ? '<title>Cookie present</title>' : '<title>No cookie</title>')
@@ -147,6 +170,22 @@ function launch(dir) {
   return {
     events,
     stop,
+    pauseOnLargeOutput() {
+      return new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => {
+          proc.stdout.off('data', onData)
+          reject(new Error('no large browser frame reached the pipe'))
+        }, 5000)
+        const onData = chunk => {
+          if (chunk.length < 4096) return
+          clearTimeout(timeout)
+          proc.stdout.off('data', onData)
+          proc.stdout.pause()
+          resolve(() => proc.stdout.resume())
+        }
+        proc.stdout.on('data', onData)
+      })
+    },
     breakOutput() {
       proc.stdout.destroy()
       proc.stdin.write(JSON.stringify({ id: 9999, session: 'tab-a', method: 'state', params: {} }) + '\n')
@@ -650,6 +689,26 @@ test('a broken output pipe shuts down Chromium and releases its private profile'
   assert.equal((await launch(dir).call('state')).url, 'about:blank')
 })
 
+test('backpressure on a large display frame does not block real page input', async t => {
+  let sawKey = false
+  const url = await fixture(t, path => { if (path === '/ping?pipe-input') sawKey = true })
+  const child = launch(await profile(t))
+  await child.call('visibility', { visible: true })
+  await child.call('navigate', { url: `${url}/pipe-input` })
+  await waitFor(() => child.events.some(e => e.event === 'frame'))
+  const paused = child.pauseOnLargeOutput()
+  const paint = child.call('key', { kind: 'press', key: 'a' })
+  const resume = await paused
+  const input = child.call('key', { kind: 'press', key: 'b' })
+  try {
+    // The fixture proves receipt independently of the pipe carrying replies.
+    await waitFor(() => sawKey)
+  } finally {
+    resume()
+    await Promise.all([paint, input])
+  }
+})
+
 test('document code cannot modify picker or snapshot primitives', async t => {
   const url = await fixture(t)
   const child = launch(await profile(t))
@@ -679,6 +738,44 @@ test('queued input after close does not resurrect an old page or emit a stale fr
   await delay(400)
   assert.equal(child.events.slice(afterClose).some(e => e.event === 'frame'), false)
   assert.equal((await child.call('state')).url, 'about:blank')
+})
+
+test('preview input gets through a cold dock open without overtaking dock keys', async t => {
+  const url = await fixture(t)
+  const child = launch(await profile(t))
+  await child.call('visibility', { visible: true })
+  const order = []
+  // The open still needs to wait for the navigation submitted before it.
+  await Promise.all([
+    child.call('navigate', { url: `${url}/dock-order` }),
+    child.call('devtoolsOpen').then(() => order.push('dock opened')),
+    child.call('key', { kind: 'press', key: 'a' }).then(() => order.push('preview key')),
+    child.call('devtoolsKey', { kind: 'press', key: 'Escape' }),
+    child.call('devtoolsText', { text: 'document.title += " through dock"' }),
+    child.call('devtoolsKey', { kind: 'press', key: 'Enter' }),
+  ])
+  assert.deepEqual(order, ['preview key', 'dock opened'])
+  await waitFor(async () => (await child.call('state')).title === 'a through dock')
+
+  await child.call('resize', { width: 800, height: 600, scale: 1.5 })
+  const viewport = { width: 800, height: 600 }
+  await Promise.all([
+    child.call('pointer', { kind: 'down', x: 70, y: 60, viewport }),
+    child.call('pointer', { kind: 'up', x: 70, y: 60, viewport }),
+    child.call('text', { text: 'a' }),
+    child.call('text', { text: 'b' }),
+    child.call('key', { kind: 'down', key: 'ArrowLeft' }),
+    child.call('key', { kind: 'up', key: 'ArrowLeft' }),
+  ])
+  assert.equal((await child.call('state')).title, 'pointerdown/focus/pointerup/click/a/ab/keydown/keyup')
+
+  const closing = []
+  await Promise.all([
+    child.call('devtoolsClose').then(() => closing.push('dock closed')),
+    child.call('key', { kind: 'press', key: 'b' }).then(() => closing.push('preview key')),
+  ])
+  assert.deepEqual(closing, ['dock closed', 'preview key'])
+  assert.equal((await child.call('state')).title, 'pointerdown/focus/pointerup/click/a/ab/keydown/keyup/keydown/abb/keyup')
 })
 
 test('a shell startup opens the explicit loopback target without restoring an old URL or following its off-scope redirect', async t => {

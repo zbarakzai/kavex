@@ -45,6 +45,7 @@ function readPack(bytes, resources) {
 }
 
 const cache = new Map()
+const maxDecodedBytes = 16 * 1024 * 1024
 
 export async function bundledFrontend(executablePath) {
   const dir = dirname(chromiumExecutable(executablePath))
@@ -60,7 +61,17 @@ export async function bundledFrontend(executablePath) {
       if (resources.size === frontendPaths.length) break
     }
     const paths = new Map(frontendPaths.map((name, index) => [name, firstResource + index]))
+    // A fresh dock context still requests the same bundled bytes. Keep a
+    // bounded cache of decoded assets, never the dock context or its state.
+    const decoded = new Map()
+    let decodedBytes = 0
     const assets = path => {
+      const cached = decoded.get(path)
+      if (cached) {
+        decoded.delete(path)
+        decoded.set(path, cached)
+        return cached
+      }
       const encoded = resources.get(paths.get(path))
       if (!encoded) return null
       const contentType = mime.get(path.split('.').at(-1)) ?? 'application/octet-stream'
@@ -68,7 +79,17 @@ export async function bundledFrontend(executablePath) {
         ? brotliDecompressSync(encoded.subarray(8), { maxOutputLength: 32 * 1024 * 1024 })
         : encoded[0] === 0x1f && encoded[1] === 0x8b
           ? gunzipSync(encoded, { maxOutputLength: 32 * 1024 * 1024 }) : encoded
-      return { body, contentType }
+      const asset = { body, contentType }
+      if (body !== encoded && body.length <= maxDecodedBytes) {
+        while (decodedBytes + body.length > maxDecodedBytes) {
+          const oldest = decoded.keys().next().value
+          decodedBytes -= decoded.get(oldest).body.length
+          decoded.delete(oldest)
+        }
+        decoded.set(path, asset)
+        decodedBytes += body.length
+      }
+      return asset
     }
     if (resources.size !== frontendPaths.length ||
         !assets('devtools_app.html')?.body.includes('src="./entrypoints/devtools_app/devtools_app.js"')) {

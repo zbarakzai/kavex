@@ -9,6 +9,13 @@ const maxFrameSide = 4096 // Same raster bound as src/browser.rs.
 // inside the 8 MiB line shared by main.mjs and the native bridge.
 const maxFramePngBytes = (8 * 1024 * 1024 - 64 * 1024) / 4 * 3
 const frameInterval = 125
+const streamRetryInterval = 16
+const streamStartupTimeout = 1800
+const streamMinInterval = 1000 / 30
+const streamBytesPerMs = 8 * 1024 * 1024 / 1000
+const denseDamageSide = 384
+const denseVerificationInterval = 1200
+const denseInputFrameInterval = 180
 const maxAnnotations = 64
 const styleFields = [
   'display', 'position', 'color', 'background-color', 'font-family', 'font-size',
@@ -317,14 +324,18 @@ async function captureDisplay(page, cdp, viewport, scale) {
   // compositor surface for this capture only. Leave the page's DPR, media
   // queries, pointer coordinates and CSS evidence capture untouched.
   const { cssVisualViewport: visual } = await cdp.send('Page.getLayoutMetrics')
-  const { data } = await cdp.send('Page.captureScreenshot', {
-    format: 'png', fromSurface: true, captureBeyondViewport: false,
+  const shot = optimizeForSpeed => cdp.send('Page.captureScreenshot', {
+    format: 'png', fromSurface: true, captureBeyondViewport: false, optimizeForSpeed,
     clip: {
       x: visual.pageX, y: visual.pageY,
       width: viewport.width / visual.scale, height: viewport.height / visual.scale,
       scale: scale * visual.scale,
     },
   })
+  let { data } = await shot(true)
+  // Prefer fast lossless compression for live updates, but keep the original
+  // resolution if stronger compression can still fit the transport budget.
+  if (data.length > maxFramePngBytes * 4 / 3) ({ data } = await shot(false))
   return Buffer.from(data, 'base64')
 }
 
@@ -389,6 +400,10 @@ export class PageContext {
   #inspecting = false
   #inFlight = false
   #resizing = false
+  #navigating = false
+  #stream
+  #streamFallbackEpoch
+  #queuedInputs = 0
 
   constructor(page, cdp, profile, publish) {
     this.#page = page
@@ -445,10 +460,23 @@ export class PageContext {
   console() { return [...this.#console] }
   network() { return [...this.#network] }
 
+  queueInput() {
+    ++this.#queuedInputs
+    return () => {
+      --this.#queuedInputs
+      if (this.#queuedInputs === 1 && this.#stream?.dirty) {
+        clearTimeout(this.#timer)
+        this.#timer = undefined
+        this.#scheduleFrame(0)
+      }
+    }
+  }
+
   inspect(enabled) {
     if (this.#inspecting === enabled) return
     this.#inspecting = enabled
     this.#clearAnnotations()
+    if (enabled) this.#scheduleFrame(0)
   }
 
   clearPick() {
@@ -464,6 +492,7 @@ export class PageContext {
   resetDocument() {
     ++this.#documentEpoch
     ++this.#frameEpoch
+    this.#stopStream()
     this.#lastFrame = undefined
     void this.#cancelTouch()
     this.#rasterScaleLimit = Infinity
@@ -473,6 +502,7 @@ export class PageContext {
     this.#regionEvidence.clear()
     this.#regionPins.clear()
     if (this.#inspecting) this.#clearAnnotations()
+    this.#scheduleFrame(0)
   }
 
   #clearAnnotations() {
@@ -496,6 +526,22 @@ export class PageContext {
     const next = this.#raster.then(operation)
     this.#raster = next.catch(() => {})
     return next
+  }
+
+  async navigate(operation) {
+    // A clipped CDP screenshot in flight across a navigation can never reply.
+    // Retire its pixels, wait for it to restore the old surface, and do not
+    // start a new capture until navigation has finished.
+    this.#navigating = true
+    ++this.#frameEpoch
+    this.#stopStream()
+    clearTimeout(this.#timer)
+    this.#timer = undefined
+    try { return await this.#withRaster(operation) }
+    finally {
+      this.#navigating = false
+      this.#scheduleFrame(0)
+    }
   }
 
   #syncOutline(mode = this.#emulation.xray ? 'on' : 'off') {
@@ -557,6 +603,7 @@ export class PageContext {
       this.#displayScale = scale
       this.#rasterScaleLimit = Infinity
       ++this.#frameEpoch
+      this.#stopStream()
       this.#lastFrame = undefined
       const clearDesktopMetrics = !this.#emulation.enabled && scale === 1 && this.#displayMetrics !== undefined
       if (layoutChanged || metricsChanged || overlayChanged || clearDesktopMetrics) {
@@ -586,6 +633,7 @@ export class PageContext {
     if (!visible) void this.#cancelTouch()
     if (!visible && this.#inspecting) this.#clearAnnotations()
     ++this.#frameEpoch
+    this.#stopStream()
     clearTimeout(this.#timer)
     this.#timer = undefined
     this.#lastFrame = undefined
@@ -593,10 +641,142 @@ export class PageContext {
   }
 
   #scheduleFrame(wait) {
-    if (!this.#visible || this.#timer || this.#inFlight || this.#resizing || this.#page.isClosed()) return
+    if (!this.#visible || this.#timer || this.#inFlight || this.#resizing || this.#navigating || this.#page.isClosed()) return
+    if (this.#stream && !this.#stream.dirty && !this.#inspecting) return
     this.#timer = setTimeout(() => {
       this.#timer = undefined
       void this.#frame()
+    }, Math.max(wait, this.#inputFrameDelay(this.#stream)))
+  }
+
+  #inputFrameDelay(stream) {
+    // Let queued physical events through the raster lock first, but still
+    // refresh periodically if a continuous burst never catches up.
+    if (!stream?.dense || this.#queuedInputs < 2) return 0
+    return Math.max(0, stream.captureAgain - performance.now())
+  }
+
+  #usesStream() {
+    return !this.#emulation.enabled && this.#streamFallbackEpoch !== this.#frameEpoch
+  }
+
+  #stopStream() {
+    const stream = this.#stream
+    if (!stream) return
+    this.#stream = undefined
+    clearTimeout(stream.watchdog)
+    clearTimeout(stream.retry)
+    clearTimeout(stream.verify)
+    if (stream.cdp) void stream.cdp.detach().catch(() => {})
+  }
+
+  #fallbackFromStream(stream) {
+    if (this.#stream !== stream) return
+    this.#streamFallbackEpoch = this.#frameEpoch
+    this.#stopStream()
+    this.#scheduleFrame(0)
+  }
+
+  async #startStream(epoch, viewport) {
+    await this.#withRaster(async () => {
+      if (!this.#visible || this.#frameEpoch !== epoch) return
+      const stream = { viewport, dense: this.#displayScale !== 1, captureAgain: performance.now() + denseInputFrameInterval }
+      this.#stream = stream
+      try {
+        if (stream.dense) await this.#applyDisplayMetrics(viewport)
+        if (this.#stream !== stream) return
+        // An encode in flight can outlive Page.stopScreencast. A separate
+        // attachment for each stream keeps those frames off the next surface.
+        const cdp = await this.#page.context().newCDPSession(this.#page)
+        if (this.#stream !== stream) { await cdp.detach(); return }
+        stream.cdp = cdp
+        cdp.on('Page.screencastFrame', frame => this.#streamFrame(stream, frame))
+        await cdp.send('Page.startScreencast', {
+          format: 'png', maxFramesInFlight: 1, sendLastFrame: true,
+          ...(stream.dense ? { maxWidth: denseDamageSide, maxHeight: denseDamageSide } : {}),
+        })
+      } catch {
+        this.#fallbackFromStream(stream)
+        return
+      }
+      if (this.#stream === stream && !stream.received) {
+        stream.watchdog = setTimeout(() => this.#fallbackFromStream(stream), streamStartupTimeout)
+      }
+    })
+  }
+
+  #streamFrame(stream, { sessionId, data, metadata }) {
+    if (this.#stream !== stream) return
+    void stream.cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {})
+    // CDP already returns base64. Read just the PNG header for dimensions
+    // instead of decoding and re-encoding the entire compositor image.
+    if (data.length < 32) return
+    const viewport = stream.viewport
+    const pixels = dimensions(Buffer.from(data.slice(0, 32), 'base64'))
+    if (stream.dense ? metadata?.deviceWidth !== viewport.width || metadata?.deviceHeight !== viewport.height :
+        pixels.width !== viewport.width || pixels.height !== viewport.height) return
+    // The transient clipped capture and the restored surface may finish
+    // encoding in reverse order. Never replace newer compositor pixels.
+    const timestamp = metadata?.monotonicTimestamp ?? metadata?.timestamp
+    if (Number.isFinite(timestamp)) {
+      if (timestamp < stream.timestamp) return
+      stream.timestamp = timestamp
+    }
+    stream.received = true
+    clearTimeout(stream.watchdog)
+    if (stream.dense) {
+      // Ignore damage during the temporary screenshot surface, including its
+      // queued encodes. Keep the CSS thumbnail only as a damage signal.
+      if (stream.capturing || metadata.timestamp <= stream.captureThrough) return
+      if (stream.damage !== data) {
+        stream.damage = data
+        stream.dirty = true
+        this.#scheduleFrame(0)
+      }
+      return
+    }
+    if (data.length > maxFramePngBytes * 4 / 3) {
+      // The 1x screenshot path may fit at full size with stronger compression.
+      this.#fallbackFromStream(stream)
+      return
+    }
+    this.#queueStreamFrame(stream, { ...pixels, viewport, png: data })
+  }
+
+  #queueStreamFrame(stream, frame) {
+    // The native surface only displays the latest image. Keep the newest
+    // unsent image on a busy pipe, even when Chromium never paints again.
+    stream.pending = frame.png === stream.last ? undefined : frame
+    if (!stream.retry) this.#publishStreamFrame(stream)
+  }
+
+  #publishStreamFrame(stream) {
+    stream.retry = undefined
+    const frame = stream.pending
+    if (this.#stream !== stream || !frame) return
+    const remaining = (stream.next ?? 0) - performance.now()
+    if (remaining > 0) {
+      stream.retry = setTimeout(() => this.#publishStreamFrame(stream), Math.ceil(remaining))
+      return
+    }
+    if (!this.#out('frame', frame)) {
+      stream.retry = setTimeout(() => this.#publishStreamFrame(stream), streamRetryInterval)
+      return
+    }
+    stream.last = frame.png
+    stream.pending = undefined
+    // Large PNGs can occupy the same output pipe as input replies. Leave time
+    // for the other surface and request replies, retaining the final paint.
+    stream.next = performance.now() + Math.max(streamMinInterval, Math.min(125, frame.png.length / streamBytesPerMs))
+  }
+
+  #verifyDenseFrame(stream, wait = denseVerificationInterval) {
+    clearTimeout(stream.verify)
+    // Sub-CSS-pixel changes can survive only in the dense raster, so check
+    // occasionally even if the low-density damage image didn't change.
+    stream.verify = setTimeout(() => {
+      stream.dirty = true
+      this.#scheduleFrame(0)
     }, wait)
   }
 
@@ -604,8 +784,16 @@ export class PageContext {
     if (this.#resizing) return
     const epoch = this.#frameEpoch
     this.#inFlight = true
+    let stream
     try {
       const viewport = this.#page.viewportSize()
+      if (this.#usesStream() && !this.#stream) await this.#startStream(epoch, viewport)
+      stream = this.#stream
+      if (epoch !== this.#frameEpoch || stream && (!stream.dirty || this.#inputFrameDelay(stream) > 1)) {
+        if (this.#visible && epoch === this.#frameEpoch) await this.#refreshInFrame()
+        return
+      }
+      if (stream) stream.dirty = false
       const scale = Math.min(this.#displayScale, this.#rasterScaleLimit, maxFrameSide / Math.max(viewport.width, viewport.height))
       const current = () => this.#visible && epoch === this.#frameEpoch
       const image = await this.#withRaster(async () => {
@@ -613,7 +801,18 @@ export class PageContext {
           return captureDevice(this.#cdp, { x: 0, y: 0, ...viewport }, scale, this.#emulation.dpr || this.#nativeDpr || 1)
         }
         if (current() && scale !== 1) await this.#applyDisplayMetrics(viewport)
-        return current() ? { png: await captureDisplay(this.#page, this.#cdp, viewport, scale) } : null
+        if (!current()) return null
+        if (this.#inputFrameDelay(stream) > 1) { stream.dirty = true; return null }
+        if (stream) stream.capturing = true
+        try {
+          return { png: await captureDisplay(this.#page, this.#cdp, viewport, scale) }
+        } finally {
+          if (stream) {
+            stream.capturing = false
+            stream.captureThrough = Date.now() / 1000
+            stream.captureAgain = performance.now() + denseInputFrameInterval
+          }
+        }
       })
       if (!image || !current()) return
       const { png, visualScale } = image
@@ -622,25 +821,33 @@ export class PageContext {
         // Busy photos/noise can exceed the pipe budget even at a legal size.
         // Back off for this document instead of silently dropping every frame.
         this.#rasterScaleLimit = Math.max(0.1, scale * Math.min(0.9, Math.sqrt(maxFramePngBytes / png.length) * 0.9))
+        if (stream) stream.dirty = true
         return
       }
-      if ((!this.#lastFrame?.equals(png) || this.#lastVisualScale !== visualScale) && this.#out('frame', {
+      if (stream) {
+        this.#queueStreamFrame(stream, { ...pixels, viewport, png: png.toString('base64') })
+        this.#verifyDenseFrame(stream)
+      } else if ((!this.#lastFrame?.equals(png) || this.#lastVisualScale !== visualScale) && this.#out('frame', {
         ...pixels, viewport, ...(this.#emulation.enabled ? { emulated: true, visualScale } : {}),
         png: png.toString('base64'),
       })) {
         this.#lastFrame = png
         this.#lastVisualScale = visualScale
       }
-      if (this.#inspecting) {
-        if (this.#selected.length || this.#pins.length) await this.#refreshGeometry()
-        if (this.#point && !this.#space) await this.#hover(this.#walked ? 'current' : 'hover')
-      }
+      await this.#refreshInFrame()
     } catch {
       // A closing, crashed or navigating page may not have a paintable frame yet.
+      if (stream?.dense && this.#stream === stream) this.#verifyDenseFrame(stream, frameInterval)
     } finally {
       this.#inFlight = false
-      this.#scheduleFrame(frameInterval)
+      this.#scheduleFrame(epoch !== this.#frameEpoch ? 0 : this.#stream?.dirty ? streamMinInterval : frameInterval)
     }
+  }
+
+  async #refreshInFrame() {
+    if (!this.#inspecting) return
+    if (this.#selected.length || this.#pins.length) await this.#refreshGeometry()
+    if (this.#point && !this.#space) await this.#hover(this.#walked ? 'current' : 'hover')
   }
 
   async screenshot(rect, rememberRegion = true) {
@@ -1048,6 +1255,9 @@ export class PageContext {
       return null
     }
     const keyboard = this.#page.keyboard
+    // Keys do not use the pointer's raster lock. A key can change content
+    // while damage from the temporary clip is suppressed, so refresh again.
+    if (this.#stream?.capturing) this.#stream.dirty = true
     if (kind === 'up') {
       this.#pressed.delete(name)
       await keyboard.up(name)
@@ -1067,7 +1277,10 @@ export class PageContext {
 
   async text(text) {
     if (typeof text !== 'string' || text.length > 16_000) throw new Error('Browser text must be at most 16000 characters.')
-    if (text && !this.#inspecting) await this.#page.keyboard.insertText(text)
+    if (text && !this.#inspecting) {
+      if (this.#stream?.capturing) this.#stream.dirty = true
+      await this.#page.keyboard.insertText(text)
+    }
     return null
   }
 

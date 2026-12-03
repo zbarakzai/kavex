@@ -119,26 +119,103 @@ function pipe(protocol, targetId, socket, eligible, onInspect, onDocument) {
   }
 }
 
-export async function openDevTools({ target, profile, executablePath, emit, onClose, onInspect = () => {} }) {
+class DockView extends PageContext {
+  #page
+  #consoleReady
+  #consoleSelected = false
+  #eligible
+  #visible = false
+  #visibilityEpoch = 0
+
+  constructor(page, protocol, profile, emit, consoleReady, eligible) {
+    super(page, protocol, profile, (event, data) => event === 'frame' && eligible() && emit(event, data))
+    this.#page = page
+    this.#eligible = eligible
+    this.#consoleReady = consoleReady.then(() => {
+      this.#consoleReady = undefined
+      return true
+    }, () => false)
+  }
+
+  visibility(visible) {
+    if (visible !== this.#visible) {
+      this.#visible = visible
+      this.#visibilityEpoch++
+    }
+    super.visibility(visible)
+  }
+
+  async #input(send, waitForConsole = true, selectsConsole = false) {
+    const epoch = this.#visibilityEpoch
+    if (waitForConsole && this.#consoleReady) {
+      if (!(await this.#consoleReady) || epoch !== this.#visibilityEpoch) return null
+    }
+    if (!this.#eligible()) return null
+    if (!selectsConsole || this.#consoleSelected) return send()
+    const result = await send()
+    const current = () => epoch === this.#visibilityEpoch && this.#eligible()
+    if (current()) {
+      try {
+        // Chromium's shortcut and click resolve before the selected tab
+        // finishes mounting. Don't let the next queued input race its focus.
+        this.#consoleSelected = await this.#page.evaluate(async () => {
+          const { InspectorView, ViewManager } = await import('/ui/legacy/legacy.js')
+          const inspector = InspectorView.InspectorView.instance()
+          const main = inspector.tabbedPane
+          const drawer = inspector.drawerTabbedPane
+          const tabs = main.selectedTabId === 'console' ? main :
+            inspector.drawerVisible() && !inspector.isDrawerMinimized() && drawer.selectedTabId === 'console-view' ? drawer : null
+          if (!tabs) return false
+          const id = tabs.selectedTabId
+          await tabs.tabView(id).materialize()
+          const { view } = await ViewManager.ViewManager.instance().view(id).widget()
+          if (!view.isShowing()) return false
+          let focused = document.activeElement
+          while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement
+          if (!focused?.matches('input, textarea, [contenteditable="true"]')) view.focusPrompt()
+          return true
+        })
+      } catch (error) {
+        if (current()) throw error
+      }
+    }
+    return result
+  }
+
+  pointer(params) {
+    // A click can select the initially unmaterialized Console just like a
+    // shortcut can. Hover and scrolling don't need to wait for that widget.
+    return this.#input(() => super.pointer(params), ['click', 'down', 'up'].includes(params.kind),
+      params.kind === 'click' || params.kind === 'up')
+  }
+
+  key(params) {
+    return this.#input(() => super.key(params), true, params.kind !== 'up' &&
+      (typeof params.key === 'string' && ['escape', 'enter'].includes(params.key.toLowerCase()) ||
+        Boolean(params.modifiers?.length)))
+  }
+
+  text(text) { return this.#input(() => super.text(text)) }
+}
+
+export async function openDevTools({ target, profile, executablePath, viewport = { width: 600, height: 700 }, emit, onClose, onInspect = () => {} }) {
   if (target.isClosed() || !devToolsTarget(target.url())) throw new Error('Open a visible HTTP(S) preview to use Chromium DevTools.')
-  const assets = await bundledFrontend(executablePath)
   const browser = target.context().browser()
   if (!browser) throw new Error('The preview Chromium browser is unavailable.')
-  const context = await browser.newContext({
-    viewport: { width: 600, height: 700 }, locale: 'en-US', colorScheme: 'dark',
-    serviceWorkers: 'block', acceptDownloads: false,
-  })
   const pipeUrl = `${socketOrigin}/${randomUUID()}`
   // inspector.html adds Chromium's remote screencast UI and replaces the
   // target overlay with its own. Kavex renders the target separately.
   const entry = new URL('/devtools_app.html', frontendOrigin)
   entry.searchParams.set('wss', pipeUrl.slice(6))
   entry.searchParams.set('panel', 'elements')
-  let page, protocol, view, disconnect, closed, connected
+  let page, contextReady, protocolReady, view, disconnect, closed, connected
   let onDocument
   const documentReady = new Promise(resolve => { onDocument = resolve })
   let closing = false
   const eligible = () => !closing && !target.isClosed() && devToolsTarget(target.url())
+  const requireTarget = () => {
+    if (!eligible()) throw new Error('The preview closed before DevTools attached.')
+  }
   const close = () => {
     if (closing) return closed
     closing = true
@@ -150,9 +227,11 @@ export async function openDevTools({ target, profile, executablePath, emit, onCl
     disconnect?.()
     view?.dispose()
     closed = Promise.allSettled([
-      protocol?.send('Overlay.setInspectMode', { mode: 'none' }).catch(() => {})
-        .then(() => protocol.detach()),
-      context.close(),
+      protocolReady?.then(async protocol => {
+        if (connected) await protocol.send('Overlay.setInspectMode', { mode: 'none' }).catch(() => {})
+        await protocol.detach()
+      }),
+      contextReady?.then(context => context.close()),
     ])
     onInspect(false)
     onClose()
@@ -170,18 +249,28 @@ export async function openDevTools({ target, profile, executablePath, emit, onCl
     target.once('crash', close)
     target.on('request', atRequest)
     target.on('framenavigated', atNavigation)
-    protocol = await target.context().newCDPSession(target)
-    if (!eligible()) {
-      await protocol.detach().catch(() => {})
-      throw new Error('The preview closed before DevTools attached.')
-    }
-    const [{ targetInfo }, { product }] = await Promise.all([
-      protocol.send('Target.getTargetInfo'), protocol.send('Browser.getVersion'),
+    // Register cancellation first. Context creation, the pin check and pack
+    // loading can overlap, and close disposes even a resource still in flight.
+    contextReady = browser.newContext({
+      viewport, locale: 'en-US', colorScheme: 'dark',
+      serviceWorkers: 'block', acceptDownloads: false,
+    })
+    protocolReady = target.context().newCDPSession(target)
+    const targetInfoReady = protocolReady.then(async protocol => {
+      requireTarget()
+      const [{ targetInfo }, { product }] = await Promise.all([
+        protocol.send('Target.getTargetInfo'), protocol.send('Browser.getVersion'),
+      ])
+      if (product.split('/').at(-1) !== chromiumVersion) {
+        throw new Error('This Chromium version does not match the bundled DevTools frontend.')
+      }
+      return targetInfo
+    })
+    const [context, protocol, assets, targetInfo] = await Promise.all([
+      contextReady, protocolReady, bundledFrontend(executablePath), targetInfoReady,
     ])
-    if (product.split('/').at(-1) !== chromiumVersion) {
-      throw new Error('This Chromium version does not match the bundled DevTools frontend.')
-    }
-    await context.route('**/*', async route => {
+    requireTarget()
+    await Promise.all([context.route('**/*', async route => {
       const request = route.request()
       const url = new URL(request.url())
       const navigation = request.isNavigationRequest()
@@ -192,18 +281,22 @@ export async function openDevTools({ target, profile, executablePath, emit, onCl
       }
       const asset = assets(url.pathname.slice(1))
       if (!asset) { await route.fulfill({ status: 404 }); return }
+      let body = asset.body
       const headers = {}
       if (navigation) {
         // The upstream frontend expects loopback WS. Replace just that source
         // with our intercepted WSS destination and forbid external subframes.
-        asset.body = Buffer.from(asset.body.toString()
+        body = Buffer.from(body.toString()
           .replace('ws://127.0.0.1:*', socketOrigin)
-          .replace('frame-src * data:', "frame-src 'none'"))
+          .replace('frame-src * data:', "frame-src 'none'")
+          // These loads are on the initial UI/attachment path but otherwise
+          // only discovered after the main module graph has evaluated.
+          .replace('<script type="module"', '<link rel="preload" href="/core/i18n/locales/en-US.json" as="fetch" crossorigin>\n' +
+            '<link rel="modulepreload" href="/entrypoints/inspector_main/inspector_main.js">\n<script type="module"'))
         headers['content-security-policy'] = `default-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${pipeUrl}; frame-src 'none'; object-src 'none'; form-action 'none'`
       }
-      await route.fulfill({ ...asset, headers })
-    })
-    await context.routeWebSocket('**/*', socket => {
+      await route.fulfill({ ...asset, body, headers })
+    }), context.routeWebSocket('**/*', socket => {
       if (socket.url() !== pipeUrl || connected || !eligible()) { void socket.close(); return }
       connected = true
       // No socket is connected to a server. The Playwright route terminates
@@ -213,32 +306,43 @@ export async function openDevTools({ target, profile, executablePath, emit, onCl
         socket.onClose(() => { void close() })
       }
       catch { void close() }
-    })
+    })])
+    requireTarget()
     page = await context.newPage()
+    requireTarget()
     context.on('page', popup => { if (popup !== page) void popup.close().catch(() => {}) })
     page.once('crash', close)
     page.once('close', close)
-    await page.goto(entry.href, { waitUntil: 'domcontentloaded', timeout: 12_000 })
+    const frontendSession = context.newCDPSession(page)
+    // There is no dependency between creating the screenshot session and
+    // starting the frontend. Await both immediately to handle either failure.
+    const [frontendProtocol] = await Promise.all([
+      frontendSession, page.goto(entry.href, { waitUntil: 'commit', timeout: 12_000 }),
+    ])
     // The toolbar can render before target initialization. Require both UI
     // and a real DOM response before handing the surface to the mod.
-    const timeout = setTimeout(() => onDocument(false), 12_000)
-    try {
-      const [attached] = await Promise.all([
-        documentReady,
-        page.getByRole('tab', { name: 'Elements', exact: true }).first().waitFor({ timeout: 12_000 }),
-      ])
-      if (!attached || !eligible()) throw new Error('Chromium DevTools could not attach to the preview.')
-    } finally { clearTimeout(timeout) }
-    // The pinned frontend lazily loads both Console views. A fast Escape,
-    // text, and Enter can otherwise hit the placeholder before it has an editor.
-    // Load the registered widgets without opening either Console view.
-    await page.evaluate(async () => {
+    // Check each paint in Chromium rather than waiting for Playwright's
+    // locator retry backoff while the pinned frontend builds its tab strip.
+    const elementsReady = page.waitForFunction(() => {
+      const tab = document.querySelector('.main-tabbed-pane')?.shadowRoot?.querySelector('#tab-elements[aria-selected="true"]')
+      return Boolean(tab?.getClientRects().length)
+    }, null, { timeout: 12_000 }).then(handle => handle.dispose())
+    const consoleReady = elementsReady.then(() => page.evaluate(async () => {
+      // Both registrations share the Console editor. Materialize them before
+      // accepting the input that would otherwise hit a loading placeholder.
       const { ViewManager } = await import('/ui/legacy/legacy.js')
       const views = ViewManager.ViewManager.instance()
       await Promise.all(['console', 'console-view'].map(id => views.view(id).widget()))
-    })
-    const frontendProtocol = await context.newCDPSession(page)
-    view = new PageContext(page, frontendProtocol, profile, (event, data) => event === 'frame' && eligible() && emit(event, data))
+    }))
+    void consoleReady.catch(() => close())
+    const timeout = setTimeout(() => onDocument(false), 12_000)
+    try {
+      await Promise.all([elementsReady, documentReady.then(attached => {
+        if (!attached || !eligible()) throw new Error('Chromium DevTools could not attach to the preview.')
+      })])
+    } finally { clearTimeout(timeout) }
+    requireTarget()
+    view = new DockView(page, frontendProtocol, profile, emit, consoleReady, eligible)
     return {
       page, view, close,
       async inspect(enabled) {

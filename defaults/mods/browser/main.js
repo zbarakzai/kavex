@@ -1173,7 +1173,13 @@ export default class Browser extends View {
         if (tab.devtoolsWanted) {
           tab.devtoolsPending = "open";
           try {
-            const { surfaceId } = await browserRequest(tab.id, "devtoolsOpen");
+            // The dock has this fixed width and fills the measured body height.
+            // Once mounted, BrowserSurface owns subsequent viewport and scale updates.
+            const width = this.toolsWidth, height = this.bodyHeight;
+            const viewport = tab === this.tab && [this.bodyWidth, width, height].every(side => Number.isFinite(side) && side > 0)
+              ? { width: Math.max(1, Math.round(width)), height: Math.max(1, Math.round(height)) }
+              : undefined;
+            const { surfaceId } = await browserRequest(tab.id, "devtoolsOpen", viewport);
             if (tab.closed) break;
             if (typeof surfaceId !== "string" || !surfaceId || surfaceId === tab.id) throw new Error("Couldn't open the DevTools surface.");
             tab.devtoolsSurface = surfaceId;
@@ -1184,6 +1190,8 @@ export default class Browser extends View {
           } catch (error) {
             if (tab.devtoolsWanted && !tab.closed) tab.devtoolsError = prettyError(error);
             tab.devtoolsWanted = false;
+            tab.devtoolsFocus = false;
+            if (tab === this.tab) this.dockDrag = null;
           }
         } else {
           tab.devtoolsPending = "close";
@@ -1685,6 +1693,7 @@ export default class Browser extends View {
     const t = theme(), context = this.noteContext(), design = this.page.inspecting;
     const draft = this.draft, hint = this.page.error ? errorHint(this.page.error) : "";
     const responsive = this.tab.devicePreview, dock = this.devtoolsSurface, chrome = { ...t, ...CHROME };
+    const showDock = this.tab.devtoolsWanted;
     const toolError = this.tab.devtoolsError || this.tab.deviceError;
     const notice = (design && this.captureError) || ((design || context.feedback?.error) && context.feedback?.text);
     const picked = this.designAnchor, layout = this.composeLayout(draft, context);
@@ -1722,17 +1731,19 @@ export default class Browser extends View {
         .on_size_change(({ width, height }, cx) => {
           this.bodyWidth = width;
           this.bodyHeight = height;
-          if (dock || this.deviceMenu || this.noteContext().menu) cx.notify();
+          if (showDock || this.deviceMenu || this.noteContext().menu) cx.notify();
         })
         .child(h_flex().id("browser-split").size_full().min_w(0).min_h(0).overflow_hidden()
           .child(div().id("browser-preview-pane").h_full().flex_1().min_w(0).min_h(0).overflow_hidden().child(frame))
-          .when(Boolean(dock), row => row.child(this.devtoolsSplitter())
+          .when(showDock, row => row.child(this.devtoolsSplitter())
             .child(div().id("browser-devtools-dock").accessibility_label("Chromium DevTools")
               .h_full().w(this.toolsWidth).min_w(0).flex_none().overflow_hidden().bg(CHROME.tabs)
-              .child(BrowserSurface.new(dock).size_full()))))
+              .child(dock ? BrowserSurface.new(dock).size_full()
+                : h_flex().size_full().items_center().justify_center().text_size(11).text_color(CHROME.muted)
+                  .child("Opening DevTools…")))))
         // GPUI clips the browser texture to a rectangle. These decorative
         // corners sit below the controls and don't install pointer handlers.
-        .when(!design && !this.diagnostic && !dock, el => el
+        .when(!design && !this.diagnostic && !showDock, el => el
           .child(browserIcon("corner-left", 8).absolute().bottom(0).left(0).text_color(CHROME.tabs))
           .child(browserIcon("corner-right", 8).absolute().bottom(0).right(0).text_color(CHROME.tabs)))
         .when(Boolean(context.menu), el => el.child(this.inspectorMenu(design ? t : chrome, context)))
@@ -1740,7 +1751,7 @@ export default class Browser extends View {
           .child(pageOverlay(div().id("browser-device-menu-backdrop").absolute().inset(0))
             .on_click((_event, cx) => this.closeDeviceMenu(cx)))
           .child(this.devicePopup()))
-        .when(Boolean(this.dockDrag && dock), el => el.child(this.devtoolsDragLayer()))
+        .when(Boolean(this.dockDrag && showDock), el => el.child(this.devtoolsDragLayer()))
         .when(Boolean(this.deviceDrag && resizeDevice), el => el.child(this.deviceDragLayer()))
         .when(Boolean(toolError) && !this.deviceMenu, el => el.child(pageOverlay(h_flex().id("browser-tool-error")
           .absolute().bottom(7).left(7).max_w("95%").px(6).items_center().gap(5).rounded(5).bg(CHROME.raised)

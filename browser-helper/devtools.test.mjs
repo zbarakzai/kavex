@@ -24,6 +24,12 @@ async function expectEventually(predicate, timeout = 12_000, label = 'DevTools r
   assert.fail(`Timed out waiting for ${label}`)
 }
 
+function latch() {
+  let release
+  const promise = new Promise(resolve => { release = resolve })
+  return { promise, release }
+}
+
 test('DevTools cannot create an absent tab or be called by an agent', async () => {
   const controller = new BrowserController({ emit: () => {} })
   await assert.rejects(async () => controller.request('missing', 'devtoolsOpen', {}), /visible.*preview/i)
@@ -64,7 +70,9 @@ test('the dock protocol cannot attach sibling tabs, open browser controls or nav
 test('the matching headless runtime supplies local DevTools resources without a debug server', async () => {
   const asset = await bundledFrontend(chromiumExecutable())
   assert.match(asset('devtools_app.html').body.toString(), /entrypoints\/devtools_app\/devtools_app\.js/)
-  assert.equal(asset('core/sdk/sdk.js').contentType, 'text/javascript')
+  const sdk = asset('core/sdk/sdk.js')
+  assert.equal(sdk.contentType, 'text/javascript')
+  assert.ok(asset('core/sdk/sdk.js').body === sdk.body, 'repeat requests reuse the decoded immutable asset')
   assert.equal(asset('not-a-bundled-resource'), null)
   assert.equal(asset('../../chrome-headless-shell.exe'), null)
 })
@@ -167,6 +175,54 @@ test('the helper entrypoint routes a retained manual DevTools dock and keeps it 
     12_000, 'dock closes with owner')
 })
 
+test('DevTools cancels a pending open when the preview leaves HTTP even if it returns before setup finishes', { timeout: 30_000 }, async t => {
+  const executablePath = chromiumExecutable(process.env.KAVEX_TEST_CHROMIUM)
+  const dir = await mkdtemp(join(tmpdir(), 'kavex-devtools-open-race-'))
+  const server = createServer((_req, res) => res.end('DevTools open race'))
+  let preview
+  t.after(async () => {
+    await preview?.close()
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+    await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 })
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  preview = await chromium.launchPersistentContext(join(dir, 'chromium'), { executablePath, chromiumSandbox: true })
+  const target = preview.pages()[0]
+  const url = `http://127.0.0.1:${server.address().port}/`
+  await target.goto(url)
+  const browser = preview.browser()
+  const newContext = browser.newContext.bind(browser)
+  const creating = latch()
+  const resume = latch()
+  let context
+  browser.newContext = async options => {
+    creating.release()
+    await resume.promise
+    context = await newContext(options)
+    return context
+  }
+  let closed = 0
+  const open = () => openDevTools({ target, profile: dir, executablePath, emit: () => {}, onClose: () => { closed++ } })
+  const pending = open()
+  const cancelled = assert.rejects(pending, /preview|DevTools/i)
+  cancelled.catch(() => {})
+  try {
+    await Promise.race([creating.promise, pending])
+    await target.goto('about:blank')
+    await target.goto(url)
+  } finally {
+    resume.release()
+    browser.newContext = newContext
+  }
+  await cancelled
+  assert.equal(closed, 1)
+  assert.ok(!context || !browser.contexts().includes(context), 'the cancelled private context is disposed')
+  await (await open()).close()
+  assert.equal(closed, 2)
+})
+
 test('the bundled Chromium frontend inspects a real local document, console and request', { timeout: 120_000 }, async t => {
   const executablePath = chromiumExecutable(process.env.KAVEX_TEST_CHROMIUM)
   const dir = await mkdtemp(join(tmpdir(), 'kavex-devtools-test-'))
@@ -231,13 +287,11 @@ test('the bundled Chromium frontend inspects a real local document, console and 
     const consoleBounds = await panel('Console').boundingBox()
     assert.ok(consoleBounds)
     await dock.view.pointer({ kind: 'click', x: consoleBounds.x + consoleBounds.width / 2, y: consoleBounds.y + consoleBounds.height / 2 })
-    await target.evaluate(() => console.info('dock-proof-console'))
-    await frontend.getByText('dock-proof-console', { exact: true }).first().waitFor()
-    const prompt = frontend.locator('#console-prompt .cm-content')
-    await prompt.click()
     await dock.view.text('document.querySelector("#dock-proof-node").id + "-evaluated"')
     await dock.view.key({ kind: 'press', key: 'Enter' })
     await frontend.locator('.console-user-command-result').filter({ hasText: 'dock-proof-node-evaluated' }).first().waitFor()
+    await target.evaluate(() => console.info('dock-proof-console'))
+    await frontend.getByText('dock-proof-console', { exact: true }).first().waitFor()
     await panel('Sources').click()
     await frontend.getByRole('tab', { name: 'Page', exact: true }).first().waitFor()
     await panel('Network').click()
@@ -249,9 +303,60 @@ test('the bundled Chromium frontend inspects a real local document, console and 
     await dock.close()
   }
   assert.ok(frontend.isClosed())
-  const reopened = await open()
+  // Hold only the optional Console warmup on reopen. Elements must be usable
+  // independently, while keyboard input must still reach the real prompt.
+  const browser = preview.browser()
+  const newContext = browser.newContext.bind(browser)
+  const warming = latch()
+  const resume = latch()
+  browser.newContext = async options => {
+    const context = await newContext(options)
+    const newPage = context.newPage.bind(context)
+    context.newPage = async () => {
+      const page = await newPage()
+      const evaluate = page.evaluate.bind(page)
+      page.evaluate = async (fn, ...args) => {
+        if (fn.toString().includes('views.view(id).widget()')) {
+          warming.release()
+          await resume.promise
+        }
+        return evaluate(fn, ...args)
+      }
+      return page
+    }
+    return context
+  }
+  const pending = open()
+  let reopened
   try {
-    await reopened.page.getByRole('tab', { name: 'Elements', exact: true }).first().waitFor()
+    await Promise.race([warming.promise, pending])
+    reopened = await Promise.race([
+      pending,
+      delay(1000).then(() => assert.fail('Elements open waited for Console warmup')),
+    ])
+    await reopened.page.getByRole('tab', { name: 'Elements', exact: true, selected: true }).first().waitFor()
+    const press = reopened.page.keyboard.press.bind(reopened.page.keyboard)
+    const pressed = []
+    reopened.page.keyboard.press = (key, ...args) => {
+      pressed.push(key)
+      return press(key, ...args)
+    }
+    reopened.view.visibility(true)
+    const staleInput = reopened.view.key({ kind: 'press', key: 'Escape' })
+    reopened.view.visibility(false)
+    reopened.view.visibility(true)
+    resume.release()
+    await staleInput
+    assert.deepEqual(pressed, [], 'a key queued before switching tabs must not reach the restored drawer')
+    await reopened.view.key({ kind: 'press', key: 'Escape' })
+    await reopened.view.text('document.title = "Evaluated on reopen"')
+    await reopened.view.key({ kind: 'press', key: 'Enter' })
+    await expectEventually(async () => (await target.title()) === 'Evaluated on reopen', 5_000,
+      'console evaluation immediately after reopen')
     await Promise.all([reopened.page.waitForEvent('close'), target.goto('about:blank')])
-  } finally { await reopened.close() }
+  } finally {
+    browser.newContext = newContext
+    resume.release()
+    await (reopened ?? await pending.catch(() => null))?.close()
+  }
 })

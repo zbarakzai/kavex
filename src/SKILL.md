@@ -160,10 +160,11 @@ its pages. Edit the address and press Enter. **Browser options** contains
 Choose **Responsive** to edit dimensions or drag a preview edge or corner.
 **X-ray** outlines elements and **Rulers** show CSS pixels. In wide panels,
 open the **DPR · Touch** readout for both settings. **DevTools** opens Chromium's
-inspector beside the selected live HTTP(S) page. Drag the divider to resize it. Switch
-tabs and return to restore the same inspector. On Windows, use F12 or
-Ctrl+Shift+I to toggle it. DevTools is a manual Browser control and does not
-extend the loopback-only agent commands.
+inspector beside the selected live HTTP(S) page. The dock opens immediately
+and shows **Opening DevTools…** while the inspector loads. You can still use the
+page. Drag the divider to resize it. Switch tabs and return to restore the same
+inspector. On Windows, use F12 or Ctrl+Shift+I to toggle it. DevTools is a manual
+Browser control and does not extend the loopback-only agent commands.
 In narrow panels, Device preview and DevTools move into Browser options.
 
 **Design mode** opens an annotation bar. Click an element to write a comment

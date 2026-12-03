@@ -345,9 +345,11 @@ outlines elements and **Rulers** show CSS pixels. In wider panels, open the
 **DPR · Touch** readout to change the pixel ratio or toggle touch.
 
 **DevTools** docks Chromium's inspector to the right of the selected live
-HTTP(S) preview. Drag the divider to resize it. Switching tabs hides the
-inspector without closing it. On Windows use F12 or Ctrl+Shift+I to toggle
-DevTools. This is a manual Browser control and does not extend agent access.
+HTTP(S) preview. The dock opens immediately and shows **Opening DevTools…**
+while the inspector loads. You can still use the page. Drag the divider to
+resize it. Switching tabs hides the inspector without closing it. On Windows
+use F12 or Ctrl+Shift+I to toggle DevTools. This is a manual Browser control and
+does not extend agent access.
 **Browser options** contains **Design mode**, **Console** and **Network** snapshots, and
 **Restart preview**, plus Device preview and DevTools in narrow panels. The
 Network snapshot shows metadata, not bodies or headers.

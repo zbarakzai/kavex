@@ -29,12 +29,13 @@ let focusCount: number, timers: (() => void)[];
 let hostPanel: { id: string; size: { px: number } };
 let regionMode: boolean[], copies: string[];
 type ClickHandler = (event: unknown, context: typeof cx) => void;
+type SizeHandler = (size: { width: number; height: number }, context: typeof cx) => void;
 let clickHandlers: Map<string, ClickHandler>;
 let overlayPointerHandlers: Map<string, ClickHandler>;
 let keyHandlers: Map<string, ClickHandler>;
 let focusedHandle: object | undefined;
 let renderedSvg: Set<string>;
-let dockRequests: { tab: string; method: string }[];
+let dockRequests: { tab: string; method: string; params?: unknown }[];
 let openDevTools: (tab: string) => Promise<{ surfaceId: string }>;
 let setEmulation: (params: unknown) => Promise<unknown>;
 let surfaceIds: string[];
@@ -45,6 +46,7 @@ let renderedIds: Set<string>;
 let renderedLabels: Map<string, string>;
 let annotations: { pins: { id: string; number: number }[]; selected: { selector: string }[]; url: string }[];
 let renderedSizing: Map<string, Record<string, unknown>>;
+let sizeHandlers: Map<string, SizeHandler>;
 let keyBindings: {keystroke: string; action: string; context?: string}[];
 let actionHandlers: Map<string, ClickHandler>;
 let noteKeyContext: string | undefined;
@@ -64,6 +66,10 @@ function element(initialId?: string) {
       if (key === "id") return (value: string) => { id = value; renderedIds.add(value); return node; };
       if (key === "accessibility_label") return (label: string) => { renderedLabels.set(id, label); return node; };
       if (key === "on_click") return (handler: ClickHandler) => { clickHandlers.set(id, handler); return node; };
+      if (key === "on_size_change") return (handler: SizeHandler) => {
+        sizeHandlers.set(id, handler);
+        return node;
+      };
       if (key === "on_mouse_move") return (handler: ClickHandler) => { moveHandlers.set(id, handler); return node; };
       if (key === "on_mouse_down" || key === "on_mouse_up") return (button: string, handler: ClickHandler) => {
         overlayPointerHandlers.set(`${id}:${key}:${button}`, handler);
@@ -148,7 +154,7 @@ mock.module("herdr", () => ({
   browserRegion: (_id: string, active: boolean) => { regionMode.push(active); },
   browserRequest: async (_id: string, method: string, params: unknown) => {
     if (method === "devtoolsOpen" || method === "devtoolsClose") {
-      dockRequests.push({ tab: _id, method });
+      dockRequests.push({ tab: _id, method, ...(params === undefined ? {} : { params }) });
       return method === "devtoolsOpen" ? openDevTools(_id) : null;
     }
     if (method === "screenshot" && (params as GroupRequest)?.selected) {
@@ -206,6 +212,7 @@ function withCallContext<T>(run: (context: typeof cx) => T, base = cx): T {
 }
 function render(view: any) {
   clickHandlers.clear();
+  sizeHandlers.clear();
   moveHandlers.clear();
   surfaceIds.length = 0;
   overlayPointerHandlers.clear();
@@ -286,6 +293,7 @@ beforeEach(() => {
   hostPanel = { id: "panel", size: { px: 680 } };
   regionMode = []; copies = [];
   clickHandlers = new Map();
+  sizeHandlers = new Map();
   moveHandlers = new Map();
   surfaceIds = [];
   browserFocusIds = [];
@@ -584,6 +592,48 @@ test("presets, rotated and edited viewports, and Fit use CSS units independently
   }
 });
 
+test("DevTools reserves its measured dock during open without replacing the preview", async () => {
+  const view = liveBrowser();
+  render(view);
+  withCallContext(cx => sizeHandlers.get("browser-viewport")!({ width: 658.4, height: 493.6 }, cx));
+  let finish!: (value: { surfaceId: string }) => void;
+  openDevTools = () => new Promise(resolve => { finish = resolve; });
+  click(view, "browser-devtools");
+  const opening = tasks.at(-1);
+
+  expect(render(view).has("Opening DevTools…")).toBe(true);
+  expect(renderedIds.has("browser-devtools-splitter")).toBe(true);
+  expect(renderedSizing.get("browser-devtools-dock")?.w).toBeCloseTo(452.4);
+  expect(surfaceIds).toEqual(["preview"]);
+  expect(dockRequests).toEqual([{ tab: "preview", method: "devtoolsOpen", params: { width: 452, height: 494 } }]);
+
+  // The native surface will use the current layout, even if it changed while opening.
+  withCallContext(cx => sizeHandlers.get("browser-viewport")!({ width: 740, height: 520 }, cx));
+  finish({ surfaceId: "preview:devtools" });
+  await opening;
+  expect(render(view).has("Opening DevTools…")).toBe(false);
+  expect(renderedSizing.get("browser-devtools-dock")?.w).toBe(500);
+  expect(surfaceIds).toEqual(["preview", "preview:devtools"]);
+});
+
+test("closing a pending DevTools open immediately restores the unsplit preview", async () => {
+  const view = liveBrowser();
+  let finish!: (value: { surfaceId: string }) => void;
+  openDevTools = () => new Promise(resolve => { finish = resolve; });
+  click(view, "browser-devtools");
+  const opening = tasks.at(-1);
+  expect(render(view).has("Opening DevTools…")).toBe(true);
+  expect(dockRequests).toEqual([{ tab: "preview", method: "devtoolsOpen" }]);
+  click(view, "browser-devtools");
+  expect(render(view).has("Opening DevTools…")).toBe(false);
+  expect(renderedIds.has("browser-devtools-dock")).toBe(false);
+  finish({ surfaceId: "preview:devtools" });
+  await opening;
+  render(view);
+  expect(surfaceIds).toEqual(["preview"]);
+  expect(dockRequests.map(request => request.method)).toEqual(["devtoolsOpen", "devtoolsClose"]);
+});
+
 test("DevTools keeps the same surface when switching tabs and resizes from the 500 px default", async () => {
   const view = liveBrowser();
   view.chromeWidth = 900;
@@ -637,7 +687,8 @@ test("a late or failed DevTools open never mounts on another tab, and frontend c
   click(view, "browser-new-tab");
   finish({ surfaceId: "preview:devtools" });
   await opening;
-  render(view);
+  expect(render(view).has("Opening DevTools…")).toBe(false);
+  expect(renderedIds.has("browser-devtools-dock")).toBe(false);
   expect(surfaceIds).toEqual([]);
   click(view, "browser-tab-preview");
   render(view);
@@ -648,6 +699,7 @@ test("a late or failed DevTools open never mounts on another tab, and frontend c
   click(view, "browser-devtools");
   await tasks.at(-1);
   expect(render(view).has("DevTools cannot attach")).toBe(true);
+  expect(renderedIds.has("browser-devtools-dock")).toBe(false);
   expect(surfaceIds).toEqual(["preview"]);
   openDevTools = async tab => ({ surfaceId: `${tab}:devtools` });
   click(view, "browser-devtools");
@@ -665,6 +717,8 @@ test("chrome and guest DevTools shortcuts toggle the active inspector and focus 
   expect(browserFocusIds.at(-1)).toBe("preview:devtools");
   view.receive({ event: "shortcut", data: { key: "devtools" } }, cx);
   await tasks.at(-1);
+  timers.at(-1)!();
+  expect(browserFocusIds.at(-1)).toBe("preview");
   render(view);
   expect(surfaceIds).toEqual(["preview"]);
   withCallContext(cx => view.key({ key: "I", modifiers: { control: true, shift: true } }, cx));
