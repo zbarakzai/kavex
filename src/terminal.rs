@@ -1336,10 +1336,13 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
         (g.painted, g.painted_with) = (painted, with);
     }
 
-    for (spans, opacity) in [(&markdown_spans, 0.55), (&link_spans, 1.0)] {
+    // Markdown file links: always underlined, in their own color at 55%. The link under the pointer
+    // while Ctrl is held: underlined in the palette's blue, as links are drawn everywhere else.
+    let link_blue = hsla(vt::theme().palette16[4]);
+    for (spans, opacity, own) in [(&markdown_spans, 0.55, true), (&link_spans, 1.0, false)] {
         for &(y, x0, x1) in spans {
             let Some(row) = frame.rows.get(y as usize) else { continue };
-            let color = row.get(x0 as usize).map_or(hsla(vt::theme().fg), |c| hsla(c.fg)).opacity(opacity);
+            let color = if own { row.get(x0 as usize).map_or(hsla(vt::theme().fg), |c| hsla(c.fg)) } else { link_blue }.opacity(opacity);
             let (x0, x1) = (x0 as usize, (x1 as usize + 1).min(row.len()));
             let line = Bounds::new(at(x0, y as usize) + point(px(0.0), cell.height - px(2.0)), size(cell.width * (x1 - x0) as f32, px(1.0)));
             window.paint_quad(fill(snap_box(line), color));
@@ -1641,14 +1644,15 @@ impl Render for TerminalView {
                 d.child(
                     div()
                         .absolute()
-                        .bottom_2()
-                        .right_3()
-                        .px_2()
-                        .py_1()
-                        .rounded_md()
-                        .bg(crate::settings::color("raised"))
-                        .text_color(hsla(vt::theme().fg))
-                        .text_xs()
+                        .bottom(crate::settings::z(10.0))
+                        .right(crate::settings::z(12.0))
+                        .px(crate::settings::z(8.0))
+                        .py(crate::settings::z(2.0))
+                        .rounded(crate::settings::z(7.0))
+                        .bg(crate::settings::color("card"))
+                        .text_color(crate::settings::color("muted"))
+                        .font_family(crate::settings::DEFAULT_FONT)
+                        .text_size(crate::settings::z(11.0))
                         .child(format!("[{why}]")),
                 )
             })

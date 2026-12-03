@@ -1,5 +1,9 @@
 import { beforeEach, expect, mock, test } from "bun:test";
+import { readFileSync } from "node:fs";
 
+// The shipped theme: the notes and the footer draw from its design tokens.
+const themeFile = JSON.parse(readFileSync(new URL("../defaults/themes/kavex.json", import.meta.url), "utf8"));
+const colors = { background: themeFile.background, foreground: themeFile.foreground, ...themeFile.colors };
 const files = new Map<string, string>();
 let platform = "linux";
 let opened: unknown[] = [];
@@ -17,7 +21,7 @@ let currentFocus: any = { terminal: "t7" };
 let currentProps: any = { overlay: "palette", terminal: "vps/t9" };
 let holdRead: ((path: string) => Promise<string | null> | undefined) | null = null;
 mock.module("herdr", () => ({
-  theme: () => ({}),
+  theme: () => colors,
   commands: () => [{ name: "mod.open", args: [{ name: "name", required: true }] }],
   layout: () => ({}),
   layouts: () => [],

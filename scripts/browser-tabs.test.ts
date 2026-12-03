@@ -37,10 +37,14 @@ class Field {
   set_selected_range() {}
 }
 
-mock.module("gpui-kit", () => ({ View: class {}, div: element, svg: element }));
+// The Browser draws from the window's tokens: give it the Kavex dark theme, flattened as the app does.
+const kavex = await Bun.file(new URL("../defaults/themes/kavex.json", import.meta.url)).json();
+const colors: Record<string, string> = { background: kavex.background, foreground: kavex.foreground, ...kavex.colors,
+  ...Object.fromEntries(kavex.ansi.map((color: string, i: number) => [`ansi${i}`, color])) };
+mock.module("gpui-kit", () => ({ View: class {}, div: element, image: element, svg: element }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: Field, TextareaState: Field, Input: { new: element }, Textarea: { new: element } }));
 mock.module("herdr", () => ({
-  theme: () => ({}), BrowserSurface: { new: (id: string) => { surfaces.push(id); return element(); } },
+  theme: () => colors, BrowserSurface: { new: (id: string) => { surfaces.push(id); return element(); } },
   browserActivate: (id: string) => { active = id; },
   browserRelease: (id: string) => { released.push(id); waiting.delete(id); },
   browserFocus: (id: string) => { focused.push(id); },

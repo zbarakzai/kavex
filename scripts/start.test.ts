@@ -1,14 +1,15 @@
 import { test, expect, mock } from "bun:test";
 import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
 const element = () => new Proxy({}, { get: (_t, _k, self) => () => self });
-mock.module("gpui-kit", () => ({ View: class {}, div: element, svg: element, PathBuilder: { stroke: element } }));
-mock.module("gpui-base", () => ({ v_flex: element }));
+mock.module("gpui-kit", () => ({ View: class {}, div: element, svg: element, image: element, PathBuilder: { stroke: element } }));
+mock.module("gpui-base", () => ({ v_flex: element, h_flex: element }));
 mock.module("herdr", () => ({ theme: () => ({ dim: "#555555", accent: "#EC6F3E" }), keys: () => [] }));
 const { default: Trail } = await import("../defaults/mods/start/trail.js");
 const { STRETCHES } = await import("../defaults/mods/start/outline.js");
 
-const start = new URL("../defaults/mods/start/", import.meta.url).pathname;
+const start = fileURLToPath(new URL("../defaults/mods/start/", import.meta.url));
 
 function trail() {
   const view = new Trail(), timers: ((cx: any) => void)[] = [];

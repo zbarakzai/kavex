@@ -26,7 +26,7 @@ const handler = (e: El, name: string) => e.calls.find(([k]) => k === name)?.[1].
 
 const file = JSON.parse(readFileSync(new URL("../defaults/themes/kavex.json", import.meta.url), "utf8"));
 const colors = { background: file.background, ...file.colors };
-let state: { shared: Record<string, any> };
+let state: { shared: Record<string, any>; file: string };
 const input = { on: () => {}, value: () => "", focus: () => {}, set_value: () => {}, set_selected_range: () => {} };
 mock.module("gpui-kit", () => ({ View: class {}, div: make, svg: (path: string) => make().path(path), image: make }));
 mock.module("gpui-base", () => ({ h_flex: make, v_flex: make, InputState: { new: () => input }, Input: { new: make } }));
@@ -48,8 +48,8 @@ mock.module("herdr", () => ({
   spaces: () => [],
   terminals: () => [],
   window: () => ({ platform: "linux" }),
-  readTextFile: async () => "{}",
-  writeTextFile: async () => {},
+  readTextFile: async () => state.file,
+  writeTextFile: async (_path: string, text: string) => { state.file = text; },
   playSound: () => {},
   props: () => ({ overlay: "ov" }),
   closeOverlay: () => {},
@@ -68,61 +68,93 @@ const open = (section = "look") => {
 const click = (root: El, id: string) => handler(byId(root, id)!, "on_click")({}, cx);
 const knob = (root: El, id: string) => arg(byId(root, `${id}-knob`)!, "left");
 
-beforeEach(() => { state = { shared: { layout: "main" } }; });
+beforeEach(() => { state = { shared: { layout: "main" }, file: "{}" }; });
 
 test("every page draws", () => {
   for (const page of ["look", "machines", "alerts", "updates", "privacy"]) expect(all(open(page).draw()).length).toBeGreaterThan(10);
 });
 
-test("it's the window in small: the canvas behind, rounded to fit the frame, and a panel for the page", () => {
+test("it's a full page: the canvas behind, and the page on a card", () => {
   const root = open().draw(), page = byId(root, "st-body")!;
-  expect([arg(root, "bg"), arg(root, "rounded"), arg(root, "p"), arg(root, "gap")]).toEqual([colors.canvas, 13, 6, 6]);
+  expect([arg(root, "bg"), arg(root, "p"), arg(root, "gap")]).toEqual([colors.canvas, 8, 8]);
+  expect(root.calls.some(([k]) => k === "size_full")).toBe(true);
   const panel = all(root).find((e) => e.kids.some((k) => mine(k) === page))!;
-  expect([arg(panel, "bg"), arg(panel, "border_color")]).toEqual([colors.panel, colors.panel_border]);
+  expect([arg(panel, "bg"), arg(panel, "rounded"), arg(panel, "border_color")]).toEqual([colors.panel, 16, undefined]);
+  expect(words(root)).toContain("Look");
 });
 
-test("Settings navigation uses outline icons", () => {
+test("Settings navigation: Back, the six pages and Send feedback, each with its icon", () => {
   const tree = open("look").draw();
-  for (const [id, name] of [
-    ["st-s-look", "swatch"], ["st-s-machines", "server-stack"], ["st-s-alerts", "bell"],
-    ["st-s-updates", "arrow-down-tray"], ["st-s-privacy", "shield-check"], ["st-feedback", "chat-bubble-left-right"],
+  for (const [id, path] of [
+    ["st-close", "kx/back"], ["st-s-look", "kx/look"], ["st-s-machines", "heroicons/server-stack"], ["st-s-recovery", "kx/refresh"],
+    ["st-s-alerts", "heroicons/bell"], ["st-s-updates", "heroicons/arrow-down-tray"], ["st-s-privacy", "kx/shield"], ["st-feedback", "kx/chat"],
   ]) {
     const glyph = all(byId(tree, id)!).find((el) => arg(el, "path"));
-    expect(arg(glyph!, "path")).toBe(`mods/workspace-chrome/icons/heroicons/${name}.svg`);
+    expect(arg(glyph!, "path")).toBe(`mods/workspace-chrome/icons/${path}.svg`);
   }
+  expect(words(byId(tree, "st-close")!)).toContain("Back");
 });
 
-test("the shown page is marked like the shown tab", () => {
+test("the shown page is marked with the selected fill", () => {
   const row = byId(open("alerts").draw(), "st-s-alerts")!, other = byId(open("alerts").draw(), "st-s-look")!;
-  expect([arg(row, "bg"), arg(row, "border_color")]).toEqual([colors.row_selected_strong, colors.chip_active_ring]);
+  expect([arg(row, "bg"), arg(row, "text_color")]).toEqual([colors.selected, colors.foreground]);
   expect(arg(other, "bg")).toBeUndefined();
+  expect(arg(other, "text_color")).toBe(colors.text_secondary);
 });
 
 test("settings sit on cards, and rows have no lines between them", () => {
   const root = open("alerts").draw();
-  const cards = all(root).filter((e) => arg(e, "bg") === colors.card && arg(e, "rounded") === 14);
-  expect(cards.map((c) => [arg(c, "rounded"), arg(c, "border_color")])).toEqual([[14, colors.card_border]]);
+  const cards = all(root).filter((e) => arg(e, "bg") === colors.card && arg(e, "rounded") === 16);
+  expect(cards.map((c) => [arg(c, "p"), arg(c, "border_color")])).toEqual([[6, undefined]]);
   expect(all(root).some((e) => e.calls.some(([k]) => k === "border_b"))).toBe(false);
 });
 
-test("section labels are spaced mono, and numbers are mono", () => {
+test("section labels are sentence case, and numbers are mono", () => {
   const root = open().draw();
-  expect(all(root).find((e) => arg(e, "font_family") === "Geist Mono" && arg(e, "text_size") === 10.5)).toBeTruthy();
+  expect(words(root)).toContain("Layout");
+  expect(words(root)).toContain("Size and fonts");
   expect(words(root)).not.toContain("LAYOUT");
-  const zoom = all(byId(root, "st-zoom-minus") ? root : root).find((e) => e.kids.includes("100%"))!;
-  expect(arg(zoom, "font_family")).toBe("Geist Mono");
+  const zoom = all(root).find((e) => e.kids.includes("100%"))!;
+  expect(arg(zoom, "font_family")).toBe("JetBrains Mono");
 });
 
-test("buttons and switches are pills like the tab bar's", () => {
-  const root = open().draw(), reset = byId(root, "st-zoom-reset")!, appearance = byId(root, "st-ap-System")!;
-  expect([arg(reset, "h"), arg(reset, "rounded"), arg(reset, "bg"), arg(reset, "border_color")]).toEqual([34, 999, colors.pill, colors.pill_ring]);
-  expect([arg(appearance, "h"), arg(appearance, "bg")]).toEqual([26, colors.pill_selected]);
+test("buttons are 30 px pills, and the appearance segments sit in a well", () => {
+  const root = open().draw(), reset = byId(root, "st-zoom-reset")!, appearance = byId(root, "st-ap-system")!;
+  expect([arg(reset, "h"), arg(reset, "rounded"), arg(reset, "bg")]).toEqual([30, 15, colors.pill]);
+  expect([arg(appearance, "h"), arg(appearance, "bg")]).toEqual([28, colors.pill]);
+  expect(arg(byId(root, "st-ap")!, "bg")).toBe(colors.well);
 });
 
-test("a switch's knob slides, and an on switch isn't orange", () => {
+test("a switch's knob slides, and an on switch is the accent", () => {
   const root = open("alerts").draw(), track = byId(root, "st-sounds")!, knobEl = byId(root, "st-sounds-knob")!;
-  expect(arg(track, "bg")).not.toBe(colors.accent);
+  expect(arg(track, "bg")).toBe(colors.accent);
   expect([arg(knobEl, "left"), arg(knobEl, "transition")]).toEqual([18, "left"]);
+});
+
+test("the fonts default to JetBrains Mono and Figtree", () => {
+  const { view, draw } = open();
+  view.picking = "font";
+  expect(words(draw())).toContain("Default (JetBrains Mono)");
+  view.picking = "ui_font";
+  expect(words(draw())).toContain("Default (Figtree)");
+});
+
+test("an accent writes it and the colors drawn from it to settings.json; the themes' own takes them away", async () => {
+  state.file = JSON.stringify({ colors: { panel: "#101010" } });
+  let task: Promise<unknown> | null = null;
+  const live: any = { ...cx, spawn: (f: any) => { task = f(live); } };
+  const { draw } = open();
+  expect(handler(byId(draw(), "st-accent-violet")!, "on_click")).toBeUndefined();
+  handler(byId(draw(), "st-accent-blue")!, "on_click")({}, live);
+  await task;
+  const solid = ["accent", "accent_text", "row_ring", "chip_active_ring", "inspect_hover_outline", "inspect_selected_outline", "inspect_label_bg"];
+  expect(JSON.parse(state.file).colors).toEqual({
+    panel: "#101010", ...Object.fromEntries(solid.map((key) => [key, "#6f8cff"])), accent_text_soft: "#6f8cff29", inspect_fill: "#6f8cff29",
+  });
+  expect(handler(byId(draw(), "st-accent-blue")!, "on_click")).toBeUndefined();
+  handler(byId(draw(), "st-accent-violet")!, "on_click")({}, live);
+  await task;
+  expect(JSON.parse(state.file).colors).toEqual({ panel: "#101010" });
 });
 
 test("both panels start on, and each switch turns its own off and on", () => {

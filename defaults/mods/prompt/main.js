@@ -2,6 +2,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { run, props, closeOverlay, theme } from "herdr";
+import { look, button, dialogTitle, inputFrame } from "./look.js";
 
 export default class Prompt extends View {
   init(_props, cx) {
@@ -28,23 +29,22 @@ export default class Prompt extends View {
     if (e.key === "escape") { closeOverlay(props().overlay); cx.stop_propagation(); }
   }
 
+  // The Dialogs board: the title with its Esc cap; "Name" over the field and its hint; Cancel
+  // and Save at the right, Save the solid one.
   render() {
-    const t = theme();
+    const k = look(theme());
     const p = props() ?? {};
-    const label = (text) => div().pt(16).pb(7).text_size(11.5).text_color(t.dim).child(text);
-    const button = (id, text, primary, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
-      .border_1().border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
-      .text_color(primary ? t.solid_foreground : t.foreground).text_size(12.5).font_medium().cursor_pointer()
-      .hover(s => s.opacity(0.88)).on_click(action).child(text);
     return v_flex().id("prompt").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
-      .w_full().min_h(0).p(18).text_color(t.foreground)
-      .child(h_flex().items_center().child(div().flex_1().text_size(15).font_semibold().child((p.title ?? "").replace(/^./, (c) => c.toUpperCase())))
-        .child(div().text_size(11).text_color(t.dim).child("Esc")))
-      .child(label("Name"))
-      .child(Input.new(this.input).h(36).px(10).rounded(9).border_1().border_color(this.inputFocused ? t.accent : t.input).bg(t.background).text_size(12.8).text_color(t.foreground))
-      .when(Boolean(p.hint), el => el.child(div().pt(6).text_size(11.5).text_color(t.dim).child(p.hint)))
-      .child(h_flex().pt(20).gap(8).justify_end()
-        .child(button("pm-cancel", "Cancel", false, () => closeOverlay(p.overlay)))
-        .child(button("pm-save", "Save", true, () => this.submit())));
+      .w_full().min_h(0).p(20).gap(14).text_size(13).text_color(k.foreground)
+      .child(dialogTitle(k, (p.title ?? "").replace(/^./, (c) => c.toUpperCase())))
+      .child(v_flex().flex_none().gap(6)
+        .child(div().text_size(12).text_color(k.text_secondary).child("Name"))
+        .child(inputFrame(k, { focused: this.inputFocused }).w_full()
+          .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(k.foreground)))
+        .when(Boolean(p.hint), (el) => el.child(div().text_size(12).text_color(k.muted).child(p.hint))))
+      .child(h_flex().flex_none().mt(4).gap(8).items_center()
+        .child(div().flex_1().min_w(0))
+        .child(button(k, "pm-cancel", "Cancel", "ghost", { onClick: () => closeOverlay(p.overlay) }))
+        .child(button(k, "pm-save", "Save", "primary", { onClick: () => this.submit() }).font_semibold()));
   }
 }

@@ -7,8 +7,8 @@ export const isAbsolute = (path) => /^(\/|[A-Za-z]:[\\/])/.test(path ?? "");
 // Windows paths come from a terminal with backslashes; everything here splits on `/`.
 export const forwardSlashes = (path) => (/^[A-Za-z]:\\/.test(path ?? "") ? path.replaceAll("\\", "/") : path);
 
-// Geist ships in one weight with no italics, and a document's emphasis must show. The system's
-// font has them on every platform.
+// Figtree, the interface's font, ships upright only, and a document's emphasis must show. The
+// system's font has italics on every platform.
 export const READER_FONT = ".SystemUIFont";
 
 // A path without its `.` and `..`, which a file's own name can't be compared against.

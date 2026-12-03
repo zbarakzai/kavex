@@ -55,9 +55,10 @@ impl AppWindow {
         let pane = pane.to_owned();
         Some(div().id(SharedString::from(format!("grip-{pane}")))
             .absolute().top(settings::z((row - 18.) / 2.)).left(relative(0.5)).ml(-settings::z(14.))
-            .w(settings::z(28.)).h(settings::z(18.)).rounded(settings::z(4.))
-            .bg(c("background").opacity(0.85))
-            .hover(|s| s.bg(c("hover")))
+            // A 28 x 18 pill with a 2 x 3 dot grid.
+            .w(settings::z(28.)).h(settings::z(18.)).rounded(settings::z(9.))
+            .bg(c("pill"))
+            .hover(|s| s.bg(c("hover_strong")))
             .flex().flex_col().items_center().justify_center().gap(settings::z(3.)).occlude()
             .group("pane-grip")
             .cursor(if dragging { CursorStyle::ClosedHand } else { CursorStyle::OpenHand })
@@ -66,7 +67,7 @@ impl AppWindow {
                 cx.stop_propagation();
             }))
             .children((0..2).map(|_| div().flex().gap(settings::z(3.)).children((0..3).map(|_| div().size(settings::z(2.)).rounded_full()
-                .bg(if dragging { c("foreground") } else { c("dim") })
+                .bg(if dragging { c("foreground") } else { c("text_secondary") })
                 .group_hover("pane-grip", |s| s.bg(c("foreground")))))))
             .into_any_element())
     }
@@ -155,7 +156,7 @@ impl AppWindow {
                 None => {}
             }
             Some(div().absolute().left(b.origin.x).top(b.origin.y).w(b.size.width).h(b.size.height)
-                .bg(c("accent").opacity(0.18)).border_2().border_color(c("accent")).into_any_element())
+                .bg(c("accent").opacity(0.16)).border_2().border_color(c("accent")).rounded(settings::z(11.)).into_any_element())
         });
         let this = cx.entity().downgrade();
         div().id("pane-drag-layer").absolute().inset_0()

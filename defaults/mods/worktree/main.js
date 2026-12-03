@@ -1,9 +1,10 @@
 // Worktree dialog: { space, action: "new" | "open" | "remove" } or
 // { folder, machine } for a repo without a space; optional { branch, tab, argv }.
 
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Scrollbar } from "gpui-base";
 import { run, props, closeOverlay, theme, spaces, panes, exec, home } from "herdr";
+import { inputFrame, keyHint, kx, look, MONO } from "./look.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s) {
@@ -24,6 +25,21 @@ const ago = (s) => {
   const d = Date.now() / 1000 - s;
   return d < 3600 ? `${Math.max(1, Math.round(d / 60))}m` : d < 86400 ? `${Math.round(d / 3600)}h` : d < 86400 * 60 ? `${Math.round(d / 86400)}d` : `${Math.round(d / 86400 / 30)}mo`;
 };
+
+// The dialog's title, 15 / 600, and a count beside it. Esc is in the footer's keys.
+const title = (k, text, aside) => h_flex().flex_none().gap(10).items_center()
+  .child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold().text_color(k.foreground).child(text))
+  .when(Boolean(aside), (el) => el.child(div().flex_none().text_size(12).text_color(k.muted).child(aside)));
+
+// The keys at the foot, on the right: [[key, what it does], ...].
+const footer = (k, hints) => h_flex().flex_none().justify_end().gap(6).items_center()
+  .children(hints.map(([key, what]) => keyHint(k, key, what)));
+
+// What a removal loses, in red.
+const warning = (k, text) => h_flex().flex_none().gap(8).items_start().px(10).py(8).rounded(10)
+  .bg(k.status.failed.bg).text_color(k.failed_text).line_height("19px")
+  .child(svg(kx("warn")).size(16).flex_none().mt(1))
+  .child(div().flex_1().min_w(0).child(text));
 
 // Every checkout of a repo (`git worktree list`), the main one first, then
 // the most recently committed: { path, branch, main, at }.
@@ -238,34 +254,38 @@ export default class Worktree extends View {
     if (e.key === "enter" && props()?.action === "remove") return this.go(cx);
   }
 
-  renderOpen(t) {
+  // The branch name, or the filter: the kit's input frame, red while its error shows.
+  field(k) {
+    return inputFrame(k, { focused: this.inputFocused, error: Boolean(this.error) && !this.opening }).flex_none()
+      .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(k.foreground));
+  }
+
+  renderOpen(k) {
     const r = this.repo;
     const rows = this.shown();
     const all = this.list ?? [];
+    const tag = (text, color) => div().flex_none().px(7).py(1).rounded(8).bg(k.pill).text_size(11).text_color(color).child(text);
     const row = (c, i) => {
       const on = i === this.at;
       const there = spaceOf(c.path, all, this.on);
-      return v_flex()
+      return h_flex()
         .id(`wt-${i}`)
         .flex_none()
-        .h(44)
+        .h(48)
         .px(10)
-        .justify_center()
-        .rounded(7)
+        .gap(10)
+        .items_center()
+        .rounded(9)
         .cursor_pointer()
-        .when(on, (el) => el.bg(t.selected))
-        .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+        .when(on, (el) => el.bg(k.pill))
+        .when(!on, (el) => el.hover((s) => s.bg(k.hover)))
         .on_click(() => this.open(c))
-        .child(
-          h_flex()
-            .gap(8)
-            .items_center()
-            .child(div().flex_1().min_w(0).truncate().text_color(t.foreground).child(c.branch ?? "detached"))
-            .when(c.main, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child("main checkout")))
-            .when(Boolean(there), (el) => el.child(div().flex_none().text_size(11).text_color(t.accent).child("open")))
-            .when(!there && c.at > 0, (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(ago(c.at)))),
-        )
-        .child(div().truncate().text_size(11.5).text_color(t.dim).child(tilde(c.path, this.userHome ?? "")));
+        .child(v_flex().flex_1().min_w(0).gap(2)
+          .child(div().truncate().text_color(k.foreground).child(c.branch ?? "detached"))
+          .child(div().truncate().font_family(MONO).text_size(11).text_color(k.muted).child(tilde(c.path, this.userHome ?? ""))))
+        .when(c.main, (el) => el.child(tag("main checkout", k.muted)))
+        .when(Boolean(there), (el) => el.child(tag("open", k.accent_text)))
+        .when(!there && c.at > 0, (el) => el.child(div().flex_none().text_size(12).text_color(k.muted).child(ago(c.at))));
     };
     const count = rows.length === all.length ? `${all.length} checkouts` : `${rows.length}/${all.length} checkouts`;
     return v_flex()
@@ -273,15 +293,15 @@ export default class Worktree extends View {
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.key(e, cx))
       .size_full()
-      .p(16)
-      .gap(10)
+      .p(20)
+      .gap(14)
       .text_size(13)
-      .child(h_flex().child(div().flex_1().font_semibold().text_color(t.foreground).child(`Open worktree${r ? ` of ${r.name}` : ""}`)).child(div().text_size(11).text_color(t.dim).child(r ? count : "")))
-      .when(r === undefined || (r && this.list === undefined), (el) => el.child(div().text_color(t.muted).child("\u2026")))
-      .when(r === null, (el) => el.child(div().text_color(t.muted).child(`${this.folder ? tilde(this.folder, this.userHome ?? "") : "This folder"} is not in a git repository.`)))
+      .child(title(k, `Open worktree${r ? ` of ${r.name}` : ""}`, r ? count : ""))
+      .when(r === undefined || (r && this.list === undefined), (el) => el.child(div().text_color(k.muted).child("…")))
+      .when(r === null, (el) => el.child(div().text_color(k.muted).child(`${this.folder ? tilde(this.folder, this.userHome ?? "") : "This folder"} is not in a git repository.`)))
       .when(Boolean(r && this.list), (el) =>
         el
-          .child(Input.new(this.input).h(32).px(10).items_center().rounded(6).border(1).border_color(this.inputFocused ? t.accent : t.input).bg(t.background).text_color(t.foreground))
+          .child(this.field(k))
           .child(
             div()
               .relative()
@@ -291,23 +311,24 @@ export default class Worktree extends View {
                 v_flex()
                   .id("wt-list")
                   .size_full()
+                  .gap(1)
                   .overflow_y_scroll()
                   .children(rows.map(row))
-                  .when(rows.length === 0, (el) => el.child(div().p(10).text_color(t.dim).child("No matching worktrees."))),
+                  .when(rows.length === 0, (el) => el.child(div().px(4).py(14).text_color(k.muted).child("No matching worktrees."))),
               )
               .child(Scrollbar.vertical("wt-list").absolute().inset_0()),
           ),
       )
-      .child(h_flex().justify_end().text_size(11).text_color(t.dim).child("\u2191\u2193 choose \u00b7 \u21b5 open \u00b7 esc close"));
+      .child(footer(k, [["↑↓", "choose"], ["↵", "open"], ["esc", "close"]]));
   }
 
   render(cx) {
-    const t = theme();
-    if (this.opening) return this.renderOpen(t);
+    const k = look(theme());
+    if (this.opening) return this.renderOpen(k);
     const remove = props()?.action === "remove";
     const s = this.space();
     const r = this.repo;
-    const title = remove ? `Remove worktree ${s?.name ?? ""}?` : `New worktree${r ? ` of ${r.name}` : ""}`;
+    const heading = remove ? `Remove worktree ${s?.name ?? ""}?` : `New worktree${r ? ` of ${r.name}` : ""}`;
     const detail =
       r === undefined
         ? "…"
@@ -319,39 +340,34 @@ export default class Worktree extends View {
               : `Closes the space and deletes ${tilde(r.top, this.userHome)}. The branch stays.`
             : `A new space on a checkout in ${tilde(ROOT(this.userHome), this.userHome)}/${r.name}/. A branch that exists is checked out; a new one starts from here.`;
     const blocked = !r || (remove && !r.linked);
+    const hints = blocked ? [["esc", "close"]] : [["↵", remove ? "remove" : "create"], ["esc", "cancel"]];
     return v_flex()
       .id("worktree")
       .track_focus(this.handle)
       .on_key_down((e, cx) => this.key(e, cx))
       .size_full()
-      .p(16)
-      .gap(10)
+      .p(20)
+      .gap(14)
       .text_size(13)
-      .child(div().font_semibold().text_color(t.foreground).child(title))
-      .child(div().text_color(t.muted).child(detail))
-      .when(remove && this.dirty, (el) => el.child(div().text_color(t.failed ?? t.blocked).child("It has uncommitted changes: they will be lost.")))
-      .when(remove && this.unpushed.length > 0, (el) => el.child(div().text_color(t.failed ?? t.blocked).child(`Submodule ${this.unpushed.join(", ")} has commits that aren't pushed anywhere: they will be lost.`)))
-      .when(!remove && !blocked, (el) =>
-        el.child(
-          Input.new(this.input)
-            .h(32)
-            .px(10)
-            .items_center()
-            .rounded(6)
-            .border(1)
-            .border_color(this.inputFocused ? t.accent : t.input)
-            .bg(t.background)
-            .text_color(t.foreground),
-        ),
-      )
-      .when(Boolean(this.error), (el) => el.child(div().text_color(t.failed ?? t.blocked).child(this.error)))
-      .child(div().flex_1())
+      .child(title(k, heading))
+      // The dialog keeps the size it opened at: what's at risk scrolls rather than push the keys out.
       .child(
-        h_flex()
-          .justify_end()
-          .text_size(11)
-          .text_color(t.dim)
-          .child(this.busy ? "working…" : blocked ? "esc close" : remove ? "↵ remove · esc cancel" : "↵ create · esc cancel"),
-      );
+        v_flex()
+          .id("wt-body")
+          .flex_1()
+          .min_h(0)
+          .gap(14)
+          .overflow_y_scroll()
+          .child(div().flex_none().line_height("20px").text_color(k.text_secondary).child(detail))
+          .when(remove && this.dirty, (el) => el.child(warning(k, "It has uncommitted changes: they will be lost.")))
+          .when(remove && this.unpushed.length > 0, (el) => el.child(warning(k, `Submodule ${this.unpushed.join(", ")} has commits that aren't pushed anywhere: they will be lost.`)))
+          .when(!remove && !blocked, (el) =>
+            el.child(v_flex().flex_none().gap(6)
+              .child(this.field(k))
+              .when(Boolean(this.error), (f) => f.child(div().text_size(12).text_color(k.failed_text).child(this.error)))))
+          .when(Boolean(this.error) && remove && !blocked, (el) => el.child(warning(k, this.error)))
+          .when(Boolean(this.error) && blocked, (el) => el.child(div().flex_none().text_size(12).text_color(k.failed_text).child(this.error))),
+      )
+      .child(this.busy ? h_flex().flex_none().justify_end().text_size(12).text_color(k.muted).child("working…") : footer(k, hints));
   }
 }

@@ -3,12 +3,14 @@
 // `loop` values worked out once and transitions started once.
 
 import { View, div, svg, PathBuilder } from "gpui-kit";
-import { v_flex } from "gpui-base";
-import { keys, theme } from "herdr";
+import { v_flex, h_flex } from "gpui-base";
+import { keys, theme, run } from "herdr";
+import { look, button } from "./look.js";
 import { SIZE, STRETCHES } from "./outline.js";
 import Trail from "./trail.js";
 
-const WIDTH = 200, SCALE = WIDTH / SIZE[0], HEIGHT = SIZE[1] * SCALE;
+// The ram sits in the design's 120 px logo tile.
+const TILE = 120, WIDTH = 92, SCALE = WIDTH / SIZE[0], HEIGHT = SIZE[1] * SCALE;
 
 // The entrance, in ms: lines by 2300, filled by 3400, then the lines sink in and the light takes over.
 const FILLED = 3300, SUNK = 4100;
@@ -40,8 +42,8 @@ const LINES = STRETCHES.map(({ group, at, points }) => {
     horn: group === "horn",
     drawn: Math.round(start + span * rise(at, 0, 1)),
     light: lap((ms) => crest(ms, from, length, at)),
-    line: stroke(points, 1.3),
-    glow: stroke(points, 3.6),
+    line: stroke(points, 1),
+    glow: stroke(points, 2.6),
   };
 });
 
@@ -86,24 +88,26 @@ export default class Start extends View {
       }));
   }
 
-  ram(t) {
-    const colors = { horn: t.accent, hornLight: t.accent_text_soft ?? t.accent, face: t.foreground };
+  ram(k) {
+    const colors = { horn: k.accent, hornLight: k.accent_text, face: k.foreground };
     const shape = (name, color, delay) => div().id(`ram-${name}`).absolute().inset_0().opacity(this.stage === "before" ? 0 : 1).transition("opacity", { duration: 1100, delay, easing: "ease-in-out" })
       .child(svg(`mods/start/${name}.svg`).w(WIDTH).h(HEIGHT).text_color(color).loop("opacity", { from: 0.9, to: 1, period: 5200 }));
     return div().relative().w(WIDTH).h(HEIGHT).flex_none().loop("top", { from: 0, to: -3, period: 5200 })
-      .child(shape("horns", t.accent, 2200))
-      .child(shape("face", t.foreground, 2400))
+      .child(shape("horns", k.accent, 2200))
+      .child(shape("face", k.foreground, 2400))
       .when(this.stage !== "alive", (el) => el.child(this.entrance(colors)))
       .when(this.stage !== "before", (el) => el.child(this.travelling(colors)))
-      .when(this.stage === "alive", (el) => el.child(svg("mods/start/lids.svg").absolute().w(WIDTH).h(HEIGHT).text_color(t.foreground).loop("opacity", { values: BLINK, period: BLINKS })));
+      .when(this.stage === "alive", (el) => el.child(svg("mods/start/lids.svg").absolute().w(WIDTH).h(HEIGHT).text_color(k.foreground).loop("opacity", { values: BLINK, period: BLINKS })));
   }
 
+  // The Start board: the logo tile on the accent's wash, the caption, and New space.
   render() {
-    const t = theme();
+    const k = look(theme());
     return div().relative().size_full().overflow_hidden()
       .child(div().absolute().inset_0().child(this.trail))
-      .child(v_flex().absolute().inset_0().items_center().justify_center().gap(22)
-        .child(this.ram(t))
-        .child(div().text_size(13).text_color(t.dim).child(hint())));
+      .child(v_flex().absolute().inset_0().items_center().justify_center().gap(16)
+        .child(h_flex().size(TILE).flex_none().items_center().justify_center().rounded(40).bg(k.accent_text_soft).child(this.ram(k)))
+        .child(div().text_size(13).text_color(k.text_secondary).child(hint()))
+        .child(button(k, "start-new-space", "New space", "primary", { icon: "mods/workspace-chrome/icons/heroicons/plus.svg", onClick: () => run("space.new") }).font_semibold()));
   }
 }

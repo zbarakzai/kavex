@@ -8,9 +8,13 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, spaces, shared, setShared, layout } from "herdr";
-import { look, groupHue, tabHue } from "./look.js";
+import { run, props, closeOverlay, openOverlay, theme, keys, spaces, shared, setShared, layout, window } from "herdr";
+import { look, groupHue, tabHue, kx, menuItem, menuSeparator, inputFrame, MONO } from "./look.js";
 import { HUES, firstAmongGroups, leastUsed, moves } from "./groups.js";
+
+// The swatches in the design's order. Saves keep "violet", which shows as rose.
+const SWATCHES = ["blue", "teal", "violet"];
+const H = (name) => `mods/workspace-chrome/icons/heroicons/${name}.svg`;
 
 const groups = () => shared("tab.groups") ?? {};
 const edit = (id, change) => setShared("tab.groups", { ...groups(), [id]: { ...groups()[id], ...change } });
@@ -37,8 +41,31 @@ function without(tabs) {
   return Object.fromEntries(left.filter(([, g]) => g.tabs.length));
 }
 
-// The key bound to a command, for the hint on the right.
-const shortcut = (name) => keys().find((k) => k.section === "global" && k.action === name)?.keys ?? "";
+// The key bound to a command, as people press it: "Ctrl+Shift+G", "⌃⇧G" on a Mac.
+function shortcut(name) {
+  const k = keys().find((b) => b.section === "global" && b.action === name);
+  if (!k?.keys.trim()) return "";
+  const mac = window()?.platform === "macos";
+  const names = mac ? { ctrl: "⌃", alt: "⌥", shift: "⇧", cmd: "⌘", fn: "fn" } : { ctrl: "Ctrl", alt: "Alt", shift: "Shift", cmd: "Super", fn: "Fn" };
+  const alias = { secondary: mac ? "cmd" : "ctrl", super: "cmd", win: "cmd" };
+  return k.keys.trim().split(/\s+/).map((stroke) => {
+    const parts = stroke.split("-");
+    let key = parts.pop();
+    if (key === "") { key = "-"; parts.pop(); }
+    const held = new Set(parts.map((m) => alias[m.toLowerCase()] ?? m.toLowerCase()));
+    if (/^[A-Z]$/.test(key)) held.add("shift");
+    const label = key.length === 1 ? key.toUpperCase() : key[0].toUpperCase() + key.slice(1).toLowerCase();
+    return [...Object.keys(names).filter((m) => held.has(m)).map((m) => names[m]), label].join(mac ? "" : "+");
+  }).join(" ");
+}
+
+// A menu row as the boards draw it: the kit's item with 10 px sides, its icon in the secondary
+// grey and its shortcut in mono 10.5 (the kit's are muted and 11).
+function item(k, id, { icon, hint, ...rest }) {
+  const tone = rest.disabled ? k.text_faint : rest.danger ? k.failed_text : k.text_secondary;
+  return menuItem(k, id, { ...rest, glyph: rest.glyph ?? (icon ? svg(icon).size(16).flex_none().text_color(tone) : null) }).px(10)
+    .when(Boolean(hint), (el) => el.child(div().flex_none().font_family(MONO).text_size(10.5).text_color(k.muted).child(hint)));
+}
 
 export default class TabMenu extends View {
   init(_props, cx) {
@@ -102,29 +129,29 @@ export default class TabMenu extends View {
     const here = (spaces().find((s) => s.id === p.space)?.tabs ?? []).map((c) => c.id);
     const others = Object.entries(all).filter(([, g]) => g.tabs.some((id) => here.includes(id)) && !tabs.every((id) => g.tabs.includes(id)));
     return [
-      ...(one ? [{ icon: "rename", label: "Rename", act: () => run("tab.rename", { id: tabs[0] }), key: "tab.rename" }] : []),
-      { icon: "heroicons/square-3-stack-3d", label: one ? "New group" : `Group ${tabs.length} tabs`, keep: true, act: (cx) => this.draft(cx), key: "tabs.group" },
+      ...(one ? [{ icon: kx("pencil"), label: "Rename", act: () => run("tab.rename", { id: tabs[0] }), key: "tab.rename" }] : []),
+      { icon: H("square-3-stack-3d"), label: one ? "New group" : `Group ${tabs.length} tabs`, keep: true, act: (cx) => this.draft(cx), key: "tabs.group" },
       ...others.map(([id, g]) => ({ dot: groupHue(look(theme()), g.color).text, label: `Add to ${g.name || "group"}`, act: () => this.join(id) })),
-      ...(inGroup ? [{ icon: "minus", label: one ? "Remove from group" : "Remove from groups", act: () => setShared("tab.groups", without(tabs)) }] : []),
-      { line: true, icon: "plus", label: "New tab", act: () => run("tab.new", { space: p.space }), key: "tab.new" },
-      { icon: "close", label: one ? "Close" : `Close ${tabs.length} tabs`, act: () => tabs.forEach((id) => run("tab.close", { id })), key: "tab.close" },
+      ...(inGroup ? [{ icon: kx("minus"), label: one ? "Remove from group" : "Remove from groups", act: () => setShared("tab.groups", without(tabs)) }] : []),
+      { line: true, icon: H("plus"), label: "New tab", act: () => run("tab.new", { space: p.space }), key: "tab.new" },
+      { icon: H("x-mark"), label: one ? "Close" : `Close ${tabs.length} tabs`, act: () => tabs.forEach((id) => run("tab.close", { id })), key: "tab.close" },
     ];
   }
 
   groupRows(g) {
     const count = g.tabs.length, id = this.group;
     return [
-      { icon: "plus", label: "New tab in group", act: () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512, props: { group: id } }) },
-      { icon: g.folded ? "chevron-down" : "chevron-right", label: g.folded ? "Unfold" : "Fold", act: () => edit(id, { folded: !g.folded }), key: "tabs.fold" },
-      { icon: "minus", label: "Ungroup", act: () => { const { [id]: _, ...rest } = groups(); setShared("tab.groups", rest); } },
+      { icon: H("plus"), label: "New tab in group", act: () => openOverlay({ mod: "new-menu", kind: "popup", width: 280, height: 512, props: { group: id } }) },
+      { icon: H(g.folded ? "chevron-down" : "chevron-right"), label: g.folded ? "Unfold" : "Fold", act: () => edit(id, { folded: !g.folded }), key: "tabs.fold" },
+      { icon: kx("minus"), label: "Ungroup", act: () => { const { [id]: _, ...rest } = groups(); setShared("tab.groups", rest); } },
       this.closing
-        ? { icon: "close", label: `Close ${count === 1 ? "this tab" : `all ${count} tabs`}`, danger: true, act: () => g.tabs.forEach((tab) => run("tab.close", { id: tab })) }
-        : { icon: "close", label: "Close group", keep: true, act: () => { this.closing = true; } },
+        ? { icon: H("x-mark"), label: `Close ${count === 1 ? "this tab" : `all ${count} tabs`}`, danger: true, act: () => g.tabs.forEach((tab) => run("tab.close", { id: tab })) }
+        : { icon: H("x-mark"), label: "Close group", keep: true, act: () => { this.closing = true; } },
     ];
   }
 
   draftRows() {
-    return [{ icon: "heroicons/square-3-stack-3d", label: "Create group", hint: "Enter", keep: true, act: () => this.create() }];
+    return [{ icon: H("square-3-stack-3d"), label: "Create group", hint: "Enter", keep: true, act: () => this.create() }];
   }
 
   choose(row, cx) {
@@ -133,16 +160,19 @@ export default class TabMenu extends View {
     cx.notify();
   }
 
+  // Three 16 px dots and "no color"; the chosen one is ringed in the foreground, 2 px out.
   swatches(k, on, pick, label) {
-    const swatch = (id, color, ring, mark) => h_flex().id(`color-${id}`).size(24).flex_none().items_center().justify_center().rounded(12).border(2).border_color(ring).hover((s) => s.bg(k.hover))
+    const swatch = (id, color, chosen, mark) => h_flex().id(`color-${id}`).size(22).flex_none().items_center().justify_center().rounded(11)
+      .border(1.5).border_color(chosen ? k.foreground : k.clear).cursor_pointer()
+      .when(!chosen, (el) => el.hover((s) => s.border_color(k.hover_strong)))
       .on_click((_e, cx) => { pick(color); cx.notify(); }).child(mark);
-    return h_flex().h(34).pl(5).pr(8).gap(4).items_center()
-      .children(HUES.map((c) => swatch(c, c, on === k.groups[c] ? k.groups[c].text : k.clear, div().size(14).rounded(7).bg(k.groups[c].text))))
-      .child(swatch("none", null, on === null ? k.muted : k.clear, div().relative().size(14).rounded(7).bg(k.background)
+    return h_flex().h(34).pl(7).pr(10).gap(4).flex_none().items_center()
+      .children(SWATCHES.map((c) => swatch(c, c, on === k.groups[c], div().size(16).rounded(8).bg(k.groups[c].text))))
+      .child(swatch("none", null, on === null, div().relative().size(16).rounded(8)
         // The icon's art has a margin: at this size its ring is the dot's edge.
-        .child(svg("mods/workspace-chrome/icons/no-color.svg").absolute().left(-2).top(-2).size(18).text_color(on === null ? k.foreground : k.muted))))
+        .child(svg("mods/workspace-chrome/icons/no-color.svg").absolute().left(-2).top(-2).size(20).text_color(k.muted))))
       .child(div().flex_1())
-      .child(div().flex_none().text_size(11).text_color(k.dim).child(label));
+      .child(div().flex_none().text_size(12).text_color(k.muted).child(label));
   }
 
   // The tabs' color: null when they have none, undefined when they differ.
@@ -151,33 +181,30 @@ export default class TabMenu extends View {
     return hues.every((hue) => hue === hues[0]) ? hues[0] : undefined;
   }
 
-  row(row, i, list, t) {
-    return v_flex()
-      .when(row.line && i > 0, (el) => el.child(div().mx(7).my(4).h(1).bg(t.border)))
-      .child(h_flex().id(`tm-${i}`).h(31).px(8).gap(9).rounded(7).items_center().justify_between()
-        .text_color(row.danger ? (t.failed ?? t.blocked) : t.foreground)
-        .when(i === this.at && !this.group && !this.making, (el) => el.bg(t.selected))
-        .hover((s) => s.bg(t.hover))
-        .on_click((_e, cx) => this.choose(row, cx))
-        .child(row.dot
-          ? h_flex().size(16).flex_none().items_center().justify_center().child(div().size(10).rounded(5).bg(row.dot))
-          : svg(`mods/workspace-chrome/icons/${row.icon}.svg`).size(16).flex_none().text_color(row.danger ? (t.failed ?? t.blocked) : t.muted))
-        .child(div().flex_1().truncate().child(row.label))
-        .child(div().flex_none().text_size(11).text_color(t.dim).child(row.hint ?? (row.key ? shortcut(row.key) : ""))));
+  row(row, i, k) {
+    return v_flex().flex_none()
+      .when(row.line && i > 0, (el) => el.child(menuSeparator(k)))
+      .child(item(k, `tm-${i}`, {
+        icon: row.icon, label: row.label, danger: row.danger,
+        // A group's dot, in the 16 px an icon takes.
+        glyph: row.dot ? h_flex().size(16).flex_none().items_center().justify_center().child(div().size(9).rounded(5).bg(row.dot)) : null,
+        selected: i === this.at && !this.group && !this.making,
+        hint: row.hint ?? (row.key ? shortcut(row.key) : ""),
+        onClick: (_e, cx) => this.choose(row, cx),
+      }));
   }
 
   render(cx) {
-    const t = theme(), k = look(t), tabs = props()?.tabs ?? [];
+    const k = look(theme()), tabs = props()?.tabs ?? [];
     const g = this.group ? groups()[this.group] : null, naming = g ?? this.making;
     const list = this.group ? (g ? this.groupRows(g) : []) : this.making ? this.draftRows() : this.tabRows();
-    const divider = div().mx(7).my(4).h(1).bg(t.border);
     // A pick colors the name and fills the tabs. None clears the tabs; a name always has a color.
     const pick = (c) => {
       const change = c ? { color: c, fill: true } : { fill: false };
       if (this.making) Object.assign(this.making, change);
       else edit(this.group, change);
     };
-    return v_flex().id("tab-menu").track_focus(this.handle).w_full().min_h(0).p(5).text_size(12.8)
+    return v_flex().id("tab-menu").track_focus(this.handle).w_full().min_h(0).p(6).text_size(13)
       .on_key_down((e, cx) => {
         if (e.key === "escape") closeOverlay(props().overlay);
         else if (this.group || this.making) return;
@@ -188,12 +215,14 @@ export default class TabMenu extends View {
         cx.notify();
       })
       .when(Boolean(naming), (el) => el
-        .child(div().p(3).child(Input.new(this.input).h(32).px(9).rounded(7).border_1().border_color(t.input).bg(t.background).text_size(12.8).text_color(t.foreground)))
+        .child(div().p(4).flex_none().child(inputFrame(k, { focused: true })
+          .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(k.foreground))))
         .child(this.swatches(k, naming.fill ? groupHue(k, naming.color) : null, pick, "Group color"))
-        .child(divider))
+        // A draft's one row sits right under its colors.
+        .when(!this.making, (el) => el.child(menuSeparator(k))))
       .when(!naming && !this.group, (el) => el
         .child(this.swatches(k, this.tabColor(k, tabs), (c) => paint(tabs, c), tabs.length === 1 ? "Tab color" : "Tab colors"))
-        .child(divider))
-      .children(list.map((row, i) => this.row(row, i, list, t)));
+        .child(menuSeparator(k)))
+      .children(list.map((row, i) => this.row(row, i, k)));
   }
 }

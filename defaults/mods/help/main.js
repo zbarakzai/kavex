@@ -4,6 +4,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { keys, props, closeOverlay, theme } from "herdr";
+import { look, dialogTitle, inputFrame, MONO } from "./look.js";
 
 const GROUPS = [
   ["spaces", /^space\./],
@@ -31,13 +32,15 @@ export default class Help extends View {
     this.handle = cx.focus_handle();
   }
 
+  // The Keybinds board: the dialog's title and Esc cap, the filter field, then each group's
+  // caption over rows of the keys (mono, the accent's text color) and what they do.
   render(cx) {
-    const t = theme();
+    const k = look(theme());
     const f = this.filter.toLowerCase();
-    const all = keys().filter((k) => !f || k.keys.includes(f) || label(k.action).includes(f));
+    const all = keys().filter((b) => !f || b.keys.includes(f) || label(b.action).includes(f));
     const seen = new Set();
     const groups = GROUPS.map(([name, re]) => {
-      const rows = all.filter((k) => !seen.has(k) && re.test(k.action) && (seen.add(k) || true));
+      const rows = all.filter((b) => !seen.has(b) && re.test(b.action) && (seen.add(b) || true));
       return [name, rows];
     }).filter(([, rows]) => rows.length > 0);
     return v_flex()
@@ -48,39 +51,31 @@ export default class Help extends View {
       })
       .size_full()
       .min_h(0)
-      .p(18)
+      .p(20)
       .gap(14)
-      .text_size(12)
-      .child(
-        h_flex()
-          .h(22)
-          .items_center()
-          .justify_between()
-          .child(div().text_size(15).font_semibold().text_color(t.foreground).child("Keybinds"))
-          .child(div().text_size(11).text_color(t.dim).child("Esc")),
-      )
-      .child(Input.new(this.input).h(36).flex_none().px(10).rounded(9).border_1().border_color(t.accent).bg(t.background).text_size(12.8).text_color(t.foreground))
+      .text_size(13)
+      .child(dialogTitle(k, "Keybinds"))
+      .child(inputFrame(k, { focused: true }).flex_none()
+        .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(k.foreground)))
       .child(
         v_flex()
           .flex_1()
           .min_h(0)
           .overflow_y_scrollbar()
-          .py(2)
-          .gap(10)
           .children(
             groups.map(([name, rows]) =>
               v_flex()
-                .gap(2)
-                .child(div().text_size(11.5).font_medium().text_color(t.dim).child(name))
+                .flex_none()
+                .child(h_flex().h(26).px(10).items_center().text_size(12).text_color(k.muted).child(name))
                 .children(
-                  rows.map((k) =>
+                  rows.map((b) =>
                     h_flex()
-                      .h(32)
-                      .px(8)
-                      .rounded(7)
+                      .h(28)
+                      .px(10)
+                      .flex_none()
                       .items_center()
-                      .child(div().w(190).text_color(t.accent).child(k.keys + (k.section !== "global" ? `  (${k.section})` : "")))
-                      .child(div().text_color(t.foreground).child(label(k.action))),
+                      .child(div().w(220).flex_none().truncate().font_family(MONO).text_size(12).text_color(k.accent_text).child(b.keys + (b.section !== "global" ? `  (${b.section})` : "")))
+                      .child(div().flex_1().min_w(0).truncate().text_color(k.text_secondary).child(label(b.action))),
                   ),
                 ),
             ),

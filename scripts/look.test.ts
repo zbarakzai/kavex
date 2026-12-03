@@ -8,7 +8,7 @@ mock.module("gpui-kit", () => ({ div: element, image: element, svg: element }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element }));
 mock.module("herdr", () => ({ layout: () => null, run: () => {}, shared: () => null }));
 const { look, groupHue } = await import("../defaults/mods/spaces/look.js");
-const { DOTS } = await import("../defaults/mods/agents/loader.js");
+const { TURN } = await import("../defaults/mods/agents/loader.js");
 const { fileIconPath, folderIconPath } = await import("../defaults/mods/files/filetypes.js");
 
 const root = fileURLToPath(new URL("../defaults/", import.meta.url));
@@ -19,7 +19,7 @@ const plain = Object.fromEntries(["background", "canvas", "chrome", "surface", "
   "accent", "accent_foreground", "working", "blocked", "done", "idle", "unknown", ...Array.from({ length: 16 }, (_, i) => `ansi${i}`)].map((name) => [name, "#123456"]));
 
 test("every mod's look.js is the same file", () => {
-  const copies = [...readdirSync(join(root, "mods")).map((mod) => join(root, "mods", mod, "look.js")), join(root, "frame/settings/look.js")].filter(existsSync).map((path) => readFileSync(path, "utf8"));
+  const copies = [...readdirSync(join(root, "mods")).map((mod) => join(root, "mods", mod, "look.js")), join(root, "frame/settings/look.js"), join(root, "frame/palette/look.js"), join(root, "frame/welcome/look.js"), join(root, "frame/whatsnew/look.js"), join(root, "frame/feedback/look.js")].filter(existsSync).map((path) => readFileSync(path, "utf8"));
   expect(copies.length).toBeGreaterThan(1);
   expect(new Set(copies).size).toBe(1);
 });
@@ -34,39 +34,40 @@ test("Customize and the footer keep the same skills.js", () => {
   expect(readFileSync(join(root, "mods/customize/skills.js"), "utf8")).toBe(readFileSync(join(root, "mods/workspace-chrome/skills.js"), "utf8"));
 });
 
-test("every copy of the loader is the same file, and nothing still spins", () => {
+test("every copy of the loader is the same file, and only the loader and the ring spin", () => {
   const mods = readdirSync(join(root, "mods")).map((mod) => join(root, "mods", mod));
   const screens = [...mods, join(root, "frame/settings")];
   const copies = screens.map((dir) => join(dir, "loader.js")).filter(existsSync);
   expect(copies.length).toBe(12);
   expect(new Set(copies.map((path) => readFileSync(path, "utf8"))).size).toBe(1);
   for (const dir of screens) {
-    for (const file of readdirSync(dir).filter((name) => name.endsWith(".js"))) expect(readFileSync(join(dir, file), "utf8"), `${dir}/${file}`).not.toContain(".spin(");
+    for (const file of readdirSync(dir).filter((name) => name.endsWith(".js") && name !== "loader.js" && name !== "look.js")) expect(readFileSync(join(dir, file), "utf8"), `${dir}/${file}`).not.toContain(".spin(");
   }
 });
 
-test("the loader's bright dot steps around the edge, the rest stay readable, in the theme's color", () => {
-  expect(DOTS.map((row: number[][]) => row.length)).toEqual([1, 2, 3, 4]);
-  const dots = DOTS.flat() as number[][], middle = DOTS[2][1] as number[], edge = dots.filter((values) => values !== middle);
-  expect(edge.length).toBe(9);
-  expect(new Set(middle).size).toBe(1);
-  expect(dots.flat().every((value) => value >= 0.26 && value <= 1)).toBe(true);
-  for (const values of edge) expect(Math.max(...values)).toBe(1);
-  for (let stop = 0; stop < middle.length; stop += 1) expect(edge.filter((values) => values[stop] === 1).length).toBe(1);
+test("the loader turns once a second and takes its color from the theme", () => {
+  expect(TURN).toBe(1000);
   expect(readFileSync(join(root, "mods/agents/loader.js"), "utf8")).not.toMatch(/#[0-9a-f]{3,8}\b/i);
+  for (let p = 1; p <= 100; p += 1) expect(existsSync(join(root, `mods/workspace-chrome/icons/ring/arc-${p}.svg`)), `arc-${p}`).toBe(true);
 });
 
 test("the kavex theme's values come through untouched", () => {
   const k = look(kavex.colors);
-  expect(k.panel).toBe("#0E0E0E");
-  expect([k.row_name, k.row_pressed, k.row_active_hover, k.row_dragging, k.row_ring]).toEqual(["#E2E2E2", "#202020", "#282828", "#262626", "#333333"]);
-  expect(k.status.blocked).toEqual({ label: "NEEDS YOU", bg: "#EC6F3E2E", fg: "#F5A27E", dot: "#EC6F3E" });
-  expect(k.status.queued).toEqual({ label: "QUEUED", bg: "#FFFFFF0D", fg: "#9A9A9A", dot: "#4A4A4A" });
+  expect(k.panel).toBe("#181818");
+  expect([k.row_name, k.row_selected_strong, k.hover, k.row_ring, k.accent]).toEqual(["#EDEDED", "#222222", "#1A1A1A", "#8F7BFF", "#8F7BFF"]);
+  expect(k.status.blocked).toEqual({ label: "NEEDS YOU", word: "Needs you", bg: "#FFC94D24", fg: "#FFD778", dot: "#FFC94D" });
+  expect(k.status.failed).toEqual({ label: "FAILED", word: "Failed", bg: "#FF7A7A21", fg: "#FF7A7A", dot: "#FF7A7A" });
+  expect([k.solid, k.solid_foreground, k.agent_ring_arc_high, k.rail]).toEqual(["#FFFFFF", "#101010", "#FFC94D", "#383838"]);
+});
+
+test("the light theme carries the design's light values", () => {
+  const light = look(JSON.parse(readFileSync(join(root, "themes/kavex-light.json"), "utf8")).colors);
+  expect([light.canvas, light.surface, light.accent, light.blocked, light.solid, light.group_rose]).toEqual(["#EFEEEA", "#FFFFFF", "#6A55E6", "#E09A00", "#1A1A1A", "#C8457A"]);
 });
 
 test("no color is missing under a theme without the design's names", () => {
   const k = look(plain);
-  const colors = Object.entries({ ...k, ...Object.fromEntries(Object.entries(k.status).flatMap(([name, s]) => Object.entries(s).filter(([part]) => part !== "label").map(([part, value]) => [`${name}.${part}`, value]))) }).filter(([name]) => name !== "status" && name !== "groups");
+  const colors = Object.entries({ ...k, ...Object.fromEntries(Object.entries(k.status).flatMap(([name, s]) => Object.entries(s).filter(([part]) => part !== "label" && part !== "word").map(([part, value]) => [`${name}.${part}`, value]))) }).filter(([name]) => name !== "status" && name !== "groups");
   for (const [name, value] of colors) expect(value, name).toMatch(/^#[0-9a-f]{6}([0-9a-f]{2})?$/i);
 });
 
@@ -87,13 +88,14 @@ test("no framed overlay paints its own background over the rounded frame", () =>
   for (const screen of screens) expect(readFileSync(join(root, screen, "main.js"), "utf8"), screen).not.toContain(".bg(t.popover)");
 });
 
-test("a group saved under an old color keeps the nearest of the three, never orange", () => {
+test("a group saved under an old color keeps the nearest of the three, never the accent or amber", () => {
   const k = look(kavex.colors);
-  expect(groupHue(k, "violet").text).toBe("#B9A8F7");
-  expect(groupHue(k, "ansi4").text).toBe("#8C9CF5");
-  expect(groupHue(k, "ansi2").text).toBe("#6FCFAE");
-  expect(groupHue(k, "ansi3").text).toBe("#8C9CF5");
-  expect(groupHue(k, "#ff0000").tint).toBe("#8C9CF512");
+  expect(groupHue(k, "violet").text).toBe("#F48FB1");
+  expect(groupHue(k, "rose").text).toBe("#F48FB1");
+  expect(groupHue(k, "ansi4").text).toBe("#6EA8FF");
+  expect(groupHue(k, "ansi2").text).toBe("#62D2B4");
+  expect(groupHue(k, "ansi3").text).toBe("#6EA8FF");
+  expect(groupHue(k, "#ff0000").tint).toBe("#6EA8FF24");
 });
 
 test("Symbols resolves file names before suffixes, and longer suffixes first", () => {

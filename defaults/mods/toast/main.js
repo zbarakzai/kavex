@@ -5,32 +5,44 @@
 import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { props, closeOverlay, run, theme } from "herdr";
+import { look } from "./look.js";
 
-const DOT = { error: "blocked", warning: "working", success: "done", info: "accent" };
+// The leading dot's color by level. An agent's own toasts say what it did: one that needs you
+// comes as an error and is amber, the only thing that is; one that finished comes as info.
+function dot(k, p) {
+  if (p.action?.name === "agent.focus") return p.level === "error" ? k.status.blocked.dot : k.status.done.dot;
+  return { error: k.status.failed.dot, warning: k.status.blocked.dot, success: k.status.done.dot }[p.level] ?? k.text_secondary;
+}
 
 export default class Toast extends View {
   render(cx) {
-    const t = theme();
+    const k = look(theme());
     const p = props() ?? {};
     return h_flex()
       .id("toast")
       .size_full()
-      .px(18)
+      .min_h(56)
+      .px(16)
+      .py(12)
       .gap(12)
       .items_center()
+      .rounded(14)
       .cursor_pointer()
-      .hover((s) => s.bg(t.hover))
+      .hover((s) => s.bg(k.hover))
       .on_click(() => {
         if (p.action?.name) run(p.action.name, p.action.args ?? {});
         closeOverlay(p.overlay);
       })
-      .child(p.icon ? image(p.icon).w(18).h(18).flex_none() : div().size(8).rounded(4).flex_none().bg(t[DOT[p.level] ?? "accent"]))
+      .child(h_flex().size(20).flex_none().items_center().justify_center()
+        .child(p.icon ? image(p.icon).w(18).h(18).flex_none() : div().size(8).rounded(4).flex_none().bg(dot(k, p))))
       .child(
         v_flex()
           .flex_1()
+          .min_w(0)
+          .gap(2)
           .overflow_hidden()
-          .child(div().truncate().font_semibold().text_size(13).text_color(t.foreground).child(p.title ?? ""))
-          .when(Boolean(p.body), (el) => el.child(div().truncate().text_size(12).text_color(t.muted).child(p.body ?? ""))),
+          .child(div().truncate().font_semibold().text_size(13).text_color(k.foreground).child(p.title ?? ""))
+          .when(Boolean(p.body), (el) => el.child(div().truncate().text_size(12).text_color(k.muted).child(p.body ?? ""))),
       );
   }
 }

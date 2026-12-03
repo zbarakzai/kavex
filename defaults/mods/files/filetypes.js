@@ -1,5 +1,6 @@
 // Files and Changes keep identical helpers so each mod can load within its own folder.
-import { image } from "gpui-kit";
+import { svg } from "gpui-kit";
+import { kx } from "./look.js";
 import theme from "./symbols-theme.js";
 
 function lowercaseKeys(associations) {
@@ -19,6 +20,8 @@ function iconPath(id) {
   return "mods/files/symbols/" + iconDefinitions[id].iconPath.slice(2);
 }
 
+// The Symbols theme's full-color icon for a file or folder name. The panels draw the design's
+// outline icon instead (`fileIcon`); scripts/look.test.ts still checks this mapping and its assets.
 export function fileIconPath(path) {
   const name = leaf(path);
   if (Object.hasOwn(fileNames, name)) return iconPath(fileNames[name]);
@@ -36,10 +39,24 @@ export function folderIconPath(path) {
   return iconPath(Object.hasOwn(folderNames, name) ? folderNames[name] : theme.folder);
 }
 
-export function fileIcon(path) {
-  return image(fileIconPath(path)).size(16).flex_none();
+// One outline shape for every file, tinted by its type; any other type is grey.
+const TINTS = {
+  __proto__: null,
+  md: (k) => k.groups.blue.text, markdown: (k) => k.groups.blue.text, mdx: (k) => k.groups.blue.text,
+  rs: (k) => k.ansi3,
+  json: (k) => k.groups.teal.text, jsonc: (k) => k.groups.teal.text,
+  lock: (k) => k.text_faint,
+};
+
+export function fileTint(path, k) {
+  const name = leaf(path), dot = name.lastIndexOf(".");
+  return (dot > 0 && TINTS[name.slice(dot + 1)]?.(k)) || k.muted;
 }
 
-export function folderIcon(path) {
-  return image(folderIconPath(path)).size(16).flex_none();
+export function fileIcon(path, k) {
+  return svg(kx("file")).size(16).flex_none().text_color(fileTint(path, k));
+}
+
+export function folderIcon(k) {
+  return svg(kx("folder")).size(16).flex_none().text_color(k.text_secondary);
 }

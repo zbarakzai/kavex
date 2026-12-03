@@ -8,6 +8,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { commands, layout, layouts, keys, run, theme, props, closeOverlay, openOverlay, shared, window as win } from "herdr";
+import { inputFrame, keycap, kx, look } from "./look.js";
 
 // The list keeps one height while you move: rows and group titles have fixed
 // heights, and the window shows as many as fit in LIST_H.
@@ -193,8 +194,9 @@ export default class Palette extends View {
       .sort((a, b) => b.score - a.score || (rank(a.e) < 0 ? 99 : rank(a.e)) - (rank(b.e) < 0 ? 99 : rank(b.e)));
   }
 
-  title(t, text, hits, on) {
-    if (!hits?.length) return div().text_color(on ? t.foreground : t.muted).child(text);
+  // The title with the letters you typed in the accent's text color.
+  title(k, text, hits) {
+    if (!hits?.length) return div().truncate().child(text);
     const parts = [];
     let cur = "";
     let lit = false;
@@ -208,11 +210,11 @@ export default class Palette extends View {
       cur += ch;
     });
     if (cur) parts.push([cur, lit]);
-    return h_flex().children(parts.map(([s, h]) => div().text_color(h ? t.accent : on ? t.foreground : t.muted).when(h, (d) => d.font_semibold()).child(s.replace(/ /g, "\u00a0"))));
+    return h_flex().min_w(0).overflow_hidden().children(parts.map(([s, h]) => div().flex_none().when(h, (d) => d.font_semibold().text_color(k.accent_text)).child(s.replace(/ /g, " "))));
   }
 
   render() {
-    const t = theme();
+    const k = look(theme());
     const rows = this.rows();
     const bound = keys();
     this.at = Math.min(this.at, Math.max(0, rows.length - 1));
@@ -236,8 +238,7 @@ export default class Palette extends View {
       if (sel.row + ROW_H > this.scroll + LIST_H) this.scroll = sel.row + ROW_H - LIST_H;
     }
     this.scroll = Math.max(0, Math.min(this.scroll, this.maxScroll));
-    const key = (k) =>
-      h_flex().gap(3).children(keyParts(k).map((p) => div().px(5).rounded(4).border_1().border_color(t.border).bg(t.raised).text_size(11).text_color(t.dim).child(p)));
+    const caps = (combo) => h_flex().flex_none().gap(3).children(keyParts(combo).map((p) => keycap(k, p)));
     // In a scrolling list each item is placed at its edges from the model
     // above, not stacked: GPUI rounds every height to whole pixels, and a
     // stack of rounded heights drifts away from the model (19 px at zoom 1.3
@@ -250,26 +251,25 @@ export default class Palette extends View {
     const list = [];
     rows.forEach((r, i) => {
       const { head, title, row } = tops[i];
-      if (head && visible(title, row)) list.push(place(h_flex(), title, row).px(14).pb(4).items_end().text_size(11).font_semibold().text_color(t.dim).child(r.head));
+      if (head && visible(title, row)) list.push(place(h_flex(), title, row).px(10).items_center().text_size(12).text_color(k.muted).child(r.head));
       if (!visible(row, row + ROW_H)) return;
       const on = i === this.at;
-      const k = keyOf(r.e, bound);
+      const combo = keyOf(r.e, bound);
       list.push(
         place(h_flex(), row, row + ROW_H)
           .id(`pl-${i}`)
-          .mx(6)
           .px(10)
           .gap(10)
           .items_center()
-          .rounded(7)
+          .rounded(9)
           .cursor_pointer()
-          .text_size(12.8)
-          .when(on, (el) => el.bg(t.selected))
-          .hover((s) => s.bg(t.hover))
+          .text_color(on ? k.foreground : k.text_secondary)
+          .when(on, (el) => el.bg(k.pill))
+          .when(!on, (el) => el.hover((s) => s.bg(k.hover).text_color(k.foreground)))
           .on_click(() => this.go(r.e))
-          .child(div().flex_1().min_w(0).child(this.title(t, r.e.title, r.hits, on)))
-          .when(Boolean(this.query), (el) => el.child(div().text_size(11.5).text_color(t.dim).child(r.e.group)))
-          .when(Boolean(k), (el) => el.child(key(k))),
+          .child(div().flex_1().min_w(0).child(this.title(k, r.e.title, r.hits)))
+          .when(Boolean(this.query), (el) => el.child(div().flex_none().text_size(12).text_color(k.muted).child(r.e.group)))
+          .when(Boolean(combo), (el) => el.child(caps(combo))),
       );
     });
     return v_flex()
@@ -277,41 +277,35 @@ export default class Palette extends View {
       .track_focus(this.handle)
       .w_full()
       .min_h(0)
-      .p(18)
-      .gap(10)
+      .p(10)
+      .gap(6)
+      .text_size(13)
       .on_key_down((e, cx) => {
-        const k = e.key;
-        if (k === "escape") return this.close();
+        const key = e.key;
+        if (key === "escape") return this.close();
         // Stops at the ends: wrapping jumps out of sight.
-        if (k === "down") this.at = Math.min(this.at + 1, rows.length - 1);
-        else if (k === "up") this.at = Math.max(this.at - 1, 0);
-        else if (k === "pagedown") this.at = Math.min(this.at + SHOWN, rows.length - 1);
-        else if (k === "pageup") this.at = Math.max(this.at - SHOWN, 0);
+        if (key === "down") this.at = Math.min(this.at + 1, rows.length - 1);
+        else if (key === "up") this.at = Math.max(this.at - 1, 0);
+        else if (key === "pagedown") this.at = Math.min(this.at + SHOWN, rows.length - 1);
+        else if (key === "pageup") this.at = Math.max(this.at - SHOWN, 0);
         else return;
         cx.stop_propagation();
         cx.notify();
       })
       .child(
-        h_flex()
-          .h(36)
+        inputFrame(k, { focused: true })
+          .h(42)
+          .px(12)
           .flex_none()
-          .px(10)
-          .gap(10)
-          .items_center()
-          .rounded(9)
-          .border_1()
-          .border_color(t.accent)
-          .bg(t.background)
-          .child(svg("mods/workspace-chrome/icons/command.svg").size(16).text_color(t.dim))
-          .child(Input.new(this.input).flex_1().h_full().text_size(12.8).text_color(t.foreground))
-          .child(div().text_size(11).text_color(t.dim).child("Esc")),
+          .child(svg(kx("cmd")).size(16).flex_none().text_color(k.muted))
+          .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(k.foreground))
+          .child(keycap(k, "Esc")),
       )
       .child(
         rows.length
           ? div()
               .id("palette-rows")
               .relative()
-              .mb(6)
               .when(fixed, (el) => el.h(LIST_H).overflow_hidden())
               .on_scroll_wheel((e, cx) => {
                 // Wheels report lines, touchpads pixels.
@@ -323,7 +317,7 @@ export default class Palette extends View {
                 cx.notify();
               })
               .children(fixed ? list : [v_flex().children(list)])
-          : div().px(16).py(14).text_size(13).text_color(t.dim).child(`Nothing matches "${this.query}". Places are in the picker.`),
+          : div().px(12).py(22).text_color(k.muted).child(`Nothing matches "${this.query}". Places are in the picker.`),
       );
   }
 }

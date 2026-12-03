@@ -7,7 +7,7 @@ import { spaces, panes, focused, agents, exec, hc, appHome, readTextFile, watchF
 import * as fs from "fs/promises";
 import { MOST_ROWS, buttonAt, fileRows, hunkPatch, lineCount, newFile, parseDiff, signature, splitRows, stackedRows, stepped, wrapSpans } from "./diff.js";
 import { languageOf, painter } from "./tokens.js";
-import { look, spaced, MONO } from "./look.js";
+import { look, soft, MONO, agentLogo, button, iconButton, inputFrame, menuCaption, menuItem, menuSeparator, spinner } from "./look.js";
 import { fileIcon, folderIcon } from "./filetypes.js";
 import { panelHeader } from "./panel.js";
 import { buildTree, filtered, inTreeOrder, jumpList, middle, treeRows } from "./tree.js";
@@ -15,17 +15,21 @@ import { DIFF, READ, SNAPSHOT, chooseBase, parseCounts, parseLog, parseNumstat, 
 
 const SCOPES = [["unstaged", "Unstaged"], ["staged", "Staged"], ["commit", "Commit"], ["branch", "Branch"], ["turn", "Last turn"]];
 const NOTHING = { unstaged: "No unstaged changes", staged: "Nothing staged", commit: "This commit changes no files", branch: "No changes on this branch", turn: "That turn changed nothing" };
-const COLORS = { keyword: "ansi5", string: "ansi2", comment: "dim", function: "ansi4", type: "ansi3", number: "ansi1", literal: "ansi6", key: "ansi4" };
+const COLORS = { keyword: "ansi5", string: "ansi2", comment: "muted", function: "ansi4", type: "ansi3", number: "ansi1", literal: "ansi6", key: "ansi4" };
+const SHUT = "This file's diff is collapsed. Click the row to open it.";
 
-const LINE = 23, GUTTER = 48, MARKER = 18, CODE_RIGHT = 16, CHAR = 6.9;
+// Code is mono 12, 7.2 px a letter. The gutter holds the line's number; split sides have no marker.
+const LINE = 21, GUTTER = 38, SPLIT_GUTTER = 34, MARKER = 18, CODE_RIGHT = 16, CHAR = 7.2;
 // A tile of stripes: its repeat divides LINE, so the lines run on from row to row.
 const STRIPES = 140;
-const FILE_ROW = 40, FILE_BUTTON = 28, FILE_GAP = 2, FILE_END = 8, GAP_ROW = 38, NOTE_ROW = 40, COMMENT_TOP = 46, COMMENT_LINE = 18, TREE_ROW = 28, TREE_WIDTH = 240;
+// A file's header is a card with room above it (but the first) and below it.
+const FILE_CARD = 34, FILE_SPACE = 8, FILE_ROW = FILE_CARD + 2 * FILE_SPACE, FILE_BUTTON = 24, FILE_GAP = 8, FILE_END = 6;
+const GAP_ROW = 26, NOTE_ROW = 32, SHUT_ROW = 36, COMMENT_TOP = 53, COMMENT_LINE = 18, TREE_ROW = 28, TREE_WIDTH = 230;
 // The hunk buttons stay clear of the scrollbar, which takes presses along that edge.
-const SPLITS_AT = 400, TREE_MIN = 140, TREE_STATS_AT = 190, HUNK_BUTTONS = 138, HUNK_MARGIN = 16, PANEL_MIN = 680;
+const SPLITS_AT = 400, TREE_MIN = 140, TREE_STATS_AT = 190, HUNK_BUTTON = 66, HUNK_BUTTONS = 2 * HUNK_BUTTON + 4, HUNK_MARGIN = 16, PANEL_MIN = 680;
 // Codex's tree moves on a spring of 0.5 s and 0.1 bounce: this is that spring as a period and a damping.
 const TREE_SPRING = { response: 370, damping: 0.9 }, TREE_SNAP = { response: 0 }, TREE_SETTLE = 650, TIP_DELAY = 300;
-const JUMP_WIDTH = 360, JUMP_ROW = 28, JUMP_ROWS = 10, UI_CHAR = 7;
+const JUMP_WIDTH = 380, JUMP_ROW = 30, JUMP_ROWS = 10, UI_CHAR = 7;
 const MENU_EASE = { duration: 160, easing: "ease-out" }, MENU_RISE = 6, MENU_REVEAL = 30; // how a dropdown arrives, as the app's own menus do
 // Past either, one file shows at a time. Codex allows 9,000 lines; a long list is slower to lay out here.
 const MOST_LINES = 6000, MOST_FILES = 128, MOST_LISTED = 2000, MOST_UNTRACKED = 300, EXEC_LIMIT = 8 << 20, STUCK = 45000;
@@ -33,19 +37,32 @@ const MOST_LINES = 6000, MOST_FILES = 128, MOST_LISTED = 2000, MOST_UNTRACKED = 
 const commas = (n) => String(n).replace(/\B(?=(\d{3})+$)/g, ",");
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
 const minus = "\u2212";
+// Heroicons where they have the glyph, else the design's own (kx).
 const CONTROL_ICONS = {
   __proto__: null,
-  branch: "git-branch-outline",
+  branch: "kx/branch",
   "find-in-diff": "heroicons/magnifying-glass",
-  "split-view": "split-diff-outline",
-  "file-tree": "file-tree-outline",
+  "split-view": "kx/splitr",
+  "file-tree": "kx/tree",
   more: "heroicons/ellipsis-horizontal",
   search: "heroicons/magnifying-glass",
   "chevron-down": "heroicons/chevron-down",
   "chevron-left": "heroicons/chevron-left",
   "chevron-right": "heroicons/chevron-right",
+  "chevron-up": "kx/up",
+  chat: "kx/chat",
+  copy: "kx/copy",
+  ext: "kx/ext",
+  eye: "kx/eye",
+  file: "kx/file",
+  info: "kx/info",
+  plus: "kx/plus",
+  refresh: "kx/refresh",
+  send: "kx/send",
+  trash: "kx/trash",
 };
-const icon = (name, size = 16) => svg(`mods/workspace-chrome/icons/${CONTROL_ICONS[name] ?? name}.svg`).size(size).flex_none();
+const iconPath = (name) => `mods/workspace-chrome/icons/${CONTROL_ICONS[name] ?? name}.svg`;
+const icon = (name, size = 16) => svg(iconPath(name)).size(size).flex_none();
 const store = (name, fallback) => { try { return JSON.parse(localStorage.getItem(name) ?? "null") ?? fallback; } catch { return fallback; } };
 const keep = (name, value) => localStorage.setItem(name, JSON.stringify(value));
 const findNode = (node, id) => { if (!node || typeof node !== "object") return null; if (node.id === id) return node; for (const child of node.children ?? []) { const hit = findNode(child, id); if (hit) return hit; } return null; };
@@ -364,20 +381,22 @@ export default class Changes extends View {
 
   treeShown() { return this.showTree && this.files.length > 0; }
   treeWidth() { return Math.max(TREE_MIN, Math.min(TREE_WIDTH, Math.round(this.width * 0.36))); }
-  // The panel less its 8 px margins and the card's border, and the tree and the gap beside it.
-  diffWidth() { return Math.max(120, this.width - 18 - (this.treeShown() ? this.treeWidth() + 8 : 0)); }
+  // The panel less the body's edges (8 px left, 6 beside the tree or where it was, 2 right) and the tree.
+  diffWidth() { return Math.max(120, this.width - 16 - (this.treeShown() ? this.treeWidth() : 0)); }
   canSplit() { return this.diffWidth() >= SPLITS_AT; }
   splitting() { return this.split && this.canSplit(); }
-  codeWidth() { return (this.splitting() ? this.diffWidth() / 2 : this.diffWidth()) - GUTTER - MARKER; }
+  gutterWidth() { return this.splitting() ? SPLIT_GUTTER : GUTTER; }
+  // Split, the two sides have a pixel between them.
+  codeWidth() { return this.splitting() ? (this.diffWidth() - 1) / 2 - SPLIT_GUTTER : this.diffWidth() - GUTTER - MARKER; }
   columns() {
     return Math.max(10, Math.floor((this.codeWidth() - CODE_RIGHT) / CHAR));
   }
 
   heightOf(row, columns) {
     switch (row.kind) {
-      case "file": return FILE_ROW;
+      case "file": return row.first ? FILE_ROW - FILE_SPACE : FILE_ROW;
       case "gap": return GAP_ROW;
-      case "note": return NOTE_ROW;
+      case "note": return row.shut ? SHUT_ROW : NOTE_ROW;
       case "comment": return COMMENT_TOP + COMMENT_LINE * lineCount(row.comment.text, columns);
       case "pair": return this.wrap ? LINE * Math.max(lineCount(row.left?.text ?? "", columns), lineCount(row.right?.text ?? "", columns)) : LINE;
       default: return this.wrap ? LINE * lineCount(row.text, columns) : LINE;
@@ -390,10 +409,15 @@ export default class Changes extends View {
       const state = this.gaps.get(file.path);
       return { text: state?.text ?? null, total: file.total ?? null, open: state?.open, all: state?.all || this.unfold, comments: this.comments.filter((c) => c.path === file.path) };
     };
-    const list = this.oneFile() ? files.flatMap((file) => fileRows(file, optionsOf(file))) : stackedRows(files, this.shut, optionsOf);
+    const list = this.oneFile() ? files.flatMap((file) => fileRows(file, optionsOf(file))) : this.withShutNotes(stackedRows(files, this.shut, optionsOf));
     // Shown lines can outgrow what the runtime lays out in a step, as every line of every file does.
     if (!this.oneFile() && list.length > MOST_ROWS) { this.tooLong = true; return this.compose(); }
     const rows = this.splitting() ? splitRows(list) : list, columns = this.columns();
+    // A file's rows sit in one well: its first and last round the well's corners.
+    rows.forEach((row, i) => {
+      row.top = row.kind !== "file" && (i === 0 || rows[i - 1].kind === "file");
+      row.bottom = row.kind !== "file" && (i === rows.length - 1 || rows[i + 1].kind === "file");
+    });
     this.lines = list.filter((row) => row.text !== undefined && row.kind !== "note");
     this.longest = this.lines.reduce((most, row) => Math.max(most, row.text.length), 0);
     this.rows = rows;
@@ -403,6 +427,11 @@ export default class Changes extends View {
     this.maxScroll = 0;
     this.clampScroll();
     this.buildTree();
+  }
+
+  // A collapsed file says so under its header, and how to open it again.
+  withShutNotes(rows) {
+    return rows.flatMap((row) => (row.kind === "file" && this.shut.has(row.path) ? [row, { id: `${row.path}\0shut`, kind: "note", path: row.path, text: SHUT, shut: true }] : [row]));
   }
 
   // A draw has 50 ms and a big file takes longer, so rows draw plain and color in
@@ -591,7 +620,7 @@ export default class Changes extends View {
     this.pending = { target, context: this.context };
     const what = hunk !== null ? "this hunk" : file ? file.path : "all of these changes";
     const lost = this.scope === "unstaged" && !file ? " Untracked files are deleted too." : file?.fresh ? " This file isn't in git, so it's deleted for good." : "";
-    openOverlay({ mod: "confirm", kind: "dialog", width: 420, height: 200, props: { title: "Revert?", detail: `Undoes ${what} in your working files.${lost} This can't be undone.`, command: { name: "changes.revert" } } });
+    openOverlay({ mod: "confirm", kind: "dialog", width: 400, height: 200, props: { title: "Revert?", detail: `Undoes ${what} in your working files.${lost} This can't be undone.`, command: { name: "changes.revert" } } });
   }
 
   act(action, target, cx) {
@@ -784,6 +813,8 @@ export default class Changes extends View {
     if (row.kind === "file") return this.clickFileRow(row.file, press, cx);
     if (row.kind === "gap") return this.openGap(row, cx);
     if (row.kind === "comment") return this.editComment(row.comment, cx);
+    // A note has no line to comment on; the one under a collapsed file opens it.
+    if (row.kind === "note") return row.shut ? this.toggleFile(row.path, cx) : undefined;
     const end = press.width - HUNK_MARGIN, sides = row.kind === "pair" ? [row.right, row.left] : [row];
     const changed = sides.find((side) => side && this.canHunk(side));
     if (changed && press.x >= end - HUNK_BUTTONS && press.x <= end) {
@@ -795,16 +826,18 @@ export default class Changes extends View {
     const target = row.kind === "pair" ? (right ? row.right : row.left) : row;
     if (!target) return;
     if (press.meta && !this.on) return this.openInEditor(target.path, target.new ?? target.old, cx);
-    if ((right ? press.x - half : press.x) <= GUTTER) this.startComment(target, cx);
+    if ((right ? press.x - half : press.x) <= this.gutterWidth()) this.startComment(target, cx);
   }
 
   // Its buttons, right to left: the row can't hold handlers, so a press is matched by place.
+  // A collapsed file has no `…`.
   fileButtons(file) {
-    return [
+    const steps = [
       { name: "chevron-right", action: (cx) => this.stepFile(1, cx) },
       { name: "chevron-left", action: (cx) => this.stepFile(-1, cx) },
-      { name: "more", action: (cx, press, end) => { this.rowMenu = { path: file.path, x: end, y: press.y + 10 }; this.menu = "row"; this.reveal(cx); cx.notify(); } },
     ];
+    if (this.shut.has(file.path)) return steps;
+    return [{ name: "more", action: (cx, press, end) => { this.rowMenu = { path: file.path, x: end, y: press.y + 10 }; this.menu = "row"; this.reveal(cx); cx.notify(); } }, ...steps];
   }
 
   clickFileRow(file, press, cx) {
@@ -843,107 +876,132 @@ export default class Changes extends View {
     });
   }
 
+  // The first and last rows of a file's well round its outer corners.
+  ends(el, row, left = true, right = true) {
+    return el.when(row.top && left, (s) => s.rounded_tl(10)).when(row.top && right, (s) => s.rounded_tr(10))
+      .when(row.bottom && left, (s) => s.rounded_bl(10)).when(row.bottom && right, (s) => s.rounded_br(10));
+  }
+
+  // Unified, a context line keeps an empty marker so its code lines up with the changed ones.
   code(row, columns, t) {
     const tone = this.tones[row.kind];
-    const cell = div().flex_1().min_w(0).h_full().overflow_hidden().pr(CODE_RIGHT).font_family(MONO).text_size(11.5).text_color(tone ? t.foreground : t.diff_text);
+    const cell = div().flex_1().min_w(0).h_full().overflow_hidden().pr(CODE_RIGHT).font_family(MONO).text_size(12).text_color(tone ? t.diff_text : t.text_secondary);
     const spans = row.spans ?? [[row.text, null]];
     const body = this.wrap ? cell.child(v_flex().children(wrapSpans(spans, columns).map((line) => h_flex().h(LINE).items_center().children(this.pieces(line, t)))))
       : cell.child(h_flex().h(LINE).items_center().ml(-this.scrollX).children(this.pieces(spans, t)));
-    if (!tone) return body;
+    if (this.splitting()) return body;
     return h_flex().flex_1().min_w(0).h_full().items_start()
-      .child(h_flex().w(MARKER).h(LINE).flex_none().items_center().justify_center().font_family(MONO).text_size(11.5).text_color(tone.text).child(row.kind === "add" ? "+" : minus))
+      .child(h_flex().w(MARKER).h(LINE).flex_none().items_center().justify_center().font_family(MONO).text_size(12)
+        .when(Boolean(tone), (el) => el.text_color(tone.text).child(row.kind === "add" ? "+" : minus)))
       .child(body);
   }
 
-  gutter(row, t) {
-    const tone = this.tones[row?.kind], number = row ? row.new ?? row.old : "";
-    return div().w(GUTTER).h_full().flex_none().when(Boolean(tone), (el) => el.bg(tone.gutter))
-      .child(h_flex().h(LINE).pr(14).items_center().justify_end().font_family(MONO).text_size(11.5).text_color(tone?.text ?? t.line_number).child(String(number)));
+  // `row` is the drawn row, whose ends the gutter's fill rounds with it.
+  gutter(side, row, t) {
+    const tone = this.tones[side?.kind], number = side ? side.new ?? side.old : "";
+    return div().w(this.gutterWidth()).h_full().flex_none().when(Boolean(tone) && !this.splitting(), (el) => this.ends(el.bg(tone.gutter), row, true, false))
+      .child(h_flex().h(LINE).pr(8).items_center().justify_end().font_family(MONO).text_size(11).text_color(t.line_number).child(String(number)));
   }
 
-  // The side of a change with nothing on it.
+  // The side of a change with nothing on it, under its empty gutter.
   stripes(lines) {
     const tile = () => svg("mods/changes/icons/stripes.svg").w(STRIPES).h(LINE).flex_none().text_color(this.tones.stripe);
-    const tiles = Math.ceil(this.codeWidth() / STRIPES), row = () => h_flex().h(LINE).flex_none().children(Array.from({ length: tiles }, tile));
-    return div().flex_1().min_w(0).h_full().overflow_hidden().child(v_flex().children(Array.from({ length: lines }, row)));
+    const tiles = Math.ceil((this.codeWidth() + SPLIT_GUTTER) / STRIPES), row = () => h_flex().h(LINE).flex_none().children(Array.from({ length: tiles }, tile));
+    return div().absolute().inset_0().overflow_hidden().child(v_flex().children(Array.from({ length: lines }, row)));
   }
 
   // The row's hover layer: a clear sheet, shown whole when the pointer is on it.
   hoverLayer(row, t) {
-    const badge = (at) => h_flex().absolute().left(at).top(0).size(LINE).ml(GUTTER - LINE - 6).items_center().justify_center().rounded(6).bg(t.solid).text_color(t.solid_foreground).child(icon("plus", 16));
-    const layer = div().id("hover").absolute().inset_0().opacity(0).hover((s) => s.opacity(1)).child(badge(0)).when(row.kind === "pair", (el) => el.child(badge(Math.round(this.diffWidth() / 2))));
-    const changed = row.kind === "pair" ? (row.left?.kind === "del" || row.right?.kind === "add") : this.canHunk(row);
+    const badge = (at) => h_flex().absolute().left(at).top(2).size(17).items_center().justify_center().rounded(6).bg(t.accent).text_color(t.accent_foreground).child(icon("plus", 16));
+    const pair = row.kind === "pair";
+    const layer = div().id("hover").absolute().inset_0().opacity(0).hover((s) => s.opacity(1))
+      .when(!pair || Boolean(row.left), (el) => el.child(badge(2)))
+      .when(pair && Boolean(row.right), (el) => el.child(badge(Math.round((this.diffWidth() + 1) / 2) + 2)));
+    const changed = pair ? (row.left?.kind === "del" || row.right?.kind === "add") : this.canHunk(row);
     if (!changed || this.tight) return layer;
     const word = this.stageWord();
-    const button = (label) => div().w(HUNK_BUTTONS / 2 - 4).h(LINE - 3).flex().items_center().justify_center().rounded(5).bg(t.popover).border_1().border_color(t.border).text_color(t.foreground).text_size(11).child(label);
-    return layer.child(h_flex().absolute().right(HUNK_MARGIN).top(0).w(HUNK_BUTTONS).h(LINE).gap(4).items_center().justify_end().child(button("Revert")).when(Boolean(word), (el) => el.child(button(word))));
+    const hunk = (label) => h_flex().w(HUNK_BUTTON).h(26).flex_none().items_center().justify_center().rounded(13).bg(t.pill).text_color(t.foreground).text_size(12).font_medium().child(label);
+    return layer.child(h_flex().absolute().right(HUNK_MARGIN).top(-3).gap(4).items_center().child(hunk("Revert")).when(Boolean(word), (el) => el.child(hunk(word))));
   }
 
   toned(t) {
     return {
       add: { row: t.diff_added_row, gutter: t.diff_added_gutter, text: t.added },
       del: { row: t.diff_removed_row, gutter: t.diff_removed_gutter, text: t.removed },
-      stripe: t.hover,
+      stripe: soft(t.foreground, "1a"),
     };
   }
 
   lineRow(row, columns, t) {
-    const tone = this.tones[row.kind];
-    return h_flex().relative().w_full().h_full().items_start().when(Boolean(tone), (el) => el.bg(tone.row)).child(this.gutter(row, t)).child(this.code(row, columns, t)).child(this.hoverLayer(row, t));
+    return this.ends(h_flex().relative().w_full().h_full().items_start().bg(this.tones[row.kind]?.row ?? t.well), row)
+      .child(this.gutter(row, row, t)).child(this.code(row, columns, t)).child(this.hoverLayer(row, t));
   }
 
   pairRow(row, columns, t) {
     const lines = Math.round(this.heightOf(row, columns) / LINE);
-    const cell = (side) => h_flex().flex_1().min_w(0).h_full().items_start().when(Boolean(this.tones[side?.kind]), (el) => el.bg(this.tones[side.kind].row))
-      .child(this.gutter(side, t)).child(side ? this.code(side, columns, t) : this.stripes(lines));
-    return h_flex().relative().w_full().h_full().items_start().child(cell(row.left)).child(cell(row.right)).child(this.hoverLayer(row, t));
+    const cell = (side, left) => this.ends(h_flex().relative().flex_1().min_w(0).h_full().items_start().bg(this.tones[side?.kind]?.row ?? t.well), row, left, !left)
+      .when(!side, (el) => el.child(this.stripes(lines)))
+      .child(this.gutter(side, row, t))
+      .when(Boolean(side), (el) => el.child(this.code(side, columns, t)));
+    return this.ends(h_flex().relative().w_full().h_full().gap(1).items_start().bg(t.well), row)
+      .child(cell(row.left, true)).child(cell(row.right, false)).child(this.hoverLayer(row, t));
   }
 
   gapRow(row, t) {
-    return div().w_full().h_full().py(4).child(h_flex().id("gap").size_full().bg(t.diff_collapsed_row).items_center().text_size(11.5).text_color(t.text_faint).hover((s) => s.bg(t.hover))
-      .child(h_flex().w(GUTTER).h_full().flex_none().items_center().justify_center().bg(t.diff_collapsed_gutter).child(icon("unfold", 16)))
-      .child(div().pl(14).child(`${commas(row.count)} unmodified ${row.count === 1 ? "line" : "lines"}`)));
+    return this.ends(h_flex().id("gap").size_full().px(12).gap(8).items_center().bg(t.diff_collapsed_row).text_size(12).text_color(t.muted)
+      .hover((s) => s.bg(t.pill).text_color(t.foreground)), row)
+      .child(icon("chevron-up", 12))
+      .child(`${commas(row.count)} unmodified ${row.count === 1 ? "line" : "lines"}`);
+  }
+
+  noteRow(row, t) {
+    return this.ends(h_flex().w_full().h_full().px(row.shut ? 14 : 12).gap(8).items_center().bg(t.well).text_size(12).text_color(t.muted), row)
+      .when(!row.shut, (el) => el.child(icon("info", 16)))
+      .child(div().min_w(0).truncate().child(row.text));
   }
 
   fileLabel(file, t) {
     const parts = file.path.split("/"), name = parts.pop();
-    return h_flex().flex_1().min_w(0).gap(8).items_center().text_size(13)
-      .child(fileIcon(file.path))
-      .child(h_flex().flex_1().min_w(0).gap(4).items_center()
-        .when(parts.length > 0, (el) => el.child(div().min_w(0).truncate().text_color(t.label).child(`${parts.join(" / ")} /`)))
-        .child(div().flex_none().max_w_full().truncate().when(file.isDeleted, (el) => el.line_through()).child(name)));
+    return h_flex().min_w(0).gap(8).items_center()
+      .child(fileIcon(file.path, t))
+      .when(parts.length > 0, (el) => el.child(div().min_w(0).truncate().text_color(t.muted).child(`${parts.join(" / ")} /`)))
+      .child(div().flex_none().max_w_full().truncate().font_medium().when(file.isDeleted, (el) => el.line_through()).child(name));
   }
 
-  stats(file, t, both = true, size = 11.5) {
-    const add = both || file.add > 0, del = both || file.del > 0;
+  stats(file, t, size = 11.5) {
     return h_flex().flex_none().gap(6).font_family(MONO).text_size(size)
-      .when(add, (el) => el.child(div().text_color(t.added).child(`+${commas(file.add)}`)))
-      .when(del, (el) => el.child(div().text_color(t.removed).child(`${minus}${commas(file.del)}`)));
+      .child(div().text_color(t.added).child(`+${commas(file.add)}`))
+      .child(div().text_color(t.removed).child(`${minus}${commas(file.del)}`));
   }
 
   counter(file, t) {
-    return div().flex_none().ml(8).font_family(MONO).text_size(10.5).text_color(t.label).child(`${this.files.indexOf(file) + 1} / ${this.files.length}`);
+    return div().flex_none().font_family(MONO).text_size(11).text_color(t.muted).child(`${this.files.indexOf(file) + 1} / ${this.files.length}`);
   }
 
   commentRow(row, t) {
-    return div().w_full().h_full().px(14).py(5).child(
-      v_flex().id("note").size_full().px(12).py(7).gap(2).rounded(9).bg(t.raised).border_1().border_color(t.border).hover((s) => s.border_color(t.input))
-        .child(h_flex().gap(6).items_center().text_size(11).text_color(t.dim).child(icon("comment", 16)).child(`Line ${row.comment.line}`))
-        .child(v_flex().text_size(12).text_color(t.foreground).child(row.comment.text)));
+    return this.ends(div().w_full().h_full().pt(6).pb(8).pl(this.gutterWidth() + 8).pr(8).bg(t.well), row).child(
+      h_flex().id("note").size_full().px(12).py(10).gap(10).items_start().rounded(10).bg(t.card).hover((s) => s.bg(t.pill))
+        .child(icon("chat", 16).mt(1).text_color(t.accent_text))
+        .child(v_flex().flex_1().min_w(0).gap(3)
+          .child(div().text_size(12).text_color(t.muted).child(`Line ${row.comment.line}`))
+          .child(div().text_color(t.foreground).child(row.comment.text))));
   }
 
-  // What a file's header holds, in a list row or above a single file. A row can't take
-  // handlers, so its buttons are matched by place (`fileButtons`).
+  // A file's header in the list: a card with room around it. A row can't take handlers, so its
+  // buttons are matched by place (`fileButtons`); the `…` shows while the pointer is on the card.
   fileRow(row, t) {
-    const file = row.file, shut = this.shut.has(file.path), [next, back, more] = this.fileButtons(file);
-    const button = (name) => h_flex().size(FILE_BUTTON).flex_none().items_center().justify_center().rounded(7).text_color(t.muted).child(icon(name, 16));
-    const options = h_flex().absolute().right(FILE_END + 2 * (FILE_BUTTON + FILE_GAP)).top(6).size(FILE_BUTTON).items_center().justify_center().rounded(7).bg(t.card).text_color(t.muted).child(icon(more.name, 16));
-    return h_flex().id("file").relative().w_full().h_full().pl(18).pr(FILE_END).gap(8).items_center().when(!row.first, (el) => el.border_t(1).border_color(t.card_border).hover((s) => s.bg(t.hover)))
-      .child(this.fileLabel(file, t))
-      .child(this.stats(file, t))
-      .child(this.counter(file, t))
-      .child(h_flex().flex_none().gap(FILE_GAP).child(button(back.name)).child(button(next.name)))
-      .child(div().id("options").absolute().inset_0().opacity(0).hover((s) => s.opacity(1)).when(!shut, (el) => el.child(options)));
+    const file = row.file, buttons = this.fileButtons(file), more = buttons.find((b) => b.name === "more");
+    const steps = buttons.filter((b) => b !== more).reverse();
+    const step = (name) => h_flex().size(FILE_BUTTON).flex_none().items_center().justify_center().rounded(8).text_color(t.text_secondary).child(icon(name, 16));
+    return div().w_full().h_full().pt(row.first ? 0 : FILE_SPACE).pb(FILE_SPACE).child(
+      h_flex().id("file").relative().w_full().h(FILE_CARD).pl(12).pr(FILE_END).gap(8).items_center().rounded(10).bg(t.card).hover((s) => s.bg(t.pill))
+        .child(this.fileLabel(file, t))
+        .child(this.stats(file, t))
+        .child(div().flex_1())
+        .child(this.counter(file, t))
+        .child(h_flex().flex_none().gap(FILE_GAP).children(steps.map((b) => step(b.name))).when(Boolean(more), (el) => el.child(div().size(FILE_BUTTON).flex_none())))
+        .when(Boolean(more), (el) => el.child(div().id("options").absolute().inset_0().opacity(0).hover((s) => s.opacity(1))
+          .child(step("more").absolute().right(FILE_END).top((FILE_CARD - FILE_BUTTON) / 2)))));
   }
 
   drawRow(row, columns, t) {
@@ -951,26 +1009,25 @@ export default class Changes extends View {
       case "file": return this.fileRow(row, t);
       case "gap": return this.gapRow(row, t);
       case "comment": return this.commentRow(row, t);
-      case "note": return div().w_full().h_full().px(14).py(10).text_color(t.dim).text_size(12).child(row.text);
+      case "note": return this.noteRow(row, t);
       case "pair": return this.pairRow(row, columns, t);
       default: return this.lineRow(row, columns, t);
     }
   }
 
   tool(id, name, tip, action, t, { on = false } = {}) {
-    return this.tip(id, tip, this.toolButton(id, name, t, on).on_click((_e, cx) => action(cx)), t);
+    return this.tip(id, tip, this.toolButton(id, name, tip, t, on).on_click((_e, cx) => action(cx)), t);
   }
 
-  toolButton(id, name, t, on = false) {
-    return h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(13).cursor_pointer().text_color(on ? t.foreground : t.muted).when(on, (el) => el.bg(t.pill_selected))
-      .when(!on, (el) => el.hover((s) => s.bg(t.hover_strong).text_color(t.foreground))).child(icon(name, 16));
+  toolButton(id, name, label, t, on = false) {
+    return iconButton(t, id, iconPath(name), { size: 28, active: on, label });
   }
 
   // `.tooltip()` shows nothing here: its layer is looked up on the window's first
   // view, and that is the app's, not a mod's. A hover card gives the same label.
   tip(id, text, trigger, t) {
     return HoverCard.new(`tip-${id}`).open_delay(TIP_DELAY).close_delay(0).trigger(trigger)
-      .when(!this.menu, (el) => el.content(div().mt(6).px(9).py(5).rounded(8).bg(t.raised).border_1().border_color(t.border).shadow_md().text_size(12).text_color(t.foreground).whitespace_nowrap().child(text)));
+      .when(!this.menu, (el) => el.content(div().mt(6).px(10).py(6).rounded(9).bg(t.raised).shadow_sm().text_size(12).text_color(t.foreground).whitespace_nowrap().child(text)));
   }
 
   popover(id, anchor, trigger, content) {
@@ -999,67 +1056,75 @@ export default class Changes extends View {
   }
 
   menuBox(width, t, rows) {
-    return this.arrive(v_flex()).id("changes-menu-box").w(width).max_h(380).overflow_y_scrollbar().p(6).gap(1).rounded(14).bg(t.raised).border_1().border_color(t.border).shadow_lg().text_size(13).text_color(t.foreground).children(rows);
+    return this.arrive(v_flex()).id("changes-menu-box").w(width).max_h(380).overflow_y_scrollbar().p(6).rounded(14).bg(t.popover).shadow_md().text_size(13).text_color(t.foreground).children(rows);
   }
 
-  item(id, label, action, t, { hint = null, on = false, danger = false, enabled = true } = {}) {
-    return h_flex().id(`changes-item-${id}`).h(32).flex_none().px(10).gap(10).items_center().rounded(9).when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover)).on_click((_e, cx) => { this.menu = null; action(cx); cx.notify(); })).text_color(!enabled ? t.dim : danger ? (t.failed ?? t.blocked) : t.foreground)
-      .child(div().flex_1().min_w(0).truncate().child(label))
-      .when(Boolean(hint), (el) => el.child(div().flex_none().text_size(11).text_color(t.dim).child(hint)))
-      .when(on, (el) => el.child(icon("check", 16).text_color(t.accent)));
+  item(id, label, action, t, { hint = null, on = false, danger = false, enabled = true, icon = null, glyph = null, sub = null } = {}) {
+    return menuItem(t, `changes-item-${id}`, { label, hint, sub, glyph, checked: on, danger, disabled: !enabled, icon: icon && iconPath(icon),
+      onClick: (_e, cx) => { this.menu = null; action(cx); cx.notify(); } });
   }
 
-  pillBox(t) {
-    return h_flex().items_center().rounded(999).bg(t.pill).border_1().border_color(t.pill_ring);
+  // A menu's own search field, which has the keyboard while the menu is open.
+  search(input, t, glass = false) {
+    return div().flex_none().p(4).child(inputFrame(t, { focused: true, compact: true })
+      .when(glass, (el) => el.child(icon("search", 16).text_color(t.muted)))
+      .child(div().flex_1().min_w(0).child(Input.new(input).h_full().text_size(13))));
   }
 
-  pill(id, t) {
-    return this.pillBox(t).id(id).h(34).min_w(0).px(13).gap(7).text_size(13.5).cursor_pointer().hover((s) => s.bg(t.hover));
-  }
-
+  // The scope pill beside the title: which changes, and the lines they add and remove.
   scopeControl(t) {
     const label = SCOPES.find(([id]) => id === this.scope)?.[1];
     const add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
-    const trigger = this.pill("changes-scope", t).flex_none().gap(9)
-      .child(h_flex().gap(4).items_center().child(label).child(icon("chevron-down", 12).text_color(t.label)))
-      .child(div().font_family(MONO).text_size(12.5).text_color(t.added).child(`+${commas(add)}`))
-      .child(div().font_family(MONO).text_size(12.5).text_color(t.removed).child(`${minus}${commas(del)}`));
+    const trigger = h_flex().id("changes-scope").h(26).pl(11).pr(10).gap(7).flex_none().items_center().rounded(13).cursor_pointer()
+      .bg(this.menu === "scope" ? t.hover_strong : t.pill).hover((s) => s.bg(t.hover_strong))
+      .child(label).child(icon("chevron-down", 12).text_color(t.muted))
+      .child(div().font_family(MONO).text_size(11.5).text_color(t.added).child(`+${commas(add)}`))
+      .child(div().font_family(MONO).text_size(11.5).text_color(t.removed).child(`${minus}${commas(del)}`));
     return this.tip("changes-scope", "Choose which changes to show", this.popover("scope", "top_left", trigger, () => this.menuBox(180, t, SCOPES.map(([id, name]) => this.item(id, name, (cx) => this.setScope(id, cx), t, { on: id === this.scope })))), t);
+  }
+
+  // A toolbar trigger: plain until it's hovered, the pill fill while its menu is open.
+  trigger(id, menu, t, gap = 7) {
+    const open = this.menu === menu;
+    return h_flex().id(id).h(28).min_w(0).pl(6).pr(8).gap(gap).items_center().rounded(9).cursor_pointer().text_color(t.text_secondary)
+      .when(open, (el) => el.bg(t.pill)).hover((s) => s.bg(open ? t.pill : t.card));
   }
 
   compareControl(t) {
     if (this.scope === "branch" && this.base) {
-      const trigger = this.pill("changes-base", t)
-        .child(icon("branch", 16).text_color(t.accent))
-        .child(div().min_w(0).truncate().child(this.branch ?? "")).child(icon("arrow-right", 16).text_color(t.label))
-        .child(div().min_w(0).truncate().child(this.base)).child(icon("chevron-down", 12).text_color(t.label));
+      const trigger = this.trigger("changes-base", "base", t, 6)
+        .child(icon("branch", 16).text_color(t.muted))
+        .child(div().min_w(0).truncate().font_family(MONO).text_size(12).child(`${this.branch ?? ""} → ${this.base}`))
+        .child(icon("chevron-down", 12).text_color(t.muted));
       return this.popover("base", "top_left", trigger, () => {
         const wanted = this.baseFilter.toLowerCase(), refs = this.refs.filter((ref) => ref !== this.branch && ref.toLowerCase().includes(wanted)).slice(0, 80);
         return this.menuBox(300, t, [
-          h_flex().h(32).flex_none().px(9).mb(4).items_center().rounded(7).border_1().border_color(t.border).child(Input.new(this.baseInput).h_full().text_size(12)),
+          this.search(this.baseInput, t),
+          menuCaption(t, `Compare ${this.branch} with`),
           ...refs.map((ref) => this.item(`base-${ref}`, ref, (cx) => this.setBase(ref, cx), t, { on: ref === this.base })),
         ]);
       });
     }
     if (this.scope === "commit" && this.commits.length) {
       const shown = this.commits.find((c) => c.sha === this.shownCommit) ?? this.commits[0];
-      const trigger = this.pill("changes-commit", t)
-        .child(div().flex_none().font_family(MONO).text_size(13).text_color(t.label).child(shown.short)).child(div().min_w(0).truncate().child(shown.subject)).child(icon("chevron-down", 12).text_color(t.label));
-      return this.popover("commit", "top_left", trigger, () => this.menuBox(380, t, this.commits.map((c) => this.item(`commit-${c.sha}`, `${c.short}  ${c.subject}`, (cx) => { this.picked = c.sha; this.reload(cx); }, t, { hint: c.when, on: c.sha === shown.sha }))));
+      const sha = (c) => div().flex_none().font_family(MONO).text_size(12).text_color(t.ansi3).child(c.short);
+      const trigger = this.trigger("changes-commit", "commit", t, 8)
+        .child(sha(shown)).child(div().min_w(0).truncate().child(shown.subject)).child(icon("chevron-down", 12).text_color(t.muted));
+      return this.popover("commit", "top_left", trigger, () => this.menuBox(380, t, this.commits.map((c) => this.item(`commit-${c.sha}`, c.subject, (cx) => { this.picked = c.sha; this.reload(cx); }, t, { glyph: sha(c), hint: c.when, on: c.sha === shown.sha }))));
     }
-    if (this.scope === "turn" && this.turnLabel()) return div().min_w(0).px(4).truncate().text_color(t.muted).child(this.turnLabel());
+    if (this.scope === "turn" && this.turnLabel()) return div().min_w(0).px(6).truncate().text_color(t.muted).child(this.turnLabel());
     return this.branch ? this.branchControl(t) : div();
   }
 
   branchControl(t) {
-    const trigger = this.pill("changes-branch", t).pr(11)
-      .child(icon("branch", 16).text_color(t.accent))
+    const trigger = this.trigger("changes-branch", "switch", t)
+      .child(icon("branch", 16).text_color(t.muted))
       .child(div().min_w(0).truncate().child(this.branch))
-      .child(icon("chevron-down", 12).text_color(t.label));
+      .child(icon("chevron-down", 12).text_color(t.muted));
     return this.tip("changes-branch", "Switch branch", this.popover("switch", "top_left", trigger, () => {
       const wanted = this.baseFilter.toLowerCase(), list = this.branches.filter((name) => name.toLowerCase().includes(wanted)).slice(0, 80);
       return this.menuBox(300, t, [
-        h_flex().h(32).flex_none().px(9).mb(4).items_center().rounded(7).border_1().border_color(t.border).child(Input.new(this.baseInput).h_full().text_size(12)),
+        this.search(this.baseInput, t),
         ...list.map((name) => this.item(`switch-${name}`, name, (cx) => this.switchTo(name, cx), t, { on: name === this.branch })),
       ]);
     }), t);
@@ -1099,21 +1164,21 @@ export default class Changes extends View {
   }
 
   jumpControl(t) {
-    return this.tip("changes-jump", "Jump to file", this.popover("jump", "top_right", this.toolButton("changes-jump", "find-in-diff", t, this.menu === "jump"), () => this.jumpBox(t)), t);
+    return this.tip("changes-jump", "Jump to file", this.popover("jump", "top_right", this.toolButton("changes-jump", "find-in-diff", "Jump to file", t, this.menu === "jump"), () => this.jumpBox(t)), t);
   }
 
   jumpRow(row, active, t) {
     const room = Math.floor((JUMP_WIDTH - 32 - row.name.length * UI_CHAR) / UI_CHAR), folder = room >= 6 ? middle(row.folder, room) : "";
-    return h_flex().id("row").w_full().h(JUMP_ROW).px(8).gap(8).items_center().rounded(10).when(active, (el) => el.bg(t.hover)).hover((s) => s.bg(t.hover))
+    return h_flex().id("row").w_full().h(JUMP_ROW).px(10).gap(8).items_center().rounded(9).when(active, (el) => el.bg(t.pill)).hover((s) => s.bg(active ? t.pill : t.hover))
       .child(div().flex_none().max_w(JUMP_WIDTH - 32).truncate().text_color(t.foreground).child(row.name))
-      .when(Boolean(folder), (el) => el.child(div().min_w(0).truncate().text_color(t.dim).child(folder)));
+      .when(Boolean(folder), (el) => el.child(div().min_w(0).truncate().text_size(12).text_color(t.muted).child(folder)));
   }
 
   jumpBox(t) {
     const rows = jumpList(this.files, this.jumpWanted), at = Math.min(this.jumpAt, rows.length - 1);
     const list = v_virtual_list("changes-jump", rows.length, JUMP_ROW, (i) => rows[i].path, (range) => rows.slice(range.start, range.end).map((row) => this.jumpRow(row, rows[at] === row, t)))
       .track_scroll(this.jumpScroll).size_full().on_item_click((path, cx) => this.jumpTo(rows.find((row) => row.path === path), cx));
-    return this.arrive(v_flex()).id("changes-jump-box").w(JUMP_WIDTH).mt(4).p(4).rounded(14).bg(t.raised).border_1().border_color(t.border).shadow_lg().text_size(13)
+    return this.arrive(v_flex()).id("changes-jump-box").w(JUMP_WIDTH).mt(4).p(6).rounded(14).bg(t.popover).shadow_md().text_size(13)
       .on_key_down((e, cx) => {
         if ((e.key !== "down" && e.key !== "up") || !rows.length) return;
         this.jumpAt = stepped(at, e.key === "down" ? 1 : -1, rows.length);
@@ -1121,70 +1186,72 @@ export default class Changes extends View {
         cx.stop_propagation();
         cx.notify();
       })
-      .child(h_flex().h(38).flex_none().px(8).gap(8).items_center().child(icon("search", 16).text_color(t.dim)).child(div().flex_1().min_w(0).child(Input.new(this.jumpInput).h_full().text_size(13))))
+      .child(this.search(this.jumpInput, t, true))
       .child(rows.length ? div().relative().w_full().flex_none().h(Math.min(rows.length, JUMP_ROWS) * JUMP_ROW).child(list).child(Scrollbar.vertical("changes-jump").viewport_from_layout().absolute().inset_0())
-        : div().px(8).py(6).text_color(t.dim).child("No matching files"));
+        : div().px(12).py(10).text_color(t.muted).child("No matching files"));
   }
 
   moreControl(t) {
-    return this.tip("changes-more", "Changes options", this.popover("more", "top_right", this.toolButton("changes-more", "more", t), () => {
+    return this.tip("changes-more", "Changes options", this.popover("more", "top_right", this.toolButton("changes-more", "more", "Changes options", t, this.menu === "more"), () => {
       const word = this.stageWord(), some = this.files.length > 0;
-      return this.menuBox(220, t, [
-        this.item("refresh", "Refresh", (cx) => this.reload(cx), t),
+      return this.menuBox(230, t, [
+        this.item("refresh", "Refresh", (cx) => this.reload(cx), t, { icon: "refresh" }),
         this.item("wrap", "Wrap lines", (cx) => { this.wrap = !this.wrap; this.scrollX = 0; this.saveView(); this.compose(); cx.notify(); }, t, { on: this.wrap }),
         this.item("fold", "Hide unchanged lines", (cx) => this.toggleUnfold(cx), t, { on: !this.unfold }),
         this.item("space", "Hide whitespace", (cx) => { this.tight = !this.tight; this.reload(cx); }, t, { on: this.tight }),
         ...(this.oneFile() ? [] : [this.item("all-files", this.shut.size < this.files.length ? "Collapse all diffs" : "Expand all diffs", (cx) => this.toggleAllFiles(cx), t, { enabled: some })]),
-        ...(word ? [this.item("stage-all", `${word} all`, (cx) => this.act(word.toLowerCase(), {}, cx), t, { enabled: some })] : []),
-        this.item("revert-all", "Revert all", (cx) => this.act("revert", {}, cx), t, { danger: some, enabled: some }),
+        menuSeparator(t),
+        ...(word ? [this.item("stage-all", `${word} all`, (cx) => this.act(word.toLowerCase(), {}, cx), t, { icon: "plus", enabled: some })] : []),
+        this.item("revert-all", "Revert all", (cx) => this.act("revert", {}, cx), t, { icon: "trash", danger: some, enabled: some }),
       ]);
     }), t);
   }
 
+  // Under the title: what the scope compares with, then the tools.
   toolbar(t) {
-    const tools = this.pillBox(t).flex_none().gap(2).p(3)
+    return h_flex().flex_none().pt(2).pr(10).pb(10).pl(12).gap(1).items_center()
+      .child(h_flex().flex_1().min_w(0).child(this.compareControl(t)))
       .child(this.jumpControl(t))
       .when(this.canSplit(), (el) => el.child(this.tool("changes-split", "split-view", this.split ? "Switch to unified diff" : "Switch to split diff", (cx) => { this.split = !this.split; this.saveView(); this.compose(); cx.notify(); }, t, { on: this.split })))
       .child(this.tool("changes-tree", "file-tree", this.showTree ? "Hide file tree" : "Show file tree", (cx) => this.toggleTree(cx), t, { on: this.showTree }))
       .child(this.moreControl(t));
-    return h_flex().flex_none().px(8).pb(8).gap(6).items_center()
-      .child(this.scopeControl(t))
-      .child(h_flex().flex_1().min_w(0).child(this.compareControl(t)))
-      .child(tools);
   }
 
+  // A large diff's one file at a time, above it.
   fileHeader(file, t) {
-    const step = (id, name, by, tip) => this.tip(id, tip, h_flex().id(id).size(FILE_BUTTON).flex_none().items_center().justify_center().rounded(7).cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover_strong).text_color(t.foreground)).on_click((_e, cx) => this.stepFile(by, cx)).child(icon(name, 16)), t);
-    const trigger = h_flex().id("changes-file-more").size(FILE_BUTTON).flex_none().items_center().justify_center().rounded(7).cursor_pointer().text_color(t.muted).hover((s) => s.bg(t.hover_strong).text_color(t.foreground)).child(icon("more", 16));
-    return h_flex().h(FILE_ROW).flex_none().pl(18).pr(FILE_END).gap(8).items_center()
+    const trigger = iconButton(t, "changes-file-more", iconPath("more"), { size: 26, active: this.menu === "file", label: "File options" });
+    return h_flex().h(38).flex_none().mb(8).pl(14).pr(6).gap(8).items_center().rounded(12).bg(t.card)
       .child(this.fileLabel(file, t))
       .child(this.stats(file, t))
+      .child(div().flex_1())
       .child(this.counter(file, t))
       .child(this.tip("changes-file-more", "File options", this.popover("file", "top_right", trigger, () => this.fileMenu(file, t)), t))
-      .child(h_flex().flex_none().gap(FILE_GAP).child(step("changes-prev", "chevron-left", -1, "Previous file")).child(step("changes-next", "chevron-right", 1, "Next file")));
+      .child(button(t, "changes-prev", "Previous file", "secondary", { small: true, onClick: (_e, cx) => this.stepFile(-1, cx) }))
+      .child(button(t, "changes-next", "Next file", "secondary", { small: true, onClick: (_e, cx) => this.stepFile(1, cx) }));
   }
 
   fileMenu(file, t) {
     const state = this.gaps.get(file.path), viewed = this.isViewed(file), word = this.stageWord();
     return this.menuBox(210, t, [
-      ...(word ? [this.item("file-stage", `${word} file`, (cx) => this.act(word.toLowerCase(), { file }, cx), t)] : []),
-      this.item("file-revert", "Revert file", (cx) => this.act("revert", { file }, cx), t, { danger: true }),
-      this.item("file-viewed", viewed ? "Mark as unviewed" : "Mark as viewed", (cx) => this.toggleViewed(file, cx), t),
-      ...(file.hunks.length ? [this.item("file-whole", state?.all ? "Show only the changes" : "Show the whole file", (cx) => this.toggleWhole(file, cx), t)] : []),
-      ...(this.on ? [] : [this.item("file-open", "Open in editor", (cx) => this.openInEditor(file.path, null, cx), t)]),
-      this.item("file-copy", "Copy path", (cx) => cx.write_to_clipboard(file.path), t),
+      ...(word ? [this.item("file-stage", `${word} file`, (cx) => this.act(word.toLowerCase(), { file }, cx), t, { icon: "plus" })] : []),
+      this.item("file-revert", "Revert file", (cx) => this.act("revert", { file }, cx), t, { icon: "trash", danger: true }),
+      this.item("file-viewed", viewed ? "Mark as unviewed" : "Mark as viewed", (cx) => this.toggleViewed(file, cx), t, { icon: "eye" }),
+      ...(file.hunks.length ? [this.item("file-whole", state?.all ? "Show only the changes" : "Show the whole file", (cx) => this.toggleWhole(file, cx), t, { icon: "file" })] : []),
+      menuSeparator(t),
+      ...(this.on ? [] : [this.item("file-open", "Open in editor", (cx) => this.openInEditor(file.path, null, cx), t, { icon: "ext" })]),
+      this.item("file-copy", "Copy path", (cx) => cx.write_to_clipboard(file.path), t, { icon: "copy" }),
     ]);
   }
 
+  // One quiet line in the middle of the panel's body.
   emptyState(t) {
     const words = this.error ?? this.empty ?? (this.loading ? "Loading changes…" : this.root ? NOTHING[this.scope] : "No folder");
-    return div().flex_1().min_h(0).flex().items_center().justify_center().p(24).text_color(t.dim).child(words);
+    return div().flex_1().min_h(0).flex().items_center().justify_center().p(24).text_center().text_color(t.muted).child(words);
   }
 
   diffList(t) {
     const rows = this.rows, columns = this.columns(), menuFile = this.menu === "row" ? this.files.find((f) => f.path === this.rowMenu?.path) : null;
-    // GPUI clips to a box, not a curve: the rows stop short of the card's rounded bottom.
-    return div().flex_1().min_h(0).relative().pb(12)
+    return div().flex_1().min_h(0).relative()
       .id("changes-diff-wrap")
       .on_mouse_down("left", (e) => this.pressed(e))
       .on_scroll_wheel((e, cx) => this.wheel(e, cx))
@@ -1196,57 +1263,63 @@ export default class Changes extends View {
   }
 
   sideways(t) {
-    const room = this.diffWidth() - GUTTER - MARKER, width = Math.max(40, room * room / (room + this.maxScroll));
-    return div().absolute().bottom(2).left(GUTTER + (room - width) * (this.scrollX / this.maxScroll)).w(width).h(6).rounded(3).bg(t.pill_selected);
+    const left = this.splitting() ? SPLIT_GUTTER : GUTTER + MARKER, room = this.codeWidth(), width = Math.max(40, room * room / (room + this.maxScroll));
+    return div().absolute().bottom(2).left(left + (room - width) * (this.scrollX / this.maxScroll)).w(width).h(6).rounded(3).bg(t.pill_selected);
   }
 
   composer(t) {
-    const { draft } = this, name = draft.path.split("/").pop();
-    const button = (id, label, action, solid = false) => div().id(id).h(28).px(12).flex().items_center().rounded(7).cursor_pointer().when(solid, (el) => el.bg(t.solid).text_color(t.solid_foreground)).when(!solid, (el) => el.bg(t.raised)).text_size(12).on_click((_e, cx) => action(cx)).child(label);
-    return v_flex().flex_none().p(10).gap(8).border_t(1).border_color(t.border)
-      .child(div().text_size(11).text_color(t.dim).truncate().child(`${draft.id ? "Edit comment on" : "Comment on"} ${name}:${draft.line}`))
-      .child(h_flex().h(32).px(10).items_center().rounded(8).border_1().border_color(t.accent).child(Input.new(this.commentInput).h_full().text_size(12)))
-      .child(h_flex().gap(6).justify_end()
-        .when(Boolean(draft.id), (el) => el.child(button("changes-comment-drop", "Delete", (cx) => this.dropComment(cx))))
-        .child(button("changes-comment-cancel", "Cancel", (cx) => { this.draft = null; this.handle.focus(); cx.notify(); }))
-        .child(button("changes-comment-save", "Comment", (cx) => this.saveComment(cx), true)));
+    const { draft } = this;
+    return v_flex().flex_none().mx(8).mt(8).p(12).gap(8).rounded(12).bg(t.card)
+      .child(div().text_size(12).text_color(t.muted).truncate().child(`${draft.id ? "Edit comment on" : "Comment on"} ${draft.path}:${draft.line}`))
+      .child(inputFrame(t, { focused: true }).child(div().flex_1().min_w(0).child(Input.new(this.commentInput).h_full().text_size(13))))
+      .child(h_flex().gap(6).items_center()
+        .when(Boolean(draft.id), (el) => el.child(button(t, "changes-comment-drop", "Delete", "danger", { small: true, onClick: (_e, cx) => this.dropComment(cx) })))
+        .child(div().flex_1())
+        .child(button(t, "changes-comment-cancel", "Cancel", "ghost", { small: true, onClick: (_e, cx) => { this.draft = null; this.handle.focus(); cx.notify(); } }))
+        .child(button(t, "changes-comment-save", "Comment", "primary", { small: true, onClick: (_e, cx) => this.saveComment(cx) })));
   }
 
+  // One agent in the space: send to it. Several: pick one. None, or sending: say so.
   commentBar(t) {
     const count = this.comments.length, targets = this.targets();
-    const send = div().id("changes-send").h(28).px(12).flex().items_center().rounded(7).bg(t.solid).text_color(t.solid_foreground).text_size(12).cursor_pointer();
-    const control = this.sending ? div().text_size(12).text_color(t.dim).child("Sending…")
-      : !targets.length ? div().text_size(11).text_color(t.dim).child("No agent in this space")
-      : targets.length === 1 ? send.on_click((_e, cx) => this.sendComments(targets[0], cx)).child(`Send to ${targets[0].program?.name ?? "agent"}`)
-        : this.popover("send", "bottom_right", send.child("Send to agent"), () => this.menuBox(260, t, targets.map((a) => this.item(`send-${a.address}`, a.program?.name ?? a.address, (cx) => this.sendComments(a, cx), t, { hint: a.tab_name }))));
-    return h_flex().flex_none().h(44).px(10).gap(8).items_center().border_t(1).border_color(t.border)
-      .child(icon("comment", 16).text_color(t.muted))
-      .child(div().flex_1().min_w(0).truncate().text_size(12).child(plural(count, "comment")))
-      .child(div().id("changes-comments-clear").h(28).px(10).flex().items_center().rounded(7).cursor_pointer().text_size(12).text_color(t.muted).hover((s) => s.bg(t.hover)).on_click((_e, cx) => this.clearComments(cx)).child("Clear"))
+    const quiet = () => h_flex().flex_none().pr(8).gap(6).items_center().text_size(12).text_color(t.muted);
+    const pick = () => h_flex().id("changes-send").h(26).pl(11).pr(10).gap(7).flex_none().items_center().rounded(13).cursor_pointer().bg(t.pill).hover((s) => s.bg(t.hover_strong))
+      .text_size(12).font_medium().child("Send to agent").child(icon("chevron-down", 12).text_color(t.muted));
+    const control = this.sending ? quiet().child(spinner(t, 12)).child("Sending…")
+      : !targets.length ? quiet().child("No agent in this space")
+      : targets.length === 1 ? button(t, "changes-send", `Send to ${targets[0].program?.name ?? "agent"}`, "primary", { small: true, icon: iconPath("send"), onClick: (_e, cx) => this.sendComments(targets[0], cx) })
+        : this.popover("send", "bottom_right", pick(), () => this.menuBox(260, t, [
+          menuCaption(t, "Send to agent"),
+          ...targets.map((a) => this.item(`send-${a.address}`, a.program?.name ?? a.address, (cx) => this.sendComments(a, cx), t, { glyph: agentLogo(a.program, 18, t), sub: `${a.space_name} · ${a.tab_name}` })),
+        ]));
+    return h_flex().flex_none().mx(8).mt(8).h(38).pl(14).pr(6).gap(8).items_center().rounded(12).bg(t.card)
+      .child(div().flex_1().min_w(0).truncate().text_color(t.text_secondary).child(plural(count, "comment")))
+      .child(button(t, "changes-comments-clear", "Clear", "ghost", { small: true, onClick: (_e, cx) => this.clearComments(cx) }))
       .child(control);
   }
 
+  // There's no commit box (HANDOFF 4.7): the panel ends with what's staged.
   changeSummary(t) {
-    const files = plural(this.files.length, "file").toUpperCase();
-    const staged = this.staged ? `${this.staged} STAGED` : "NOTHING STAGED";
-    return h_flex().flex_none().px(14).py(8).child(spaced(`${staged} · ${files}`, 10.5, 0.1).text_color(t.label));
+    const staged = this.staged ? `${this.staged} staged` : "Nothing staged";
+    return div().flex_none().pt(10).px(18).pb(12).text_size(12).text_color(t.muted).child(`${staged} · ${plural(this.files.length, "file")}`);
   }
 
   treeRow(row, t) {
-    const shell = h_flex().id("row").w_full().h(TREE_ROW).flex_none().pr(8).items_center().rounded(7);
-    if (row.kind === "dir") return shell.pl(4 + row.depth * 14).gap(6).text_color(t.tile_text).hover((s) => s.bg(t.hover)).child(icon(row.open ? "chevron-down" : "chevron-right", 12).text_color(t.label)).child(folderIcon(row.path)).child(div().flex_1().min_w(0).truncate().child(row.name));
+    const shell = h_flex().id("row").w_full().h(TREE_ROW).flex_none().pr(8).gap(6).items_center().rounded(8);
+    if (row.kind === "dir") return shell.pl(6 + row.depth * 14).text_color(t.text_secondary).hover((s) => s.bg(t.card))
+      .child(icon(row.open ? "chevron-down" : "chevron-right", 12).text_color(t.muted)).child(folderIcon(t)).child(div().flex_1().min_w(0).truncate().child(row.name));
     const file = row.file, active = file.path === this.open, tight = this.treeWidth() < TREE_STATS_AT;
-    return shell.pl(22 + row.depth * 14).gap(6).when(active, (el) => el.bg(t.hover_strong)).hover((s) => s.bg(active ? t.hover_strong : t.hover))
-      .child(fileIcon(file.path))
-      .child(div().flex_1().min_w(0).truncate().text_color(active ? t.foreground : t.text_secondary).when(this.isViewed(file), (el) => el.text_color(t.label)).when(file.isDeleted, (el) => el.line_through()).child(row.name))
-      .when(!tight, (el) => el.child(this.stats(file, t, false, 11)));
+    return shell.pl(8 + row.depth * 14).when(active, (el) => el.bg(t.pill)).hover((s) => s.bg(active ? t.pill : t.card)).when(this.isViewed(file), (el) => el.opacity(0.5))
+      .child(fileIcon(file.path, t))
+      .child(div().flex_1().min_w(0).truncate().when(file.isDeleted, (el) => el.line_through()).child(row.name))
+      .when(!tight, (el) => el.child(this.stats(file, t, 11)));
   }
 
   fileTree(t) {
     const rows = this.treeList ?? [];
-    return v_flex().size_full().min_h(0).pt(10).px(8).pb(8).gap(8).bg(t.card).border_1().border_color(t.card_border).rounded(18).overflow_hidden().text_size(12.5)
-      .child(h_flex().h(34).flex_none().px(10).gap(8).items_center().rounded(10).bg(t.well).text_color(t.label)
-        .child(icon("search", 16)).child(div().flex_1().min_w(0).child(Input.new(this.filterInput).h_full().text_size(12.5).text_color(t.foreground))))
+    return v_flex().size_full().min_h(0).px(6).text_size(13)
+      .child(div().flex_none().px(2).pb(6).child(inputFrame(t, { compact: true })
+        .child(icon("search", 16).text_color(t.muted)).child(div().flex_1().min_w(0).child(Input.new(this.filterInput).h_full().text_size(13).text_color(t.foreground)))))
       .child(div().flex_1().min_h(0).relative()
         .child(v_virtual_list("changes-tree", rows.length, TREE_ROW, (i) => rows[i].id, (range) => rows.slice(range.start, range.end).map((row) => this.treeRow(row, t)))
           .track_scroll(this.treeScroll).size_full()
@@ -1260,37 +1333,41 @@ export default class Changes extends View {
         .child(Scrollbar.vertical("changes-tree").viewport_from_layout().absolute().inset_0()));
   }
 
-  // Stays in the layout when shut, because a spring only runs on an element that's there.
-  // The tree keeps its width inside, so it slides out rather than squeezing up.
+  // Stays in the layout when shut, because a spring only runs on an element that's there; its
+  // 6 px stay as the diff's right edge. The tree keeps its width inside, so it slides out
+  // rather than squeezing up.
   treePane(t) {
     const shown = this.treeShown(), width = this.treeWidth(), motion = this.treeMoving ? TREE_SPRING : TREE_SNAP;
-    return div().id("changes-tree-pane").flex_none().h_full().overflow_hidden().w(shown ? width + 8 : 0).opacity(shown ? 1 : 0).spring("width", motion).spring("opacity", motion)
-      .when(shown || Boolean(this.treeMoving), (el) => el.child(div().ml(8).w(width).h_full().child(this.fileTree(t))));
+    return div().id("changes-tree-pane").flex_none().h_full().overflow_hidden().w(shown ? width + 6 : 6).opacity(shown ? 1 : 0).spring("width", motion).spring("opacity", motion)
+      .when(shown || Boolean(this.treeMoving), (el) => el.child(div().ml(6).w(width).h_full().child(this.fileTree(t))));
   }
 
+  // The panel draws no card of its own: it sits on the layout's surface.
   render(cx) {
     if (key() !== this.context || (this.behind && this.shown())) this.refresh(cx);
     this.keepWide();
-    const t = look(theme()), file = this.currentFile(), hasRows = this.rows.length > 0;
+    const t = look(theme()), file = this.currentFile(), hasRows = this.rows.length > 0, one = Boolean(file) && this.oneFile();
     this.tones = this.toned(t);
     this.paintSome(12);
     if (this.job) this.paintRest(cx);
-    const diff = v_flex().flex_1().min_w(0).min_h(0).h_full().rounded(18).overflow_hidden().bg(t.card).border_1().border_color(t.card_border)
-      .when(Boolean(file) && this.oneFile(), (el) => el.child(this.fileHeader(file, t)))
+    const line = (text, color) => div().flex_none().px(4).pt(6).text_size(12).text_color(color).child(text);
+    const diff = v_flex().flex_1().min_w(0).min_h(0).h_full()
+      .when(one, (el) => el.child(this.fileHeader(file, t)))
+      .when(one && this.limited, (el) => el.child(line("Too many files to list them all", t.muted).pt(0).pb(8)))
       .child(hasRows ? this.diffList(t) : this.emptyState(t))
-      .when(this.limited, (el) => el.child(div().px(12).py(4).text_size(11).text_color(t.label).child("Too many files to list them all")))
-      .when(Boolean(this.note), (el) => el.child(div().px(12).py(6).text_size(11).text_color(t.failed_text).child(this.note)))
-      .when(Boolean(this.draft), (el) => el.child(this.composer(t)))
-      .when(this.comments.length > 0 && !this.draft, (el) => el.child(this.commentBar(t)));
-    return v_flex().id("changes").size_full().min_h(0).rounded(20).overflow_hidden().bg(t.panel).border_1().border_color(t.panel_border).text_color(t.foreground).text_size(13).track_focus(this.handle)
+      .when(!one && this.limited, (el) => el.child(line("Too many files to list them all", t.muted)))
+      .when(Boolean(this.note), (el) => el.child(line(this.note, t.failed_text)));
+    return v_flex().id("changes").size_full().min_h(0).text_color(t.foreground).text_size(13).track_focus(this.handle)
       .on_size_change((size, cx) => this.resized(size, cx))
       .on_key_down((e, cx) => {
         if (e.key !== "escape") return;
         if (this.draft) { this.draft = null; this.handle.focus(); cx.stop_propagation(); cx.notify(); }
       })
-      .child(panelHeader(t, "changes"))
+      .child(panelHeader(t, "changes", this.scopeControl(t)))
       .child(this.toolbar(t))
-      .child(h_flex().flex_1().min_h(0).px(8).child(diff).child(this.treePane(t)))
+      .child(h_flex().flex_1().min_h(0).pl(8).pr(2).child(diff).child(this.treePane(t)))
+      .when(Boolean(this.draft), (el) => el.child(this.composer(t)))
+      .when(this.comments.length > 0 && !this.draft, (el) => el.child(this.commentBar(t)))
       .child(this.scope === "unstaged" || this.scope === "staged" ? this.changeSummary(t) : div().h(8).flex_none());
   }
 }

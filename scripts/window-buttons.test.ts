@@ -89,7 +89,7 @@ test("the tab bar draws them at its right end in every layout state, and nothing
     expect(holders(), name).toEqual(["tabs"]);
     const tabs = draw(Tabs);
     expect(tabs.kids.map(mine).at(-1), name).toBe(byId(tabs, "window-buttons")!);
-    expect(arg(tabs, "pr"), name).toBe(6);
+    expect(arg(tabs, "pr"), name).toBe(10);
   }
 });
 
@@ -125,11 +125,13 @@ test("with the Tabs column shown the bar still draws, showing the current tab, w
 });
 
 test("Files, Changes and Browser each open, select, and close their own view", () => {
-  const actions = byId(draw(Tabs), "tab-actions")!;
+  const bar = draw(Tabs), actions = byId(bar, "tab-actions")!;
   expect(arg(actions, "gap")).toBe(2);
   for (const id of ["tab-new", "panel-toggle-files", "panel-toggle-changes", "panel-toggle-browser"]) {
-    expect(arg(byId(actions, id)!, "size")).toBe(28);
+    expect([arg(byId(bar, id)!, "size"), arg(byId(bar, id)!, "rounded")]).toEqual([28, 9]);
   }
+  // "+" follows the tabs; the panel buttons stay at the right end.
+  expect(byId(actions, "tab-new")).toBeUndefined();
   for (const [id, other, label, icon] of [
     ["files", "changes", "Files", "heroicons/folder"],
     ["changes", "files", "Changes", "git-branch-outline"],
@@ -180,10 +182,10 @@ test("the side panel header shows only the current view with its own close butto
     show({ panel: true, column: true, width });
     for (const panel of ["files", "changes"]) {
       const h = header(panel);
-      expect([arg(h, "h"), arg(h, "px"), byId(h, "window-buttons")], `${panel} ${width}`).toEqual([46, 6, undefined]);
+      expect([arg(h, "h"), arg(h, "pl"), arg(h, "pr"), byId(h, "window-buttons")], `${panel} ${width}`).toEqual([43, 18, 10, undefined]);
       expect(byId(h, "panel-expand")).toBeDefined();
       expect(icons(h)).toEqual([
-        `mods/workspace-chrome/icons/heroicons/arrows-pointing-${width >= 860 ? "in" : "out"}.svg`,
+        width >= 860 ? "mods/workspace-chrome/icons/heroicons/arrows-pointing-in.svg" : "mods/workspace-chrome/icons/kx/zoom.svg",
         "mods/workspace-chrome/icons/heroicons/x-mark.svg",
       ]);
       const other = panel === "files" ? "changes" : "files";
@@ -193,7 +195,7 @@ test("the side panel header shows only the current view with its own close butto
       expect(state.ran.pop()).toEqual(["layout.hide", { id: "panel" }]);
     }
   }
-  const row = draw(TabsColumn).kids.map(mine).find((k) => arg(k!, "h") === 56)!;
+  const row = draw(TabsColumn).kids.map(mine).find((k) => arg(k!, "h") === 44)!;
   expect([arg(row, "pl"), arg(row, "pr")]).toEqual([18, 10]);
   expect(mine(row.kids.at(-1))!.kids.map((x) => arg(mine(x)!, "id"))).toEqual(["column-group", "column-new"]);
 });
@@ -214,7 +216,7 @@ test("where the system draws the buttons (macOS), no block draws any", () => {
     }
   }
   show({});
-  expect(arg(draw(Tabs), "pr")).toBe(6);
+  expect(arg(draw(Tabs), "pr")).toBe(10);
 });
 
 test("Linux with client decorations gets them in the tab bar too, with its own glyphs", () => {
@@ -235,11 +237,12 @@ test("they're small: 26 px, rounded 8, 4 apart", () => {
   }
 });
 
-test("they're muted at rest, and only close turns red with a white icon on hover", () => {
+test("they're quiet at rest, and only close turns red with a white icon on hover", () => {
   const strip = byId(draw(Tabs), "window-buttons")!, [min, max, close] = strip.kids.map((k) => mine(k)!);
-  for (const button of [min, max, close]) expect(arg(button, "text_color")).toBe(k.muted);
-  for (const button of [min, max]) expect([arg(button.hover!, "bg"), arg(button.hover!, "text_color")]).toEqual([k.hover_strong, k.foreground]);
-  expect([arg(close.hover!, "bg"), arg(close.hover!, "text_color")]).toEqual(["#c42b1c", "#ffffff"]);
+  for (const button of [min, max, close]) expect(arg(button, "text_color")).toBe(k.text_secondary);
+  for (const button of [min, max]) expect([arg(button.hover!, "bg"), arg(button.hover!, "text_color")]).toEqual([k.card, k.foreground]);
+  expect([arg(close.hover!, "bg"), arg(close.hover!, "text_color")]).toEqual([k.window_close_hover, k.accent_foreground]);
+  expect([k.window_close_hover.toLowerCase(), k.accent_foreground.toLowerCase()]).toEqual(["#c42b1c", "#ffffff"]);
 });
 
 test("each button keeps its press from the draggable bar, whichever button, and runs its command", () => {

@@ -144,11 +144,15 @@ class InlineField extends Field {
     this.listeners.get("change")?.({}, cx);
   }
 }
-mock.module("gpui-kit", () => ({ View: class {}, div: element, svg: (path: string) => { renderedSvg.add(path); return element(); } }));
+// The Browser draws from the window's tokens: give it the Kavex dark theme, flattened as the app does.
+const kavex = await Bun.file(new URL("../defaults/themes/kavex.json", import.meta.url)).json();
+const colors: Record<string, string> = { background: kavex.background, foreground: kavex.foreground, ...kavex.colors,
+  ...Object.fromEntries(kavex.ansi.map((color: string, i: number) => [`ansi${i}`, color])) };
+mock.module("gpui-kit", () => ({ View: class {}, div: element, image: element, svg: (path: string) => { renderedSvg.add(path); return element(); } }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: Field, TextareaState: InlineField,
   Input: { new: () => element("web-address-field") }, Textarea: { new: element } }));
 mock.module("herdr", () => ({
-  theme: () => ({}), BrowserSurface: { new: (id: string) => { surfaceIds.push(id); return element(id); } },
+  theme: () => colors, BrowserSurface: { new: (id: string) => { surfaceIds.push(id); return element(id); } },
   browserActivate: () => {}, browserRelease: () => {},
   browserFocus: (id: string) => { focusCount++; browserFocusIds.push(id); },
   browserRegion: (_id: string, active: boolean) => { regionMode.push(active); },
@@ -316,17 +320,33 @@ beforeEach(() => {
   Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: { getItem: (k: string) => session.get(k) ?? null, setItem: (k: string, v: string) => session.set(k, v) } });
 });
 
-test("ordinary browsing has two dark chrome rows and no duplicate title or diagnostic footer", () => {
+test("ordinary browsing has the tab strip and address row on the panel and no duplicate title or diagnostic footer", () => {
   const view = open();
   view.receive({ event: "state", data: state }, cx);
   render(view);
-  expect(renderedSizing.get("browser-tabs")).toMatchObject({ h: 45, bg: "#141414" });
-  expect(renderedSizing.get("browser-toolbar")).toMatchObject({ h: 43, bg: "#191919" });
+  expect(renderedSizing.get("browser-tabs")).toMatchObject({ h: 43 });
+  expect(renderedSizing.get("browser-tabs")?.bg).toBeUndefined();
+  expect(renderedSizing.get("browser-toolbar")?.bg).toBeUndefined();
+  expect(renderedSizing.get("browser-panel")?.bg).toBe(colors.panel);
   expect(renderedIds.has("browser-address")).toBe(true);
   expect(renderedIds.has("browser-go")).toBe(false);
   expect(renderedIds.has("browser-diagnostics")).toBe(false);
   expect(renderedLabels.get("browser-tab-preview")).toBe("Fixture");
   expect(renderedIds.has("browser-send-split")).toBe(false);
+});
+
+test("a mistyped address shows its error under the field and keeps the page", () => {
+  const view = open();
+  view.receive({ event: "state", data: state }, cx);
+  withCallContext(cx => view.go(cx, "ftp://example.test"));
+  render(view);
+  expect(view.page.error).toBeNull();
+  expect(renderedText.has("Use an HTTP or HTTPS address.")).toBe(true);
+  expect(renderedText.has("Couldn't open this page")).toBe(false);
+  expect(view.addressInput.value()).toBe("ftp://example.test");
+  view.addressInput.set_value("http://localhost:5173/");
+  view.addressInput.listeners.get("change")({}, cx);
+  expect(render(view).has("Use an HTTP or HTTPS address.")).toBe(false);
 });
 
 test("the normal toolbar swaps its accessible Design mode action for counted Send", async () => {
@@ -338,11 +358,11 @@ test("the normal toolbar swaps its accessible Design mode action for counted Sen
 
   const browsing = state;
   view.receive({ event: "state", data: browsing }, cx);
-  expect(render(view).has("Design mode")).toBe(true);
+  expect(render(view).has("Design")).toBe(true);
   expect(renderedSizing.get(inspect)?.tab_index).toBe(0);
   view.chromeWidth = 280;
-  expect(render(view).has("Design mode")).toBe(false);
-  expect(renderedSvg.has("mods/browser/icons/pick.svg")).toBe(true);
+  expect(render(view).has("Design")).toBe(false);
+  expect(renderedSvg.has("mods/workspace-chrome/icons/kx/target.svg")).toBe(true);
   expect(renderedLabels.get(inspect)).toBe("Design mode");
   expect(renderedSizing.get(inspect)?.tab_index).toBe(0);
   state = { ...browsing, inspecting: true };
@@ -350,7 +370,9 @@ test("the normal toolbar swaps its accessible Design mode action for counted Sen
   await tasks.at(-1);
   expect(calls.filter(({ method }) => method === "inspect")).toEqual([{ method: "inspect", params: { enabled: true } }]);
   render(view);
-  expect(renderedIds.has(inspect)).toBe(false);
+  // The address row stays in Design mode, with Design pressed.
+  expect(renderedIds.has(inspect)).toBe(true);
+  expect(renderedSizing.get(inspect)?.bg).toBe(colors.accent);
 
   pick(view);
   await tasks.at(-1);
@@ -358,8 +380,8 @@ test("the normal toolbar swaps its accessible Design mode action for counted Sen
   view.chromeWidth = 512;
   expect(render(view).has("Send")).toBe(true);
   expect(renderedText.has("1")).toBe(true);
-  expect(renderedSizing.get("browser-send-split")).toMatchObject({ h: 24, bg: "#3697df" });
-  expect(renderedIds.has(inspect)).toBe(false);
+  expect(renderedSizing.get("browser-send-split")).toMatchObject({ h: 28, bg: colors.solid });
+  expect(renderedIds.has(inspect)).toBe(true);
   openMenu(view, "browser");
   render(view);
   expect(renderedLabels.get("browser-inspect")).toBe("Design mode");
@@ -370,20 +392,20 @@ test("the normal toolbar swaps its accessible Design mode action for counted Sen
   expect(sends).toEqual([]);
 });
 
-test("browsing uses Browser-owned outline icons and mutes the URL without changing its value", async () => {
+test("browsing uses the design's outline icons and mutes the URL without changing its value", async () => {
   const view = open();
   view.receive({ event: "state", data: state }, cx);
   render(view);
-  for (const file of ["expand", "console", "device"]) {
-    const path = `mods/browser/icons/${file}.svg`;
+  for (const file of ["zoom", "term", "phone"]) {
+    const path = `mods/workspace-chrome/icons/kx/${file}.svg`;
     expect(renderedSvg.has(path)).toBe(true);
     expect(await Bun.file(new URL(`../defaults/${path}`, import.meta.url)).text()).toContain('stroke="currentColor"');
   }
-  expect(renderedSizing.get("web-address-field")?.text_color).toBe("#a6a6a6");
+  expect(renderedSizing.get("web-address-field")?.text_color).toBe(colors.text_secondary);
   expect(view.addressInput.value()).toBe(state.url);
   view.addressInput.listeners.get("focus")({}, cx);
   render(view);
-  expect(renderedSizing.get("web-address-field")?.text_color).toBe("#e9e9e9");
+  expect(renderedSizing.get("web-address-field")?.text_color).toBe(colors.foreground);
   expect(view.addressInput.value()).toBe(state.url);
 });
 
@@ -446,7 +468,7 @@ test("normal browsing can reopen and save a queued note without sending it", () 
   const id = view.pins()[0].id;
   openMenu(view, "queue");
   click(view, "browser-edit-" + id);
-  expect(render(view).has("Batch edits")).toBe(true);
+  expect(render(view).has("Batch")).toBe(true);
   expect(renderedIds.has("browser-note-dock")).toBe(true);
   expect(renderedIds.has("browser-toolbar")).toBe(true);
   view.noteInput.writeText("Revised from the browsing queue.");
@@ -511,7 +533,7 @@ test("responsive toolbar applies CSS dimensions and toggles native display overl
   expect(renderedSizing.get("browser-device-dpr")?.bg).toBeUndefined();
   view.chromeWidth = 540;
   render(view);
-  expect(renderedSizing.get("browser-device-preset")?.w).toBe(83);
+  expect(renderedSizing.get("browser-device-preset")?.w).toBe(92);
   expect(renderedText.has("DPR 2 · Touch")).toBe(true);
   expect(renderedLabels.get("browser-device-rulers")).toBe("Rulers");
   expect(surfaceIds).toEqual(["preview"]);
@@ -522,8 +544,8 @@ test("responsive toolbar applies CSS dimensions and toggles native display overl
   await tasks.at(-1);
   expect(last()).toMatchObject({ xray: true, rulers: true });
   render(view);
-  expect(renderedSizing.get("browser-device-xray")?.bg).toBe("#3697df");
-  expect(renderedSizing.get("browser-device-rulers")?.bg).toBe("#3697df");
+  expect(renderedSizing.get("browser-device-xray")?.bg).toBe(colors.accent);
+  expect(renderedSizing.get("browser-device-rulers")?.bg).toBe(colors.accent);
   click(view, "browser-device-dpr");
   click(view, "browser-device-dpr-touch");
   await tasks.at(-1);
@@ -937,10 +959,13 @@ test("design mode replaces browsing chrome with a compact one-line editor", () =
   view.receive({ event: "selection", data: { kind: "pick", viewport: view.previewSize,
     element: { selector: "main > section > p", tag: "p", rect: { x: 35, y: 70, width: 200, height: 35 } },
   } }, cx);
-  expect(render(view).has("Hold Space to use page · Esc to cancel")).toBe(true);
+  // The hint is drawn in runs, its key words bold.
+  expect([...render(view)].join("")).toContain("Hold Space to use page · Esc to cancel");
   expect(renderedText.has("Describe the change")).toBe(true);
-  expect(renderedIds.has("browser-batch-edits")).toBe(false);
-  expect(renderedIds.has("browser-tabs")).toBe(false);
+  // The prompt holds Batch; the tab strip and address row stay above the design frame.
+  expect(renderedIds.has("browser-batch-edits")).toBe(true);
+  expect(renderedIds.has("browser-tabs")).toBe(true);
+  expect(renderedIds.has("browser-design-frame")).toBe(true);
   expect(renderedText.has("main > section > p")).toBe(false);
   expect(renderedIds.has("browser-note-cancel")).toBe(false);
   expect(renderedIds.has("browser-note-copy")).toBe(false);
@@ -1230,7 +1255,7 @@ test("compact Design Mode resolves a named local recipient without interposing a
   entries.push({ address: "remote/t3", space: "project", tab_name: "Remote", program: { name: "Remote" } });
   const view = open();
   view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
-  expect(render(view).has("Hold Space to use page · Esc to cancel")).toBe(true);
+  expect([...render(view)].join("")).toContain("Click or drag to select · Hold Space to use page · ↑↓ to adjust");
   expect(renderedIds.has("browser-recipient")).toBe(false);
   draftNote(view, "Use a stronger border.");
   render(view);
@@ -1426,11 +1451,11 @@ test("recipient and queue rows have non-shrinking height inside a bounded viewpo
   openMenu(view, "settings");
   click(view, "browser-recipient");
   render(view);
-  expect(renderedSizing.get("browser-recipient-list")).toMatchObject({ h: 58, flex_none: true, overflow_y_scrollbar: true });
-  expect(renderedSizing.get("browser-recipient-t1")).toMatchObject({ h: 24, flex_none: true });
+  expect(renderedSizing.get("browser-recipient-list")).toMatchObject({ h: 76, flex_none: true, overflow_y_scrollbar: true });
+  expect(renderedSizing.get("browser-recipient-t1")).toMatchObject({ h: 32, flex_none: true });
   for (let i = 0; i < 6; ++i) entries.push({ address: `other${i}`, space: activeSpace, tab_name: `Other ${i}`, program: { name: "Other" } });
   render(view);
-  expect(renderedSizing.get("browser-recipient-list")?.h).toBe(110);
+  expect(renderedSizing.get("browser-recipient-list")?.h).toBe(144);
   click(view, "browser-recipient-t1");
   draftNote(view);
   openMenu(view, "composer");
@@ -1438,13 +1463,13 @@ test("recipient and queue rows have non-shrinking height inside a bounded viewpo
   render(view);
   openMenu(view, "queue");
   render(view);
-  expect(renderedSizing.get("browser-pin-list")).toMatchObject({ h: 28, flex_none: true });
-  expect(renderedSizing.get(view.pins()[0].id)).toMatchObject({ h: 27, flex_none: true });
+  expect(renderedSizing.get("browser-pin-list")).toMatchObject({ h: 35, flex_none: true });
+  expect(renderedSizing.get(view.pins()[0].id)).toMatchObject({ h: 34, flex_none: true });
   view.tab.diagnostic = "console";
   view.tab.logs = [{ text: "A fixture log", level: "info" }];
   render(view);
-  expect(renderedSizing.get("browser-diagnostics-list")).toMatchObject({ h: 18, flex_none: true });
-  expect(renderedSizing.get("browser-log-0")).toMatchObject({ h: 18, flex_none: true });
+  expect(renderedSizing.get("browser-diagnostics-list")).toMatchObject({ h: 22, flex_none: true });
+  expect(renderedSizing.get("browser-log-0")).toMatchObject({ h: 22, flex_none: true });
 });
 
 test("the editor beside an element keeps the recipient and direct send together", async () => {

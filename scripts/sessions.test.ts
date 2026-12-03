@@ -747,11 +747,15 @@ test("a new Claude in the same terminal starts over", async () => {
 test("the percent sits between the name and the time, and stays when hovering swaps the time for the pin", async () => {
   const { view, draw } = await one([said({ id: "m1", read: 100000 })]);
   view.changed.t1 = { s: "idle", at: Date.now() - 300000 };
-  expect(shows(draw, "t1").slice(0, 4)).toEqual(["one", "· 1", "10%", "5m"]);
+  expect(shows(draw, "t1").slice(0, 4)).toEqual(["Claude Code", "1", "10%", "5m"]);
   const row = byId(draw(), "ag-t1")!;
   const percent = all(row).find((e) => e.kids.includes("10%"))!;
   const time = all(row).find((e) => e.kids.includes("5m"))!;
-  expect([arg(percent, "font_family"), arg(percent, "text_size"), arg(percent, "text_color")]).toEqual([arg(time, "font_family"), arg(time, "text_size"), arg(time, "text_color")]);
+  // Both muted: the percent in mono at 11 px, the time at 12.
+  expect(arg(percent, "font_family")).toBeDefined();
+  expect(arg(time, "font_family")).toBeUndefined();
+  expect([arg(percent, "text_size"), arg(percent, "text_color")]).toEqual([11, arg(time, "text_color")]);
+  expect(arg(time, "text_size")).toBe(12);
 
   row.calls.find(([k]) => k === "on_hover")![1][0](true, cx);
   const hovered = byId(draw(), "ag-t1")!;
@@ -760,18 +764,18 @@ test("the percent sits between the name and the time, and stays when hovering sw
   expect(words(hovered)).not.toContain("5m");
 });
 
-test("from 90% the percent turns the theme's blocked color", async () => {
-  const { draw } = await one([said({ id: "m1", read: 894000 })]);
+test("from 80% the percent turns the theme's needs-you amber", async () => {
+  const { draw } = await one([said({ id: "m1", read: 794000 })]);
   const color = (text: string) => arg(all(byId(draw(), "ag-t1")!).find((e) => e.kids.includes(text))!, "text_color");
-  expect(color("89%")).not.toBe(colors.blocked);
-  await changes("one", [said({ id: "m2", read: 900000 })]);
-  expect(color("90%")).toBe(colors.blocked);
+  expect(color("79%")).not.toBe(colors.status_needs_fg);
+  await changes("one", [said({ id: "m2", read: 800000 })]);
+  expect(color("80%")).toBe(colors.status_needs_fg);
 });
 
 test("the name shortens before the percent goes", async () => {
   const { draw } = await one([said({ id: "m1", read: 100000 })]);
   const row = byId(draw(), "ag-t1")!;
-  const name = all(row).find((e) => e.kids.includes("one"))!;
+  const name = all(row).find((e) => e.kids.includes("Claude Code"))!;
   const percent = all(row).find((e) => e.kids.includes("10%"))!;
   expect(name.calls.some(([k]) => k === "truncate")).toBe(true);
   expect(percent.calls.some(([k]) => k === "flex_none")).toBe(true);
@@ -1464,14 +1468,14 @@ test("more used than the window means the window is wrong, so no percent shows",
   expect(rowPercents(draw, "t1")).toEqual([]);
 });
 
-test("a Codex percent turns the blocked color from 90%", async () => {
-  const { draw } = await codexRow(uuid(1), [turn(), spent(uuid(1), { input: 231000 })]);
+test("a Codex percent turns the needs-you amber from 80%", async () => {
+  const { draw } = await codexRow(uuid(1), [turn(), spent(uuid(1), { input: 206000 })]);
   const color = (text: string) => arg(all(byId(draw(), "ag-t1")!).find((e) => e.kids.includes(text))!, "text_color");
-  expect(color("89%")).not.toBe(colors.blocked);
-  codexWrites(uuid(1), [spent(uuid(1), { input: 236000 })]);
+  expect(color("79%")).not.toBe(colors.status_needs_fg);
+  codexWrites(uuid(1), [spent(uuid(1), { input: 212000 })]);
   changed(rollout(uuid(1)));
   await ticks();
-  expect(color("91%")).toBe(colors.blocked);
+  expect(color("81%")).toBe(colors.status_needs_fg);
 });
 
 test("the dropdown names the newest turn's model and the newest record's context", async () => {
@@ -2407,10 +2411,10 @@ test("more used than the limit means the limit is wrong, so no percent shows", a
   expect(await card(draw)).toContain("300k");
 });
 
-test("a Pi percent turns the blocked color from 90%", async () => {
-  const { draw } = await piRow(piId(1), [piSaid({ read: 180000 })]);
-  const percent = all(byId(draw(), "ag-t1")!).find((e) => e.kids.includes("90%"))!;
-  expect(arg(percent, "text_color")).toBe(colors.blocked);
+test("a Pi percent turns the needs-you amber from 80%", async () => {
+  const { draw } = await piRow(piId(1), [piSaid({ read: 160000 })]);
+  const percent = all(byId(draw(), "ag-t1")!).find((e) => e.kids.includes("80%"))!;
+  expect(arg(percent, "text_color")).toBe(colors.status_needs_fg);
 });
 
 test("a new limit, from picking another model, redraws with what's already read", async () => {

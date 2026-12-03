@@ -120,7 +120,8 @@ export default class Files extends View {
           const status = await exec("git", ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=normal"], { cwd, on }).catch(() => null);
           if (status?.code === 0) for (const entry of status.stdout.split("\0").filter(Boolean).slice(0, TOTAL)) {
             const xy = entry.slice(0, 2);
-            marks[`${top.stdout.trim()}/${entry.slice(3)}`] = xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
+            // A new folder comes as one entry, `name/`: its row takes the letter.
+            marks[`${top.stdout.trim()}/${entry.slice(3).replace(/\/$/, "")}`] =xy === "??" || xy.includes("A") ? "A" : xy.includes("U") ? "U" : xy.includes("D") ? "D" : "M";
           }
         }
         if (!this.current(context)) return;
@@ -255,7 +256,7 @@ export default class Files extends View {
 
   menu(path, dir, cx) {
     this.target = { path, dir, context: this.context, at: Date.now() };
-    openOverlay({ mod: "file-menu", kind: "popup", width: 236, height: 440, props: { from: "files", dir, root: !path, local: !this.on } });
+    openOverlay({ mod: "file-menu", kind: "popup", width: 250, height: 440, props: { from: "files", dir, root: !path, local: !this.on } });
     cx.notify();
   }
 
@@ -307,7 +308,7 @@ export default class Files extends View {
   ask({ path, dir }) {
     const inside = dir ? " and everything in it" : "";
     const detail = this.on ? `Deletes ${baseName(path)}${inside} from ${this.on} for good. This can't be undone.` : `Moves ${baseName(path)}${inside} to the ${WASTE()}.`;
-    openOverlay({ mod: "confirm", kind: "dialog", width: 420, height: 200, props: { title: `Delete ${baseName(path)}?`, detail, command: { name: "files.remove" } } });
+    openOverlay({ mod: "confirm", kind: "dialog", width: 400, height: 200, props: { title: `Delete ${baseName(path)}?`, detail, command: { name: "files.remove" } } });
   }
 
   async remove({ path, context }, cx) {
@@ -372,13 +373,20 @@ export default class Files extends View {
     this.entries = new Map([...this.entries].map(([p, list]) => [swap(p), list]));
   }
 
+  // The name editor sits where the row was: its icon in the icons' column, the field after it.
   draft(depth, icon, out, t) {
-    out.push(h_flex().id("files-edit").h(28).flex_none().pl(22 + depth * 14).pr(2).gap(6).items_center()
+    const fail = t.failed_text ?? t.failed;
+    out.push(h_flex().id("files-edit").h(28).flex_none().pl(30 + depth * 14).pr(6).gap(8).items_center()
       .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); this.finish(cx); } })
       .on_mouse_down_out((_e, cx) => this.finish(cx, false))
       .child(icon)
-      .child(Input.new(this.input).flex_1().min_w(0).h(24).px(6).rounded(6).border_1().border_color(this.editError ? (t.failed ?? t.blocked) : t.input).bg(t.well).text_size(12.5).text_color(t.foreground)));
-    if (this.editError) out.push(div().flex_none().pl(44 + depth * 14).pr(8).py(2).text_size(11).text_color(t.failed ?? t.blocked).child(this.editError));
+      .child(Input.new(this.input).flex_1().min_w(0).h(24).px(8).rounded(8).border_1().border_color(this.editError ? t.failed : t.accent).bg(t.well).text_size(13).text_color(t.foreground)));
+    if (this.editError) out.push(div().flex_none().pl(54 + depth * 14).pr(8).pt(2).pb(4).text_size(12).text_color(fail).child(this.editError));
+  }
+
+  // A git letter: added, removed (or in conflict), else modified.
+  mark(mark, t) {
+    return div().flex_none().font_family(MONO).text_size(11).font_semibold().text_color(mark === "A" ? t.added : mark === "D" || mark === "U" ? t.removed : t.ansi3).child(mark);
   }
 
   rows(prefix, depth, out, t) {
@@ -395,22 +403,22 @@ export default class Files extends View {
         last = `${last}/${inside[0].name}`; label += ` / ${inside[0].name}`;
         chain.push(last);
       }
-      const shown = entry.dir ? last : path, chevron = () => svg(`mods/workspace-chrome/icons/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.label);
+      const shown = entry.dir ? last : path, chevron = () => svg(`mods/workspace-chrome/icons/heroicons/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.muted);
       if (this.edit?.path === shown) {
-        this.draft(depth, entry.dir ? folderIcon(shown) : fileIcon(entry.name), out, t);
+        this.draft(depth, entry.dir ? folderIcon(t) : fileIcon(entry.name, t), out, t);
         if (entry.dir && open) this.rows(last, depth + 1, out, t);
         continue;
       }
-      const mark = this.marks[`${this.root}/${path}`];
-      const row = h_flex().id(`file-${path}`).h(28).flex_none().pr(8).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover)).text_size(12.5)
-        .when(this.menuOpen(shown), el => el.bg(t.hover))
+      const mark = this.marks[`${this.root}/${path}`], held = this.menuOpen(shown);
+      const row = h_flex().id(`file-${path}`).h(28).flex_none().pl(10 + depth * 14).pr(10).gap(8).items_center().rounded(9).cursor_pointer().hover(s => s.bg(held ? t.pill : t.card)).text_size(13)
+        .when(held, el => el.bg(t.pill))
         .on_click((_e, cx) => { if (entry.dir) return this.toggle(path, cx); this.trail = []; this.show(path, cx); })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.menu(shown, entry.dir, cx); })
         .when(!this.on, el => el.drag_paths(`${this.root}/${path}`));
-      out.push(entry.dir
-        ? row.pl(4 + depth * 14).gap(6).text_color(t.tile_text).child(chevron()).child(folderIcon(shown)).child(div().flex_1().min_w(0).truncate().child(label))
-        : row.pl(22 + depth * 14).gap(6).text_color(t.text_secondary).child(fileIcon(entry.name)).child(div().flex_1().min_w(0).truncate().child(entry.name))
-          .when(Boolean(mark), el => el.child(div().font_family(MONO).text_size(11).text_color(mark === "A" ? t.added : mark === "D" || mark === "U" ? t.removed : t.muted).child(mark))));
+      out.push((entry.dir
+        ? row.text_color(t.foreground).child(chevron()).child(folderIcon(t)).child(div().flex_1().min_w(0).truncate().child(label))
+        : row.text_color(t.foreground).child(div().w(12).flex_none()).child(fileIcon(entry.name, t)).child(div().flex_1().min_w(0).truncate().child(entry.name)))
+        .when(Boolean(mark), el => el.child(this.mark(mark, t))));
       if (entry.dir && open) {
         if (chain.includes(this.edit?.folder)) this.newEntry(depth + 1, out, t);
         this.rows(last, depth + 1, out, t);
@@ -420,43 +428,54 @@ export default class Files extends View {
   }
 
   newEntry(depth, out, t) {
-    this.draft(depth, svg(`mods/workspace-chrome/icons/${this.edit.dir ? "folder" : "file-new"}.svg`).size(16).flex_none().text_color(t.label), out, t);
+    this.draft(depth, this.edit.dir ? folderIcon(t) : fileIcon("", t), out, t);
   }
 
   title(t) {
     const file = this.file ?? "", folder = this.elsewhere ? "" : parentOf(file);
-    return h_flex().flex_1().min_w(0).overflow_hidden().items_center()
+    return h_flex().flex_1().min_w(0).overflow_hidden().items_center().text_size(13)
       .when(Boolean(folder), el => el.child(div().min_w(0).truncate().text_color(t.muted).child(`${folder}/`)))
-      .child(div().flex_none().child(baseName(file)));
+      .child(div().flex_none().font_medium().text_color(t.foreground).child(baseName(file)));
   }
 
   viewer(t) {
     if (this.reader) return this.reader.body(t);
     if (this.code) return Editor.new(this.code).flex_1().min_h(0);
-    return div().p(12).text_color(t.label).child(this.fileError || "Loading file…");
+    return div().px(22).py(12).text_size(13).text_color(t.muted).child(this.fileError || "Loading file…");
   }
 
+  // The open file's header: back (unless it's the pane's own file), its icon and name, the reader's tools.
+  fileBar(t) {
+    const back = !this.pinned || this.trail.length > 0;
+    return h_flex().flex_none().when(this.pinned, el => el.pt(10)).pl(back ? 10 : 16).pr(10).pb(8).gap(6).items_center()
+      .when(back, el => el.child(iconButton("files-back", "heroicons/chevron-left", t).on_click((_e, cx) => this.back(cx))))
+      .child(fileIcon(this.file ?? "", t))
+      .child(this.title(t).ml(2))
+      .when(Boolean(this.reader), el => el.child(this.reader.tools(t)));
+  }
+
+  tree(t) {
+    const quiet = Boolean(this.error) || !this.entries.get("")?.length;
+    return v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().px(8).pb(8).gap(1)
+      .when(Boolean(this.root), el => el.on_mouse_down("right", (_e, cx) => this.menu("", true, cx)))
+      .children(this.rows("", 0, [], t))
+      .when(quiet, el => el.child(div().px(10).py(8).text_size(13).text_color(this.error ? (t.failed_text ?? t.failed) : t.muted).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
+      .when(this.limited, el => el.child(div().pt(10).px(10).pb(4).text_size(12).text_color(t.muted).child("File list limited to 500 entries per folder and 5,000 total")));
+  }
+
+  // The panel draws no card of its own: it sits on the layout's surface.
   render(cx) {
     if (!this.pinned && key() !== this.context?.key) this.refresh(cx);
     const ask = this.pinned ? null : shared("files.open");
     if (ask?.file) this.openAsked(ask, cx);
     const t = look(theme());
-    const card = v_flex().id("files-card").flex_1().min_w(0).min_h(0).h_full().rounded(18).overflow_hidden().bg(t.card).border_1().border_color(t.card_border)
+    const body = v_flex().id("files-card").flex_1().min_w(0).min_h(0).h_full()
       .when(Boolean(this.reader), el => el.on_key_down((e, cx) => this.reader?.key(e, cx)))
-      .when(Boolean(this.file), el => el.child(h_flex().h(46).flex_none().pl(this.pinned && !this.trail.length ? 16 : 10).pr(10).gap(8).items_center()
-        .when(!this.pinned || this.trail.length > 0, el => el.child(iconButton("files-back", "chevron-left", t, { size: 28, radius: 7 }).on_click((_e, cx) => this.back(cx))))
-        .child(fileIcon(this.file ?? ""))
-        .child(this.title(t))
-        .when(Boolean(this.reader), el => el.child(this.reader.tools(t)))))
-      .when(!this.file, el => el.child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().px(8).py(8)
-        .when(Boolean(this.root), el => el.on_mouse_down("right", (_e, cx) => this.menu("", true, cx)))
-        .children(this.rows("", 0, [], t))
-        .when(Boolean(this.error) || !this.entries.get("")?.length, el => el.child(div().p(8).text_size(12).text_color(t.label).child(this.error || (this.loading ? "Loading files…" : this.root ? "No files" : "No folder"))))
-        .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.label).child("File list limited to 500 entries per folder and 5,000 total")))))
-      .when(Boolean(this.file), el => el.child(this.viewer(t)));
-    if (this.pinned) return card.size_full().text_color(t.foreground).text_size(13);
-    return v_flex().id("files").size_full().min_h(0).rounded(20).overflow_hidden().bg(t.panel).border_1().border_color(t.panel_border).text_color(t.foreground).text_size(13)
+      .when(Boolean(this.file), el => el.child(this.fileBar(t)).child(this.viewer(t)))
+      .when(!this.file, el => el.child(this.tree(t)));
+    if (this.pinned) return body.size_full().text_color(t.foreground).text_size(13);
+    return v_flex().id("files").size_full().min_h(0).text_color(t.foreground).text_size(13)
       .child(panelHeader(t, "files"))
-      .child(h_flex().flex_1().min_h(0).px(8).pb(8).child(card));
+      .child(body);
   }
 }

@@ -348,12 +348,31 @@ test("More actions offers only Add machine and Customize when Usage has a dedica
   expect(words(footerMenu().draw())).toEqual(["Add machine", "Customize"]);
 });
 
-test("the collapsed sidebar footer shows only Settings", () => {
+test("the rail's footer stacks More actions over Settings, and its menu holds the footer's buttons", () => {
   state.sidebar = 44;
-  const root = footer().draw();
-  expect(byId(root, "footer-more")).toBeUndefined();
-  const settings = byId(root, "settings")!;
-  expect([arg(settings, "w"), arg(settings, "h")]).toEqual([30, 30]);
+  const f = footer(), root = f.draw();
+  for (const id of ["footer-more", "settings"]) expect([arg(byId(root, id)!, "w"), arg(byId(root, id)!, "h")]).toEqual([30, 30]);
+  for (const id of ["system-monitor-status", "usage-status", "keep-awake"]) expect(byId(root, id)).toBeUndefined();
+  press(f, "footer-more");
+  expect(words(footerMenu().draw())).toEqual(["Usage limits", "System monitor", "Keep computer awake", "Add machine", "Customize"]);
+});
+
+test("on the rail the shipped footer block grows to hold its two buttons, and shrinks back", () => {
+  state.useShippedLayout = true;
+  const sidebar = shippedLayout.children.find((node: any) => node.id === "sidebar");
+  const block = sidebar.children.find((node: any) => node.id === "sidebar-footer");
+  try {
+    sidebar.size.px = 48;
+    footer().draw();
+    expect(state.lastRun).toEqual({ name: "layout.resize", args: { id: "sidebar-footer", px: 72 } });
+    block.size.px = 72;
+    sidebar.size.px = 272;
+    footer().draw();
+    expect(state.lastRun).toEqual({ name: "layout.resize", args: { id: "sidebar-footer", px: 38 } });
+  } finally {
+    sidebar.size.px = 272;
+    block.size.px = 38;
+  }
 });
 
 test("the dropdown opens above the footer and Usage limits opens beside the buttons", () => {
@@ -362,7 +381,7 @@ test("the dropdown opens above the footer and Usage limits opens beside the butt
   const [menu, usage] = state.overlays;
   expect(menu).toMatchObject({ mod: "workspace-chrome", kind: "popup", props: { footerMenu: true } });
   expect(menu.at.y + menu.height).toBeLessThan(BUTTON.y);
-  expect(usage).toMatchObject({ mod: "usage", kind: "popup", width: 400, height: 540, props: { from: "usage" } });
+  expect(usage).toMatchObject({ mod: "usage", kind: "popup", width: 420, height: 540, props: { from: "usage" } });
   expect(usage.at.x).toBeGreaterThan(BUTTON.x + BUTTON.width);
   expect(state.closedOverlays).toEqual(["footer-menu"]);
 });
@@ -407,13 +426,14 @@ test("the detailed roster uses Kavex cards and shows the provider, plan, quota a
   const root = popover.draw();
   expect(paths(root)).toContain("icons/claude.svg");
   expect(words(root)).toEqual(expect.arrayContaining(["Usage limits", "Claude Code", "· Max", "Resets in 5d 7h"]));
-  expect(arg(root, "bg")).toBe(colors.canvas);
-  expect(arg(root, "rounded")).toBe(13);
+  // The overlay frame paints the popover; the roster's cards sit on it.
+  expect(arg(root, "bg")).toBeUndefined();
+  expect(arg(root, "p")).toBe(14);
   const [row] = rows(root);
   expect(arg(row, "bg")).toBe(colors.card);
-  expect(arg(row, "border_color")).toBe(colors.card_border);
-  expect(arg(row, "rounded")).toBe(10);
-  expect(arg(byId(root, "usage-refresh")!, "bg")).toBe(colors.accent);
+  expect(arg(row, "rounded")).toBe(14);
+  // Refresh is the primary button: solid, never the accent.
+  expect(arg(byId(root, "usage-refresh")!, "bg")).toBe(colors.solid);
   const [week] = limits(root);
   expect(words(week)).toEqual(["wk", "12%"]);
   expect(filled(week)).toBe(12);
@@ -820,12 +840,12 @@ function expectThemeColors(root: El) {
   }
 }
 
-test("colors come from the theme, and the popover sits on the window's darkest color", async () => {
+test("colors come from the theme, and the popover leaves its fill to the overlay frame", async () => {
   expect(readFileSync(new URL("../defaults/mods/usage/main.js", import.meta.url), "utf8")).not.toMatch(/#[0-9a-f]{3,8}\b/i);
   claude(WEEK);
   const { popover } = await opened();
   const root = popover.draw();
-  expect(arg(root, "bg")).toBe(colors.canvas);
+  expect(arg(root, "bg")).toBeUndefined();
   expectThemeColors(root);
 });
 
@@ -855,9 +875,10 @@ test("a limit over 100% still fills its bar and no more", async () => {
   expect(filled(limit)).toBe(100);
 });
 
-test("the footer has room for the machine name and agent count", () => {
+test("the footer names the shown space's machine, or this computer", () => {
   state.agentsShown = 12;
-  expect(words(footer().draw())).toEqual(expect.arrayContaining(["THIS COMPUTER", "· 12 AGENTS"]));
+  expect(words(footer().draw())).toEqual(expect.arrayContaining(["This computer"]));
+  expect(words(footer().draw()).join(" ")).not.toContain("AGENTS");
 });
 
 const CODEX = { ...CLAUDE, key: "codex", name: "Codex", icon: "icons/codex.svg", run: ["codex"] };
@@ -1749,8 +1770,9 @@ test("any one limit at 90% is enough for the dot", async () => {
 test("overview and details use Kavex provider colors and the near-limit theme color", async () => {
   claude(AT(45), "Current week (Sonnet only): 80% used", "Current week (Opus only): 90% used");
   const { popover } = await opened();
+  // One color for every provider, amber from the near-limit line, in the cards and in the detail.
   const overview = limits(popover.draw());
-  expect(new Set(overview.map(barColor)).size).toBe(1);
+  expect(overview.map(barColor)).toEqual([colors.accent, colors.accent, colors.blocked]);
   const detail = limits(providerPopover(popover, "claude").draw());
   expect(detail.map(barColor)).toEqual([colors.accent, colors.accent, colors.blocked]);
 });
@@ -1778,10 +1800,11 @@ test("the roster always shows all windows with only Used and Left choices", asyn
   const root = popover.draw(), display = byId(root, "usage-display")!;
   expect(words(display)).toEqual(["Used", "Left"]);
   expect(paths(display)).toEqual([]);
+  // The small segmented control: a well tray, the chosen segment on the pill grey.
   expect(arg(display, "p")).toBe(3);
-  expect(arg(display, "bg")).toBe(colors.pill);
-  expect(arg(byId(root, "usage-used")!, "bg")).toBe(colors.pill_selected);
-  expect(arg(byId(root, "usage-used")!, "h")).toBe(26);
+  expect(arg(display, "bg")).toBe(colors.well);
+  expect(arg(byId(root, "usage-used")!, "bg")).toBe(colors.pill);
+  expect(arg(byId(root, "usage-used")!, "h")).toBe(24);
   expect(byId(root, "usage-density")).toBeUndefined();
   expect(limits(root).map(words)).toEqual([["wk", "12%"], ["5h", "33%"]]);
 
@@ -1789,7 +1812,7 @@ test("the roster always shows all windows with only Used and Left choices", asyn
   expect(limits(popover.draw()).map(words)).toEqual([["wk", "12%"], ["5h", "33%"]]);
 
   handler(byId(root, "usage-remaining")!, "on_click")({}, cx);
-  expect(arg(byId(popover.draw(), "usage-remaining")!, "bg")).toBe(colors.pill_selected);
+  expect(arg(byId(popover.draw(), "usage-remaining")!, "bg")).toBe(colors.pill);
   expect(limits(popover.draw()).map(words)).toEqual([["wk", "88%"], ["5h", "67%"]]);
   expect(state.shared["usage.presentation"]).toEqual({ display: "remaining" });
 
@@ -1840,7 +1863,8 @@ test("the roster links to provider details, refresh history and account manageme
   expect(words(accounts)).toContain("Claude Code");
 
   for (const [root, name] of [[history, "history"], [accounts, "accounts"]] as const) {
-    expect(arg(root, "bg")).toBe(colors.panel);
+    // The dialog frame paints the popover fill and the rounded edge.
+    expect(arg(root, "bg")).toBeUndefined();
     expect(root.calls.some(([method]) => method === "border_1")).toBe(false);
     expect(mine(root.kids[1])).toBe(byId(root, `usage-${name}-list`));
     expect(arg(byId(root, "usage-close")!, "accessibility_label")).toBe("Close");
@@ -1867,11 +1891,12 @@ test("the standalone Usage button opens the roster at the right edge for the act
   expect(status.calls.some(([name]) => name === "justify_end")).toBe(true);
   const strip = byId(status, "usage-status")!;
   expect(words(strip)).toEqual(["Usage"]);
-  expect(paths(strip)).toEqual(["mods/workspace-chrome/icons/heroicons/chart-pie.svg"]);
+  expect(paths(strip)).toEqual(["mods/workspace-chrome/icons/kx/pie.svg"]);
   handler(strip, "on_mouse_down")({ bounds: BUTTON }, cx);
   handler(strip, "on_click")({}, cx);
-  expect(state.overlays.at(-1)).toMatchObject({ mod: "usage", width: 400, props: { from: "usage-status", machine: "vps" } });
-  expect(state.overlays.at(-1).at).toEqual({ x: BUTTON.x + BUTTON.width - 400, y: BUTTON.y - (92 + 53 + 23) - 8 });
+  expect(state.overlays.at(-1)).toMatchObject({ mod: "usage", width: 420, props: { from: "usage-status", machine: "vps" } });
+  // The roster's estimated height: its frame (114) and one card with one line of chips (70 + 22).
+  expect(state.overlays.at(-1).at).toEqual({ x: BUTTON.x + BUTTON.width - 420, y: BUTTON.y - (114 + 70 + 22) - 8 });
 
   state.shared["usage.enabled"] = false;
   expect(byId(view.render(cx).el, "usage-status")).toBeUndefined();
@@ -1934,23 +1959,23 @@ test("the awake menu opens upward, picks a mode with the keyboard, and toggles c
   expect(arg(byId(view.render().el, "keep-awake")!, "accessibility_label")).toBe("Keep computer awake, Agent · Active");
 });
 
-test("hover emphasizes a single spaced row and leaves the saved mode checked", () => {
+test("hover emphasizes a single row and leaves the saved mode checked", () => {
   state.props = { awakeMenu: true, overlay: "awake-popup" };
   const menu = new WorkspaceStatus();
   menu.init({}, cx);
   const resting = menu.render().el;
-  expect(arg(byId(resting, "awake-options")!, "gap")).toBe(4);
   expect(words(byId(resting, "awake-auto")!)).toEqual(["Agent", "While local agents work"]);
   const hover = handler(byId(resting, "awake-on")!, "on_hover");
   hover(true, cx);
   const pointed = menu.render().el;
   const on = byId(pointed, "awake-on")!, off = byId(pointed, "awake-off")!;
-  expect(arg(on, "bg")).toBe(`${colors.foreground.slice(0, 7)}24`);
+  // The Popovers board's menu: the row under the pointer, or else the saved one, on the pill grey.
+  expect(arg(on, "bg")).toBe(colors.pill);
   expect(arg(off, "bg")).toBeUndefined();
   expect(arg(off, "aria_selected")).toBe(true);
-  expect(paths(off)).toEqual(["mods/workspace-chrome/icons/check.svg"]);
+  expect(paths(off)).toEqual(["mods/workspace-chrome/icons/kx/check.svg"]);
   hover(false, cx);
-  expect(arg(byId(menu.render().el, "awake-off")!, "bg")).toBe(colors.selected);
+  expect(arg(byId(menu.render().el, "awake-off")!, "bg")).toBe(colors.pill);
 });
 
 test("reaching 90% raises one toast saying which limit and when it resets", async () => {
@@ -2964,8 +2989,9 @@ test("the consent detail uses theme colors and emphasizes Allow", async () => {
   expect(arg(card, "rounded")).toBe(14);
   expect(arg(card, "bg")).toBe(colors.card);
   expect(words(card)).toEqual(expect.arrayContaining(["OpenCode", "Not now", "Allow"]));
+  // The accounts list carries the small buttons: 26 px.
   const accountAllow = byId(card, ALLOW + "-opencode-local")!;
-  expect(arg(accountAllow, "h")).toBe(34);
+  expect(arg(accountAllow, "h")).toBe(26);
   expect(arg(accountAllow, "bg")).toBe(colors.solid);
 });
 
@@ -3095,16 +3121,16 @@ test("consent for a remote OpenCode account runs the probe on its execution owne
   expect(state.fetched).toEqual([]);
 });
 
-test("the main footer keeps System monitor, Usage and Keep computer awake together", () => {
-  const status = shippedLayout.children.find((node: any) => node.id === "work-area")
-    .children.find((node: any) => node.id === "workspace-status");
-  state.props = status.content.props;
+test("a status strip keeps System monitor, Usage and Keep computer awake together", () => {
+  // The shipped layout no longer mounts the strip (the sidebar footer opens these popovers); a
+  // personal layout can still mount it with the props it always had.
+  state.props = { usage: true, monitor: true };
   state.space = { id: "remote", active: true, machine: "vps" };
   const view: any = new WorkspaceStatus();
   const root = view.render(cx).el as El;
   const monitor = byId(root, "system-monitor-status")!;
   expect(arg(monitor, "accessibility_label")).toBe("System monitor");
-  expect(paths(monitor)).toEqual(["mods/workspace-chrome/icons/heroicons/cpu-chip.svg"]);
+  expect(paths(monitor)).toEqual(["mods/workspace-chrome/icons/kx/cpu.svg"]);
   const buttons = all(root).filter((el) => ["system-monitor-status", "usage-status", "keep-awake"].includes(arg(el, "id")));
   expect(buttons.map((el) => arg(el, "id"))).toEqual(["system-monitor-status", "usage-status", "keep-awake"]);
   expect(buttons.map(words)).toEqual([["System"], ["Usage"], ["Keep awake"]]);
@@ -3118,7 +3144,8 @@ test("the main footer keeps System monitor, Usage and Keep computer awake togeth
   handler(monitor, "on_mouse_down")({ bounds: BUTTON }, cx);
   handler(monitor, "on_click")({}, cx);
   expect(state.overlays.at(-1)).toMatchObject({
-    mod: "system-monitor", kind: "popup", at: { x: BUTTON.x + BUTTON.width - 442, y: BUTTON.y - 410 },
+    mod: "system-monitor", kind: "popup", width: 440, height: 400,
+    at: { x: BUTTON.x + BUTTON.width - 440, y: BUTTON.y - 408 },
     props: { from: "system-monitor-status" },
   });
 

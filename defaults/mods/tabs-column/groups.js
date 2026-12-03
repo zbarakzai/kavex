@@ -104,7 +104,7 @@ export function pruned(groups, kept) {
 }
 
 // The bar's spacing, as it draws it.
-export const GAP = 4;
+export const GAP = 2;
 export const INNER = 2; // between what's in a tray
 const EDGE = 3; // a tray's border and padding, each side
 

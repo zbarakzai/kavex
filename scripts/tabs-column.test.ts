@@ -85,14 +85,14 @@ const shown = (row: El) => row.kids.map(mine).filter((k) => k && arg(k, "id")?.s
 const press = (e: El, y: number, more = {}) => handler(e, "on_mouse_down", "left")({ position: { x: 100, y }, bounds: { y: y - 10 }, click_count: 1, ...more }, cx);
 const move = (root: El, y: number, x = 100) => handler(root, "on_mouse_move")({ position: { x, y }, bounds: { y: 0 } }, cx);
 
-test("the panel: surface, radius 14, no border, a 56px header and 32px buttons", () => {
+test("the panel: surface, radius 16, no border, a 44px header and 28px buttons", () => {
   const root = column().draw();
-  expect([arg(root, "bg"), arg(root, "rounded"), has(root, "border_1")]).toEqual(["#161616", 14, false]);
-  const header = root.kids.map(mine).find((k) => arg(k!, "h") === 56)!;
+  expect([arg(root, "bg"), arg(root, "rounded"), has(root, "border_1")]).toEqual([colors.surface, 16, false]);
+  const header = root.kids.map(mine).find((k) => arg(k!, "h") === 44)!;
   expect([arg(header, "pl"), arg(header, "pr")]).toEqual([18, 10]);
   const button = byId(root, "column-new")!;
-  expect([arg(button, "size"), arg(button, "rounded"), arg(button, "text_color")]).toEqual([32, 9, "#A8A8A8"]);
-  expect([arg(button.hover!, "bg"), arg(button.hover!, "text_color")]).toEqual(["#222222", "#F2F2F2"]);
+  expect([arg(button, "size"), arg(button, "rounded"), arg(button, "text_color")]).toEqual([28, 9, colors.text_secondary]);
+  expect([arg(button.hover!, "bg"), arg(button.hover!, "text_color")]).toEqual([colors.card, colors.foreground]);
 });
 
 test("the header uses distinct outline icons for grouping and adding tabs", () => {
@@ -103,16 +103,21 @@ test("the header uses distinct outline icons for grouping and adding tabs", () =
 test("the list has no cards, and sections and rows keep their gaps", () => {
   const root = column().draw(), list = byId(root, "column-list")!;
   expect([arg(list, "gap"), arg(list, "px"), arg(list, "pb")]).toEqual([14, 8, 12]);
-  for (const e of all(list)) expect(has(e, "border_1") || arg(e, "bg") === colors.card).toBe(false);
+  // Only a row's own state sheets may share the card's grey (the shown row's is the same).
+  const sheet = (e: El) => /^column-(paint|pressed|hover|active)-/.test(arg(e, "id") ?? "");
+  for (const e of all(list)) expect(has(e, "border_1") || (arg(e, "bg") === colors.card && !sheet(e))).toBe(false);
   expect([arg(byId(root, "column-tuck-c")!, "h"), arg(byId(root, "column-group-blue")!, "mb")]).toEqual([32, -2]);
 });
 
 test("loose and grouped rows have the spec's sizes", () => {
   const root = column().draw(), loose = byId(root, "column-b")!, inGroup = byId(root, "column-c")!;
-  expect([arg(loose, "h"), arg(loose, "pl"), arg(loose, "pr"), arg(loose, "gap"), arg(loose, "rounded")]).toEqual([32, 10, 10, 9, 10]);
+  expect([arg(loose, "h"), arg(loose, "pl"), arg(loose, "pr"), arg(loose, "gap"), arg(loose, "rounded")]).toEqual([32, 10, 10, 10, 9]);
   expect([arg(inGroup, "h"), arg(inGroup, "pl"), arg(inGroup, "pr")]).toEqual([30, 27, 10]);
-  const tile = (row: El) => row.kids.map(mine).find((k) => has(k!, "justify_center"))!;
-  expect([arg(tile(loose), "size"), arg(tile(inGroup), "size"), arg(tile(loose), "rounded")]).toEqual([22, 20, 6]);
+  // The tab bar's glyph: a terminal's is 16, an agent's round logo 20.
+  const glyph = (row: El) => row.kids.map(mine).find((k) => has(k!, "justify_center"))!;
+  expect([arg(glyph(loose), "size"), arg(glyph(inGroup), "size")]).toEqual([16, 16]);
+  state.panes = state.tabs.map((c) => ({ tab: c.id, pane: `p-${c.id}`, terminal: `t-${c.id}`, focused: true, program: { name: "pi", agent: true, icon: "pi.png" } }));
+  expect(arg(glyph(byId(column().draw(), "column-b")!), "size")).toBe(20);
 });
 
 test("every row state has the spec's background, ring and name", () => {
@@ -121,21 +126,22 @@ test("every row state has the spec's background, ring and name", () => {
     const row = byId(draw(), `column-${id}`)!, name = nameOf(row);
     return { bg: shown(row), ring: rings(row).map((r) => arg(r, "border_color")), name: arg(name, "text_color"), weight: arg(name, "font_weight") };
   };
-  expect(look("b")).toEqual({ bg: [], ring: [], name: "#E2E2E2", weight: 400 });
+  expect(look("b")).toEqual({ bg: [], ring: [], name: colors.text_secondary, weight: 400 });
   view.over = "b";
-  expect(look("b")).toEqual({ bg: ["#1E1E1E"], ring: [], name: "#F2F2F2", weight: 400 });
+  expect(look("b")).toEqual({ bg: [colors.hover], ring: [], name: colors.foreground, weight: 400 });
   view.press = { anchor: "b" };
-  expect(look("b")).toEqual({ bg: ["#202020"], ring: [], name: "#F2F2F2", weight: 400 });
+  expect(look("b")).toEqual({ bg: [colors.row_pressed], ring: [], name: colors.foreground, weight: 400 });
   view.press = null; view.over = null;
-  expect(look("a")).toEqual({ bg: ["#242424"], ring: ["#2C2C2C"], name: "#F2F2F2", weight: 500 });
+  expect(look("a")).toEqual({ bg: [colors.row_selected_strong], ring: [], name: colors.foreground, weight: 500 });
   view.over = "a";
-  expect(look("a")).toEqual({ bg: ["#282828"], ring: ["#333333"], name: "#F2F2F2", weight: 500 });
+  expect(look("a")).toEqual({ bg: [colors.row_active_hover], ring: [], name: colors.foreground, weight: 500 });
 });
 
-test("a row's status never changes its background, only the badge shows it", () => {
+test("a row's status never changes its background, only the dot on its glyph shows it", () => {
   const root = column().draw(), row = byId(root, "column-d")!;
   expect(shown(row)).toEqual(shown(byId(root, "column-c")!));
-  expect(all(row).some((e) => e.kids.some((k) => mine(k) && text(mine(k)!) === "N"))).toBe(true);
+  expect(all(row).some((e) => arg(e, "size") === 8 && arg(e, "bg") === colors.status_needs_dot)).toBe(true);
+  expect(all(byId(root, "column-c")!).some((e) => arg(e, "size") === 8)).toBe(false);
 });
 
 const contextOf = (row: El) => all(row).filter((e) => /^(\d+%|–)$/.test(text(e)));
@@ -153,11 +159,11 @@ test("a tab shows its agent's context from the Agents list, between its name and
   expect(contextOf(byId(root, "column-b")!)).toEqual([]);
 });
 
-test("a tab at 90% turns the blocked color, and 89% doesn't", () => {
+test("a tab at 80% turns the needs-you amber, as the agent row does, and 79% doesn't", () => {
   state.tabs = [tab("a", { active: true }), tab("b")];
-  state.shared["agents.contexts"] = { "t-a": 90, "t-b": 89 };
+  state.shared["agents.contexts"] = { "t-a": 80, "t-b": 79 };
   const root = column().draw();
-  expect(arg(contextOf(byId(root, "column-a")!)[0], "text_color")).toBe(colors.blocked);
+  expect(arg(contextOf(byId(root, "column-a")!)[0], "text_color")).toBe(look(colors).status.blocked.fg);
   expect(arg(contextOf(byId(root, "column-b")!)[0], "text_color")).toBe(look(colors).label);
 });
 
@@ -174,16 +180,11 @@ test("a tab with several agents shows the fullest", () => {
   expect(text(contextOf(byId(column().draw(), "column-a")!)[0])).toBe("71%");
 });
 
-test("a working tab shows the loader in the theme's accent, played natively, beside its badge", () => {
+test("a working tab's glyph has the spinner round it, turned natively in the working arc's color", () => {
   state.tabs = [tab("a", { active: true }), tab("w", { status: "working" })];
-  const root = column().draw(), dots = all(byId(root, "column-w")!).filter((e) => has(e, "loop"));
-  expect(dots.length).toBe(10);
-  for (const dot of dots) {
-    expect(arg(dot, "bg")).toBe(colors.accent);
-    expect(dot.calls.find(([k]) => k === "loop")![1][1].values.length).toBe(9);
-  }
-  expect(all(byId(root, "column-w")!).some((e) => e.kids.some((k) => mine(k) && text(mine(k)!) === "W"))).toBe(true);
-  expect(all(byId(root, "column-a")!).some((e) => has(e, "loop"))).toBe(false);
+  const root = column().draw(), arcs = all(byId(root, "column-w")!).filter((e) => has(e, "spin"));
+  expect(arcs.map((e) => [arg(e, "text_color"), arg(e, "spin")])).toEqual([[colors.agent_ring_arc_working, 1000]]);
+  expect(all(byId(root, "column-a")!).some((e) => has(e, "spin"))).toBe(false);
 });
 
 test("backgrounds ease over 120ms", () => {
@@ -191,26 +192,26 @@ test("backgrounds ease over 120ms", () => {
   expect(sheet.calls.find(([k]) => k === "transition")![1]).toEqual(["opacity", 120]);
 });
 
-test("a group's header: name in its color, hover, and the orange dot when one needs you", () => {
+test("a group's header: name in its color, hover, and the amber dot when one needs you", () => {
   const root = column().draw(), head = byId(root, "column-fold-blue")!;
   expect([arg(head, "h"), arg(head, "pl"), arg(head, "pr"), arg(head, "gap"), arg(head, "rounded")]).toEqual([30, 8, 10, 8, 9]);
   expect(has(head, "bg")).toBe(false);
-  expect([arg(head, "text_color"), arg(head.hover!, "bg"), arg(head.hover!, "text_color")]).toEqual(["#8E8E8E", "#1C1C1C", "#CFCFCF"]);
-  expect(arg(nameOf(head), "text_color")).toBe("#8C9CF5");
-  expect([arg(nameOf(head), "text_size"), has(nameOf(head), "font_semibold")]).toEqual([13.5, true]);
-  const dot = (e: El) => all(e).find((x) => arg(x, "size") === 7);
-  expect(arg(dot(head)!, "bg")).toBe("#EC6F3E");
+  expect([arg(head, "text_color"), arg(head.hover!, "bg"), arg(head.hover!, "text_color")]).toEqual([colors.muted, colors.hover, colors.foreground]);
+  expect(arg(nameOf(head), "text_color")).toBe(colors.group_blue);
+  expect([arg(nameOf(head), "text_size"), has(nameOf(head), "font_semibold")]).toEqual([13, true]);
+  const dot = (e: El) => all(e).find((x) => arg(x, "size") === 6);
+  expect(arg(dot(head)!, "bg")).toBe(colors.status_needs_dot);
   expect(dot(byId(root, "column-fold-shut")!)).toBeUndefined();
 });
 
 test("a failed tab doesn't light the dot: failed isn't needs you", () => {
   state.terminals = [{ address: "t-d", status: "error" }];
-  expect(all(byId(column().draw(), "column-fold-blue")!).find((x) => arg(x, "size") === 7)).toBeUndefined();
+  expect(all(byId(column().draw(), "column-fold-blue")!).find((x) => arg(x, "size") === 6)).toBeUndefined();
 });
 
-test("a picked row's ring isn't orange: that color means you", () => {
+test("a picked row's ring is the accent's, as in the tab bar, never amber: that color means you", () => {
   state.shared["tabs.picked"] = ["b"];
-  expect(rings(byId(column().draw(), "column-b")!).map((e) => arg(e, "border_color"))).toEqual([colors.foreground]);
+  expect(rings(byId(column().draw(), "column-b")!).map((e) => arg(e, "border_color"))).toEqual([colors.accent]);
 });
 
 test("a fold turns the chevron and hides the tabs", () => {
@@ -230,7 +231,7 @@ test("a folded group with the current tab keeps only that row, in its active sty
   expect(arg(byId(root, "column-tuck-f")!, "h")).toBe(0);
   expect(arg(byId(root, "column-tuck-e")!, "h")).toBe(32);
   const row = byId(root, "column-e")!;
-  expect([arg(row, "h"), shown(row), rings(row).map((r) => arg(r, "border_color"))]).toEqual([30, ["#242424"], ["#2C2C2C"]]);
+  expect([arg(row, "h"), shown(row), rings(row).map((r) => arg(r, "border_color"))]).toEqual([30, [colors.row_selected_strong], []]);
 });
 
 test("the keyboard moves through rows and names, folds, opens a tab and goes back", () => {
@@ -240,12 +241,12 @@ test("the keyboard moves through rows and names, folds, opens a tab and goes bac
   view.command("focus", cx);
   expect([view.cursor, state.focused]).toEqual(["a", true]);
   key("down");
-  expect(ring("column-b")).toEqual([["#EC6F3E", 2]]);
+  expect(ring("column-b")).toEqual([[colors.foreground, 2]]);
   key("up"); key("up");
   expect(view.cursor).toBe("a");
   key("down"); key("down");
   expect(view.cursor).toBe("group:blue");
-  expect(ring("column-fold-blue")).toEqual([["#EC6F3E", 2]]);
+  expect(ring("column-fold-blue")).toEqual([[colors.foreground, 2]]);
   key("left");
   expect(state.shared["tab.groups"].blue.folded).toBe(true);
   key("right");
@@ -266,7 +267,7 @@ test("the ring is for the keyboard: a press with the mouse takes it away", () =>
   view.command("focus", cx);
   press(byId(draw(), "column-b")!, 100);
   expect(view.cursor).toBeNull();
-  expect(rings(byId(draw(), "column-a")!).some((r) => arg(r, "border_color") === "#EC6F3E")).toBe(false);
+  expect(rings(byId(draw(), "column-a")!).some((r) => arg(r, "border") === 2)).toBe(false);
 });
 
 test("the ring goes when the keyboard leaves by itself", () => {
@@ -295,7 +296,7 @@ const roomOf = (view: any, root: El, key: string) => arg(byId(root, `room-${view
 test("a dragged row has the spec's look, and its room stays open where it was", () => {
   const { view, draw } = lifted("column-b", 110), root = draw(), ghost = byId(root, `ghost-${view.drag.n}`)!;
   const row = all(ghost).find((e) => arg(e, "id") === "column-b")!;
-  expect([arg(row, "bg"), has(row, "shadow_2xl"), rings(row).map((r) => arg(r, "border_color")), arg(nameOf(row), "text_color")]).toEqual(["#262626", true, ["#333333"], "#F2F2F2"]);
+  expect([arg(row, "bg"), has(row, "shadow_md"), rings(row).map((r) => arg(r, "border_color")), arg(nameOf(row), "text_color")]).toEqual([colors.pill, true, [], colors.foreground]);
   expect(roomOf(view, root, view.drag.home.key)).toBe(view.drag.room);
   expect(state.overlays[0]).toMatchObject({ mod: "tab-drag", props: { to: "tabs-column" } });
 });
@@ -368,7 +369,7 @@ test("a dragged group carries its header, and sections slide apart for it", () =
   const { view, draw } = lifted("column-fold-shut", 200);
   aim(view, "before:blue");
   const root = draw(), ghost = byId(root, `ghost-${view.drag.n}`)!;
-  expect([arg(ghost, "bg"), has(ghost, "shadow_2xl")]).toEqual(["#262626", true]);
+  expect([arg(ghost, "bg"), has(ghost, "shadow_md")]).toEqual([colors.pill, true]);
   expect(roomOf(view, root, "before:blue")).toBe(view.drag.room);
 });
 
@@ -386,8 +387,9 @@ test("a tab's color fills its row, under the states, and hover deepens it", () =
   state.shared["tab.colors"] = { a: "violet", b: "blue" };
   const { view, draw } = column(), rowOf = (id: string) => byId(draw(), `column-${id}`)!;
   expect(shown(rowOf("b"))).toEqual([colors.group_blue_row]);
-  expect(shown(rowOf("a"))).toEqual([colors.group_violet_row, colors.group_violet_row]);
-  expect(arg(rings(rowOf("a"))[0], "border_color")).toBe(colors.group_violet_ring);
+  // Violet left the groups for the accent: a saved violet shows as rose.
+  expect(shown(rowOf("a"))).toEqual([colors.group_rose_row, colors.group_rose_row]);
+  expect(arg(rings(rowOf("a"))[0], "border_color")).toBe(colors.group_rose_ring);
   view.over = "b";
   expect(shown(rowOf("b"))).toEqual([colors.group_blue_row, colors.group_blue_tint]);
 });
@@ -403,7 +405,7 @@ test("a picked group color fills its rows, a tab's own wins, and none keeps a ta
   state.shared["tab.colors"] = { d: "violet", b: "none" };
   const { draw } = column();
   expect(shown(byId(draw(), "column-c")!)).toEqual([colors.group_blue_row]);
-  expect(shown(byId(draw(), "column-d")!)).toEqual([colors.group_violet_row]);
+  expect(shown(byId(draw(), "column-d")!)).toEqual([colors.group_rose_row]);
   expect(shown(byId(draw(), "column-b")!)).toEqual([]);
   expect(has(byId(draw(), "column-fold-blue")!, "bg")).toBe(false);
 });

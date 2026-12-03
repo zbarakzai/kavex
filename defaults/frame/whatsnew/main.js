@@ -1,9 +1,13 @@
 // One window for this launch's unpresented spotlights. The app supplies the
 // release range; only entries shown in full here count as presented.
-import { View, div, svg, image } from "gpui-kit";
+import { View, div, image } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar } from "gpui-base";
 import { theme, props, closeOverlay, presentUpdateNotes, updates } from "herdr";
+import { button, iconButton, look } from "./look.js";
 import { versionHeader, releaseItems } from "./release-notes.js";
+
+const I = (name) => `mods/workspace-chrome/icons/${name}.svg`;
+const keep = (_e, cx) => cx.stop_propagation();
 
 export default class WhatsNew extends View {
   init(_props, cx) {
@@ -18,46 +22,41 @@ export default class WhatsNew extends View {
     closeOverlay(props().overlay);
   }
 
-  releaseNotes(t) {
-    const body = v_flex().gap(18);
+  releaseNotes(k) {
+    const body = v_flex().gap(28);
     for (const note of this.notes) {
       const current = updates().notes?.find(n => n.version === note.version) ?? note;
-      const entry = v_flex().gap(16)
-        .child(versionHeader(t, note))
-        .child(releaseItems(t, current, { width: this.notesWidth, onSizeChange: (size, cx) => { this.notesWidth = size.width; cx.notify(); } }));
+      const entry = v_flex().gap(14)
+        .child(versionHeader(k, note))
+        .child(releaseItems(k, current, { width: this.notesWidth, onSizeChange: (size, cx) => { this.notesWidth = size.width; cx.notify(); } }));
       body.child(entry);
     }
     return body;
   }
 
   render() {
-    const t = theme();
+    const k = look(theme());
     return v_flex()
-      .id("whatsnew").track_focus(this.handle).size_full()
+      .id("whatsnew").track_focus(this.handle).size_full().text_size(13).text_color(k.foreground)
       .on_key_down((e, cx) => {
         if (e.key === "escape" || e.key === "enter") {
           this.done();
           cx.stop_propagation();
         }
       })
-      .child(h_flex().flex_none().h(52).cursor_grab().pl(20).pr(12).gap(10).items_center().border_b(1).border_color(t.border)
-        .child(image("frame/welcome/kavex.png").w(24).h(24).rounded(6).flex_none())
-        .child(div().text_size(14).font_semibold().text_color(t.foreground).child("What's new in Kavex"))
-        .child(div().flex_1())
-        .child(div().id("wn-close").size(26).rounded(7).flex().items_center().justify_center()
-          .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_click(() => this.done()).child(svg("mods/workspace-chrome/icons/close.svg").size(16))))
+      // Only the title row drags the window.
+      .child(h_flex().flex_none().h(52).cursor_grab().pl(20).pr(10).gap(10).items_center()
+        .child(image("frame/welcome/kavex.png").size(18).rounded(5).flex_none())
+        .child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold().child("What's new in Kavex"))
+        .child(iconButton(k, "wn-close", I("heroicons/x-mark"), { label: "Close", onClick: () => this.done() }).on_mouse_down("left", keep)))
       .child(div().relative().flex_1().min_h(0)
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_mouse_down("left", keep)
         .child(div().id("wn-body").size_full().overflow_y_scroll()
-          .child(div().px(22).pt(20).pb(20).child(this.releaseNotes(t))))
+          .child(div().px(22).pt(6).pb(18).child(this.releaseNotes(k))))
         .child(Scrollbar.vertical("wn-body").mode("always").absolute().inset_0()))
-      .child(h_flex().flex_none().px(16).py(12).gap(8).items_center().border_t(1).border_color(t.border)
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .child(div().pl(6).flex_1().text_size(12).text_color(t.dim).child("Something off or missing? Settings › Send feedback."))
-        .child(h_flex().id("wn-done").h(30).px(12).items_center().rounded(8).cursor_pointer()
-          .text_size(12.5).font_medium().bg(t.solid).text_color(t.solid_foreground).hover(s => s.opacity(0.88))
-          .on_click(() => this.done()).child("Got it")));
+      .child(h_flex().flex_none().pl(22).pr(18).pt(12).pb(16).gap(8).items_center()
+        .on_mouse_down("left", keep)
+        .child(div().flex_1().min_w(0).text_color(k.muted).child("Something off or missing? Settings › Send feedback."))
+        .child(button(k, "wn-done", "Got it", "primary", { onClick: () => this.done() }).font_semibold()));
   }
 }

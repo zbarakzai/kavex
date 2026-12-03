@@ -2,7 +2,8 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { terminals, theme, window } from "herdr";
 import { coreId, enrollment, helper, openSavedTab, resumeRuntime, setEnrollment, terminalOnCore } from "./recovery-machine.js";
-import { look, MONO, sectionLabel } from "./look.js";
+import { agentLogo, look, MONO, sectionLabel, spinner } from "./look.js";
+import { button, card, note, row, section, segmented, toggle } from "./parts.js";
 import { clickAgents, copyPhases, maxManualPacketLength } from "./recovery-shared.js";
 
 const MODES = [
@@ -14,6 +15,13 @@ const MODES = [
 const AGENT_NAMES = {
   pi: "Pi", claude: "Claude Code", codex: "Codex", antigravity: "Antigravity",
   opencode: "OpenCode", opencode2: "OpenCode", dsh: "DeepSeek Harness",
+};
+// Each agent's logo as programs.json draws it (a one-color glyph where `tint`). The agent's tab
+// may run something else by now, so its terminal's program can't say.
+const LOGOS = {
+  pi: { icon: "icons/pi.svg", tint: true }, claude: { icon: "icons/claude.svg", tint: false },
+  codex: { icon: "icons/codex.svg", tint: false }, antigravity: { icon: "icons/antigravity.svg", tint: false },
+  opencode: { icon: "icons/opencode.svg", tint: true }, opencode2: { icon: "icons/opencode.svg", tint: true },
 };
 const SKIPPED = new Set(["stale-record", "owner-live", "duplicate-session", "cwd-unavailable"]);
 
@@ -138,23 +146,12 @@ function resumeAllSessions(rows, addresses) {
 }
 
 function text(t, value) {
-  return div().text_size(12).line_height("16px").text_color(t.muted ?? t.dim).child(value);
+  return div().text_size(12).line_height("17px").text_color(t.muted).child(value);
 }
 
-function card(t) {
-  return v_flex().w_full().flex_none().px(14).py(3).rounded(14)
-    .border_1().border_color(t.card_border).bg(t.card);
-}
-
-function button(t, id, label, click, selected = false, disabled = false, primary = false) {
-  const accent = primary && !disabled;
-  return h_flex().id(id).h(30).px(12).flex_none().items_center().rounded(999)
-    .border_1().border_color(accent ? t.accent : t.pill_ring)
-    .bg(accent ? t.accent : selected ? t.pill_selected : t.pill)
-    .text_size(12).text_color(accent ? t.accent_foreground : disabled && !selected ? (t.muted ?? t.dim) : t.foreground)
-    .when(accent || selected, el => el.font_medium())
-    .when(!disabled, el => el.cursor_pointer().hover(s => accent ? s.opacity(0.88) : s.bg(t.hover_strong ?? t.hover)).on_click(click))
-    .child(label);
+// The phase's word: amber for an interruption (it needs you), red for a failed resume.
+function phaseColor(t, phase) {
+  return phase === "lost" ? t.status.blocked.fg : phase === "failed" ? t.failed : t.text_secondary;
 }
 
 export default class SessionRecovery {
@@ -260,32 +257,15 @@ export default class SessionRecovery {
     const enabled = this.savingEnrollment ?? (this.entry?.enabled === true);
     const policy = this.entry?.enabled ? this.status?.policy : null;
     const available = Boolean(this.id && (this.entry || !this.error));
-    const toggle = div().id(enabled ? "recovery-disable" : "recovery-enable")
-      .relative().w(36).h(20).flex_none().rounded(10)
-      .bg(enabled ? t.foreground : t.pill_selected)
-      .tooltip(enabled ? "Stop saving new sessions" : "Save new sessions")
-      .when(disabled, el => el.opacity(0.5))
-      .when(!disabled, el => el.cursor_pointer().on_click((_e, cx) => this.saveEnrollment(!enabled, cx)))
-      .child(div().absolute().top(2).left(enabled ? 18 : 2).size(16).rounded(8).bg(enabled ? t.surface : t.muted));
-    return card(t)
-      .child(h_flex().w_full().min_h(58).py(9).gap(16).items_center()
-        .child(v_flex().flex_1().min_w(0).gap(2)
-          .child(div().text_size(13.5).child("Save sessions"))
-          .child(text(t, "For new agents started in Kavex.")))
-        .child(h_flex().gap(8).items_center()
-          .when(this.savingEnrollment != null, el => el.child(text(t, "Saving…")))
-          .child(available ? toggle : text(t, this.loading ? "Loading…" : "Unavailable"))))
-      .when(Boolean(policy), el => el.child(h_flex().w_full().min_h(58).py(9).gap(16).items_center()
-        .child(div().flex_1().text_size(13.5).child("After interruption"))
-        .child(h_flex().flex_none().p(3).gap(2).rounded(999).border_1().border_color(t.pill_ring).bg(t.pill)
-          .children(MODES.map(([mode, label, hint]) => h_flex().id(`recovery-policy-${mode}`)
-            .h(26).px(12).items_center().rounded(13).text_size(13).tooltip(hint)
-            .bg(policy.mode === mode ? t.pill_selected : t.pill)
-            .text_color(policy.mode === mode ? t.foreground : t.muted)
-            .when(disabled, choice => choice.opacity(0.5))
-            .when(!disabled && policy.mode !== mode, choice => choice.cursor_pointer().hover(s => s.bg(t.hover_strong))
-              .on_click((_e, cx) => this.change(cx, (id, entry) => helper(entry, "policy", id, mode, String(policy.revision)))))
-            .child(label))))));
+    const save = toggle(t, enabled ? "recovery-disable" : "recovery-enable", enabled, (_e, cx) => this.saveEnrollment(!enabled, cx),
+      { disabled, tooltip: enabled ? "Stop saving new sessions" : "Save new sessions" });
+    const modes = MODES.map(([id, label, tooltip]) => ({ id, label, tooltip }));
+    return card(t,
+      row(t, "Save sessions", "For new agents started in Kavex.", h_flex().gap(8).items_center()
+        .when(this.savingEnrollment != null, el => el.child(text(t, "Saving…")))
+        .child(available ? save : text(t, this.loading ? "Loading…" : "Unavailable"))),
+      policy && row(t, "After interruption", null, segmented(t, "recovery-policy", modes, policy.mode,
+        (mode, _e, cx) => this.change(cx, (id, entry) => helper(entry, "policy", id, mode, String(policy.revision))), { disabled })));
   }
 
   copyResume(row, cx) {
@@ -366,25 +346,27 @@ export default class SessionRecovery {
       }
       return helper(entry, "decide", row.attemptId, String(row.revision), action);
     });
-    return v_flex().id(`recovery-session-${row.attemptId ?? row.enrollmentId}`).w_full().py(12).gap(5)
-      .child(h_flex().gap(8).items_center()
-        .child(div().text_size(13.5).font_medium().child(AGENT_NAMES[row.agent] ?? row.agent))
-        .child(div().font_family(MONO).text_size(11).text_color(t.label).child(row.terminalId))
-        .child(div().flex_1())
-        .child(text(t, PHASES[phase] ?? phase)))
-      .when(Boolean(eligibility), el => el.child(text(t, eligibility)))
-      .when(Boolean(details), el => el.child(text(t, details)))
-      .when(Boolean(confirming), el => el.child(text(t, "Check the terminal and close any surviving agent before clearing this attempt.")))
-      .when(Boolean(waiting || queued || canResolve || command || click), el => el.child(h_flex().pt(3).gap(6).flex_wrap()
-        .when(click, actions => actions.child(button(t, `recovery-open-${row.enrollmentId}`, "Resume",
-          (_e, cx) => this.resumeSaved([row], false, cx), false, this.busy || this.reading)))
-        .when(Boolean(canResume), actions => actions.child(button(t, `recovery-resume-${row.attemptId}`,
-          "Resume", (_e, cx) => decide("resume", cx), false, this.busy || this.reading)))
-        .when(Boolean(waiting || queued), actions => actions.child(button(t, `recovery-skip-${row.attemptId}`,
-          "Skip", (_e, cx) => decide("skip", cx), false, this.busy || this.reading)))
-        .when(Boolean(canResolve), actions => actions.child(button(t,
-          `recovery-${confirming ? "confirm-clear" : "clear"}-${row.attemptId}`,
-          confirming ? "Agent is closed — clear" : "Clear attempt", (_e, cx) => {
+    const off = this.busy || this.reading;
+    const act = (id, label, kind, onClick) => button(t, id, label, kind, { small: true, disabled: off, onClick });
+    return h_flex().id(`recovery-session-${row.attemptId ?? row.enrollmentId}`).w_full().px(12).py(11).gap(12).items_center()
+      .child(agentLogo(LOGOS[row.agent], 22, t))
+      .child(v_flex().flex_1().min_w(0).gap(3)
+        .child(h_flex().gap(8).items_center()
+          .child(div().flex_none().text_size(13.5).child(AGENT_NAMES[row.agent] ?? row.agent))
+          .child(div().flex_none().font_family(MONO).text_size(11).text_color(t.muted).child(row.terminalId))
+          .child(div().min_w(0).truncate().text_size(12).text_color(phaseColor(t, phase)).child(PHASES[phase] ?? phase)))
+        .when(Boolean(eligibility), el => el.child(text(t, eligibility)))
+        .when(Boolean(details), el => el.child(text(t, details)))
+        .when(Boolean(confirming), el => el.child(text(t, "Check the terminal and close any surviving agent before clearing this attempt."))))
+      .when(Boolean(waiting || queued || canResolve || command || click), el => el.child(h_flex().flex_none().gap(8).items_center()
+        .when(click, actions => actions.child(act(`recovery-open-${row.enrollmentId}`, "Resume", "primary",
+          (_e, cx) => this.resumeSaved([row], false, cx))))
+        .when(Boolean(canResume), actions => actions.child(act(`recovery-resume-${row.attemptId}`, "Resume", "primary",
+          (_e, cx) => decide("resume", cx))))
+        .when(Boolean(waiting || queued), actions => actions.child(act(`recovery-skip-${row.attemptId}`, "Skip", "secondary",
+          (_e, cx) => decide("skip", cx))))
+        .when(Boolean(canResolve), actions => actions.child(act(`recovery-${confirming ? "confirm-clear" : "clear"}-${row.attemptId}`,
+          confirming ? "Agent is closed — clear" : "Clear attempt", "secondary", (_e, cx) => {
             if (confirming) {
               this.confirmResolve = null;
               decide("resolve", cx);
@@ -392,9 +374,18 @@ export default class SessionRecovery {
               this.confirmResolve = { id: row.attemptId, revision: row.revision };
               cx.notify();
             }
-          }, false, this.busy || this.reading)))
-        .when(Boolean(command), actions => actions.child(button(t, `recovery-copy-${row.enrollmentId}`,
-          "Copy command", (_e, cx) => this.copyResume(row, cx), false, this.busy || this.reading)))));
+          })))
+        .when(Boolean(command), actions => actions.child(act(`recovery-copy-${row.enrollmentId}`, "Copy command", "ghost",
+          (_e, cx) => this.copyResume(row, cx))))));
+  }
+
+  // What the last action said: with the spinner while it's still going.
+  noticeLine(t) {
+    if (!this.notice) return null;
+    if (!this.busy) return note(t, this.notice);
+    return h_flex().px(4).gap(8).items_center().text_size(13).text_color(t.text_secondary)
+      .child(spinner(t, 11, t.foreground))
+      .child(div().flex_1().min_w(0).child(this.notice));
   }
 
   render() {
@@ -404,22 +395,22 @@ export default class SessionRecovery {
     const showSessions = rows.length || (this.status && this.entry?.enabled);
     const interrupted = resumeAllSessions(this.status?.invocations ?? [], addresses);
     const ready = interrupted.length;
-    return v_flex().id("session-recovery").w_full().pb(14).gap(10).text_color(t.foreground)
-      .child(div().px(2).child(sectionLabel(t, "SESSION RECOVERY")))
-      .when(Boolean(this.error), el => el.child(text(t, this.error).flex_none().text_color(t.failed_text ?? t.foreground)))
-      .when(Boolean(this.notice), el => el.child(text(t, this.notice).flex_none()))
-      .child(v_flex().id("recovery-body").gap(22)
-        .child(this.controls(t))
-        .when(Boolean(showSessions), el => el.child(v_flex().flex_none().gap(5)
-          .child(h_flex().px(2).pb(5).gap(6).items_center().justify_between()
-            .child(sectionLabel(t, "SAVED SESSIONS"))
-            .when(ready > 0, actions => actions.child(h_flex().gap(6).items_center()
-              .child(text(t, `${ready} ready`))
-              .child(button(t, "recovery-resume-all", "Resume all", (_e, cx) => this.resumeSaved(interrupted, true, cx), false, this.busy || this.reading)))))
-          .child(card(t)
-            .when(!rows.length, list => list.child(text(t, "New sessions will appear here.").py(16)))
-            .children(rows.map((row, index) => this.session(t, row, addresses.get(row.terminalId))
-              .when(index > 0, item => item.border_t_1().border_color(t.card_border)))))))
-      );
+    const sessions = () => v_flex().w_full().gap(10)
+      .child(h_flex().w_full().gap(8).items_center()
+        .child(div().px(4).child(sectionLabel(t, "Saved sessions")))
+        .child(div().flex_1().min_w(0).text_size(12).text_color(t.muted).when(ready > 0, el => el.child(`${ready} ready`)))
+        .when(ready > 0, el => el.child(button(t, "recovery-resume-all", "Resume all", "primary",
+          { small: true, disabled: this.busy || this.reading, onClick: (_e, cx) => this.resumeSaved(interrupted, true, cx) }))))
+      .child(card(t, ...(rows.length
+        ? rows.map(row => this.session(t, row, addresses.get(row.terminalId)))
+        : [div().px(12).py(16).text_size(12.5).text_color(t.muted).child("New sessions will appear here.")])))
+      .when(Boolean(this.notice), el => el.child(this.noticeLine(t)));
+    // The notice goes under the sessions, or under the switch while there are none.
+    return v_flex().id("session-recovery").w_full().text_color(t.foreground)
+      .child(v_flex().id("recovery-body").w_full().gap(28)
+        .child(section(t, "Session recovery", this.controls(t),
+          this.error && note(t, this.error, t.failed_text),
+          !showSessions && this.noticeLine(t)))
+        .when(Boolean(showSessions), el => el.child(sessions())));
   }
 }

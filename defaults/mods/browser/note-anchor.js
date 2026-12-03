@@ -16,9 +16,10 @@ export function noteAnchor(geometry, surface, cardHeight = 39, emulationZoom) {
   const x = Math.max(0, rect.x) * scale, y = Math.max(0, rect.y) * scale;
   const right = Math.min(pageWidth, (rect.x + rect.width) * scale);
   const bottom = Math.min(pageHeight, (rect.y + rect.height) * scale);
-  const gap = 7, card = Math.min(320, pageWidth - 2 * gap);
+  const gap = 7, card = Math.min(380, pageWidth - 2 * gap);
   if (right <= x || bottom <= y || card < 160 || pageHeight < cardHeight + 2 * gap) return null;
-  const labelAbove = y >= 22, aboveGap = labelAbove ? 26 : gap, belowGap = labelAbove ? 16 : 26;
+  // The element's 19 px label sits 4 px above it when it fits, else below.
+  const labelAbove = y >= 23, aboveGap = labelAbove ? 26 : gap, belowGap = labelAbove ? 16 : 26;
   const below = pageHeight - bottom >= cardHeight + belowGap + gap;
   const above = y >= cardHeight + aboveGap + gap;
   let top = below ? bottom + belowGap : above ? y - aboveGap - cardHeight : pageHeight - cardHeight - gap;

@@ -2,7 +2,8 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { look, MONO } from "./look.js";
 
-const BAR = 80;
+// From here the context is nearly full: the bar turns amber, as the row's ring and percent do.
+const HIGH = 80;
 
 function count(n) {
   if (n === undefined || n === null) return "?";
@@ -15,29 +16,34 @@ function money(cost) {
   return cost > 0 && cost < 0.01 ? "<$0.01" : `$${cost.toFixed(2)}`;
 }
 
+// The session's model, how full its context is, what it would cost on the API, and its tokens.
+// Not ready: the one line that says why (no usage yet, or what to set up).
 export function dropdown(t, session) {
-  if (session.state !== "ready") return div().w_full().p(12).text_size(12.8).text_color(t.muted).child(session.say ?? "");
   const k = look(t);
+  if (session.state !== "ready") {
+    return div().w_full().p(14).line_height(1.5).text_size(13)
+      .text_color(session.state === "waiting" ? k.text_secondary : k.muted).child(session.say ?? "");
+  }
   const { used, total, percent } = session.context;
   const known = percent !== undefined;
   const size = used === null ? "?" : count(used);
   const context = total ? (used === undefined ? `${count(total)} max` : `${size} / ${count(total)}`) : size;
-  const line = (label) => h_flex().w_full().gap(8).items_center().child(div().w(52).flex_none().text_color(k.label).child(label));
-  const figure = (text) => div().flex_none().font_family(MONO).text_size(11).text_color(t.foreground).child(text);
+  const figure = () => h_flex().flex_none().gap(5).items_center().font_family(MONO).text_size(12).text_color(k.foreground);
+  const line = (label, value) => h_flex().w_full().items_center()
+    .child(div().flex_1().min_w(0).text_color(k.muted).child(label))
+    .child(value);
   const { input, output, cached } = session.tokens;
   return v_flex()
     .w_full()
-    .p(12)
-    .gap(8)
-    .text_size(12)
-    .child(div().text_size(12.8).font_medium().text_color(t.foreground).child(session.model))
-    .child(
-      line("Context")
-        .when(known, (el) => el.child(div().w(BAR).h(4).flex_none().rounded(2).bg(k.well).child(div().h_full().w((BAR * percent) / 100).rounded(2).bg(percent >= 90 ? t.blocked : t.accent))))
-        .child(figure(context))
-        .when(known, (el) => el.child(figure(`${percent}%`))),
-    )
-    .child(line("API cost").child(div().flex_1()).child(figure(money(session.cost))))
-    .child(line("Tokens").child(figure(`in ${count(input)} · out ${count(output)} · cached ${count(cached)}`)))
-    .child(div().text_size(11).text_color(k.label).child(session.estimated ? "Estimated at API prices, not what you paid." : "What this would cost on the API, not what you paid."));
+    .p(14)
+    .gap(12)
+    .text_size(13)
+    .child(div().font_semibold().text_color(k.foreground).child(session.model))
+    .child(v_flex().w_full().gap(6)
+      .child(line("Context", figure().child(context).when(known, (el) => el.child("·").child(`${percent}%`))))
+      .when(known, (el) => el.child(div().w_full().h(6).flex_none().rounded(3).bg(k.pill).overflow_hidden()
+        .child(div().h_full().w(`${Math.min(100, percent)}%`).rounded(3).bg(percent >= HIGH ? k.agent_ring_arc_high : k.accent)))))
+    .child(line("API cost", figure().child(money(session.cost))))
+    .child(line("Tokens", figure().child(`in ${count(input)} · out ${count(output)} · cached ${count(cached)}`)))
+    .child(div().text_size(12).text_color(k.muted).child(session.estimated ? "Estimated at API prices, not what you paid." : "What this would cost on the API, not what you paid."));
 }

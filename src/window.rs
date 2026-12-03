@@ -36,7 +36,9 @@ const HANDLE: f32 = 6.0;
 const TRAFFIC_LIGHT_WIDTH: f32 = 64.0;
 
 // Every framed dialog and menu: one corner, and how it arrives.
+/// Menus, popups and toasts; dialogs and floating windows take `DIALOG_RADIUS` and a deeper shadow.
 const OVERLAY_RADIUS: f32 = 14.0;
+const DIALOG_RADIUS: f32 = 18.0;
 const OVERLAY_OPENING: Duration = Duration::from_millis(160);
 const OVERLAY_RISE: f32 = 6.0;
 const SCRIM_OPACITY: f32 = 0.35;
@@ -877,7 +879,7 @@ impl AppWindow {
             return;
         }
         let viewport = window.viewport_size();
-        let width = 880.0_f32.min((f32::from(viewport.width) / settings::zoom() - 24.0).max(1.0));
+        let width = 700.0_f32.min((f32::from(viewport.width) / settings::zoom() - 24.0).max(1.0));
         let height = 760.0_f32.min((f32::from(viewport.height) / settings::zoom() - 24.0).max(1.0));
         let spec = json!({ "mod": "frame-whatsnew", "kind": "window", "width": width, "height": height, "props": { "notes": notes } });
         self.open_overlay(mods::new_overlay_id(), spec, window, cx);
@@ -1542,7 +1544,7 @@ impl AppWindow {
                     this.open_overlay(
                         SELECTION_POPUP.into(),
                         json!({
-                            "mod": "agents", "kind": "popup", "width": 80, "height": 44,
+                            "mod": "agents", "kind": "popup", "width": 66, "height": 36,
                             "at": { "x": f32::from(at.x), "y": f32::from(at.y) + 8.0 },
                             "props": { "notes": "selection", "terminal": addr, "text": text, "anchor": anchor },
                         }),
@@ -3047,7 +3049,7 @@ impl AppWindow {
                 ("rename tab", "empty: its number", current)
             }
         };
-        let spec = json!({ "mod": "prompt", "kind": "dialog", "width": 380,
+        let spec = json!({ "mod": "prompt", "kind": "dialog", "width": 400,
             "props": { "title": title, "value": current.as_deref().unwrap_or(""), "hint": hint, "command": { "name": name, "args": args } } });
         self.open_overlay(mods::new_overlay_id(), spec, window, cx);
     }
@@ -3560,7 +3562,7 @@ impl AppWindow {
                     return self.fail("from must be person or agent");
                 }
                 // A window, not a dialog: the app stays usable behind it (copy an error, paste it in).
-                let spec = json!({ "mod": "frame-feedback", "kind": "window", "key": "feedback", "width": 680,
+                let spec = json!({ "mod": "frame-feedback", "kind": "window", "key": "feedback", "width": 560,
                     "props": { "message": Self::owned(a, "message").unwrap_or_default(), "from": from, "layout": self.layout_name } });
                 self.open_overlay(mods::new_overlay_id(), spec, window, cx);
                 return;
@@ -3573,7 +3575,8 @@ impl AppWindow {
                     self.close_overlay("settings", window, cx);
                 }
                 if !open || section.is_some() {
-                    let spec = json!({ "mod": "frame-settings", "kind": "dialog", "width": 880, "props": { "section": section } });
+                    // A full page over the workspace, with its own list of pages; terminals keep running behind.
+                    let spec = json!({ "mod": "frame-settings", "kind": "dialog", "width": 1, "height": 1, "frame": "none", "modal": true, "props": { "section": section } });
                     self.open_overlay("settings".into(), spec, window, cx);
                 }
                 return;
@@ -3673,7 +3676,7 @@ impl AppWindow {
     // ---- overlays ----------------------------------------------------------
 
     fn confirm(&mut self, title: &str, detail: &str, command: &str, args: Value, window: &mut Window, cx: &mut Context<Self>) {
-        let spec = json!({ "mod": "confirm", "kind": "dialog", "width": 380, "height": 150,
+        let spec = json!({ "mod": "confirm", "kind": "dialog", "width": 400, "height": 180,
             "props": { "title": title, "detail": detail, "command": { "name": command, "args": args } } });
         self.open_overlay(mods::new_overlay_id(), spec, window, cx);
     }
@@ -3810,11 +3813,15 @@ impl AppWindow {
             "kind": "dialog",
             "width": 0.8,
             "height": 0.8,
+            // The dialog on the surface fill, the terminal in a well card 34 px down and 6 px in.
             "layout": {
                 "type": "column",
+                "background": "surface",
                 "children": [
-                    { "type": "block", "size": { "px": 34 }, "content": { "mod": "peek", "props": { "terminal": address } } },
-                    { "type": "block", "content": { "terminal": address } }
+                    { "type": "block", "size": { "px": 28 }, "content": { "mod": "peek", "props": { "terminal": address } } },
+                    { "type": "column", "padding": 6, "children": [
+                        { "type": "block", "background": "well", "radius": 12, "content": { "terminal": address } }
+                    ] }
                 ]
             }
         }), window, cx);
@@ -4383,11 +4390,9 @@ impl AppWindow {
             Some(Copy { error, inst, .. }) => div()
                 .id(SharedString::from(format!("err-{slot}")))
                 .size_full()
-                .p_2()
-                .text_xs()
-                .text_color(c("blocked"))
+                .p(settings::z(8.0))
                 .overflow_y_scroll()
-                .child(format!("{} did not load:\n\n{}\n\nFix the files; Kavex retries on save.", inst.name, error.as_deref().unwrap_or("?")))
+                .child(load_error(&inst.name, error.as_deref().unwrap_or("?")))
                 .into_any_element(),
             None => div().into_any_element(),
         }
@@ -4435,9 +4440,23 @@ impl AppWindow {
         if n.resizable() {
             let container = n.id.clone();
             let hit = HANDLE.max(width);
+            // Nothing at rest; a short 2 px bar on hover; the whole length in the accent while dragged.
+            let dragging = self.drag.as_ref().is_some_and(|d| d.container == n.id && d.index == index);
+            let group = SharedString::from(format!("sep-{}-{index}", n.id));
+            // Inside the hit area: a group hover reaches only the group's own children.
+            let bar = div().absolute().rounded(px(2.0 * zoom))
+                .when(row, |d| d.w(px(2.0 * zoom)).left(px((hit - 2.0 * zoom) / 2.0)))
+                .when(!row, |d| d.h(px(2.0 * zoom)).top(px((hit - 2.0 * zoom) / 2.0)))
+                .when(dragging, |d| if row { d.top_0().bottom_0() } else { d.left_0().right_0() }.bg(c("accent")))
+                .when(!dragging, |d| {
+                    let d = if row { d.h(px(28.0 * zoom)).top(relative(0.5)).mt(px(-14.0 * zoom)) } else { d.w(px(28.0 * zoom)).left(relative(0.5)).ml(px(-14.0 * zoom)) };
+                    d.group_hover(group.clone(), |s| s.bg(c("hover_strong")))
+                });
             sep = sep.child(
                 div()
                     .absolute()
+                    .group(group.clone())
+                    .child(bar)
                     .when(row, |d| d.top_0().bottom_0().left(px((width - hit) / 2.0)).w(px(hit)).cursor_col_resize())
                     .when(!row, |d| d.left_0().right_0().top(px((width - hit) / 2.0)).h(px(hit)).cursor_row_resize())
                     .on_mouse_down(
@@ -4536,6 +4555,8 @@ impl AppWindow {
             let span = |v: f32, full: Pixels| if v <= 1.0 { full * v } else { settings::z(v) };
             let (w, h) = (span(o.size.width, viewport.width), span(o.size.height, viewport.height));
             let sized = |v: f32| v > 0.0 || o.kind != OverlayKind::Window;
+            // A popup centered at the top (the picker, the palette) is drawn as a dialog.
+            let large = matches!(o.kind, OverlayKind::Dialog | OverlayKind::Window) || o.top.is_some();
             let content = match &o.layout {
                 Some(l) => self.render_node(l, &HashSet::new(), None, cx),
                 None => self.render_slot(&o.slot, cx),
@@ -4547,7 +4568,11 @@ impl AppWindow {
                 .when(o.layout.is_none() && o.kind.modal_keys(), |d| d.key_context("Overlay"))
                 .when(sized(o.size.width), |d| d.w(w))
                 .when(sized(o.size.height), |d| if o.fit { d.max_h(h) } else { d.h(h) })
-                .when(!o.bare, |d| d.bg(c("popover")).border_1().border_color(c("border")).rounded(settings::z(OVERLAY_RADIUS)).shadow_lg())
+                .when(!o.bare, |d| {
+                    // Flat fill and a shadow, no outline: the design separates surfaces by shadow.
+                    let d = d.bg(c("popover"));
+                    if large { d.rounded(settings::z(DIALOG_RADIUS)).shadow_lg() } else { d.rounded(settings::z(OVERLAY_RADIUS)).shadow_md() }
+                })
                 .overflow_hidden()
                 .flex()
                 // Scroll, hover and cursor stop here, not on the pane behind.
@@ -4600,19 +4625,24 @@ impl AppWindow {
             }
         }
         if let Some(error) = crate::update::core().error {
+            // The update pill's error form: a red warning mark, the error, and the way to Updates.
             out.push(div().absolute().right(settings::z(16.0)).bottom(settings::z(toast_y))
-                .max_w(settings::z(540.0)).p(settings::z(12.0)).rounded_lg().bg(c("popover"))
-                .border_1().border_color(c("border")).text_size(settings::z(13.0)).text_color(c("foreground"))
+                .max_w(settings::z(560.0)).min_h(settings::z(UPDATE_PILL_HEIGHT)).pl(settings::z(16.0)).pr(settings::z(16.0))
+                .flex().items_center().gap(settings::z(10.0)).rounded(settings::z(UPDATE_PILL_HEIGHT / 2.0)).bg(c("popover")).shadow_md()
+                .occlude().text_size(settings::z(13.0)).text_color(c("foreground"))
                 .id("core-update-error").cursor_pointer()
                 .on_click(cx.listener(|this, _, w, cx| this.run("app.settings", json!({ "section": "updates" }), w, cx)))
-                .child(format!("herdr-core update failed: {error} · Open Updates")).into_any_element());
+                .child(div().flex_none().text_color(c("failed")).font_weight(FontWeight::SEMIBOLD).child("⚠"))
+                .child(div().min_w_0().child(format!("herdr-core update failed: {error}")))
+                .child(div().flex_none().text_color(c("accent_text")).child("Open Updates"))
+                .into_any_element());
         }
         out.extend(pill);
         out
     }
 }
 
-const UPDATE_PILL_HEIGHT: f32 = 34.0;
+const UPDATE_PILL_HEIGHT: f32 = 40.0;
 
 impl AppWindow {
     /// "Kavex 0.2.0 is ready · Restart": the frame's, so no layout or mod can hide it.
@@ -4640,36 +4670,36 @@ impl AppWindow {
             .right(settings::z(16.0))
             .bottom(settings::z(16.0))
             .h(settings::z(UPDATE_PILL_HEIGHT))
-            .pl(settings::z(14.0))
+            .pl(settings::z(16.0))
             .pr(settings::z(6.0))
             .flex()
             .items_center()
             .gap(settings::z(10.0))
             .bg(c("popover"))
-            .border_1()
-            .border_color(c("border"))
             .rounded_full()
-            .shadow_lg()
+            .shadow_md()
             .occlude()
             .text_size(settings::z(13.0))
+            .child(div().flex_none().size(settings::z(7.0)).rounded_full().bg(c("accent")))
             .child(div().text_color(c("foreground")).child(label.clone()))
+            // Primary buttons are solid; the accent only marks state.
             .when(app_ready, |pill| pill.child(
                 div()
                     .id("update-restart")
-                    .h(settings::z(24.0))
-                    .px(settings::z(10.0))
+                    .h(settings::z(26.0))
+                    .px(settings::z(11.0))
                     .flex()
                     .items_center()
                     .rounded_full()
                     .cursor_pointer()
-                    .bg(c("accent"))
-                    .text_color(c("accent_foreground"))
+                    .bg(c("solid"))
+                    .text_color(c("solid_foreground"))
                     .font_weight(FontWeight::SEMIBOLD)
                     .hover(|s| s.opacity(0.9))
                     .child("Restart")
                     .on_click(cx.listener(|this, _, w, cx| this.run("app.update", json!({}), w, cx))),
             ))
-            .child(div().id("update-notes").px(settings::z(6.0)).cursor_pointer().text_color(c("accent"))
+            .child(div().id("update-notes").px(settings::z(4.0)).cursor_pointer().text_color(c("accent_text"))
                 .child(if app_ready || success { "What changed" } else { "Open Updates" })
                 .on_click(cx.listener(move |this, _, w, cx| {
                     if success { this.update_success = false; }
@@ -4682,10 +4712,10 @@ impl AppWindow {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .rounded_full()
+                    .rounded(settings::z(8.0))
                     .cursor_pointer()
-                    .text_color(c("dim"))
-                    .hover(|s| s.bg(c("raised")).text_color(c("foreground")))
+                    .text_color(c("text_secondary"))
+                    .hover(|s| s.bg(c("card")).text_color(c("foreground")))
                     .child("×")
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.update_dismissed = Some(dismissal.clone());
@@ -4694,6 +4724,41 @@ impl AppWindow {
             );
         Some(pill.into_any_element())
     }
+}
+
+/// A mod that did not load, as the Notices board draws it: the name in the
+/// failed red over a red tint, the error in mono, then what to do about it.
+pub(crate) fn load_error(name: &str, error: &str) -> Div {
+    div()
+        .max_w(settings::z(520.0))
+        .flex()
+        .flex_col()
+        .gap(settings::z(6.0))
+        .px(settings::z(16.0))
+        .py(settings::z(14.0))
+        .rounded(settings::z(12.0))
+        .bg(c("failed").opacity(0.13))
+        .font_family(settings::get().ui_font_family.clone())
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(settings::z(8.0))
+                .text_size(settings::z(13.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(c("failed"))
+                .child("⚠")
+                .child(format!("{name} did not load")),
+        )
+        .child(
+            div()
+                .font_family(settings::DEFAULT_FONT)
+                .text_size(settings::z(11.5))
+                .line_height(settings::z(17.0))
+                .text_color(c("text_secondary"))
+                .child(error.to_owned()),
+        )
+        .child(div().text_size(settings::z(12.0)).text_color(c("muted")).child("Fix the files; Kavex retries on save."))
 }
 
 /// A view drawn again only when it changed: a terminal's output then
@@ -5261,11 +5326,13 @@ mod tests {
         let mut layout: crate::layout::Node = serde_json::from_str(include_str!("../defaults/layouts/main.json")).unwrap();
         let context = cx.add_empty_window();
         for (macos, titlebar, width, zoom, expected) in [
-            (true, crate::layout::Titlebar::Layout, 44.0, 1.0, 39.0),
-            (true, crate::layout::Titlebar::Layout, 90.0, 0.75, 39.0),
+            // The tab bar is 38 px; with 8 px of window padding, 74 puts the edge on the lights' far side.
+            (true, crate::layout::Titlebar::Layout, 44.0, 1.0, 38.0),
+            (true, crate::layout::Titlebar::Layout, 90.0, 0.75, 38.0),
             (true, crate::layout::Titlebar::Layout, 60.0, 1.5, 0.0),
-            (true, crate::layout::Titlebar::Layout, 60.0, 1.0, 39.0),
-            (true, crate::layout::Titlebar::Layout, 76.0, 1.0, 39.0),
+            (true, crate::layout::Titlebar::Layout, 60.0, 1.0, 38.0),
+            (true, crate::layout::Titlebar::Layout, 74.0, 1.0, 38.0),
+            (true, crate::layout::Titlebar::Layout, 76.0, 1.0, 0.0),
             (true, crate::layout::Titlebar::Layout, 268.0, 1.0, 0.0),
             (false, crate::layout::Titlebar::Layout, 44.0, 1.0, 0.0),
             (true, crate::layout::Titlebar::System, 44.0, 1.0, 0.0),

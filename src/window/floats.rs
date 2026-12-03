@@ -138,13 +138,10 @@ impl AppWindow {
                 div().key_context(format!("Mod mod = {}", inst.name).as_str()).child(root.clone()).into_any_element()
             }
             (_, Some(Copy { error: Some(e), inst, .. }), _) => div()
-                .max_w(settings::z(360.0))
-                .p_2()
-                .rounded(settings::z(8.0))
+                .rounded(settings::z(12.0))
                 .bg(c("popover"))
-                .text_xs()
-                .text_color(c("blocked"))
-                .child(format!("{} did not load: {e}", inst.name))
+                .shadow_md()
+                .child(super::load_error(&inst.name, e))
                 .into_any_element(),
             _ => div().into_any_element(),
         };

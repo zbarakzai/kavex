@@ -81,7 +81,7 @@ pub const PRESETS: &[&str] = &["graphite", "ink", "moss", "paper"];
 
 /// The theme a layout without one shows, by appearance.
 pub const DEFAULT_DARK: &str = "kavex";
-pub const DEFAULT_LIGHT: &str = "paper";
+pub const DEFAULT_LIGHT: &str = "kavex-light";
 
 fn preset(name: &str) -> Option<&'static Palette> {
     match name {
@@ -97,8 +97,9 @@ fn preset(name: &str) -> Option<&'static Palette> {
 const THEMES: &[(&str, &str)] = &[
     ("atom-one-dark", include_str!("../defaults/themes/atom-one-dark.json")),
     ("kavex", include_str!("../defaults/themes/kavex.json")),
+    ("kavex-light", include_str!("../defaults/themes/kavex-light.json")),
 ];
-pub const SHIPPED_THEMES: &[&str] = &["atom-one-dark", "kavex"];
+pub const SHIPPED_THEMES: &[&str] = &["atom-one-dark", "kavex", "kavex-light"];
 
 // Names and fingerprints only: old installs can retire unchanged files without
 // keeping the removed palettes or overwriting a person's edited theme.
@@ -358,6 +359,12 @@ fn resolve(p: &Palette, overrides: &BTreeMap<String, String>) -> Theme {
         ("done", hex(done)),
         ("idle", hex(mix(bg, fg, 0.38))),
         ("unknown", hex(mix(bg, fg, 0.38))),
+        // The design's names the frame itself draws with; the kavex themes set their own.
+        ("card", hex(mix(bg, if light { 0 } else { 0xffffff }, if light { 0.035 } else { 0.05 }))),
+        ("pill", hex(mix(bg, if light { 0 } else { 0xffffff }, if light { 0.07 } else { 0.08 }))),
+        ("text_secondary", hex(mix(bg, fg, 0.78))),
+        ("accent_text", hex(p.ansi[4])),
+        ("failed", hex(p.ansi[1])),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
@@ -517,7 +524,7 @@ impl Default for Settings {
         Settings {
             font_family: DEFAULT_FONT.into(),
             font_size: 13.0,
-            ui_font_family: "Geist".into(),
+            ui_font_family: DEFAULT_UI_FONT.into(),
             ui_font_size: 13.0,
             zoom: 1.0,
             theme: DEFAULT_DARK.into(),
@@ -817,6 +824,7 @@ pub const BUNDLED_FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/GeistMono-Variable.ttf"),
     include_bytes!("../assets/fonts/GeistMono-Italic-Variable.ttf"),
     include_bytes!("../assets/fonts/Geist.ttf"),
+    include_bytes!("../assets/fonts/Figtree-Variable.ttf"),
     include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf"),
     include_bytes!("../assets/fonts/JetBrainsMono-Italic-Variable.ttf"),
     SYMBOLS_FONT_FILE,
@@ -829,7 +837,10 @@ pub const SYMBOLS_FONT_FILE: &[u8] = include_bytes!("../assets/fonts/SymbolsNerd
 pub const SYMBOLS_FONT: &str = "Symbols Nerd Font";
 
 /// Terminals' font unless a layout or settings.json picks another.
-pub const DEFAULT_FONT: &str = "Geist Mono";
+pub const DEFAULT_FONT: &str = "JetBrains Mono";
+
+/// The panels' font unless a layout or settings.json picks another.
+pub const DEFAULT_UI_FONT: &str = "Figtree";
 
 #[cfg(test)]
 mod tests {

@@ -131,8 +131,8 @@ on this screen in `shared("spaces.recent")`.
 - Tabs can be **grouped** in the `tabs` bar above the terminals. Groups use shared state,
   so any mod can read or edit them and
   the bar makes the tabs follow: `shared("tab.groups")` is `{ id: { name, color,
-  fill?, folded, tabs: [tab ids] } }`. A group's color is `blue`, `violet` or `teal`, never
-  orange, which means "you"; a group saved under another color shows the nearest of
+  fill?, folded, tabs: [tab ids] } }`. A group's color is `blue`, `violet` (drawn rose) or `teal`,
+  never amber, which means "you"; a group saved under another color shows the nearest of
   them. A group's color is its name's text; with `fill: true`, set when a person picks a color, it's
   also the background of the tabs in it in the column, never of its name.
   `shared("tab.colors")` is `{ tab id: color }`, the same three: a tab's own background, which
@@ -140,7 +140,7 @@ on this screen in `shared("spaces.recent")`.
   longer drawn. A group's tabs stay side by side (strays are moved with `tab.move`).
   A folded group's tabs are settled, so `tab.next`,
   `tab.prev` and `tab.select {index}` skip them, and its name shows how many, with an
-  orange dot if one needs you; the shown tab stays out of the fold until you leave it.
+  amber dot if one needs you; the shown tab stays out of the fold until you leave it.
   `shared("tabs.picked")` holds the picked tabs. A custom layout can include the
   legacy `tabs-column` block and use `shared("tabs.placement")` set to `"right"`.
   `tabs-column.focus` focuses the visible column. Up and down move, left and right
@@ -174,7 +174,7 @@ on this screen in `shared("spaces.recent")`.
   and **Copy** (clipboard) outline icons. Hover an icon for its label.
   Selection works inside agents that track the mouse; Shift is not required. Plain clicks still
   go to the program. Hold Alt when a mouse-tracking program should handle a drag itself.
-  **Notes**, before **System**, **Usage** and **Keep awake** in the footer, opens the visible session's saved notes;
+  **Notes**, the first button in the sidebar footer, opens the visible session's saved notes;
   it appears only when that session has notes. The agents mod publishes its current
   source, scope and count in `shared("terminal.notes")`; saves update `shared("terminal.notes.changed")`.
   A note saves the selected text with an optional comment. Cmd+Enter on macOS or
@@ -216,13 +216,21 @@ on this screen in `shared("spaces.recent")`.
   peek at it. The same click on a Markdown file opens it in the Files panel; any other
   file or URL goes to the system (on Windows a program or script is shown in Explorer, not run). Bare addresses refer to the machine of the terminal showing them;
   use `machine/address` for another machine. Names and non-live addresses aren't links.
+- **The Agents list** (the `agents` mod, under Spaces) groups agents by space, Pinned first; click a
+  group's name to fold it to a count, amber when one needs you. Its sort button orders the groups by
+  urgency (Priority) or keeps their order (Grouped by space); its layers button shows this space only,
+  kept in `shared("agents.scope")` (`"space"` or `"all"`). A row spells out only "Needs you" and
+  "Failed"; idle and working are a small dot that opens into its word when clicked. Hover offers Pin.
+  A space row shows an amber dot when one of its agents needs you, else a spinner while one works.
 - **Session context**: a Claude Code, Codex, Pi or Antigravity row in the agents list, and such a sub-agent's, on
   any machine, shows how full its session's context is as a small percent between the name and the
-  time, orange from 90%. Its tab in the right-hand Tabs panel shows the same, the fullest agent if the
+  time, amber from 80%, and its logo sits in a ring whose arc is that percent (amber from 80%; it
+  spins while the agent works; no ring without a percent). Its tab in the right-hand Tabs panel shows the same, the fullest agent if the
   tab has several, read from `shared("agents.contexts")`, `{ address: percent or "–" }`, which the
   agents list keeps. Clicking its logo opens a dropdown that follows the session: the model running
   now, a context bar with tokens used, the total and the percent, the API cost, and input, output and
-  cached tokens. It neither focuses the agent nor folds anything; the chevron folds sub-agents. Any
+  cached tokens. It neither focuses the agent nor folds anything; the sub-agent count pill opens and
+  closes the sub-agents. Any
   other agent shows no percent, and its logo acts like its row.
   - **States:** a new agent shows no percent and "No usage yet". `–` is an agent that hasn't reported
     its session, with what to do in its dropdown. A session that can't be read shows no percent and no
@@ -354,9 +362,10 @@ does not extend agent access.
 **Restart preview**, plus Device preview and DevTools in narrow panels. The
 Network snapshot shows metadata, not bodies or headers.
 
-The browsing toolbar shows **Design mode** (a picker icon in narrow panels)
-until notes are queued, when that slot shows the counted **Send** button.
-**Design mode** opens a compact blue annotation bar. Click an element to
+The **Design** button at the end of the address row (a target icon in narrow panels)
+turns on **Design mode**; once notes are queued, the counted **Send** button appears
+beside it. Design mode frames the page in the accent colour and adds a design bar
+under the address row, which stays visible. Click an element to
 write a comment beside it, or drag to capture a region. Plain click replaces
 the pick in an empty comment and toggles it once you've typed. Shift-click
 always toggles. Alt/Option-click in an open comment adds without removing.
@@ -365,7 +374,7 @@ remove it. Hold Space to use the page. Escape closes the active menu or draft
 before leaving Design Mode.
 
 Enter or the send arrow sends the comment to the named local agent.
-Shift+Enter adds a line. Turn on **Batch edits** to have Enter or **+** save a
+Shift+Enter adds a line. Press **Batch** in the comment to have Enter or **+** save a
 numbered pin instead. Click a pin to reopen it, or use the counted **Send**
 button and its dropdown in browsing or Design Mode to inspect, assign, or send
 queued notes. The dropdown opens the queue without sending. Changing the
@@ -413,8 +422,9 @@ The + menu shows the last detected agents for the active machine while it checks
 On the first check for a machine, it shows “Checking installed agents…”. Each number keeps
 its agent for as long as the menu is open.
 
-The Files and Changes trees show full-color Symbols icons for file names, extensions and folder
-names, with generic icons for unknown entries. Files supports Windows folder paths with spaces,
+The Files and Changes trees, and Changes' file headers, show one outline file icon tinted by type
+(Markdown blue, Rust yellow, JSON teal, lock files faint, others grey) and one outline folder
+icon. Files supports Windows folder paths with spaces,
 parentheses and apostrophes. Right-click a file,
 a folder or the empty space under them (the `file-menu` mod, whose rows run `files.<id>`): New
 file or New folder (typed in the tree; `a/b.txt` creates a file and its parent folders, `a/b`
@@ -430,7 +440,7 @@ relative path (from the folder shown). The folder shown itself can't be renamed 
 A Markdown file (`.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx`) opens rendered in a native reader,
 with a Preview | Raw switch that's remembered: GitHub's Markdown with alerts (`> [!NOTE]`), tables,
 task lists, footnotes, front matter, images beside the file (or `https://` ones) and code in color
-with a copy button. Its text uses the system font, as Geist has one weight and no italics, whatever
+with a copy button. Its text uses the system font, as Figtree has no italics, whatever
 `ui_font` says. The outline button jumps to a heading; the search button, or `cmd-f` (`ctrl-f`)
 once the document has the keyboard, marks matches. The reader follows the file as it's saved and
 keeps your place, at once on this machine and within 10 seconds on another. Files stop at 1 MiB.
@@ -457,26 +467,32 @@ files), Staged, Commit (a picked commit), Branch (from where it left a picked
 branch, with uncommitted and new files) or Last turn (what the latest agent turn
 changed; it needs `sh`, and turns count once the panel has been opened). The file tree
 refreshes as files and folders change, including when the focused terminal's folder moves
-or is removed inside the repo. The branch pill switches branches with `git switch`,
-which refuses to overwrite uncommitted work. A small diff stacks every file in one scroll,
-each foldable by its header. The tree beside it scrolls to a file. A large diff (over 128
-files or 6,000 changed lines) shows one file at a time, picked in the tree. A file's
-header steps to the next or previous file. The expand button widens the panel; the pill
-of tools finds a file by name, compares side by side and shows the tree, and its `…`
-holds refresh, wrap lines, hide unchanged lines and the actions on the whole diff. Hover a line for `+`, a comment: comments
+or is removed inside the repo. The scope pill beside the title shows `+N −N`; the branch
+button under it switches branches with `git switch`, which refuses to overwrite uncommitted
+work. A small diff stacks every file in one scroll, each foldable by its header; a folded
+file shows a note under its header, and clicking it opens the file again. The tree beside it
+scrolls to a file. A large diff (over 128 files or 6,000 changed lines) shows one file at a
+time, picked in the tree. A file's header steps to the next or previous file. The expand
+button widens the panel. Beside the branch button, Jump to file finds a file by name, Split
+compares side by side, the tree button shows the tree, and `…` holds refresh, wrap lines,
+hide unchanged lines and the actions on the whole diff. The panel has no commit box: it ends
+with what's staged ("Nothing staged · 3 files"). Hover a line for `+`, a comment: comments
 stay until sent to one of the space's agents with `hc send`. On a changed line, hover also
 offers its hunk's Stage or Unstage and Revert; a file header's hover `…` and the toolbar's
 do the same for a file and the whole diff. A revert always asks first and can't
 be undone. Cmd-click (Ctrl-click) a line opens it in Cursor, VS Code or Zed,
 else the system's app.
 
-In the expanded sidebar footer, the three-dot **More actions** menu beside **Settings** offers
-**Add machine** and **Customize**. Use ↑ or ↓ and Enter to choose an action.
-An orange dot on the menu button points to a skill update inside.
+The sidebar footer names the shown space's machine ("This computer" for this one), then has
+buttons for **Notes** (when the focused session has some), **More actions**, **System**,
+**Usage**, **Keep awake** and **Settings**. **More actions** offers **Add machine** and
+**Customize**; use ↑ or ↓ and Enter to choose one. An accent dot on its button points to a skill
+update inside; an amber dot means a usage limit is near. On the rail, the footer stacks
+**More actions** over **Settings**, and **More actions** also holds **Usage limits**,
+**System monitor** and **Keep computer awake**.
 
-**Usage** at the bottom right, below the workspace, opens limits for the active machine.
-A custom layout with just the sidebar footer offers **More actions → Usage limits**
-for all machines.
+**Usage** in the sidebar footer opens limits for the shown space's machine. A custom layout
+without that footer's Usage button offers **More actions → Usage limits** for all machines.
 
 The roster shows all reported windows and orders providers by the highest primary
 percentage used. Choose **Used** or **Left** to show the percentage consumed or remaining.
@@ -506,16 +522,16 @@ the **Used** and **Left** setting. **Accounts** shows provider status and access
 - **Off** in **Settings → Look → Usage limits** hides the Usage button, stops checks, and clears readings,
   usage history, warnings and consent. Display preferences are kept in `shared("usage.presentation")`.
 
-The **Keep awake** button next to **Usage** opens **Keep computer awake**.
+The **Keep awake** button in the sidebar footer opens **Keep computer awake**.
 **On** keeps the computer awake while Kavex runs. **Agent** keeps it awake
 while a local agent reports working. **Off** returns to normal sleep. Kavex
-remembers the selection, and the dot marks an active hold. Hover over
+remembers the selection, and a filled button marks an active hold. Hover over
 **Keep awake** to see the selected mode. The hold works across layouts and ends
 when Kavex quits. On macOS the display can sleep and closing the lid still
 allows sleep. Windows follows the device's lid settings. On Linux the hold
 depends on which power and desktop services are available.
 
-The **System** button next to **Usage** opens **System monitor**. When focused,
+The **System** button in the sidebar footer opens **System monitor**. When focused,
 Enter or Space also opens it. It shows this computer's CPU and memory, a short
 live history, and the CPU and resident memory of Kavex's desktop process and
 local agent sessions. Scroll the agent rows to see the full list. CPU
@@ -532,8 +548,8 @@ The cache is disposable and regenerated if missing. The fallback cannot inspect
 processes that Windows denies the current user access to.
 
 Use `mod.open {name: "system-monitor"}` to open it from any layout. Personal
-layouts can set `monitor: true` in the `workspace-status` mod's props to show
-the icon, independently of `usage`.
+layouts that still have the older `workspace-status` strip can set `monitor: true`
+in its props to show the icon there, independently of `usage`.
 
 **Customize** (in **More actions**, the `customize` mod, `mod.open {name: "customize"}`)
 covers the window with its own sidebar: Skills, and Code review (empty for now). Back or Esc closes it.
@@ -568,7 +584,7 @@ a GitHub link or a folder:
 **Kavex's own layouts and mods are read-only.** They are replaced whole
 on every start. Use settings.json for look (fonts, sizes, theme, colors,
 sounds), where the layout leaves them unset. Kavex (main) has no look of
-its own, so your settings decide it; Terminals brings its own look.
+its own, so your settings decide it; Terminals sets only its text size (15).
 The theme picker overrides any layout. To change a shipped layout's
 look beyond that, or its structure/code, clone it and edit the clone:
 
@@ -688,16 +704,16 @@ layout's look and a block can differ:
 
 ```json
 { "id": "root", "type": "row", "theme": "graphite", "colors": { "accent": "#a7b4c6" },
-  "font": "Geist Mono", "font_size": 15, "ui_font": "Geist",
+  "font": "JetBrains Mono", "font_size": 15, "ui_font": "Figtree",
   "terminal_padding": [10, 6], "terminal_opacity": 1, ... }
 ```
 
-- `theme`: `kavex` (a shipped file, the default dark theme), `graphite`, `ink`, `moss`
-  (dark), `paper` (light), or the name of a file in `themes/`; or one for each appearance:
+- `theme`: `kavex` and `kavex-light` (shipped files, the default dark and light themes),
+  `graphite`, `ink`, `moss` (dark), `paper` (light), or the name of a file in `themes/`; or one for each appearance:
   `"theme": { "light": "paper", "dark": "graphite" }` follows the system's
   light or dark mode (or the person's `appearance`). `app.theme {name}`
   sets the half of the name's lightness. A layout without a theme shows
-  settings.json's theme, else kavex or paper. `colors` overrides any theme color by name (see
+  settings.json's theme, else kavex or kavex-light. `colors` overrides any theme color by name (see
   `theme()` below), for terminals and panels alike: overrides apply in
   both appearances, so name theme colors (`chrome`, `canvas`) rather than
   writing hex when a layout should work light and dark.
@@ -705,16 +721,16 @@ layout's look and a block can differ:
   "cursor"?, "ansi": [16 colors], "colors"?: {...} }`, all `#rrggbb`; panel
   colors are derived from these, `colors` overrides them and can add names of its own
   (a layout's colors should stick to the names every theme has: one missing paints
-  magenta). Kavex ships `kavex` and `atom-one-dark`. The original unedited Atom One Dark theme file
+  magenta). Kavex ships `kavex`, `kavex-light` and `atom-one-dark`. The original unedited Atom One Dark theme file
   is upgraded to readable terminal colors; edited theme files are kept.
   A theme named like a layout is
   that layout's own: Settings offers it only there.
 - `font` / `font_size`: the terminals' (px at zoom 1); `ui_font`: the mods'
   (their text sizes are their own, in px, and follow zoom). Optional: without
-  them a layout uses settings.json's, else Kavex's (Geist Mono 13, Geist).
+  them a layout uses settings.json's, else Kavex's (JetBrains Mono 13, Figtree).
   Kavex (main) leaves these unset; Terminals sets text size 15.
-  JetBrains Mono, Geist Mono and Geist ship with Kavex; any installed font
-  works (a terminal font the machine lacks falls back to Geist Mono).
+  JetBrains Mono, Figtree, Geist Mono and Geist ship with Kavex; any installed font
+  works (a terminal font the machine lacks falls back to JetBrains Mono).
   A layout brings its own fonts: `.ttf`/`.otf` files in a mod's `fonts/`
   folder (or the home's `fonts/`) load at start and on the next look change,
   so a layout and its mod folder travel together.
@@ -778,35 +794,38 @@ mirror rows so their edge side is on the right.
 The default window, in short (`layouts/main.json` is the whole of it):
 
 ```json
-{ "id": "root", "type": "row", "background": "canvas", "padding": 6, "gap": 6,
+{ "id": "root", "type": "row", "background": "canvas", "padding": 8, "gap": 8,
   "children": [
-    { "id": "sidebar", "type": "column", "size": { "px": 230 }, "min": 44, "max": 480,
+    { "id": "sidebar", "type": "column", "size": { "px": 272 }, "min": 44, "max": 480,
       "children": [
         { "id": "brand", "type": "block", "size": { "px": 44 }, "content": { "mod": "workspace-chrome" } },
         { "id": "sidebar-lists", "type": "column", "children": [
           { "id": "spaces", "type": "block", "content": { "mod": "spaces" } },
           { "id": "agents", "type": "block", "content": { "mod": "agents" } } ] },
-        { "id": "sidebar-footer", "type": "block", "size": { "px": 40 },
+        { "id": "sidebar-footer", "type": "block", "size": { "px": 38 },
           "content": { "mod": "workspace-chrome", "props": { "footer": true } } } ] },
-    { "id": "work", "type": "column", "background": "surface", "radius": 14,
+    { "id": "work", "type": "column", "background": "surface", "radius": 16,
       "children": [
-        { "id": "tabs", "type": "block", "size": { "px": 39 }, "content": { "mod": "tabs" } },
+        { "id": "tabs", "type": "block", "size": { "px": 38 }, "content": { "mod": "tabs" } },
         { "id": "main", "type": "block", "padding": 6, "content": { "tab": "active",
-          "pane": { "gap": 6, "radius": 10, "background": "background",
+          "pane": { "gap": 6, "radius": 11, "background": "background",
                     "border": { "width": 1, "color": "border" },
                     "focus": { "width": 1, "color": "accent" } } } } ] },
-    { "id": "panel", "type": "column", "hidden": true, "size": { "px": 680 }, "min": 330, "max": 900,
+    { "id": "panel", "type": "column", "background": "surface", "radius": 16, "hidden": true,
+      "size": { "px": 680 }, "min": 330, "max": 900,
       "children": [ { "id": "panel-body", "type": "stack", "active": "files", "children": [
         { "id": "files", "type": "block", "content": { "mod": "files" } },
-        { "id": "changes", "type": "block", "content": { "mod": "changes" } } ] } ] } ] }
+        { "id": "changes", "type": "block", "content": { "mod": "changes" } },
+        { "id": "browser", "type": "block", "content": { "mod": "browser" } } ] } ] } ] }
 ```
 
 Sidebar on the right: move `sidebar` to the end of `root`'s children. No sidebar: set
 `"hidden": true` on `sidebar` (the user can toggle it: `ctrl-shift-b`).
 In the Kavex layout, drag the sidebar divider inward past 200px to snap to the
 icon rail. Pull it outward to reopen at 200px, then keep dragging to resize.
-The 48px rail separates **Spaces** and **Agents**. Hover an avatar to see its
-name. Use **+** to add a space and the bottom gear for **Settings**. A saved
+On the 48px rail a short rule separates the spaces' letters from the agents. Hover an
+avatar to see its name. Use **+** to add a space, and the two buttons at the bottom for
+**More actions** and **Settings**. A saved
 or programmatic width below 200px settles to the rail or 200px once it holds still.
 
 ### Layouts and mods other people made
@@ -972,6 +991,8 @@ The main ones:
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}`, `overlay.close {id?}`, `app.help`, `app.palette`, `app.settings {section?}`
   (sections include `look`, `machines`, `alerts`, `recovery`, `updates`, `privacy`).
+  Settings is a full page over the window, with its own list of Look, Machines,
+  Recovery, Alerts, Updates and Privacy; its Back row or Esc closes it.
   Settings edits the app's files for you. Machines lists, updates, renames and
   removes ssh machines. Recovery stays inside Settings and loads on entry and
   after actions, without polling or a Refresh button. Open it from any layout
@@ -1028,7 +1049,11 @@ What's about the user, never a look:
 - `theme`: a theme name or `{light, dark}`; used where the layout sets none.
   The theme picker overrides any layout and stays on that layout.
 - `colors`: theme color overrides (`{"accent":"#ff8800"}`), with the same
-  precedence as fonts.
+  precedence as fonts. **Settings → Look → Accent colour** (`#8f7bff`, `#b18cff`, `#6f8cff`,
+  `#5ee6ff`) writes the chosen hex to `accent`, `accent_text`, `row_ring`, `chip_active_ring`,
+  `inspect_hover_outline`, `inspect_selected_outline` and `inspect_label_bg`, and the hex at 16%
+  (`…29`) to `accent_text_soft` and `inspect_fill`; the first one removes those keys, so each
+  theme's own accent shows. They apply in light and dark, and a layout's own `colors` still win.
 - `appearance`: `"light"` or `"dark"` always; absent, the system's. A layout
   with a light and a dark theme shows the matching one.
 - Updates: an installed app downloads them by itself and offers Restart and
@@ -1165,7 +1190,8 @@ has 120 programs (agents, editors, runtimes, tools, databases, infra);
   Icon paths from before that folder still work for this release only, and so does the
   `workspace-status` mod, for layouts cloned before the status bar went.
 - The defaults are mods too, read them as examples: `spaces`, `agents`,
-  `tabs` (the tab bar), `tab-menu`, `file-menu`, `tab-drag`, `menu`, `prompt`, `confirm`, `help`, `toast`, `usage`, `system-monitor`, `customize`,
+  `tabs` (the tab bar), `tab-menu`, `file-menu`, `tab-drag`, `menu`, `prompt`, `confirm` (a dialog with props `{ title, detail, command: { name, args },
+  yes?, danger? }`: Enter runs the command; `yes` names the button, `danger` makes it red), `help`, `toast`, `usage`, `system-monitor`, `customize`,
   `start` (the main layout's screen with no space open: the ram draws itself once, then a light runs its outlines, with a wake of code behind the pointer),
   Terminals' `picker`, `peek`, and `pane` (an
   example pane header, not used by the default layouts), and `worktree`

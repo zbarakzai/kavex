@@ -108,11 +108,13 @@ for (const [name, View, list, rows] of LISTS) {
   });
 }
 
-test("agents: the rows sit in the scrolled list, with their gap", () => {
+test("agents: the rows sit in the scrolled list under their space's label, with their gap", () => {
   const { draw } = mount(Agents);
   const box = byId(draw(), "ag-rows");
-  expect(arg(box, "gap")).toBe(2);
-  expect(box.kids.map((k) => arg(mine(k)!, "id")).sort()).toEqual(state.agents.map((a) => `ag-${a.address}`).sort());
+  expect(arg(box, "gap")).toBe(1);
+  const ids = box.kids.map((k) => arg(mine(k)!, "id"));
+  expect(ids[0]).toBe("sp-s0");
+  expect(ids.slice(1).sort()).toEqual(state.agents.map((a) => `ag-${a.address}`).sort());
 });
 
 test("the rail shows workspace and agent avatars with names in right-side tooltips", () => {
@@ -126,15 +128,14 @@ test("the rail shows workspace and agent avatars with names in right-side toolti
   expect(byId(side, "space-new")).toBeDefined();
   expect(byId(side, "space-recent")).toBeUndefined();
   expect(byId(agents, "collapse")).toBeUndefined();
-  expect(label(byId(side, "space-rail-label"))).toEqual(["SPACES"]);
-  expect(label(byId(agents, "agent-rail-label"))).toEqual(["AGENTS"]);
-  expect(label(byId(side, "space-s0"))).toEqual(["W"]);
-  expect(label(byId(agents, "ag-a0"))).toEqual([]);
-  for (const avatar of [byId(side, "space-s0"), byId(agents, "ag-a0")]) {
-    expect(arg(avatar, "size")).toBe(30);
-    expect(arg(avatar, "bg")).toBe(colors.chip_active);
-    expect(arg(avatar, "border_color")).toBe(colors.chip_active_ring);
-  }
+  // No section words on the rail: the letters, then a short rule, then the agents.
+  expect(label(side)).toEqual(["W"]);
+  expect(label(agents)).toEqual([]);
+  expect(byId(agents, "agent-rail-rule")).toBeDefined();
+  // The shown space's letter is solid; the focused agent's logo sits on the pill grey.
+  const letter = byId(side, "space-s0"), logo = byId(agents, "ag-a0");
+  expect([arg(letter, "size"), arg(letter, "rounded"), arg(letter, "bg"), arg(letter, "text_color")]).toEqual([30, 10, colors.solid, colors.solid_foreground]);
+  expect([arg(logo, "size"), arg(logo, "bg")]).toEqual([32, colors.pill]);
   for (const [root, id, name] of [
     [side, "kavex-chrome-tooltip-space-new", "New space"],
     [side, "kavex-chrome-tooltip-space-s0", "Workspace alpha"],
@@ -144,6 +145,9 @@ test("the rail shows workspace and agent avatars with names in right-side toolti
     expect(arg(tip, "anchor")).toBe("left_center");
     const content = mine(arg(tip, "content"))!;
     expect(arg(content, "role")).toBe("tooltip");
+    // One family everywhere: the pill fill, radius 9, 12 px text, the small shadow.
+    expect([arg(content, "bg"), arg(content, "rounded"), arg(content, "text_size")]).toEqual([colors.pill, 9, 12]);
+    expect(content.calls.some(([k]) => k === "shadow_sm")).toBe(true);
     expect(all(content).flatMap(label)).toContain(name);
   }
 });

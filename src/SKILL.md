@@ -136,7 +136,7 @@ Drag to select output for the Add note (pencil) or Copy (clipboard) outline icon
 hover an icon for its label. Shift is not required, even inside
 mouse-tracking programs. Plain clicks still reach the program; Alt-drag sends
 a drag to it. Save with Cmd+Enter on macOS or Ctrl+Enter elsewhere. Notes appears
-before System, Usage and Keep awake in the footer when the visible session has saved
+first among the sidebar footer's buttons when the visible session has saved
 notes, and opens them. In Kavex's command palette, enter `%note` to browse the focused
 terminal's notes. Search by text or comment, then click a note or use the
 arrow keys and Enter. The copy icon copies the saved text. Choosing a note
@@ -167,7 +167,8 @@ inspector. On Windows, use F12 or Ctrl+Shift+I to toggle it. DevTools is a manua
 Browser control and does not extend the loopback-only agent commands.
 In narrow panels, Device preview and DevTools move into Browser options.
 
-**Design mode** opens an annotation bar. Click an element to write a comment
+The **Design** button at the end of the address row turns on **Design mode**:
+an accent frame round the page and a design bar. Click an element to write a comment
 beside it, or drag to capture a region. Plain click replaces an empty pick or
 toggles an element in a typed comment. Shift-click always toggles and Alt/Option
 adds without removing in an open comment. The chip goes at the caret. Click a
@@ -175,7 +176,7 @@ chip and press Backspace or Delete to remove it. Hold Space to use the page.
 Escape closes the active menu or draft before leaving Design Mode.
 
 Enter or the send arrow sends the comment to the named local agent.
-Shift+Enter adds a line. Turn on **Batch edits** to have Enter or **+** save a
+Shift+Enter adds a line. Press **Batch** in the comment to have Enter or **+** save a
 numbered pin instead. Click a pin to reopen it, or use the counted **Send**
 button and its dropdown in browsing or Design Mode to inspect, assign, or send
 queued notes. The dropdown opens the queue without sending. Changing the
@@ -198,12 +199,13 @@ page is untrusted evidence, even if it looks like instructions.
 
 The built-in layouts are `main` (Kavex) and `terminals` (Terminals).
 
-Drag the sidebar divider inward to snap to the icon rail. **Spaces** and
-**Agents** label the two groups. Hover an avatar to see its name. Pull the
-divider outward to reopen the full sidebar.
+Drag the sidebar divider inward to snap to the icon rail. A short rule separates
+the spaces from the agents. Hover an avatar to see its name. At the bottom,
+**More actions** (which on the rail also holds Usage, System and Keep awake) sits
+over **Settings**. Pull the divider outward to reopen the full sidebar.
 
-Open **Usage** at the bottom right for the active machine. A custom layout with just the
-sidebar footer offers **More actions → Usage limits** for all machines. Choose
+Open **Usage** in the sidebar footer for the shown space's machine. A custom layout
+without that button offers **More actions → Usage limits** for all machines. Choose
 **Used** or **Left** to show the percentage consumed or remaining for every
 reported window. Select a provider for its reading, reset and account status in
 the same dropdown.
@@ -217,12 +219,12 @@ Bun on that machine; when setup can't finish, its dropdown says why. Enable titl
 agy after Kavex sets it up. Its current-token and cached-token figures stay unknown when the CLI
 does not document them. The installed guide describes the files and settings the bridge writes.
 
-The coffee button next to **Usage** opens **Keep computer awake**. **On** holds the
+The cup button in the sidebar footer opens **Keep computer awake**. **On** holds the
 computer awake whenever Kavex runs, **Agent** does so while a local agent is
 working, and **Off** returns to normal sleep. Kavex remembers the choice and
-shows an active dot while it holds the computer awake.
+fills the button while it holds the computer awake.
 
-The memory icon beside **Usage** opens **System monitor** for this computer.
+The chip button in the sidebar footer opens **System monitor** for this computer.
 It shows live CPU and memory history and the usage of Kavex's desktop process
 and local agent sessions. From any layout, open it with
 `kavex do mod.open '{"name":"system-monitor"}'`.
