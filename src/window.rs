@@ -3888,6 +3888,7 @@ impl AppWindow {
     fn handle(&mut self, req: Request, window: &mut Window, cx: &mut Context<Self>) {
         match req {
             Request::BrowserFocus { copy, id } => crate::browser::focus(copy, &id, window, cx),
+            Request::BrowserRelease { key } => crate::browser::release_view(&key, window, cx),
             Request::Run { name, args } => self.run(&name, args, window, cx),
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
             Request::RevealTerminalNote { terminal, anchor, text, reply } => {

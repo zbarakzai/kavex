@@ -4,6 +4,12 @@
 /** A retained, locally rendered page surface. Only the Browser mod and its copies mount it. */
 export const BrowserSurface: { new: (id: string) => import("gpui-kit").NativeElement };
 
+/** Select this Browser mod copy's active page for display and local CLI targeting. */
+export function browserActivate(id: string): null;
+
+/** Retire a Browser mod tab and close its page. That tab's event stream ends. */
+export function browserRelease(id: string): null;
+
 /** Give the keyboard to a shown and mounted Browser surface. */
 export function browserFocus(id: string): null;
 

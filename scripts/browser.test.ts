@@ -1,5 +1,28 @@
 import { expect, test } from "bun:test";
 import { addressFor, eligibleRecipients, errorHint, makePin, noteMessage } from "../defaults/mods/browser/state.js";
+import { noteAnchor } from "../defaults/mods/browser/note-anchor.js";
+
+test("the page note avoids the label and stays inside the fitted viewport", () => {
+  const surface = { width: 800, height: 600 }, viewport = { width: 800, height: 400 };
+  const anchor = (y: number) => noteAnchor({ viewport, element: { rect: { x: 750, y, width: 38, height: 20 } } }, surface);
+  const nearTop = anchor(5)!;
+  expect(nearTop.below).toBe(true);
+  expect(parseFloat(nearTop.offset) / 100 * surface.height).toBeCloseTo(100 + 25 + 26);
+  expect((parseFloat(nearTop.left) + parseFloat(nearTop.width)) / 100 * surface.width).toBeCloseTo(793);
+  const nearBottom = anchor(360)!;
+  expect(nearBottom.below).toBe(false);
+  expect(parseFloat(nearBottom.offset) / 100 * surface.height).toBeCloseTo(100 + 40 + 26);
+  expect(anchor(-40)).toBeNull();
+});
+
+test("the page note has a definite height and falls back if the preview is too short", () => {
+  const viewport = { width: 700, height: 480 };
+  const hit = { viewport, element: { rect: { x: 20, y: 45, width: 160, height: 40 } } };
+  const height = (anchor: ReturnType<typeof noteAnchor>) => parseFloat(anchor!.height) / 100 * viewport.height;
+  expect(height(noteAnchor(hit, viewport))).toBe(204);
+  expect(height(noteAnchor(hit, viewport, 58))).toBeCloseTo(262);
+  expect(noteAnchor({ ...hit, viewport: { width: 700, height: 200 } }, { width: 700, height: 200 })).toBeNull();
+});
 
 test("the location bar accepts HTTP(S) dev URLs and supplies a missing scheme", () => {
   expect(addressFor(" localhost:5173/preview?q=1 ")).toBe("http://localhost:5173/preview?q=1");

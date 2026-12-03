@@ -30,8 +30,9 @@ when a known tab is opened again. It does not restore a running DOM.
 Each request is one line: `{id, session, method, params}`. Each reply has
 `{id, ok: true, result}` or `{id, ok: false, error}`. Events are
 `{event, session, data}`. A session is a single tab ID, scoped to this helper's
-profile. Operations for a tab are sequenced. A closed tab can be reopened with
-the same ID as a fresh page.
+profile. Operations for a tab are sequenced, with visibility taking effect
+immediately. A helper session can be reopened with the same ID as a fresh
+page. The Kavex Browser mod uses a new ID when a person opens a new tab.
 
 | Method | Params | Result |
 | --- | --- | --- |
@@ -41,6 +42,7 @@ the same ID as a fresh page.
 | `history` | none | `{entries:[{url,title}],currentIndex}` |
 | `resize` | `{width,height,scale}` | Actual viewport `{width,height}` in CSS pixels. |
 | `visibility` | `{visible}` | Null. Only visible tabs stream frames. |
+| `adopt` | `{token}` | State of the live page from a `popup` event. Browser UI only. |
 | `pointer` | `{kind,x,y,button?,modifiers?,deltaX?,deltaY?}` | Null, or the pick result for an inspection gesture. |
 | `key` | `{kind,key,text?,modifiers?}` | Null. Use `down`, `up` or `press`. |
 | `text` | `{text}` | Null. Insert composed text into the focused page. |
@@ -57,7 +59,10 @@ desktop. Input is directed only to the requested tab.
 
 Events are `state`, `frame` (`{png,width,height}`), `selection`
 (`{kind:"hover"|"pick"|"clear",element?,screenshot?}`), `console`, and
-`network`. Selection elements include a descriptive selector, tag, text,
+`network`, and `popup` (`{token,activate}`). A visible page can emit a `popup`
+after a person's input. The mod claims the new page with `adopt` in a fresh
+session. If unclaimed, the helper closes it after five seconds or when its
+opener closes. Selection elements include a descriptive selector, tag, text,
 attributes, and a `rect` in CSS pixels. The Chromium viewport is intentionally
 bounded. Console and network observations do not include headers or bodies.
 Regional screenshots are cropped to the viewport and resolve to a file in

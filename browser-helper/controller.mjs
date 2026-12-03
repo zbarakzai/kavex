@@ -1,15 +1,17 @@
 import { chromium } from 'playwright-core'
+import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { PageContext, viewportSize } from './page-context.mjs'
 
 const defaultViewport = { width: 1000, height: 700 }
 const navigationTimeout = 12_000
+const popupTimeout = 5_000
 const knownMethods = new Set([
-  'state', 'navigate', 'back', 'forward', 'reload', 'stop', 'restart', 'close', 'history',
+  'state', 'navigate', 'back', 'forward', 'reload', 'stop', 'restart', 'close', 'history', 'adopt',
   'resize', 'visibility', 'pointer', 'key', 'text', 'inspect', 'pick', 'screenshot', 'snapshot', 'console', 'network',
 ])
-const localMethods = new Set([...knownMethods].filter(method => method !== 'resize' && method !== 'visibility'))
+const localMethods = new Set([...knownMethods].filter(method => !['resize', 'visibility', 'adopt'].includes(method)))
 const manualNetworkActions = new Set(['navigate', 'back', 'forward', 'reload', 'restart', 'pointer', 'key'])
 
 function localUrl(value) {
@@ -38,12 +40,21 @@ export function normalizeUrl(input) {
   throw new Error('Enter a valid HTTP or HTTPS URL.')
 }
 
+function popupUrl(url) {
+  if (url === 'about:blank') return true
+  if (!/^https?:\/\//i.test(url)) return false
+  try { return Boolean(normalizeUrl(url)) } catch { return false }
+}
+
 export class BrowserController {
   #profile
   #executable
   #emit
   #entries = new Map()
   #prepared = new Map()
+  #visible = new Set()
+  #popups = new Map()
+  #ownedPages = new WeakSet()
   #queues = new Map()
   #saved = new Map()
   #context
@@ -94,6 +105,7 @@ export class BrowserController {
   }
 
   async #start() {
+    if (this.#closing) throw new Error('The browser helper is closing.')
     if (this.#context) return this.#context
     if (!this.#starting) this.#starting = (async () => {
       await mkdir(this.#profile, { recursive: true, mode: 0o700 })
@@ -106,6 +118,13 @@ export class BrowserController {
         timeout: navigationTimeout,
       })
       for (const page of context.pages()) await page.close()
+      context.on('page', page => {
+        // Also reap Chromium-created pages with no reported opener. Give
+        // newPage() and popup events time to claim their own pages first.
+        setTimeout(() => {
+          if (!page.isClosed() && !this.#ownedPages.has(page)) void page.close({ runBeforeUnload: false }).catch(() => {})
+        }, popupTimeout).unref()
+      })
       context.once('close', () => { if (this.#context === context) this.#context = undefined })
       this.#context = context
       return context
@@ -117,16 +136,35 @@ export class BrowserController {
     await this.#readSaved()
     const context = await this.#start()
     const page = await context.newPage()
+    const tab = await this.#mount(id, context, page, options)
+    const target = initialUrl ?? this.#saved.get(id)
+    if (target && target !== 'about:blank') await this.#navigation(tab, () => page.goto(target, this.#navigateOptions()), target)
+    return tab
+  }
+
+  async #mount(id, context, page, options) {
+    this.#ownedPages.add(page)
+    try {
+      return await this.#attach(id, context, page, options)
+    } catch (error) {
+      const tab = this.#entries.get(id)
+      if (tab?.page === page) await this.#close(tab)
+      else await page.close({ runBeforeUnload: false }).catch(() => {})
+      throw error
+    }
+  }
+
+  async #attach(id, context, page, options) {
     const cdp = await context.newCDPSession(page)
     const view = new PageContext(page, cdp, this.#profile, (event, data) =>
       !this.#closing && this.#entries.get(id)?.page === page && this.#emit(id, event, data))
     const tab = {
       id, page, cdp, view, loading: false, error: null, requested: null,
-      visible: options.visible ?? false, localOnly: false, policyError: null,
+      localOnly: false, policyError: null,
     }
     this.#entries.set(id, tab)
     if (options.viewport) await view.resize(options.viewport.width, options.viewport.height)
-    view.visibility(tab.visible)
+    view.visibility(this.#visible.has(id))
     if (options.localOnly) await this.#restrict(tab, true)
     const mainNavigation = request => {
       try { return request.isNavigationRequest() && request.frame() === page.mainFrame() }
@@ -136,6 +174,7 @@ export class BrowserController {
       if (!mainNavigation(request)) return
       const url = request.url()
       if (tab.localOnly && !localUrl(url)) return
+      if (view.inspecting) view.clearPick()
       tab.loading = true
       tab.requested = url
       tab.error = null
@@ -155,7 +194,7 @@ export class BrowserController {
       if (url === 'about:blank' || /^https?:/i.test(url)) this.#save(id, url)
       this.#changed(tab)
     })
-    page.on('popup', popup => { void popup.close().catch(() => {}) })
+    page.on('popup', popup => this.#popup(tab, popup))
     page.on('domcontentloaded', () => { tab.loading = false; this.#changed(tab) })
     page.on('load', () => { tab.loading = false; this.#changed(tab) })
     page.on('crash', () => {
@@ -171,9 +210,46 @@ export class BrowserController {
       tab.error = 'This browser page closed unexpectedly. Restart it to continue.'
       this.#changed(tab)
     })
-    const target = initialUrl ?? this.#saved.get(id)
-    if (target && target !== 'about:blank') await this.#navigation(tab, () => page.goto(target, this.#navigateOptions()), target)
     return tab
+  }
+
+  #popup(opener, page) {
+    const gesture = opener.popupGesture
+    opener.popupGesture = null
+    if (this.#closing || this.#entries.get(opener.id) !== opener || opener.localOnly ||
+        !this.#visible.has(opener.id) || !gesture || Date.now() > gesture.deadline || !popupUrl(page.url())) {
+      void page.close({ runBeforeUnload: false }).catch(() => {})
+      return
+    }
+    const token = randomUUID()
+    this.#ownedPages.add(page)
+    const timer = setTimeout(() => { void this.#discardPopup(token) }, popupTimeout)
+    this.#popups.set(token, { opener, page, timer })
+    if (this.#emit(opener.id, 'popup', { token, activate: gesture.activate }) === false) void this.#discardPopup(token)
+  }
+
+  async #discardPopup(token) {
+    const popup = this.#popups.get(token)
+    if (!popup) return
+    this.#popups.delete(token)
+    clearTimeout(popup.timer)
+    await popup.page.close({ runBeforeUnload: false }).catch(() => {})
+  }
+
+  async #adopt(id, token, settings) {
+    const popup = this.#popups.get(token)
+    if (!popup) throw new Error('This new browser page is no longer available.')
+    const { page, timer } = popup
+    if (page.isClosed() || !popupUrl(page.url())) {
+      await this.#discardPopup(token)
+      throw new Error('This new browser page is no longer available.')
+    }
+    this.#popups.delete(token)
+    clearTimeout(timer)
+    const tab = await this.#mount(id, page.context(), page, settings ?? {})
+    this.#save(id, page.url())
+    this.#changed(tab)
+    return this.#state(tab)
   }
 
   #navigateOptions() {
@@ -222,13 +298,17 @@ export class BrowserController {
     tab.stateTimer = setTimeout(async () => {
       tab.stateTimer = undefined
       if (this.#entries.get(tab.id) !== tab || this.#closing) return
-      const next = await this.#state(tab)
-      const serialized = JSON.stringify(next)
-      if (this.#entries.get(tab.id) === tab && tab.lastState !== serialized && !this.#closing) {
-        tab.lastState = serialized
-        this.#emit(tab.id, 'state', next)
-      }
+      this.#publishState(tab, await this.#state(tab))
     }, 15)
+  }
+
+  #publishState(tab, next) {
+    const serialized = JSON.stringify(next)
+    if (this.#entries.get(tab.id) === tab && tab.lastState !== serialized && !this.#closing) {
+      tab.lastState = serialized
+      this.#emit(tab.id, 'state', next)
+    }
+    return next
   }
 
   async #navigation(tab, action, requested) {
@@ -253,7 +333,11 @@ export class BrowserController {
     this.#entries.delete(tab.id)
     clearTimeout(tab.stateTimer)
     tab.view.dispose()
-    await tab.page.close({ runBeforeUnload: false }).catch(() => {})
+    const abandoned = [...this.#popups].filter(([, popup]) => popup.opener === tab)
+    await Promise.all([
+      tab.page.close({ runBeforeUnload: false }).catch(() => {}),
+      ...abandoned.map(([token]) => this.#discardPopup(token)),
+    ])
   }
 
   async #restrict(tab, enabled) {
@@ -296,17 +380,18 @@ export class BrowserController {
     const settings = this.#prepared.get(id)
     const local = params.localOnly === true
     const startup = params.localStartup === true
-    if (local && (!localMethods.has(method) || !existing?.visible || !localUrl(this.#tabUrl(existing)))) {
+    if (local && (!localMethods.has(method) || !existing || !this.#visible.has(id) || !localUrl(this.#tabUrl(existing)))) {
       throw new Error(localError)
     }
     const url = method === 'navigate' ? normalizeUrl(params.url) : undefined
     if (local && url !== undefined && !localUrl(url)) throw new Error(localError)
-    if (startup && (method !== 'navigate' || local || !(existing?.visible ?? settings?.visible) || !localUrl(url))) {
+    if (startup && (method !== 'navigate' || local || !this.#visible.has(id) || !localUrl(url))) {
       throw new Error(localError)
     }
     if (method === 'close') {
       await this.#readSaved()
       if (existing) await this.#close(existing)
+      if (!local) this.#visible.delete(id)
       this.#save(id, null)
       this.#remember(id, { closed: true })
       return null
@@ -316,18 +401,18 @@ export class BrowserController {
       this.#remember(id, { ...settings, viewport })
       return viewport
     }
-    if (!existing && method === 'visibility') {
-      this.#remember(id, { ...settings, visible: params.visible === true })
-      return null
-    }
     if (settings?.closed && !['state', 'navigate', 'restart'].includes(method)) {
       throw new Error('This browser tab has closed. Open it again to continue.')
     }
     this.#prepared.delete(id)
+    if (method === 'adopt') {
+      if (existing) throw new Error('Open this page in a fresh Browser tab.')
+      return this.#adopt(id, params.token, settings)
+    }
 
     const restricted = local || startup
     const options = {
-      ...(existing ? { visible: existing.visible, viewport: existing.page.viewportSize() } : settings),
+      ...(existing ? { viewport: existing.page.viewportSize() } : settings),
       localOnly: restricted,
     }
     if (method === 'restart') {
@@ -339,8 +424,17 @@ export class BrowserController {
     if (existing && !reusable) await this.#close(existing)
     const tab = reusable ?? await this.#create(id, url, options)
     if (restricted) await this.#restrict(tab, true)
-    else if (tab.localOnly && manualNetworkActions.has(method) && !(method === 'pointer' && params.kind === 'move')) {
+    else if (tab.localOnly && manualNetworkActions.has(method) &&
+      !(method === 'pointer' && ['move', 'leave', 'clear'].includes(params.kind))) {
       await this.#restrict(tab, false)
+    }
+    if (local && !this.#visible.has(id)) throw new Error(localError)
+    if (!local && this.#visible.has(id) &&
+        (method === 'pointer' && ['down', 'click'].includes(params.kind) && params.button !== 'right' ||
+         method === 'key' && ['down', 'press'].includes(params.kind))) {
+      const background = params.button === 'middle' || (Array.isArray(params.modifiers) &&
+        params.modifiers.some(modifier => modifier === 'control' || modifier === 'meta'))
+      tab.popupGesture = { activate: !background, deadline: Date.now() + popupTimeout }
     }
     switch (method) {
       case 'state': return this.#state(tab)
@@ -351,7 +445,7 @@ export class BrowserController {
         if (local) {
           const { entries, currentIndex } = await this.#history(tab)
           const next = entries[currentIndex + (method === 'back' ? -1 : 1)]
-          if (next && !localUrl(next.url)) throw new Error(localError)
+          if (!this.#visible.has(id) || next && !localUrl(next.url)) throw new Error(localError)
         }
         return this.#navigation(tab, () => method === 'back' ?
           tab.page.goBack(this.#navigateOptions()) : tab.page.goForward(this.#navigateOptions()))
@@ -364,11 +458,6 @@ export class BrowserController {
         this.#changed(tab)
         return this.#state(tab)
       case 'resize': return tab.view.resize(params.width, params.height)
-      case 'visibility':
-        tab.visible = params.visible === true
-        tab.view.visibility(tab.visible)
-        this.#changed(tab)
-        return null
       case 'pointer': return tab.view.pointer(params)
       case 'key': {
         const result = await tab.view.key(params)
@@ -376,11 +465,13 @@ export class BrowserController {
         return result
       }
       case 'text': return tab.view.text(params.text)
-      case 'inspect':
+      case 'inspect': {
         if (typeof params.enabled !== 'boolean') throw new Error('Inspection mode requires an enabled flag.')
         tab.view.inspect(params.enabled)
-        this.#changed(tab)
-        return this.#state(tab)
+        // The native cursor and event gate must know the mode before the
+        // next queued hover, even when Chromium's pixels haven't changed.
+        return this.#publishState(tab, await this.#state(tab))
+      }
       case 'pick': return tab.view.pick(params.x, params.y)
       case 'screenshot': return tab.view.screenshot(params.rect)
       case 'snapshot': return tab.view.snapshot()
@@ -391,6 +482,17 @@ export class BrowserController {
 
   request(id, method, params) {
     if (!knownMethods.has(method)) throw new Error(`Unknown browser method: ${method}`)
+    if (method === 'visibility') {
+      if (this.#closing) throw new Error('The browser helper is closing.')
+      if (params.localOnly === true) throw new Error(localError)
+      // Selection must take effect even while a navigation or page launch is
+      // queued. Retained background tabs don't stream or accept agent commands.
+      const shown = params.visible === true
+      if (shown) this.#visible.add(id)
+      else this.#visible.delete(id)
+      this.#entries.get(id)?.view.visibility(shown)
+      return Promise.resolve(null)
+    }
     if (method === 'stop' && this.#entries.has(id)) return this.#run(id, method, params)
     const pending = this.#queues.get(id) ?? Promise.resolve()
     const request = pending.catch(() => {}).then(() => this.#run(id, method, params))
@@ -404,10 +506,12 @@ export class BrowserController {
   async dispose() {
     this.#closing = true
     for (const tab of this.#entries.values()) { clearTimeout(tab.stateTimer); tab.view.dispose() }
+    for (const token of this.#popups.keys()) await this.#discardPopup(token)
     const context = this.#context ?? await this.#starting?.catch(() => undefined)
     if (context) await context.close()
     await Promise.allSettled(this.#queues.values())
     await this.#writing
     this.#entries.clear()
+    this.#visible.clear()
   }
 }

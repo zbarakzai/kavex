@@ -52,6 +52,16 @@ async function fixture(t, observe = () => {}) {
           console.info('helper bridge: ' + typeof window.kavex + '/' + typeof window.browserHelper)
         </script>`)
     }
+    if (req.url === '/design-targets') {
+      return res.end(`<title>Design targets</title>
+        <style>body{margin:0;height:1400px} #outer{position:absolute;left:20px;top:70px;width:180px;height:72px;
+        display:grid;place-items:center;border:0;padding:0}
+        #leaf{display:block;width:64px;height:28px;margin:auto} input{position:absolute;left:20px;top:8px}
+        @media(max-width:400px){#outer{left:60px}}</style>
+        <input autofocus aria-label="Page input"><button id="outer" onclick="this.dataset.clicked=1">
+        <span id="leaf" class="caption emphasis">Pick me</span></button>
+        <script>document.addEventListener('click', e => console.info('clicked: ' + e.target.id))</script>`)
+    }
     if (req.url === '/error') {
       res.statusCode = 503
       return res.end('<title>Temporarily unavailable</title>')
@@ -224,6 +234,92 @@ test('streams frames only for visible tabs; inspection picks without activating 
   const frames = child.events.filter(e => e.event === 'frame').length
   await delay(450)
   assert.equal(child.events.filter(e => e.event === 'frame').length, frames)
+})
+
+test('design hover, nested selection, and live geometry stay on the page without activating it', async t => {
+  const url = await fixture(t)
+  const child = launch(await profile(t))
+  await child.call('navigate', { url: url + '/design-targets' })
+  await child.call('resize', { width: 480, height: 300 })
+  await child.call('visibility', { visible: true })
+  await child.call('inspect', { enabled: true })
+  const selection = (kind, after = 0, tab = 'tab-a') => child.events.slice(after)
+    .filter(e => e.session === tab && e.event === 'selection' && e.data.kind === kind).at(-1)?.data
+  const pointer = (kind, x = 110, y = 100, extra = {}) => child.call('pointer', { kind, x, y, ...extra })
+  await pointer('move')
+  const hover = await waitFor(() => selection('hover'))
+  assert.equal(hover.element.selector, '#leaf')
+  assert.equal(hover.label, 'span#leaf')
+  assert.deepEqual(hover.element.rect, { x: 78, y: 92, width: 64, height: 28 })
+  assert.deepEqual(hover.viewport, { width: 480, height: 300 })
+  let since = child.events.length
+  await child.call('key', { kind: 'press', key: 'ArrowUp' })
+  assert.equal((await waitFor(() => selection('hover', since))).element.selector, '#outer')
+  since = child.events.length
+  await child.call('key', { kind: 'press', key: 'ArrowDown' })
+  assert.equal((await waitFor(() => selection('hover', since))).element.selector, '#leaf')
+  await pointer('down', 110, 100, { button: 'right' })
+  await pointer('up', 110, 100, { button: 'right' })
+  assert.equal(selection('pick'), undefined)
+  await pointer('down')
+  const pick = await pointer('up')
+  assert.equal(pick.label, hover.label)
+  assert.deepEqual(pick.element.rect, hover.element.rect)
+  assert.ok(pick.screenshot)
+  assert.deepEqual(pick.viewport, hover.viewport)
+  const selectedAt = child.events.length
+  await pointer('leave', 0, 0)
+  await pointer('move', 30, 22)
+  await pointer('click', 30, 22)
+  await child.call('key', { kind: 'press', key: 'Enter' })
+  await child.call('text', { text: 'should not type into the page' })
+  assert.equal(selection('hover', selectedAt), undefined)
+  assert.equal(selection('clear', selectedAt), undefined)
+  assert.equal(selection('pick', selectedAt), undefined)
+  assert.equal((await child.call('snapshot')).elements.find(e => e.tag === 'input').value, '')
+  assert.equal((await child.call('console')).some(e => e.text.startsWith('clicked:')), false)
+  await pointer('wheel', 110, 100, { deltaY: 42 })
+  const scrolled = await waitFor(() => selection('anchor', selectedAt))
+  assert.equal(scrolled.element.rect.y, 50)
+  await child.call('resize', { width: 380, height: 260 })
+  const resized = await waitFor(() => {
+    const value = selection('anchor', selectedAt)
+    return value?.viewport.width === 380 && value
+  })
+  assert.equal(resized.element.rect.x, 118)
+  await child.call('key', { kind: 'press', key: 'Escape' })
+  assert.ok(selection('clear', selectedAt))
+  assert.equal((await child.call('state')).inspecting, true)
+  await child.call('key', { kind: 'press', key: 'Escape' })
+  assert.equal((await child.call('state')).inspecting, false)
+  await pointer('click', 140, 58)
+  assert.ok((await child.call('console')).some(e => e.text === 'clicked: leaf'))
+})
+
+test('leaving, hiding, and replacing a design session retire its old geometry', async t => {
+  const url = await fixture(t)
+  const child = launch(await profile(t))
+  await child.call('navigate', { url })
+  await child.call('visibility', { visible: true })
+  await child.call('inspect', { enabled: true })
+  await child.call('pointer', { kind: 'move', x: 20, y: 20 })
+  let since = child.events.length
+  await child.call('pointer', { kind: 'leave', x: 0, y: 0 })
+  const events = () => child.events.slice(since).filter(e => e.event === 'selection')
+  assert.deepEqual(events().map(e => e.data.kind), ['leave'])
+  await child.call('pointer', { kind: 'click', x: 20, y: 20 })
+  since = child.events.length
+  await child.call('visibility', { visible: false })
+  assert.deepEqual(events().map(e => e.data.kind), ['clear'])
+  since = child.events.length
+  await child.call('visibility', { visible: true })
+  await child.call('restart')
+  await child.call('navigate', { url }, 'tab-b')
+  await child.call('inspect', { enabled: true }, 'tab-b')
+  await child.call('pointer', { kind: 'move', x: 20, y: 20 }, 'tab-b')
+  assert.ok(events().some(e => e.session === 'tab-b' && e.data.kind === 'hover'))
+  assert.ok(events().every(e => e.session !== 'tab-a' || e.data.kind === 'clear'))
+  assert.equal((await child.call('state')).inspecting, false)
 })
 
 test('normal browser input, diagnostics, and region screenshot use the same rendered page', async t => {

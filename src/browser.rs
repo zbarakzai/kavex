@@ -2,13 +2,15 @@
 //! navigation chrome, notes and agent handoff stay in the Browser mod.
 
 mod surface;
+#[cfg(test)]
+mod tabs_tests;
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -44,7 +46,7 @@ type Sender = async_channel::Sender<Reply>;
 type Acquired = (gpui::Entity<surface::Surface>, Arc<Session>);
 
 static SERVICE: Mutex<Option<Arc<Service>>> = Mutex::new(None);
-static SESSIONS: Mutex<Vec<Weak<Session>>> = Mutex::new(Vec::new());
+static SESSIONS: Mutex<Vec<Arc<Session>>> = Mutex::new(Vec::new());
 static RECENCY: AtomicU64 = AtomicU64::new(1);
 static OPEN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static SERVICE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
@@ -80,6 +82,25 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
             }
             view(copy, args, cx)
         })
+        .function("browserActivate", move |args| {
+            if !allowed {
+                return Err(HostError::new("Browser is available to the Browser mod."));
+            }
+            let session = get(copy, args.string(0)?).map_err(HostError::new)?;
+            select(&session, crate::mods::copy_is_shown(copy));
+            Ok(HostValue::Null)
+        })
+        .function("browserRelease", move |args| {
+            if !allowed {
+                return Err(HostError::new("Browser is available to the Browser mod."));
+            }
+            let key = session_key(copy, args.string(0)?).map_err(HostError::new)?;
+            if let Some(session) = find(&key) {
+                release(&session);
+                crate::mods::request(crate::mods::Request::BrowserRelease { key });
+            }
+            Ok(HostValue::Null)
+        })
         .function("browserFocus", move |args| {
             if allowed {
                 crate::mods::request(crate::mods::Request::BrowserFocus {
@@ -99,8 +120,10 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
                 .and_then(HostValue::as_bool)
                 .ok_or_else(|| HostError::new("Browser region mode needs a boolean"))?;
             session.region.store(enabled, Relaxed);
-            *session.highlight.lock().unwrap() = None;
-            let _ = session.frames.0.try_send(FrameUpdate::Redraw);
+            session.clear_highlight();
+            if enabled {
+                session.input("pointer", json!({"kind":"clear","x":0,"y":0}));
+            }
             Ok(HostValue::Null)
         })
         .async_function("browserRequest", move |args| {
@@ -109,7 +132,9 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
             }
             let session = get(copy, args.string(0)?).map_err(HostError::new)?;
             let method = args.string(1)?.to_owned();
-            validate_method(&method).map_err(HostError::new)?;
+            if method != "adopt" {
+                validate_method(&method).map_err(HostError::new)?;
+            }
             let params = args
                 .get(2)
                 .map(crate::mods::from_host)
@@ -146,6 +171,7 @@ pub fn focus(copy: u64, id: &str, window: &mut Window, cx: &mut App) {
     if let Some(view) = VIEWS.with_borrow(|views| {
         views
             .get(&format!("{copy}-{id}"))
+            .filter(|(_, session)| session.shown.load(Relaxed))
             .map(|(view, _)| view.clone())
     }) {
         view.update(cx, |surface, cx| surface.focus(window, cx));
@@ -165,7 +191,7 @@ fn view(copy: u64, args: ComponentArgs<'_>, cx: &mut App) -> AnyElement {
     })
 }
 
-fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
+fn session_key(copy: u64, id: &str) -> Result<String, String> {
     if id.is_empty()
         || id.len() > 64
         || !id
@@ -174,49 +200,88 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
     {
         return Err("invalid browser preview ID".into());
     }
-    let key = format!("{copy}-{id}");
+    Ok(format!("{copy}-{id}"))
+}
+
+fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
+    let key = session_key(copy, id)?;
     let mut sessions = SESSIONS.lock().unwrap();
-    sessions.retain(|s| s.strong_count() != 0);
-    if let Some(found) = sessions
-        .iter()
-        .filter_map(Weak::upgrade)
-        .find(|s| s.key == key)
-    {
-        return Ok(found);
+    if let Some(found) = sessions.iter().find(|s| s.key == key) {
+        return Ok(found.clone());
     }
     let session = Arc::new(Session {
         key,
         copy,
-        shown: AtomicBool::new(crate::mods::copy_is_shown(copy)),
+        selected: AtomicBool::new(false),
+        shown: AtomicBool::new(false),
+        retired: Mutex::new(false),
         generation: AtomicU64::new(0),
         recent: AtomicU64::new(0),
         viewport: Mutex::new(None),
         events: async_channel::bounded(64),
         frames: async_channel::bounded(1),
         state: Mutex::new(Value::Null),
-        highlight: Mutex::new(None),
+        highlight: Mutex::new(surface::Highlight::default()),
         region: AtomicBool::new(false),
     });
-    sessions.push(Arc::downgrade(&session));
+    sessions.push(session.clone());
     Ok(session)
+}
+
+fn select(session: &Session, copy_shown: bool) {
+    for previous in all_sessions()
+        .into_iter()
+        .filter(|s| s.copy == session.copy && s.key != session.key)
+    {
+        if previous.selected.swap(false, Relaxed) {
+            previous.update_visibility(false);
+        }
+    }
+    session.selected.store(true, Relaxed);
+    session.update_visibility(copy_shown);
+    session.touched();
 }
 
 pub fn visible(copies: &std::collections::HashSet<u64>) {
     for session in all_sessions() {
-        let shown = copies.contains(&session.copy);
-        if session.shown.swap(shown, Relaxed) != shown {
-            session.input("visibility", json!({"visible":shown}));
-        }
+        session.update_visibility(copies.contains(&session.copy));
     }
 }
 
 fn all_sessions() -> Vec<Arc<Session>> {
+    SESSIONS.lock().unwrap().clone()
+}
+
+fn find(key: &str) -> Option<Arc<Session>> {
     SESSIONS
         .lock()
         .unwrap()
         .iter()
-        .filter_map(Weak::upgrade)
-        .collect()
+        .find(|s| s.key == key)
+        .cloned()
+}
+
+fn release(session: &Session) {
+    // Serialize retirement with request submission. A request that already
+    // captured this session cannot recreate its page after the queued close.
+    let mut retired = session.retired.lock().unwrap();
+    *retired = true;
+    session.shown.store(false, Relaxed);
+    session.clear_highlight();
+    if let Some(service) = session.connected() {
+        let _ = service.send_control(&session.key, "visibility", json!({"visible":false}));
+        let _ = service.send_control(&session.key, "close", Value::Null);
+    }
+    session.generation.store(0, Relaxed);
+    session.events.0.close();
+    session.frames.0.close();
+    SESSIONS.lock().unwrap().retain(|s| s.key != session.key);
+}
+
+pub fn release_view(key: &str, window: &mut Window, cx: &mut App) {
+    if let Some((view, _)) = VIEWS.with_borrow_mut(|views| views.remove(key)) {
+        view.update(cx, |view, _| view.release_frame(window));
+    }
 }
 
 pub fn close_copy(copy: u64, window: &mut Window, cx: &mut App) {
@@ -230,11 +295,13 @@ pub fn close_copy(copy: u64, window: &mut Window, cx: &mut App) {
         })
     });
     for session in all_sessions().into_iter().filter(|s| s.copy == copy) {
-        session.input("close", Value::Null);
-        session.generation.store(0, Relaxed);
-        session.events.0.close();
-        session.frames.0.close();
+        release(&session);
     }
+    OPEN.with_borrow_mut(|open| {
+        if open.as_ref().is_some_and(|(owner, _)| *owner == copy) {
+            *open = None;
+        }
+    });
 }
 
 pub fn shutdown() {
@@ -357,7 +424,9 @@ struct Session {
     key: String,
     copy: u64,
     recent: AtomicU64,
+    selected: AtomicBool,
     shown: AtomicBool,
+    retired: Mutex<bool>,
     generation: AtomicU64,
     viewport: Mutex<Option<Viewport>>,
     events: (async_channel::Sender<Value>, async_channel::Receiver<Value>),
@@ -366,7 +435,7 @@ struct Session {
         async_channel::Receiver<FrameUpdate>,
     ),
     state: Mutex<Value>,
-    highlight: Mutex<Option<Rect>>,
+    highlight: Mutex<surface::Highlight>,
     region: AtomicBool,
 }
 
@@ -376,40 +445,69 @@ impl Session {
     }
 
     async fn request(&self, method: &str, params: Value) -> Reply {
-        let service = service(true)?.ok_or("browser helper unavailable")?;
-        if self.generation.swap(service.generation, Relaxed) != service.generation {
-            if let Some(viewport) = *self.viewport.lock().unwrap() {
-                self.send_viewport(&service, viewport);
+        let (service, recv) = {
+            let retired = self.retired.lock().unwrap();
+            if *retired {
+                return Err("the browser preview closed".into());
             }
-            service.send(
-                &self.key,
-                "visibility",
-                json!({"visible": self.shown.load(Relaxed)}),
-                None,
-            )?;
-        }
-        if method == "navigate" {
-            self.touched();
-        }
-        let (sender, recv) = async_channel::bounded(1);
-        service.send(&self.key, method, params, Some(sender))?;
+            if params["localOnly"] == true && !self.shown.load(Relaxed) {
+                return Err(
+                    "agent browser commands are limited to visible localhost previews".into(),
+                );
+            }
+            let service = service(true)?.ok_or("browser helper unavailable")?;
+            if self.generation.swap(service.generation, Relaxed) != service.generation {
+                if let Some(viewport) = *self.viewport.lock().unwrap() {
+                    self.send_viewport(&service, viewport);
+                }
+                service.send_control(
+                    &self.key,
+                    "visibility",
+                    json!({"visible": self.shown.load(Relaxed)}),
+                )?;
+            }
+            if method == "navigate" {
+                self.touched();
+            }
+            let (sender, recv) = async_channel::bounded(1);
+            service.send(&self.key, method, params, Some(sender))?;
+            (service, recv)
+        };
         let reply = recv
             .recv()
             .await
             .map_err(|_| "browser helper disconnected".to_owned())?;
-        if method == "close" {
-            let _ = self
-                .generation
-                .compare_exchange(service.generation, 0, Relaxed, Relaxed);
+        if method == "close" && self.generation.load(Relaxed) == service.generation {
+            // The CLI closes the page, not the mod tab. Keep the connection so
+            // retirement still closes a page that a queued UI request reopened.
             *self.state.lock().unwrap() = Value::Null;
+            self.clear_highlight();
             let _ = self.frames.0.force_send(FrameUpdate::Clear);
         }
         reply
     }
 
     fn input(&self, method: &str, params: Value) {
-        if let Some(service) = self.connected() {
+        let retired = self.retired.lock().unwrap();
+        if !*retired
+            && self.shown.load(Relaxed)
+            && let Some(service) = self.connected()
+        {
             let _ = service.send(&self.key, method, params, None);
+        }
+    }
+
+    fn update_visibility(&self, copy_shown: bool) {
+        let retired = self.retired.lock().unwrap();
+        let shown = !*retired && copy_shown && self.selected.load(Relaxed);
+        if self.shown.swap(shown, Relaxed) != shown {
+            if !shown {
+                self.region.store(false, Relaxed);
+                self.clear_highlight();
+            }
+            if let Some(service) = self.connected() {
+                let _ = service.send_control(&self.key, "visibility", json!({"visible":shown}));
+            }
         }
     }
 
@@ -440,33 +538,37 @@ impl Session {
         );
     }
 
+    fn clear_highlight(&self) {
+        *self.highlight.lock().unwrap() = surface::Highlight::default();
+        let _ = self.frames.0.try_send(FrameUpdate::Redraw);
+    }
+
+    fn inspecting(&self) -> bool {
+        self.shown.load(Relaxed) && self.state.lock().unwrap()["inspecting"] == true
+    }
+
     fn event(&self, event: &str, data: Value) {
         if event == "state" {
             let mut state = self.state.lock().unwrap();
             if data["url"] != state["url"] || data["loading"] == true || data["inspecting"] == false
             {
-                *self.highlight.lock().unwrap() = None;
+                self.clear_highlight();
             }
             if data["url"] != state["url"] || data["loading"] == true {
                 self.region.store(false, Relaxed);
             }
             *state = data.clone();
         }
-        if matches!(event, "selection" | "hover") {
-            let r = &data["element"]["rect"];
-            let rect = || {
-                Some(Rect {
-                    x: r["x"].as_f64()? as f32,
-                    y: r["y"].as_f64()? as f32,
-                    width: r["width"].as_f64()? as f32,
-                    height: r["height"].as_f64()? as f32,
-                })
-            };
-            *self.highlight.lock().unwrap() = rect();
+        if event == "selection" {
+            if !self.shown.load(Relaxed) {
+                return;
+            }
+            let inspecting = self.inspecting();
+            self.highlight.lock().unwrap().apply(&data, inspecting);
         }
         let _ = self.events.0.force_send(json!({"event":event,"data":data}));
         // There may be no new pixels on an inspector-only event.
-        if matches!(event, "state" | "selection" | "hover") {
+        if matches!(event, "state" | "selection") {
             // A zero-payload event wakes the view without replacing a newer frame.
             let _ = self.frames.0.try_send(FrameUpdate::Redraw);
         }
@@ -506,7 +608,9 @@ impl Service {
             .map_err(|e| format!("cannot start Browser helper: {e}"))?;
         let out = child.stdout.take().ok_or("Browser helper has no stdout")?;
         let mut input = child.stdin.take().ok_or("Browser helper has no stdin")?;
-        let (write, messages) = async_channel::bounded::<Value>(128);
+        // Bound ordinary input, but don't drop a visibility transition or close
+        // behind a burst of pointer events. All messages still go out in order.
+        let (write, messages) = async_channel::unbounded::<Value>();
         let service = Arc::new(Self {
             generation: SERVICE_SEQUENCE.fetch_add(1, Relaxed),
             child: Mutex::new(child),
@@ -558,6 +662,23 @@ impl Service {
         params: Value,
         sender: Option<Sender>,
     ) -> Result<(), String> {
+        if self.write.len() >= 128 {
+            return Err("browser helper is busy".into());
+        }
+        self.enqueue(session, method, params, sender)
+    }
+
+    fn send_control(&self, session: &str, method: &str, params: Value) -> Result<(), String> {
+        self.enqueue(session, method, params, None)
+    }
+
+    fn enqueue(
+        &self,
+        session: &str,
+        method: &str,
+        params: Value,
+        sender: Option<Sender>,
+    ) -> Result<(), String> {
         if !self.alive.load(Relaxed) {
             return Err("browser helper disconnected".into());
         }
@@ -599,9 +720,7 @@ impl Service {
         let Some(key) = message["session"].as_str() else {
             return;
         };
-        let Some(session) = all_sessions()
-            .into_iter()
-            .find(|s| s.key == key && s.generation.load(Relaxed) == self.generation)
+        let Some(session) = find(key).filter(|s| s.generation.load(Relaxed) == self.generation)
         else {
             return;
         };

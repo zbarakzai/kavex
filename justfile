@@ -58,6 +58,7 @@ test:
     bun test scripts/tab-menu.test.ts
     bun test scripts/new-menu.test.ts
     bun test scripts/browser.test.ts scripts/browser-ui.test.ts
+    bun test scripts/browser-tabs.test.ts scripts/browser-helper-tabs.test.ts
     bun test scripts/settings.test.ts
     bun test scripts/file-menu.test.ts
     bun test scripts/reader.test.ts

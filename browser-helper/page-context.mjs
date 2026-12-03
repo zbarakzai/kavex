@@ -27,7 +27,7 @@ function record(records, value, max = 150) {
 }
 
 // Evaluated inside Chromium as inert page-side code, never from caller-supplied input.
-function readPage({ point }) {
+function readPage({ point, action, direction }) {
   function selectorFor(element) {
     if (element.id && document.querySelector('#' + CSS.escape(element.id)) === element) {
       return '#' + CSS.escape(element.id)
@@ -63,9 +63,36 @@ function readPage({ point }) {
       ...(!privateValue && ['input', 'textarea', 'select'].includes(tag) ? { value: String(el.value).slice(0, 512) } : {}),
     }
   }
-  if (point) {
-    const el = document.elementFromPoint(point.x, point.y)
-    return el ? describe(el) : null
+  if (action) {
+    // References live only in this isolated world, and never retarget a
+    // selection to a replacement node that happens to reuse its selector.
+    const picker = globalThis.kavexPicker ??= { children: [] }
+    const hit = () => point && document.elementFromPoint(point.x, point.y)
+    const live = ref => { const node = ref?.deref(); return node?.isConnected ? node : null }
+    const parent = el => el?.parentElement
+    let el
+    if (action === 'anchor') el = live(picker.selected)
+    else if (action === 'walk') {
+      el = live(picker.hovered) ?? hit()
+      if (el && direction === 'up') {
+        const next = parent(el)
+        if (next && next !== document.body && next !== document.documentElement) {
+          picker.children.push(new WeakRef(el))
+          el = next
+        }
+      } else if (el && direction === 'down') {
+        const child = live(picker.children.pop())
+        if (parent(child) === el) el = child
+      }
+    } else if (action === 'current' || action === 'pick-current') el = live(picker.hovered) ?? hit()
+    else { el = hit(); picker.children = [] }
+    if (!el || action !== 'evidence' && (el === document.body || el === document.documentElement)) return null
+    if (action === 'pick' || action === 'pick-current') picker.selected = new WeakRef(el)
+    else if (action !== 'anchor' && action !== 'evidence') picker.hovered = new WeakRef(el)
+    const rect = el.getBoundingClientRect()
+    if (!rect.width || !rect.height || getComputedStyle(el).visibility !== 'visible') return null
+    const ident = el.id ? '#' + CSS.escape(el.id) : [...el.classList].slice(0, 2).map(c => '.' + CSS.escape(c)).join('')
+    return { element: describe(el), label: (el.localName + ident).slice(0, 80) }
   }
   const nodes = document.querySelectorAll('a[href],button,input:not([type=hidden]),textarea,select,[role],[contenteditable],h1,h2,h3,h4,iframe,summary')
   const elements = []
@@ -126,11 +153,18 @@ export class PageContext {
   #timer
   #lastFrame
   #hoverKey = ''
+  #anchorKey = ''
+  #point
+  #walked = false
+  #selected = false
+  #inspectorEpoch = 0
+  #space = false
+  #pageButtons = new Set()
   #pressed = new Set()
   #console = []
   #network = []
   #requests = new WeakMap()
-  #picking = false
+  #press
   #inspecting = false
   #inFlight = false
   #resizing = false
@@ -186,14 +220,26 @@ export class PageContext {
   network() { return [...this.#network] }
 
   inspect(enabled) {
+    if (this.#inspecting === enabled) return
     this.#inspecting = enabled
-    if (!enabled) this.clearPick()
+    this.clearPick()
   }
 
   clearPick() {
-    this.#hoverKey = ''
-    this.#picking = false
+    this.#leave()
+    this.#space = false
+    this.#selected = false
+    this.#anchorKey = ''
     this.#out('selection', { kind: 'clear' })
+  }
+
+  #leave(emit = false) {
+    ++this.#inspectorEpoch
+    this.#point = undefined
+    this.#walked = false
+    if (emit && this.#hoverKey) this.#out('selection', { kind: 'leave' })
+    this.#hoverKey = ''
+    this.#press = undefined
   }
 
   async resize(width, height) {
@@ -201,6 +247,7 @@ export class PageContext {
     const previous = this.#page.viewportSize()
     if (previous?.width !== viewport.width || previous?.height !== viewport.height) {
       ++this.#frameEpoch
+      ++this.#inspectorEpoch
       this.#lastFrame = undefined
       this.#resizing = true
       try { await this.#page.setViewportSize(viewport) }
@@ -215,6 +262,7 @@ export class PageContext {
   visibility(visible) {
     if (this.#visible === visible) return
     this.#visible = visible
+    if (!visible && this.#inspecting) this.clearPick()
     ++this.#frameEpoch
     clearTimeout(this.#timer)
     this.#timer = undefined
@@ -236,8 +284,12 @@ export class PageContext {
     this.#inFlight = true
     try {
       const png = await capture(this.#page)
-      if (!this.#visible || epoch !== this.#frameEpoch || this.#lastFrame?.equals(png)) return
-      if (this.#out('frame', { ...dimensions(png), png: png.toString('base64') })) this.#lastFrame = png
+      if (!this.#visible || epoch !== this.#frameEpoch) return
+      if (!this.#lastFrame?.equals(png) && this.#out('frame', { ...dimensions(png), png: png.toString('base64') })) this.#lastFrame = png
+      if (this.#inspecting) {
+        if (this.#selected) await this.#refreshAnchor()
+        else if (this.#point && !this.#space) await this.#hover(this.#walked ? 'current' : 'hover')
+      }
     } catch {
       // A closing, crashed or navigating page may not have a paintable frame yet.
     } finally {
@@ -262,7 +314,7 @@ export class PageContext {
     })
   }
 
-  async #readPage(point) {
+  async #readPage(point, action, direction) {
     for (let attempt = 0; ; attempt++) {
       const world = this.#world ??= this.#pickerWorld()
       try {
@@ -270,7 +322,7 @@ export class PageContext {
         const response = await this.#cdp.send('Runtime.callFunctionOn', {
           functionDeclaration: readPage.toString(),
           executionContextId,
-          arguments: [{ value: { point } }],
+          arguments: [{ value: { point, action, direction } }],
           returnByValue: true,
         })
         if (response.exceptionDetails) throw new Error('Could not read the browser document.')
@@ -284,19 +336,48 @@ export class PageContext {
 
   snapshot() { return this.#readPage(null) }
 
-  async #element(x, y) {
-    return this.#readPage({ x, y })
+  async #hover(action, direction) {
+    const epoch = this.#inspectorEpoch
+    const target = await this.#readPage(this.#point, action, direction)
+    if (epoch !== this.#inspectorEpoch || this.#selected || !this.#point) return
+    const data = target && { ...target, viewport: this.#page.viewportSize() }
+    const key = data ? JSON.stringify([data.label, data.element.selector, data.element.rect, data.viewport]) : ''
+    if (key === this.#hoverKey) return
+    this.#hoverKey = key
+    this.#out('selection', data ? { kind: 'hover', ...data } : { kind: 'leave' })
   }
 
-  async pick(x, y) {
-    const element = await this.#element(coordinate(x, 'pointer x'), coordinate(y, 'pointer y'))
-    if (!element) {
-      this.clearPick()
+  async #refreshAnchor() {
+    const epoch = this.#inspectorEpoch
+    const target = await this.#readPage(null, 'anchor')
+    if (epoch !== this.#inspectorEpoch || !this.#selected) return
+    const data = { element: target?.element ?? null, label: target?.label, viewport: this.#page.viewportSize() }
+    const key = JSON.stringify([data.label, data.element?.rect, data.viewport])
+    if (key === this.#anchorKey) return
+    this.#anchorKey = key
+    this.#out('selection', { kind: 'anchor', ...data })
+  }
+
+  async pick(x, y, current = false) {
+    const point = { x: coordinate(x, 'pointer x'), y: coordinate(y, 'pointer y') }
+    const keepSelection = this.#selected
+    const select = this.#inspecting && !keepSelection
+    const epoch = ++this.#inspectorEpoch
+    const target = await this.#readPage(point, !select ? 'evidence' : current ? 'pick-current' : 'pick')
+    if (!target || epoch !== this.#inspectorEpoch) {
+      if (!target && epoch === this.#inspectorEpoch && this.#inspecting && !this.#selected) this.#leave(true)
       return { kind: 'pick', element: null, screenshot: null }
     }
-    const screenshot = await this.screenshot(element.rect).catch(() => null)
-    const result = { kind: 'pick', element, screenshot }
-    this.#out('selection', result)
+    const viewport = this.#page.viewportSize()
+    const screenshot = await this.screenshot(target.element.rect).catch(() => null)
+    if (epoch !== this.#inspectorEpoch) return { kind: 'pick', element: null, screenshot: null }
+    const result = { kind: 'pick', ...target, viewport, screenshot }
+    if (select) {
+      this.#selected = true
+      this.#anchorKey = JSON.stringify([target.label, target.element.rect, viewport])
+      this.#leave()
+    }
+    if (!keepSelection) this.#out('selection', result)
     return result
   }
 
@@ -313,26 +394,36 @@ export class PageContext {
     }
   }
 
-  async pointer({ kind, x, y, button = 'left', modifiers, deltaX = 0, deltaY = 0 }) {
+  async pointer({ kind, x, y, button = 'left', modifiers, deltaX = 0, deltaY = 0, viewport }) {
     coordinate(x, 'pointer x')
     coordinate(y, 'pointer y')
-    if (!['move', 'down', 'up', 'click', 'wheel', 'leave'].includes(kind)) throw new Error('Unknown pointer action.')
+    if (!['move', 'down', 'up', 'click', 'wheel', 'leave', 'clear'].includes(kind)) throw new Error('Unknown pointer action.')
     if (!['left', 'middle', 'right'].includes(button)) throw new Error('Unknown pointer button.')
-    if (kind === 'leave') { this.clearPick(); return null }
-    // Inspection gestures do not activate the target page element.
-    if (this.#inspecting && kind !== 'wheel') {
+    if (kind === 'clear') { this.clearPick(); return null }
+    if (kind === 'leave') { this.#leave(true); return null }
+    if (this.#inspecting && !this.#space && kind !== 'wheel' && !(kind === 'up' && this.#pageButtons.has(button))) {
+      if (this.#selected) return null
+      const size = this.#page.viewportSize()
+      // A resize may reach Chromium before the matching raster reaches GPUI.
+      // Don't pick whatever happens to be under the old frame's coordinates.
+      if (viewport && (viewport.width !== size.width || viewport.height !== size.height)) {
+        this.#leave(true)
+        return null
+      }
       if (kind === 'move') {
-        const element = await this.#element(x, y).catch(() => null)
-        const key = element ? JSON.stringify([element.selector, element.rect]) : ''
-        if (key !== this.#hoverKey) {
-          this.#hoverKey = key
-          this.#out('selection', element ? { kind: 'hover', element } : { kind: 'clear' })
-        }
+        ++this.#inspectorEpoch
+        if (this.#press && Math.hypot(x - this.#press.x, y - this.#press.y) > 5) this.#press = undefined
+        this.#point = { x, y }
+        this.#walked = false
+        await this.#hover('hover')
       } else if (kind === 'down') {
-        this.#picking = button === 'left'
-      } else if (kind === 'click' && button === 'left' || kind === 'up' && this.#picking) {
-        this.#picking = false
-        return this.pick(x, y)
+        if (button === 'left') this.#press = { x, y }
+      } else if (button === 'left' && (kind === 'click' || kind === 'up')) {
+        const press = this.#press
+        this.#press = undefined
+        if (kind === 'click' || press && Math.hypot(x - press.x, y - press.y) <= 5) {
+          return this.pick(x, y, this.#walked && this.#point?.x === x && this.#point?.y === y)
+        }
       }
       return null
     }
@@ -340,8 +431,8 @@ export class PageContext {
       const mouse = this.#page.mouse
       if (kind === 'click') { await mouse.click(x, y, { button }); return }
       await mouse.move(x, y)
-      if (kind === 'down') await mouse.down({ button })
-      if (kind === 'up') await mouse.up({ button })
+      if (kind === 'down') { await mouse.down({ button }); this.#pageButtons.add(button) }
+      if (kind === 'up') { await mouse.up({ button }); this.#pageButtons.delete(button) }
       if (kind === 'wheel') await mouse.wheel(coordinate(deltaX, 'wheel x'), coordinate(deltaY, 'wheel y'))
     })
     return null
@@ -353,8 +444,24 @@ export class PageContext {
     }
     const raw = key.toLowerCase()
     const name = specialKeys.get(raw) ?? (/^f\d{1,2}$/.test(raw) ? raw.toUpperCase() : key)
-    if (this.#inspecting && name === 'Escape' && kind !== 'up') {
-      this.inspect(false)
+    if (this.#inspecting) {
+      if (name === 'Escape' && kind !== 'up') {
+        if (this.#selected) this.clearPick()
+        else this.inspect(false)
+      } else if (name === 'Space') {
+        if (kind === 'down' && !this.#space) { this.#space = true; this.#leave(true) }
+        if (kind === 'up') this.#space = false
+      } else if (!this.#space && kind !== 'up' && !this.#selected && this.#point) {
+        if (name === 'ArrowUp' || name === 'ArrowDown') {
+          ++this.#inspectorEpoch
+          this.#walked = true
+          await this.#hover('walk', name === 'ArrowUp' ? 'up' : 'down')
+        } else if (name === 'Enter') {
+          return this.pick(this.#point.x, this.#point.y, this.#walked)
+        }
+      } else if (kind === 'up' && this.#pressed.delete(name)) {
+        await this.#page.keyboard.up(name)
+      }
       return null
     }
     const keyboard = this.#page.keyboard
@@ -377,7 +484,7 @@ export class PageContext {
 
   async text(text) {
     if (typeof text !== 'string' || text.length > 16_000) throw new Error('Browser text must be at most 16000 characters.')
-    if (text) await this.#page.keyboard.insertText(text)
+    if (text && !this.#inspecting) await this.#page.keyboard.insertText(text)
     return null
   }
 

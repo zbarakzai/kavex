@@ -163,6 +163,7 @@ jobs:
           ~/.bun/bin/bun test scripts/tabs-column.test.ts
           ~/.bun/bin/bun test scripts/pointer-moves.test.ts
           ~/.bun/bin/bun test scripts/browser.test.ts scripts/browser-ui.test.ts
+          ~/.bun/bin/bun test scripts/browser-tabs.test.ts scripts/browser-helper-tabs.test.ts
           ~/.bun/bin/bun test scripts/recent-spaces.test.ts
           ~/.bun/bin/bun test scripts/window-buttons.test.ts
           ~/.bun/bin/bun test scripts/tab-menu.test.ts

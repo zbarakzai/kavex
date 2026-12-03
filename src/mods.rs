@@ -545,6 +545,7 @@ fn scan_dir(root: &Path, prefix: &str) -> Vec<Found> {
 /// What mods ask of the window.
 pub enum Request {
     BrowserFocus { copy: u64, id: String },
+    BrowserRelease { key: String },
     Run { name: String, args: Value },
     OpenOverlay { id: String, spec: Value },
     RevealTerminalNote { terminal: String, anchor: Option<String>, text: String, reply: async_channel::Sender<bool> },

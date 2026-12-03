@@ -6,6 +6,12 @@ export function cleanText(value, max) {
   return typeof value === "string" ? value.replace(CONTROL, " ").trim().slice(0, max) : "";
 }
 
+export function cleanNote(value) {
+  return typeof value === "string"
+    ? value.replace(/\r\n?/g, "\n").split("\n").map((line) => line.replace(CONTROL, " ")).join("\n").trim().slice(0, 900)
+    : "";
+}
+
 export function errorHint(message) {
   if (/ERR_CONNECTION_(?:REFUSED|RESET|TIMED_OUT)/.test(message)) return "Check that the server is running, then try again.";
   if (/ERR_NAME_NOT_RESOLVED/.test(message)) return "Check the hostname in the address.";
@@ -67,7 +73,7 @@ export function noteMessage(notes) {
         url: note.url, selector: note.selector, tag: note.tag, text: note.text, attributes: note.attributes, rect: note.rect,
       });
       return [
-        `${index + 1}. User note: ${cleanText(note.note, 900) || "(no text; review the attached evidence)"}`,
+        `${index + 1}. User note: ${cleanNote(note.note) || "(no text; review the attached evidence)"}`,
         `Page evidence: ${evidence}`,
         note.screenshot ? `Screenshot file: ${note.screenshot}` : "Screenshot unavailable.",
       ].join("\n");
