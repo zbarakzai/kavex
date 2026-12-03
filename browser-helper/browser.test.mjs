@@ -100,10 +100,11 @@ async function fixture(t, observe = () => {}) {
         </script>`)
     }
     if (req.url === '/design-targets') {
+      // Keep the input focused for inspector tests without blinking in screenshots.
       return res.end(`<title>Design targets</title>
         <style>body{margin:0;height:1400px} #outer{position:absolute;left:20px;top:70px;width:180px;height:72px;
         display:grid;place-items:center;border:0;padding:0}
-        #leaf{display:block;width:64px;height:28px;margin:auto} input{position:absolute;left:20px;top:8px}
+        #leaf{display:block;width:64px;height:28px;margin:auto} input{position:absolute;left:20px;top:8px;caret-color:transparent}
         @media(max-width:400px){#outer{left:60px}}
         @media(min-resolution:1.1dppx){#outer{width:206px}}</style>
         <input autofocus aria-label="Page input"><button id="outer" onclick="this.dataset.clicked=1">
