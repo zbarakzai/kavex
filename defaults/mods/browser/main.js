@@ -1,17 +1,29 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
-import { BrowserSurface, browserActivate, browserRelease, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, focused, spaces, window, props, shared, run, hc, theme, notify } from "herdr";
-import { addressFor, cleanNote, cleanText, eligibleRecipients, errorHint, evidenceRect, makePin, makeRegionPin, MAX_PINS, noteMessage } from "./state.js";
+import { BrowserSurface, browserActivate, browserRelease, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, focused, spaces, window, props, shared, run, theme, notify } from "herdr";
+import { addressFor, cleanText, eligibleRecipients, errorHint, evidenceRect, filingScreenshot, makePin, makeRegionPin, MAX_PINS, noteMessage, withFilingScreenshot } from "./state.js";
 import { noteAnchor } from "./note-anchor.js";
+import { insertChip, readComment, removeChip, seedComment } from "./note-runs.js";
+import { submitBrowserNotes } from "./delivery.js";
 
 const EMPTY = { url: "", title: "", loading: false, canBack: false, canForward: false, error: null, inspecting: false };
 const ICONS = "mods/workspace-chrome/icons/heroicons/";
 const ADDRESS = "browser.last-address";
 const QUEUE = "browser.notes";
+const BATCH_MODE = "browser.batch-edits";
+const DESIGN = { surface: "#142531", accent: "#3697df", accent_foreground: "#ffffff", foreground: "#b4d5ef", hover: "#244256", dim: "#7994a7" };
+const MAX_ELEMENTS = 12;
+const evidenceFor = (pin) => pin.kind === "element" ? (Array.isArray(pin.elements) && pin.elements.length ? pin.elements : [pin]) : [];
+const sameElement = (a, b) => a.selectionId && b.selectionId ? a.selectionId === b.selectionId
+  : a.selector && b.selector ? a.selector === b.selector : a.tag === b.tag && JSON.stringify(a.rect) === JSON.stringify(b.rect);
+const elementRefs = (elements) => elements.map(({ selector, selectionId }) => ({ selector, ...(selectionId ? { selectionId } : {}) }));
+const selectionKey = (refs) => JSON.stringify(refs.map(ref => JSON.stringify(ref)).sort());
+const noteBusy = (context) => context.sending || context.filing;
+const chipWidth = label => Math.min(104, Math.max(22, 12 + [...label].length * 6.5));
 const NOTE_CONTEXT = "KavexBrowserNote";
 const SEND_NOTE = "kavex-browser-send-note";
 const space = () => spaces().find((item) => item.active)?.id ?? "";
-const agentName = (agent) => cleanText(agent?.program?.name || agent?.tab_name || agent?.address, 44) || "agent";
+const agentName = (agent) => cleanText(agent?.tab_name || agent?.program?.name || agent?.address, 44) || "agent";
 const targetFor = (agent) => ({ address: agent.address, program: { name: agentName(agent) }, tab_name: agent.tab_name });
 const pinLabel = (pin) => pin.kind === "region" ? "Screenshot region" : pin.selector || pin.tag;
 const prettyError = (error) => cleanText(error?.message ?? String(error), 400) || "The browser didn't respond.";
@@ -23,7 +35,7 @@ const saveValue = (key, value) => {
 };
 const makeTab = (id, lastAddress = "", saved = {}) => ({
   id, lastAddress, address: lastAddress, displayedAddress: lastAddress, editingAddress: false,
-  started: false, ...saved, page: { ...EMPTY, ...saved.page }, commandId: 0, diagnosticId: 0,
+  started: false, ...saved, page: { ...EMPTY, ...saved.page }, commandId: 0, diagnosticId: 0, filingRevision: 0,
   // Browser session IDs may be reused after restart. Note scopes may not.
   noteScope: saved.noteScope ?? (Date.now().toString(36) + "-" + Math.random().toString(36).slice(2)),
   noteContexts: new Map(Object.entries(saved.noteTargets ?? {}).map(([space, target]) => [space, { target }])),
@@ -52,6 +64,7 @@ function control(t, id, label, action, opts = {}) {
   const { icon, active = false, disabled = false } = opts;
   return h_flex().id(id).role("button").accessibility_label(label).h(27).min_w(27).px(icon ? 5 : 8).gap(5).flex_none()
     .items_center().justify_center().rounded(6).text_size(11.5).font_medium()
+    .when(Boolean(icon), el => el.tooltip(label))
     .text_color(disabled ? t.dim : active ? t.accent_foreground : t.foreground)
     .when(active, (el) => el.bg(t.accent))
     .when(!disabled, (el) => el.cursor_pointer().hover(s => active ? s.opacity(0.88) : s.bg(t.hover)).on_click((_event, cx) => action(cx)))
@@ -67,7 +80,7 @@ export default class Browser extends View {
     this.tab = this.tabs.find((tab) => tab.id === saved?.active) ?? this.tabs[0];
     this.queue = readQueue();
     this.pendingPins = new Set();
-    this.recipient();
+    this.batchEdits = savedValue(BATCH_MODE) === "true";
     this.designAnchor = null;
     this.region = false;
     this.addressFocused = false;
@@ -103,7 +116,7 @@ export default class Browser extends View {
 
   get draft() { return this.noteContext().draft ?? null; }
   get noteInput() { return this.draft?.input; }
-  get sending() { return Boolean(this.noteContext().sending); }
+  get sending() { return Boolean(noteBusy(this.noteContext())); }
 
   saveTabs() {
     const tabs = this.tabs.map(({ id, lastAddress, address, displayedAddress, editingAddress, started, page, noteScope, noteContexts }) =>
@@ -145,7 +158,6 @@ export default class Browser extends View {
     const id = space();
     if (opener) this.noteContext(tab, id).target = this.noteContext(opener, id).target;
     this.tabs.push(tab);
-    this.recipient(this.recipients(), id, tab);
     this.watch(tab, cx);
     if (activate) this.selectTab(tab, cx);
     else this.saveTabs();
@@ -154,11 +166,15 @@ export default class Browser extends View {
 
   selectTab(tab, cx) {
     if (tab.closed || tab === this.tab) return;
+    this.tab.filingRevision++;
     this.cancelRegion();
     this.designAnchor = null;
     this.captureError = null;
     this.tab = tab;
     browserActivate(tab.id);
+    tab.annotations = undefined;
+    this.restoreDesignAnchor(tab);
+    this.syncAnnotations(cx, tab);
     this.addressInput.set_value(tab.address);
     saveValue(ADDRESS, tab.lastAddress);
     this.saveTabs();
@@ -177,7 +193,7 @@ export default class Browser extends View {
     }
     tab.closed = true;
     for (const context of tab.noteContexts.values()) {
-      if (!context.sending) context.draft?.input.release?.();
+      if (!noteBusy(context)) context.draft?.input.release?.();
     }
     browserRelease(tab.id);
     this.saveTabs();
@@ -262,7 +278,10 @@ export default class Browser extends View {
 
   applyPage(details, tab = this.tab) {
     if (!details || typeof details.url !== "string") return;
-    if (tab === this.tab && (details.url !== tab.page.url || !details.inspecting)) this.cancelRegion();
+    if (details.url !== tab.page.url || (details.loading && !tab.page.loading)
+      || (!details.inspecting && tab.page.inspecting) || (details.error && !tab.page.error)) tab.filingRevision++;
+    if (tab === this.tab && (details.url !== tab.page.url || !details.inspecting || details.loading)) this.cancelRegion();
+    if (details.loading || details.url !== tab.page.url) tab.annotations = undefined;
     tab.page = { ...EMPTY, ...details };
     if (/^https?:\/\//i.test(details.url)) {
       tab.lastAddress = details.url;
@@ -283,28 +302,41 @@ export default class Browser extends View {
       }
       return this.command("adopt", cx, { token: event.data.token }, popup);
     }
-    if (event?.event === "state") this.applyPage(event.data, tab);
+    if (event?.event === "state") {
+      this.applyPage(event.data, tab);
+      if (tab === this.tab) {
+        this.restoreDesignAnchor(tab);
+        this.syncAnnotations(cx, tab);
+      }
+    }
     else if (tab !== this.tab) return;
     else if (event?.event === "escape") return this.key({ key: "escape", modifiers: {} }, cx);
     else if (event?.event === "shortcut") {
-      if (event.data?.key === "l") this.focusAddress();
+      if (event.data?.key === "l" && !this.page.inspecting) this.focusAddress();
       else if (event.data?.key === "r" && this.started) this.retry(cx);
       else if (event.data?.key === "design") this.toggleDesign(cx);
       else return;
     } else if (event?.event === "region") return this.captureRegion(event.data?.rect, cx, event.data?.implicit);
+    else if (event?.event === "annotation-open" && this.page.inspecting) return this.editPin(event.data?.id, cx, true);
     else if (event?.event === "error") this.page = { ...this.page, error: prettyError(event.data?.error ?? event.data), loading: false };
     else if (event?.event === "selection") {
       const selection = event.data;
       if (selection?.kind === "clear") this.designAnchor = null;
-      else if (selection?.kind === "anchor" && this.designAnchor?.tab === tab) {
-        this.designAnchor.geometry = selection;
-      } else if (selection?.kind === "pick" && this.page.inspecting && !this.draft && !this.sending && !this.region && !this.capture) {
-        const pin = makePin(selection, this.page.url || this.lastAddress, this.nextPinId());
+      else if (selection?.kind === "anchor" && this.designAnchor?.tab === tab && this.draft) {
+        if (!selection.element || this.draft.pin.kind === "region"
+          || this.draft.elements.some(pin => sameElement(pin, { ...selection.element, selectionId: selection.id })))
+          this.designAnchor.geometry = this.draft.geometry = selection;
+      } else if (selection?.kind === "pick" && this.page.inspecting && !this.page.loading && !this.sending && !this.region && !this.capture) {
+        if (selection.url && tab.page.url && selection.url !== tab.page.url) return;
+        const pin = makePin(selection, selection.url || this.page.url || this.lastAddress, this.nextPinId());
         if (!pin) return;
-        this.designAnchor = { tab, url: this.page.url, pin: pin.id, geometry: selection };
-        this.editNote(pin, space(), false);
-      } else if (selection?.kind === "pick" && this.page.inspecting && !this.designAnchor && selection.element) {
-        this.clearDesignPick(cx, tab);
+        if (!this.draft) {
+          this.editNote(pin, space(), false);
+          this.setDesignAnchor(this.draft, selection);
+        } else if (this.draft.pin.kind === "element" && this.draft.pin.url === pin.url) {
+          this.pickIntoComment(selection, pin, this.draft);
+        } else if (!this.designAnchor) this.clearDesignPick(cx, tab);
+        this.syncAnnotations(cx);
       } else return;
     } else return;
     cx.notify();
@@ -314,10 +346,17 @@ export default class Browser extends View {
     tab.started = true;
     const id = ++tab.commandId;
     if (["navigate", "back", "forward", "reload", "restart", "adopt"].includes(method)) {
+      tab.filingRevision++;
       tab.page = { ...tab.page, error: null, loading: true };
-      if (tab === this.tab) { this.designAnchor = null; this.cancelRegion(); }
+      tab.annotations = undefined;
+      if (tab === this.tab) {
+        if (this.draft) this.draft.geometry = null;
+        this.designAnchor = null;
+        this.cancelRegion();
+      }
     }
     if (method === "inspect") {
+      if (!params.enabled) tab.filingRevision++;
       tab.page.inspecting = params.enabled;
       if (!params.enabled && tab === this.tab) { this.designAnchor = null; this.cancelRegion(); }
     }
@@ -329,7 +368,11 @@ export default class Browser extends View {
         if (tab.closed || id !== tab.commandId) return;
         if (typeof next?.url === "string") this.applyPage(next, tab);
         else if (method === "stop") tab.page.loading = false;
-        if (method === "inspect" && params.enabled && tab === this.tab && !this.draft) this.focusPreview();
+        if (tab === this.tab) {
+          if (method === "inspect" && params.enabled && !this.draft) this.focusPreview();
+          this.restoreDesignAnchor(tab);
+          this.syncAnnotations(cx, tab);
+        }
         if (method === "restart" && (!next?.url || next.url === "about:blank") && tab.lastAddress) this.navigateTab(tab, tab.lastAddress, cx);
       } catch (error) {
         if (tab.closed || id !== tab.commandId) return;
@@ -362,6 +405,79 @@ export default class Browser extends View {
     else if (p?.browserTab) run("tab.close");
     else run("layout.hide", { id: "panel" });
     cx.notify();
+  }
+
+  setDesignAnchor(draft, geometry) {
+    if (!draft) return;
+    draft.geometry = geometry;
+    const tab = this.tab;
+    this.designAnchor = { tab, url: draft.pin.url, pin: draft.pin.id, space: draft.space, geometry };
+  }
+
+  pickIntoComment(selection, pin, draft) {
+    const { input, evidence } = draft;
+    const { elements, note } = readComment(input.content(), evidence);
+    const alt = selection.modifiers?.alt ?? selection.alt ?? false;
+    const shift = selection.modifiers?.shift ?? selection.shift ?? selection.additive ?? false;
+    const current = elements.find(item => sameElement(item, pin));
+    if (!alt && !shift && !note) {
+      const only = current ?? pin;
+      evidence.set(only.id, only);
+      seedComment(input, { note: "", commentRich: [{ type: "element", elementId: only.id }] }, evidence);
+    } else if (current && !alt && elements.length > 1) removeChip(input, current.id);
+    else if (!current && elements.length < MAX_ELEMENTS) {
+      evidence.set(pin.id, pin);
+      insertChip(input, pin);
+    }
+    const selected = draft.elements;
+    this.setDesignAnchor(draft, { ...selection, element: selected.find(item => sameElement(item, pin)) ?? selected.at(-1) });
+    input.focus();
+  }
+
+  restoreDesignAnchor(tab) {
+    const draft = this.draft;
+    if (tab.page.inspecting && !tab.page.loading && !tab.page.error && draft?.geometry && draft.pin.url === tab.page.url)
+      this.setDesignAnchor(draft, draft.geometry);
+  }
+
+  viewportForNote() {
+    const surface = this.previewSize;
+    return surface && { width: Math.min(1600, Math.round(surface.width)), height: Math.min(1000, Math.round(surface.height)) };
+  }
+
+  paintedPins(tab, id) {
+    const notes = this.pins(id, tab).filter(pin => pin.url === tab.page.url);
+    const used = new Set(notes.map(pin => pin.number).filter(Number.isSafeInteger));
+    let fallback = 0;
+    return notes.map(pin => {
+      let number = pin.number;
+      if (!Number.isSafeInteger(number) || number < 1) {
+        do { number = ++fallback; } while (used.has(number));
+        used.add(number);
+      }
+      const first = evidenceFor(pin)[0] ?? pin;
+      return { id: pin.id, number, ...(pin.kind === "element" ? { selector: first.selector || "",
+        ...(first.selectionId ? { selectionId: first.selectionId } : {}) } : {}),
+        rect: first.rect ?? null, kind: pin.kind };
+    });
+  }
+
+  syncAnnotations(cx, tab = this.tab) {
+    const url = tab.page.url, draft = this.draft, id = space();
+    if (tab !== this.tab || tab.closed || !url) return;
+    const showing = tab.page.inspecting && !tab.page.loading && !tab.page.error;
+    if (!showing && !tab.annotations) return;
+    const pins = showing ? this.paintedPins(tab, id) : [];
+    const selected = showing && draft?.pin.url === url
+      ? (draft.pin.kind === "region" ? [draft.pin] : draft.elements).map(pin => ({ selector: pin.selector || "", rect: pin.rect ?? null,
+        ...(pin.selectionId ? { selectionId: pin.selectionId } : {}) })) : [];
+    const payload = { url, pins, selected }, key = JSON.stringify(payload);
+    if (key === tab.annotations) return;
+    tab.annotations = key;
+    cx.spawn(async () => {
+      try { await browserRequest(tab.id, "annotations", payload); }
+      catch { if (tab.annotations === key) tab.annotations = undefined; }
+    });
   }
 
   storedPins(id) { return this.queue.get(id) ?? []; }
@@ -406,11 +522,14 @@ export default class Browser extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const screenshot = await browserRequest(tab.id, "screenshot", { rect });
+        let screenshot;
+        try { screenshot = await browserRequest(tab.id, "screenshot", { rect }); } catch {}
         if (capture !== this.capture || tab !== this.tab || space() !== capture.space) return;
         const pin = makeRegionPin(rect, screenshot, capture.url, capture.pin);
-        if (!pin) throw new Error("The preview could not capture this region.");
+        if (!pin) return;
         this.editNote(pin, capture.space, false);
+        this.setDesignAnchor(this.draft, { element: pin, viewport: this.viewportForNote() });
+        this.syncAnnotations(cx);
       } catch (error) {
         if (capture === this.capture) this.captureError = prettyError(error);
       } finally {
@@ -421,22 +540,45 @@ export default class Browser extends View {
 
   editNote(pin, id, editing) {
     const tab = this.tab, context = this.noteContext(tab, id);
-    this.recipient();
     context.reviewing = false;
+    context.picker = false;
+    context.menu = null;
     context.feedback = null;
-    const input = TextareaState.new({ value: pin.note, placeholder: "Describe the change", rows: 2 });
-    const draft = context.draft = { pin, space: id, editing, input };
-    input.on("change", (_e, cx) => cx.notify());
+    const input = TextareaState.new({ placeholder: "Describe the change", rows: 1 });
+    const evidence = new Map(evidenceFor(pin).map(item => [item.id, item]));
+    const draft = context.draft = { pin, space: id, editing, input, evidence,
+      get elements() { return readComment(input.content(), evidence).elements; } };
+    seedComment(input, pin, evidence);
+    input.on("change", (_e, cx) => {
+      if (this.tab === tab && this.draft === draft) {
+        if (pin.kind === "element" && !draft.elements.length) {
+          draft.geometry = null;
+          this.designAnchor = null;
+        }
+        this.syncAnnotations(cx);
+      }
+      cx.notify();
+    });
     input.on("submit", (e, cx) => {
       if (e.secondary && !e.shift && tab === this.tab && this.draft === draft) this.savePin(cx);
     });
     input.focus();
   }
 
-  editPin(id, cx) {
-    const target = this.pins().find((pin) => pin.id === id);
-    if (!target || this.draft || this.region || this.capture || this.sending) return;
+  editPin(id, cx, fromPage = false) {
+    const target = this.pins().find(pin => pin.id === id);
+    if (!target || (fromPage && target.url !== this.page.url) || this.region || this.capture || this.sending) return;
+    const previous = this.draft;
+    if (previous) {
+      if (!fromPage || previous.editing || readComment(previous.input.content(), previous.evidence).note) return;
+      previous.input.release?.();
+    }
     this.editNote(target, space(), true);
+    if (target.url === this.page.url) {
+      const element = evidenceFor(target)[0] ?? target;
+      this.setDesignAnchor(this.draft, { element, viewport: this.viewportForNote() });
+    }
+    this.syncAnnotations(cx);
     cx.notify();
   }
 
@@ -446,8 +588,37 @@ export default class Browser extends View {
     saveValue(QUEUE, JSON.stringify(Object.fromEntries(this.queue)));
   }
 
-  draftPin(text = this.noteInput.value()) {
-    return { ...this.draft.pin, note: cleanNote(text) };
+  draftPin(content = this.noteInput.content()) {
+    const { pin, evidence } = this.draft;
+    const { runs, elements, note } = readComment(content, evidence);
+    const normalized = elements.map(({ elements: _elements, delivery: _delivery, number: _number, note: _note,
+      commentRich: _commentRich, ...element }) => element);
+    if (pin.kind !== "element") return { ...pin, note };
+    return { ...pin, ...normalized[0], id: pin.id, note, commentRich: runs, elements: normalized };
+  }
+
+  prepareFiling(tab, id, draft, note) {
+    if (note.kind !== "element") return { note };
+    const selected = elementRefs(note.elements), key = selectionKey(selected);
+    const filed = (image) => withFilingScreenshot(note, image);
+    if (draft.editing && key === selectionKey(elementRefs(evidenceFor(draft.pin)))) {
+      return { note: filed(filingScreenshot(draft.pin)) };
+    }
+    const { filingRevision } = tab, { url } = note;
+    const current = () => this.tab === tab && !tab.closed && space() === id && tab.filingRevision === filingRevision
+      && tab.page.url === url && tab.page.inspecting && !tab.page.loading && !tab.page.error;
+    if (!/^https?:\/\//i.test(url) || !current() || selected.some(ref => !ref.selector)) return { note: filed(null) };
+    // A transport retry of the same filed selection keeps its attachment and dispatch fingerprint.
+    const previous = draft.filingCapture;
+    if (previous?.key === key && previous.current()) return { note: filed(previous.image) };
+    const pending = (async () => {
+      let image = null;
+      try { image = await browserRequest(tab.id, "screenshot", { url, selected }); } catch {}
+      if (!current()) return filed(null);
+      draft.filingCapture = { key, current, image };
+      return filed(image);
+    })();
+    return { pending, current };
   }
 
   cancelNote(cx) {
@@ -456,6 +627,8 @@ export default class Browser extends View {
     const context = this.noteContext();
     context.draft?.input.release?.();
     context.draft = null;
+    context.menu = null;
+    this.syncAnnotations(cx);
     this.focusPreview();
     cx.notify();
   }
@@ -469,16 +642,70 @@ export default class Browser extends View {
 
   savePin(cx) {
     if (this.draft?.space !== space() || this.sending) return;
-    const { pin, space: id, editing } = this.draft, pins = this.storedPins(id);
+    const tab = this.tab, draft = this.draft, context = this.noteContext();
+    const { pin, space: id, editing } = draft, pins = this.storedPins(id);
     if (editing ? !pins.includes(pin) : pins.length >= MAX_PINS) return;
-    const note = this.draftPin();
+    const content = draft.input.content(), note = this.draftPin(content), snapshot = JSON.stringify(content);
+    if (pin.kind === "element" && !note.elements.length) return;
     if (!editing) {
-      this.recipient();
-      note.delivery = { tab: this.tab.noteScope, target: this.noteContext().target ?? null };
+      const target = this.recipient();
+      if (target && !context.target) context.target = targetFor(target);
+      note.delivery = { tab: tab.noteScope, target: context.target ?? null };
     }
-    this.writePins(id, editing ? pins.map((item) => item === pin ? note : item) : [...pins, note]);
-    this.saveTabs();
-    this.cancelNote(cx);
+    const commit = (filed, cx) => {
+      const saved = this.storedPins(id);
+      if (editing ? !saved.includes(pin) : saved.length >= MAX_PINS) {
+        context.feedback = { error: true, text: editing ? "That saved note is no longer queued." : "The note queue is full." };
+        return;
+      }
+      if (!editing) filed = { ...filed, number: Math.max(0, ...this.paintableNumbers(note.url, id)) + 1 };
+      this.writePins(id, editing ? saved.map(item => item === pin ? filed : item) : [...saved, filed]);
+      this.saveTabs();
+      if (context.draft !== draft) return;
+      if (!tab.closed && JSON.stringify(draft.input.content()) !== snapshot) {
+        draft.pin = filed;
+        draft.editing = true;
+        context.feedback = { text: "Note queued. Your newer edit is still a draft." };
+      } else if (tab === this.tab && space() === id) this.cancelNote(cx);
+      else {
+        draft.input.release?.();
+        context.draft = null;
+        context.menu = null;
+      }
+    };
+    const filing = this.prepareFiling(tab, id, draft, note);
+    if (!filing.pending) return commit(filing.note, cx);
+    context.filing = true;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try {
+        const filed = await filing.pending;
+        context.filing = false;
+        commit(filing.current() ? filed : withFilingScreenshot(note, null), cx);
+      } finally {
+        context.filing = false;
+        if (tab.closed) context.draft?.input.release?.();
+        if (tab === this.tab && space() === id) this.syncAnnotations(cx);
+        cx.notify();
+      }
+    });
+  }
+
+  paintableNumbers(url, id) {
+    const notes = this.storedPins(id).filter(pin => pin.url === url);
+    return [notes.length, ...notes.map(pin => Number.isSafeInteger(pin.number) ? pin.number : 0)];
+  }
+
+  toggleBatch(cx) {
+    this.batchEdits = !this.batchEdits;
+    saveValue(BATCH_MODE, String(this.batchEdits));
+    cx.notify();
+  }
+
+  submitNote(cx, tab, id, target, draft) {
+    if (tab !== this.tab || id !== space() || draft !== this.draft || !readComment(draft.input.content(), draft.evidence).note) return;
+    if (this.batchEdits) this.savePin(cx);
+    else this.sendDraft(cx, tab, id, target, draft);
   }
 
   removePin(id, cx) {
@@ -488,6 +715,7 @@ export default class Browser extends View {
     this.writePins(current, this.storedPins(current).filter((item) => item !== pin));
     const context = this.noteContext();
     if (context.onlyPin === id) context.onlyPin = null;
+    this.syncAnnotations(cx);
     cx.notify();
   }
 
@@ -507,7 +735,9 @@ export default class Browser extends View {
 
   copyDraft(cx, notes) {
     if (!notes.length) return;
-    cx.write_to_clipboard(noteMessage(notes));
+    const note = notes[0];
+    cx.write_to_clipboard(notes.length === 1 && note.kind === "element" && note.elements?.length === 0
+      ? note.note : noteMessage(notes));
     notify({ title: "Draft copied. Nothing was sent.", level: "success" });
     cx.notify();
   }
@@ -521,8 +751,7 @@ export default class Browser extends View {
 
   recipient(all = this.recipients(), id = space(), tab = this.tab) {
     const context = this.noteContext(tab, id);
-    if (!context.target && all.length) context.target = targetFor(all[0]);
-    return all.find((item) => item.address === context.target?.address) ?? null;
+    return context.target ? all.find(item => item.address === context.target.address) ?? null : all[0] ?? null;
   }
 
   chooseRecipient(cx, tab, id, address) {
@@ -544,23 +773,24 @@ export default class Browser extends View {
     const delivery = { tab: tab.noteScope, target: targetFor(target) };
     this.writePins(id, this.storedPins(id).map((pin) => notes.includes(pin) ? { ...pin, delivery } : pin));
     this.saveTabs();
+    this.syncAnnotations(cx);
     cx.notify();
   }
 
   sendDraft(cx, tab, id, target, draft) {
     if (tab !== this.tab || space() !== id || this.draft !== draft || this.noteContext(tab, id).picker) return;
-    const text = this.noteInput.value();
-    if (!cleanNote(text)) return;
-    this.send(cx, tab, id, target, [this.draftPin(text)], draft.editing ? [draft.pin] : [], { draft, text });
+    const content = draft.input.content(), note = this.draftPin(content);
+    if (!note.note || (note.kind === "element" && !note.elements.length)) return;
+    this.send(cx, tab, id, target, [note], draft.editing ? [draft.pin] : [], { draft, snapshot: JSON.stringify(content) });
   }
 
   send(cx, tab, id, target, notes, queued, compose) {
     if (tab !== this.tab || space() !== id || !target || !notes.length) return;
     const context = this.noteContext(tab, id);
-    if (context.sending || context.picker || (!compose && context.draft)) return;
+    if (noteBusy(context) || context.picker) return;
     const picked = context.target;
     const recipient = this.recipients().find((agent) => agent.address === target.address);
-    if (!recipient || (picked && picked.address !== target.address)) {
+    if (!recipient || (picked ? picked.address !== target.address : this.recipient()?.address !== target.address)) {
       const name = agentName(target);
       context.feedback = { error: true, text: `Note not sent to ${name}. Check the recipient and try again.` };
       cx.notify();
@@ -576,8 +806,13 @@ export default class Browser extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await hc(["send", recipient.address, noteMessage(notes)]);
-        if (r.code !== 0) throw new Error(cleanText(r.stderr, 280) || "The agent didn't take the notes.");
+        if (compose) {
+          const filing = this.prepareFiling(tab, id, compose.draft, notes[0]);
+          const filed = filing.pending ? await filing.pending : filing.note;
+          if (filing.current && !filing.current()) throw new Error("The preview changed before the note could be sent. The draft was kept.");
+          notes = [filed];
+        }
+        await submitBrowserNotes(recipient, notes);
         if (queued.length) {
           const left = this.storedPins(id).filter((note) => !queued.includes(note));
           this.writePins(id, left);
@@ -585,7 +820,7 @@ export default class Browser extends View {
         }
         let newerEdit = false;
         if (compose && context.draft === compose.draft) {
-          newerEdit = compose.draft.input.value() !== compose.text;
+          newerEdit = JSON.stringify(compose.draft.input.content()) !== compose.snapshot;
           if (!newerEdit && tab === this.tab && space() === id && this.designAnchor?.pin === compose.draft.pin.id) {
             this.clearDesignPick(cx);
           }
@@ -593,6 +828,7 @@ export default class Browser extends View {
           else {
             context.draft.input.release?.();
             context.draft = null;
+            if (tab === this.tab && space() === id) this.focusPreview();
           }
         }
         context.reviewing = false;
@@ -605,6 +841,7 @@ export default class Browser extends View {
         for (const pin of queued) this.pendingPins.delete(pin);
         context.sending = false;
         if (tab.closed) context.draft?.input.release?.();
+        if (tab === this.tab && space() === id) this.syncAnnotations(cx);
         cx.notify();
       }
     });
@@ -634,12 +871,14 @@ export default class Browser extends View {
     const cmd = window()?.platform === "macos" ? e.modifiers?.platform : e.modifiers?.control;
     const shortcut = cmd && !e.modifiers?.shift && !e.modifiers?.alt;
     if (cmd && e.modifiers?.shift && !e.modifiers?.alt && e.key.toLowerCase() === "d") this.toggleDesign(cx);
-    else if (shortcut && e.key === "l") this.focusAddress();
+    else if (shortcut && e.key === "l" && !this.page.inspecting) this.focusAddress();
     else if (shortcut && e.key === "r" && this.started) this.retry(cx);
     else if (e.key === "escape") {
       const context = this.noteContext();
       if (context.picker) context.picker = false;
-      else if (this.addressFocused) { this.displayAddress(this.tab.displayedAddress); this.focusPreview(); }
+      else if (context.menu) { context.menu = null; context.reviewing = false; }
+      else if (this.diagnostic && this.page.inspecting) this.diagnostic = null;
+      else if (this.addressFocused && !this.page.inspecting) { this.displayAddress(this.tab.displayedAddress); this.focusPreview(); }
       else if (this.draft) {
         cx.stop_propagation?.();
         return this.cancelNote(cx);
@@ -694,15 +933,161 @@ export default class Browser extends View {
         .child(button("browser-go", "Go", (cx) => this.go(cx))));
   }
 
-  designStrip(t) {
-    const instruction = this.region ? "Drag a rectangle over the page." : this.capture ? "Capturing region…"
-      : this.captureError || (this.draft ? "Write and send your note." : "Point at an element and click to add a note.");
-    return h_flex().gap(8).px(10).py(5).items_center().flex_none().bg(t.raised).border_t_1().border_color(t.border)
-      .text_size(11).child(div().font_semibold().text_color(t.accent).child("DESIGN"))
-      .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(instruction))
-      .child(control(t, "browser-region", this.region ? "Cancel region" : "Region", (cx) => this.toggleRegion(cx), {
-        active: this.region, disabled: Boolean(this.draft || this.capture || this.page.loading || this.sending),
-      }));
+  annotationMenu(mode, cx) {
+    const context = this.noteContext();
+    context.menu = context.menu === mode ? null : mode;
+    context.picker = false;
+    context.reviewing = false;
+    cx.notify();
+  }
+
+  annotationHeader() {
+    const tab = this.tab, id = space(), context = this.noteContext(tab, id);
+    const target = this.recipient(), pending = this.batch();
+    const eligible = pending.filter(pin => this.pinMatches(pin, tab, target));
+    const group = h_flex().id("browser-send-split").h(24).flex_none().rounded(13).bg(DESIGN.accent).overflow_hidden();
+    const count = eligible.length || pending.length;
+    return h_flex().id("browser-annotation-bar").h(42).px(10).gap(6).flex_none().min_w(0)
+      .items_center().bg(DESIGN.surface).border_b_1().border_color(DESIGN.accent)
+      .child(control(DESIGN, "browser-exit-design", "Exit Design Mode", cx => this.exitDesign(cx), { icon: "x-mark" }))
+      .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(DESIGN.accent)
+        .child(this.region ? "Drag a region · Esc to cancel" : this.capture ? "Capturing region…" : "Hold Space to use page · Esc to cancel"))
+      .when(Boolean(count), el => el.child(group
+        .child(h_flex().id("browser-send").role("button").accessibility_label("Send queued notes" + (target ? " to " + agentName(target) : ""))
+          .h_full().items_center().gap(4).pl(4).pr(7).text_size(12).font_semibold().text_color("#ffffff")
+          .child(div().id("browser-send-count").size(16).rounded_full().bg("#67b4ec").text_center().text_size(10).child(String(count)))
+          .child(context.sending ? "Sending" : "Send")
+          .when(eligible.length > 0 && !noteBusy(context) && !context.picker,
+            button => button.cursor_pointer().hover(style => style.bg("#2788d0"))
+              .on_click((_event, cx) => this.send(cx, tab, id, target, eligible, eligible))))
+        .child(h_flex().id("browser-annotation-queue").role("button").accessibility_label("Show pending annotations")
+          .size(24).items_center().justify_center().border_l_1().border_color("#2788d0").cursor_pointer()
+          .hover(style => style.bg("#2788d0")).tooltip("Show pending annotations")
+          .on_click((_event, cx) => this.annotationMenu("queue", cx))
+          .text_color("#ffffff").child(svg(ICONS + "chevron-down.svg").size(12)))))
+      .child(control(DESIGN, "browser-annotation-settings", "Annotation settings",
+        cx => this.annotationMenu("settings", cx), { icon: "ellipsis-horizontal" }));
+  }
+
+  exitDesign(cx) {
+    if (this.sending) return;
+    if (this.draft) this.cancelNote(cx);
+    const context = this.noteContext();
+    context.menu = null;
+    context.picker = false;
+    context.reviewing = false;
+    this.diagnostic = null;
+    this.command("inspect", cx, { enabled: false });
+  }
+
+  batchToggle(t, draft) {
+    return h_flex().id("browser-batch-edits").role("button").accessibility_label(this.batchEdits ? "Batch edits on" : "Batch edits off")
+      .h(24).gap(6).items_center().flex_none().cursor_pointer()
+      .on_click((_event, cx) => {
+        this.toggleBatch(cx);
+        if (draft && draft === this.draft) draft.input.focus();
+      })
+      .text_size(11).text_color(t.muted).child("Batch edits")
+      .child(h_flex().w(25).h(14).p(2).rounded_full().items_center()
+        .bg(this.batchEdits ? "#127acc" : "#505962")
+        .when(this.batchEdits, el => el.justify_end())
+        .child(div().size(10).rounded_full().bg("#ffffff")));
+  }
+
+  compactNote(t, draft, layout) {
+    const tab = this.tab, id = space(), context = this.noteContext(tab, id);
+    const all = this.recipients(), target = this.recipient(all);
+    const full = !draft.editing && this.storedPins(id).length >= MAX_PINS;
+    const canSend = target && !context.picker && (!draft.editing || this.pinMatches(draft.pin, tab, target));
+    const ready = layout.hasText && layout.hasEvidence && !noteBusy(context) && (this.batchEdits ? !full : Boolean(canSend));
+    const label = this.batchEdits ? (draft.editing ? "Save note" : "Add to stack")
+      : target ? "Send note to " + agentName(target) : "Send note";
+    const apply = cx => {
+      if (ready) this.submitNote(cx, tab, id, target, draft);
+    };
+    return v_flex().size_full().flex_none().gap(3).p(6).bg("#272a2d")
+      .child(h_flex().h(layout.field).min_w(0).gap(5).items_start()
+        .when(draft.pin.kind === "region", row => row.child(div().flex_none().h(18).px(6).rounded(4).bg("#374653")
+          .text_size(11).text_color("#a2cdf4").child("Region")))
+        .child(v_flex().relative().flex_1().min_w(0).h(layout.field).key_context(NOTE_CONTEXT)
+          .on_action(SEND_NOTE, (_e, cx) => { cx.stop_propagation(); apply(cx); })
+          .child(Textarea.new(draft.input).accessibility_label("Describe the change").w_full().h(layout.field).px(2)
+            .bg("#272a2d").text_color("#f1f4f7").text_size(13)
+            .token(({ token, selected, line_height }) => {
+              const alternate = layout.firstToken !== token.id;
+              return h_flex().w(chipWidth(token.label) + 4).h(line_height).pr(4).items_center()
+                .child(div().w(chipWidth(token.label)).h(18).px(5).rounded(4).truncate().text_size(11)
+                  .bg(selected ? "#496481" : alternate ? "#3d3950" : "#374653")
+                  .text_color(alternate ? "#c3affb" : "#a2cdf4").child(token.label));
+            })
+            .on_token_click(({ range }) => { draft.input.set_selected_range(range); draft.input.focus(); }))
+          .when(Boolean(layout.placeholderLeft), el => el.child(div().absolute().left(layout.placeholderLeft).right(0).top(3)
+            .truncate().text_size(13).text_color("#a9aeb3").child("Describe the change"))))
+        .when(!layout.footer, row => row.child(control(t, "browser-note-options", "Note options",
+          cx => this.annotationMenu("composer", cx), { icon: "cog-6-tooth" }))))
+      .when(layout.footer, el => el.child(h_flex().h(24).items_center().gap(5)
+        .child(this.batchToggle(t, draft))
+        .child(div().flex_1().min_w(0).truncate().text_size(10).text_color(t.muted)
+          .child(context.filing ? "Saving…" : context.sending ? "Sending…" : !layout.hasEvidence ? "Select an element" : this.batchEdits && full ? "Queue full" : !this.batchEdits && !canSend
+            ? (target ? "Assign this note before sending" : "No local recipient") : ""))
+        .child(control(t, "browser-note-options", "Note options", cx => this.annotationMenu("composer", cx), { icon: "cog-6-tooth" }))
+        .child(h_flex().id(this.batchEdits ? "browser-note-add" : "browser-send-note")
+          .role("button").accessibility_label(label).tooltip(label).size(23).rounded_full().flex_none().items_center().justify_center()
+          .bg(ready ? "#f0f5fa" : "#454c53").text_color(ready ? "#19242b" : "#9ba9b5")
+          .when(ready, el => el.cursor_pointer().hover(style => style.bg("#bcdfff")).on_click((_e, cx) => apply(cx)))
+          .child(this.batchEdits ? svg(ICONS + (draft.editing ? "document-check" : "plus") + ".svg").size(14)
+            : div().text_size(14).font_semibold().child("\u2191")))))
+      .when(Boolean(layout.error), el => el.child(div().h(16).truncate().text_size(10).text_color("#ffaf9d")
+        .tooltip(layout.error).child(layout.error)));
+  }
+
+  composeLayout(draft, context) {
+    if (!draft) return null;
+    const content = draft.input.content(), { note, elements } = readComment(content, draft.evidence);
+    const hasText = Boolean(note), hasEvidence = draft.pin.kind === "region" || elements.length > 0;
+    const footer = hasText || noteBusy(context);
+    const field = 25 + 16 * Math.min(2, content.text.split("\n").length - 1);
+    const firstToken = content.tokens[0]?.token.id;
+    const placeholderLeft = !hasText && content.tokens.length === 1 ? chipWidth(content.tokens[0].token.label) + 9 : 0;
+    const error = context.feedback?.error || context.feedback?.text?.includes("newer edit") ? context.feedback.text : null;
+    return { hasText, hasEvidence, footer, field, firstToken, placeholderLeft, error,
+      height: 14 + field + (footer ? 27 : 0) + (error ? 19 : 0) };
+  }
+
+  inspectorMenu(t, context) {
+    const tab = this.tab, id = space(), draft = this.draft, pending = this.pins();
+    const target = this.recipient(), all = this.recipients(), mode = context.menu;
+    const current = () => tab === this.tab && id === space() && this.draft === draft;
+    const pickerHeight = context.picker && all.length ? Math.min(RECIPIENT_MAX, 6 + all.length * (RECIPIENT_ROW + RECIPIENT_GAP)) + 3 : 0;
+    const optionsBatch = !draft || !this.composeLayout(draft, context).footer;
+    const menuHeight = mode === "queue" ? 101 + Math.min(112, 28 * pending.length) + (context.reviewing ? 112 : 0)
+      : mode === "composer" ? 149 + (optionsBatch ? 29 : 0) : 245;
+    const extra = (!target ? 36 : 0) + (this.captureError || context.feedback?.text ? 23 : 0);
+    return v_flex().id("browser-annotation-menu").absolute().top(6).right(7).w(290).max_w("96%")
+      .h(Math.min(Math.max(1, (this.previewSize?.height || 410) - 12), menuHeight + pickerHeight + extra))
+      .p(8).flex_none().gap(5).rounded(9).bg(t.surface).border_1().border_color(t.border).shadow_md().overflow_y_scrollbar()
+      .on_scroll_wheel((_event, cx) => cx.stop_propagation())
+      .when(mode === "queue", el => el.child(this.notes(t, true)))
+      .when(mode !== "queue", el => el
+        .child(this.recipientRow(t, tab, id, all, target))
+        .when(optionsBatch, row => row.child(this.batchToggle(t)))
+        .when(Boolean(draft) && mode === "composer", el => el
+          .child(control(t, "browser-copy-note", "Copy draft", cx => { if (current()) this.copyDraft(cx, [this.draftPin()]); }))
+          .child(control(t, "browser-note-queue-menu", draft.editing ? "Save note" : "Queue note", cx => { if (current()) this.savePin(cx); },
+            { disabled: noteBusy(context) || (draft.pin.kind === "element" && !draft.elements.length)
+              || (!draft.editing && this.storedPins(id).length >= MAX_PINS) }))
+          .child(control(t, "browser-note-discard", "Discard draft", cx => { if (current()) this.cancelNote(cx); }, { disabled: noteBusy(context) })))
+        .when(mode === "settings", el => el
+          .child(control(t, "browser-annotation-open-queue", "Show pending annotations", cx => this.annotationMenu("queue", cx), { disabled: !pending.length }))
+          .child(control(t, "browser-region", this.region ? "Cancel region" : "Capture region", cx => {
+            this.annotationMenu("settings", cx); this.toggleRegion(cx);
+          }, { disabled: Boolean(draft || this.capture || this.sending) }))
+          .child(control(t, "browser-design-console", "Console", cx => { this.annotationMenu("settings", cx); this.diagnose("console", cx); }))
+          .child(control(t, "browser-design-network", "Network", cx => { this.annotationMenu("settings", cx); this.diagnose("network", cx); }))
+          .child(control(t, "browser-design-reload", "Reload preview", cx => { this.annotationMenu("settings", cx); this.retry(cx); }))
+          .child(control(t, "browser-design-restart", "Restart preview", cx => { this.annotationMenu("settings", cx); this.command("restart", cx); }))))
+      .when(Boolean(this.captureError || context.feedback?.text), el => el.child(div().flex_none().text_size(11)
+        .text_color(t.blocked).child(this.captureError || context.feedback.text)));
   }
 
   recipientRow(t, tab, id, all, target) {
@@ -716,7 +1101,7 @@ export default class Browser extends View {
         .child(div().flex_1().min_w(0).truncate().font_semibold().text_size(12).child(name + (tabName && tabName !== agentName(target) ? ` · ${tabName}` : "")))
         .when(open || all.length > Number(Boolean(target)), (row) => row.child(control(t, "browser-recipient", open ? "Close recipients"
           : target ? "Change recipient" : "Choose recipient", (cx) => {
-            if (tab !== this.tab || space() !== id || context.sending) return;
+            if (tab !== this.tab || space() !== id || noteBusy(context)) return;
             context.picker = !open;
             cx.notify();
           }, { disabled: this.sending }))))
@@ -738,60 +1123,30 @@ export default class Browser extends View {
         }))));
   }
 
-  notes(t, placement) {
+  notes(t, inAnnotationMenu = false) {
     const tab = this.tab, id = space(), context = this.noteContext(tab, id);
     const all = this.recipients(), target = this.recipient(all, id, tab);
     const pins = this.pins(id, tab), batch = this.batch(), chosen = this.onlyPinId();
     const eligible = batch.filter((pin) => this.pinMatches(pin, tab, target));
     const recovery = batch.filter((pin) => !eligible.includes(pin));
     const { draft, feedback, picker, reviewing, sending } = context;
-    const queueFull = this.storedPins(id).length >= MAX_PINS;
     const sendLabel = (what) => sending ? "Sending…" : target
       ? `${what} to ${cleanText(agentName(target), 26)}` : what;
     const sendDisabled = !target || sending || picker;
-    const needsAssignment = Boolean(draft?.editing && !this.pinMatches(draft.pin, tab, target));
-    const draftDisabled = sendDisabled || needsAssignment || !cleanNote(draft?.input.value());
     const current = () => this.tab === tab && space() === id;
-    const attached = placement === "page", separate = placement === "panel";
     return v_flex().flex_none().gap(5).p(7).bg(t.surface).border_t_1().border_color(t.border)
-      .when(!separate || !draft, el => el.child(this.recipientRow(t, tab, id, all, target)))
-      .when(Boolean(draft) && !separate, (el) => el
-        .child(div().truncate().text_size(12).font_semibold().child(pinLabel(draft.pin)))
-        .child(v_flex().key_context(NOTE_CONTEXT)
-          .on_action(SEND_NOTE, (_event, cx) => {
-            cx.stop_propagation();
-            if (!draftDisabled) this.sendDraft(cx, tab, id, target, draft);
-          })
-          .child(Textarea.new(draft.input).w_full().h(49).rounded(6).bg(t.background).text_color(t.foreground).text_size(12)))
-        .child(div().text_size(11).text_color(t.muted).child(needsAssignment ? "Save the edit, then assign the queued note before sending."
-          : draftDisabled ? "Shift+Enter for a new line" : "Enter to send · Shift+Enter for a new line"))
-        .when(queueFull && !draft.editing, (el) => el.child(div().text_size(11).text_color(t.muted).child("Queue full in this space. Remove a queued note or send directly.")))
-        .child(h_flex().gap(4).flex_wrap().justify_end()
-          .child(control(t, "browser-note-cancel", "Cancel", (cx) => {
-            if (current() && this.draft === draft) this.cancelNote(cx);
-          }, { disabled: sending }))
-          .child(control(t, "browser-copy-note", "Copy draft", (cx) => {
-            if (current() && this.draft === draft) this.copyDraft(cx, [this.draftPin()]);
-          }))
-          .child(control(t, "browser-note-add", draft.editing ? "Save note" : "Queue note", (cx) => {
-            if (current() && this.draft === draft) this.savePin(cx);
-          }, {
-            disabled: sending || (queueFull && !draft.editing),
-          }))
-          .child(control(t, "browser-send-note", sendLabel("Send note"), (cx) => this.sendDraft(cx, tab, id, target, draft), {
-            active: !draftDisabled, disabled: draftDisabled,
-          }))))
-      .when(!attached && pins.length > 0, (el) => el
+      .child(this.recipientRow(t, tab, id, all, target))
+      .when(pins.length > 0, (el) => el
         .child(div().text_size(11).text_color(t.muted).child(`${pins.length} queued`))
         .child(scrollRows("browser-pin-list", pins.length, 27, 112, 1).gap(1)
           .children(pins.map((pin, i) => h_flex().id(pin.id).items_center().gap(5).h(27).flex_none().text_size(11).rounded(5)
             .when(chosen === pin.id, (row) => row.bg(t.raised))
-            .child(div().size(17).rounded(4).bg(t.accent).text_color(t.accent_foreground).text_center().child(String(i + 1)))
+            .child(div().size(17).rounded(4).bg(t.accent).text_color(t.accent_foreground).text_center().child(String(pin.number || i + 1)))
             .child(div().id("browser-select-" + pin.id).role("button").accessibility_label("Select note " + (i + 1)).flex_1().min_w(0).truncate()
               .cursor_pointer().on_click((_event, cx) => { if (current()) this.selectPin(chosen === pin.id ? null : pin.id, cx); }).child(pin.note || pinLabel(pin)))
             .when(!this.pinMatches(pin, tab, target), (el) => el.child(div().max_w(94).truncate().text_color(t.muted)
               .child(pin.delivery?.target ? `For ${agentName(pin.delivery.target)}` : "Unassigned")))
-            .when(Boolean(pin.screenshot), (el) => el.child(div().text_color(t.dim).child("PNG")))
+            .when(Boolean(filingScreenshot(pin)), (el) => el.child(div().text_color(t.dim).child("PNG")))
             .child(control(t, "browser-edit-" + pin.id, "Edit note " + (i + 1), (cx) => { if (current()) this.editPin(pin.id, cx); }, {
               icon: "pencil-square", disabled: Boolean(draft || sending),
             }))
@@ -806,11 +1161,11 @@ export default class Browser extends View {
           .when(Boolean(target && recovery.length), row => row.child(control(t, "browser-assign-notes",
             `Assign ${recovery.length} queued ${recovery.length === 1 ? "note" : "notes"} to ${agentName(target)}`,
             (cx) => this.assignQueued(cx, tab, id, target, recovery), { disabled: sendDisabled })))
-          .when(Boolean(eligible.length), row => row.child(control(t, "browser-send",
+          .when(!inAnnotationMenu && Boolean(eligible.length), row => row.child(control(t, "browser-send",
             sendLabel(eligible.length === 1 ? "Send queued note" : `Send ${eligible.length} queued notes`),
             (cx) => this.send(cx, tab, id, target, eligible, eligible), { active: !sendDisabled, disabled: sendDisabled }))))))
-      .when(!attached && Boolean(reviewing && batch.length && !draft), (el) => el.child(this.review(t, batch, current)))
-      .when(!separate && Boolean(feedback), (el) => el.child(div().text_size(11)
+      .when(Boolean(reviewing && batch.length && !draft), (el) => el.child(this.review(t, batch, current)))
+      .when(Boolean(feedback), (el) => el.child(div().text_size(11)
         .text_color(feedback.error ? t.blocked : sending ? t.muted : t.done).child(feedback.text)));
   }
 
@@ -843,44 +1198,38 @@ export default class Browser extends View {
               : cleanText([entry.status || entry.error, entry.method, entry.url].filter(Boolean).join("  "), 220)))))));
   }
 
-  anchoredNote(geometry) {
-    const context = this.noteContext(), all = this.recipients(), target = this.recipient(all);
-    const pickerHeight = context.picker && all.length
-      ? Math.min(RECIPIENT_MAX, 2 * RECIPIENT_PADDING + all.length * (RECIPIENT_ROW + RECIPIENT_GAP)) + 3 : 0;
-    const extraHeight = pickerHeight + (target ? 0 : 48) + (context.feedback ? 40 : 0)
-      + (this.storedPins(space()).length >= MAX_PINS ? 36 : 0);
-    return noteAnchor(geometry, this.previewSize, extraHeight);
-  }
-
   render() {
-    const t = theme(), hasNotes = this.page.inspecting || this.pins().length || this.draft?.space === space();
-    const hint = this.page.error ? errorHint(this.page.error) : "";
-    const picked = this.designAnchor;
-    const anchor = this.page.inspecting && !this.page.error && picked?.tab === this.tab && this.draft?.space === space()
-      && picked.pin === this.draft.pin.id && this.anchoredNote(picked.geometry);
+    const t = theme(), context = this.noteContext(), design = this.page.inspecting;
+    const draft = this.draft, hint = this.page.error ? errorHint(this.page.error) : "";
+    const picked = this.designAnchor, layout = this.composeLayout(draft, context);
+    const anchor = design && !this.page.error && picked?.tab === this.tab && picked.space === space()
+      && picked.pin === draft?.pin.id && noteAnchor(picked.geometry, this.previewSize, layout.height);
     return v_flex().id("browser-panel").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
-      .size_full().min_h(0).min_w(0).overflow_hidden().rounded(10).bg(t.background).text_color(t.foreground)
-      .child(this.tabStrip(t))
-      .child(this.toolbar(t))
-      .when(this.page.inspecting, el => el.child(this.designStrip(t)))
+      .size_full().min_h(0).min_w(0).overflow_hidden().rounded(8).bg(t.background).text_color(t.foreground)
+      .when(design, el => el.border_1().border_color(DESIGN.accent).child(this.annotationHeader()))
+      .when(!design, el => el.child(this.tabStrip(t)).child(this.toolbar(t)))
       .child(v_flex().id("browser-viewport").relative().flex_1().min_h(0).min_w(0).overflow_hidden()
-        .on_size_change((size, cx) => { this.previewSize = size; if (this.designAnchor) cx.notify(); })
+        .on_size_change((size, cx) => { this.previewSize = size; if (this.draft || this.noteContext().menu) cx.notify(); })
         .child(this.page.error
           ? v_flex().gap(8).p(14).child(div().text_size(14).font_semibold().child("Couldn't open this page"))
             .when(Boolean(hint), el => el.child(div().text_size(12).text_color(t.foreground).child(hint)))
             .child(div().text_size(12).text_color(t.muted).child(this.page.error))
-            .child(h_flex().child(control(t, "browser-retry", "Try again", (cx) => this.retry(cx))))
+            .child(h_flex().child(control(t, "browser-retry", "Try again", cx => this.retry(cx))))
           : this.started ? BrowserSurface.new(this.tab.id).size_full()
-            : v_flex().gap(6).p(16).child(div().font_semibold().text_size(14).child("Open a development preview"))
+            : v_flex().gap(6).p(16).child(div().text_size(14).font_semibold().child("Open a development preview"))
               .child(div().text_size(12).text_color(t.dim).child("Start your server, then enter its address above.")))
-        .when(Boolean(anchor), el => el.child(div().id("browser-anchored-editor").absolute()
-          .left(anchor.left).w(anchor.width).h(anchor.height).flex_none()
-          .when(anchor.below, el => el.top(anchor.offset)).when(!anchor.below, el => el.bottom(anchor.offset))
-          .rounded(9).bg(t.surface).border_1().border_color(t.border).shadow_md().overflow_hidden()
-          .on_scroll_wheel((_event, cx) => cx.stop_propagation())
-          .child(div().id("browser-anchor-scroll").size_full().flex_none().overflow_y_scrollbar()
-            .child(this.notes(t, "page"))))))
-      .when(Boolean(hasNotes) && (!anchor || this.pins().length > 0), el => el.child(this.notes(t, anchor ? "panel" : undefined)))
-      .child(this.diagnostics(t));
+        .when(design && Boolean(draft), el => el.child(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock").absolute()
+          .flex_none().rounded(13).bg("#272a2d").border_1().border_color("#52748d").shadow_md().overflow_hidden()
+          .on_scroll_wheel((_e, cx) => cx.stop_propagation())
+          .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width).h(anchor.height)
+            .when(anchor.below, el => el.top(anchor.offset)).when(!anchor.below, el => el.bottom(anchor.offset)))
+          .when(!anchor, el => el.right(7).bottom(8).w(320).max_w("95%").h(layout.height))
+          .child(this.compactNote(t, draft, layout))))
+        .when(design && Boolean(context.menu), el => el.child(this.inspectorMenu(t, context)))
+        .when(design && !context.menu && !draft && Boolean(this.captureError || context.feedback?.text), el =>
+          el.child(div().absolute().bottom(7).right(7).max_w("95%").p(6).rounded(5).bg(t.surface)
+            .text_size(11).text_color(this.captureError || context.feedback?.error ? t.blocked : t.muted).child(this.captureError || context.feedback.text))))
+      .when(!design && this.pins().length > 0, el => el.child(this.notes(t)))
+      .when(!design || Boolean(this.diagnostic), el => el.child(this.diagnostics(t)));
   }
 }

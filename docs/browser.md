@@ -35,51 +35,58 @@ With Browser focused, use Ctrl+L to select the address and Ctrl+R to reload
 (Cmd on macOS). Escape backs out of an address edit or Design mode before
 returning focus to the agent.
 
-## Point, annotate, send
+## Annotate the page
 
-1. Turn on **Design mode** with its toolbar button or Ctrl+Shift+D (Cmd+Shift+D
-   on macOS). The **To** row shows this Browser tab's recipient in the current
-   space. A fresh tab starts with the focused local agent when available.
-   A tab opened by a page inherits its opener's recipient, but not its notes.
-   Switching tabs doesn't change their recipients. Use **Change recipient**
-   to pick a different local agent for this tab.
-2. Point at an element to see its outline and label on the page. Click to select
-   without activating the page, or drag to capture a rectangle.
-   The editor opens by the selected element when it is in view and there's
-   room, or below the preview otherwise. Write your note, then choose
-   **Send note to …** or press **Enter** in the editor when sending is available.
-   **Shift+Enter** adds a line. This sends only the current note. If it was
-   queued, it leaves the queue only after a successful send.
-3. To save a note for later, choose **Queue note**. Use the pencil or cross to
-   edit or remove queued notes. Select one note or **All notes**, then choose
-   **Send queued note** or **Send … queued notes** to submit notes assigned to
-   this tab and recipient. Changing the tab's recipient doesn't move pending
-   notes. To move selected notes, choose **Assign … to …**, then send them
-   separately.
+Enter **Design mode** with the toolbar button or Ctrl+Shift+D (Cmd+Shift+D on
+macOS). A single blue bar replaces the tabs and address controls. Click an
+element to open **Describe the change** beside it. Plain click replaces the
+pick while the comment is empty. Once you've typed, plain click toggles the
+element in the same comment. Shift-click always toggles. Alt-click (Option-click
+on macOS) with the editor open adds new elements and leaves existing chips
+alone. New chips appear at the caret, with the words on either side
+preserved. Select a chip and press Backspace or Delete to remove it. Drag on the
+page to annotate a region, or choose **Capture region** in annotation settings.
 
-The queue holds up to ten notes per space across all Browser tabs. A full queue
-doesn't prevent a direct send. Older saved notes and notes from a tab that's
-no longer open are available for review, copy, or explicit assignment in
-the same space.
+By default, **Enter** or the send arrow submits your comment to the named local
+agent. **Shift+Enter** adds a line. A new tab uses the active eligible agent
+until you choose or bind a recipient. The send arrow names its destination in
+the tooltip. Use annotation settings to choose a different agent for this tab.
+A page-opened tab inherits its opener's bound recipient, but not its notes.
+Use **Note options** to copy or queue the draft without sending. If no eligible
+recipient is available, start a local agent in the same space or select another
+one. A failed send keeps your comment and page evidence for a retry.
 
-If the recipient leaves, choose another when one is offered. Kavex won't
-switch recipients or start an agent for you. You can start a local agent in
-the same space, keep drafting, queue the note, or choose **Copy draft** to
-paste it yourself. For queued notes, **Review draft** opens the copy view.
-A failed send keeps the draft or queue intact for a retry. Selecting an
-element, editing, changing the recipient, queueing, and copying never submit
-a message.
+Turn on **Batch edits** in the note footer or settings to make **Enter** and
+**+** add a numbered pin to the current page instead. Kavex remembers the
+setting. A comment with several chips is still one note. Click a pin to reopen
+the comment with its chips in order, or click the chevron beside the counted
+**Send** button to see pending annotations. There you can edit, remove,
+review, copy, or assign notes before sending. The main **Send** button sends
+eligible queued notes for the current tab and recipient. Changing recipients
+doesn't move queued notes. Explicitly assign them before sending to a different
+agent. You can queue up to ten notes per space and still send directly when
+the queue is full.
 
-While pointing at a nested element, use Up to highlight its parent and Down to
-return to the child. Enter selects the highlighted element when the preview
-has focus. You can scroll while inspecting, or hold Space to temporarily use
-the page. Escape dismisses the recipient picker or the active draft before
-exiting Design Mode.
+Kavex takes one screenshot when you send or queue an element note. If the note
+has multiple chips, the image covers their combined visible bounds on the page
+at that moment. The note keeps all its chips and text even if the image isn't
+available. Sending the queue uses the saved screenshots. Reopening a pin or
+editing only its text leaves its screenshot unchanged. Region notes keep the
+crop you framed when dragging.
 
-The message includes your notes, the page URL, element details and a local PNG
-file path when a screenshot could be captured. The screenshot and DOM fields
-describe the page at selection time. Remote agents are not offered as recipients
-because they cannot read these local files.
+Feedback arrives in a single turn. One comment is unnumbered. A batch starts
+with numbered comments and short selection labels, then includes a separate
+page evidence section. A local Codex session already loaded by its app server
+can receive screenshots as images using the Node runtime that runs Browser,
+including the bundled runtime. Standalone Codex and other agents only get local PNG
+file references when Kavex can safely send text to their prompt. If it cannot,
+use **Copy draft** and paste into the agent yourself. Sending never switches
+recipients or opens an extra agent session.
+
+Hold **Space** to temporarily use the live page. Up and Down move between a
+hovered element and its parent, and Enter on the page selects the highlight.
+**Esc** closes the open menu or draft first, then exits Design Mode. Console,
+Network, reload, and restart are available from annotation settings.
 
 ## Inspect an open local preview from an agent
 

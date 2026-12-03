@@ -1,7 +1,14 @@
 import { beforeEach, expect, mock, test } from "bun:test";
+import { noteMessage, screenshotPaths } from "../defaults/mods/browser/state.js";
 
 type Call = { method: string; params?: unknown };
 let calls: Call[], commands: unknown[], sends: string[][], tasks: Promise<unknown>[];
+let submitted: Parameters<typeof noteMessage>[0][];
+type GroupRequest = { url: string; selected: { selector: string; selectionId?: string }[] };
+type GroupImage = { path: string; width: number; height: number; mimeType: string };
+let groupRequests: { tab: string; params: GroupRequest }[];
+let groupCapture: (params: GroupRequest) => Promise<GroupImage>;
+const crop = (name = "filed", width = 216): GroupImage => ({ path: `C:/scratch/${name}.png`, width, height: 85, mimeType: "image/png" });
 let entries: {address: string; space: string; tab_name: string; program: {name: string}}[];
 let focusedAddress: string;
 let state: Record<string, unknown>, storage: Map<string, string>, bridgeError: Error | null, sendCode: number, stopped: boolean;
@@ -13,6 +20,8 @@ type ClickHandler = (event: unknown, context: typeof cx) => void;
 let clickHandlers: Map<string, ClickHandler>;
 let renderedText: Set<string>;
 let renderedIds: Set<string>;
+let renderedLabels: Map<string, string>;
+let annotations: { pins: { id: string; number: number }[]; selected: { selector: string }[]; url: string }[];
 let renderedSizing: Map<string, Record<string, unknown>>;
 let keyBindings: {keystroke: string; action: string; context?: string}[];
 let actionHandlers: Map<string, ClickHandler>;
@@ -23,6 +32,7 @@ function element() {
     get(_, key) {
       if (key === "when") return (s: boolean, f: (el: any) => any) => s ? f(node) : node;
       if (key === "id") return (value: string) => { id = value; renderedIds.add(value); return node; };
+      if (key === "accessibility_label") return (label: string) => { renderedLabels.set(id, label); return node; };
       if (key === "on_click") return (handler: ClickHandler) => { clickHandlers.set(id, handler); return node; };
       if (key === "on_action") return (action: string, handler: ClickHandler) => { actionHandlers.set(action, handler); return node; };
       if (key === "key_context") return (context: string) => { noteKeyContext = context; return node; };
@@ -49,14 +59,61 @@ class Field {
   focus() {}
   set_selected_range() {}
 }
+type Token = { id: string; text: string; label: string };
+type Span = { range: { start: number; end: number }; token: Token };
+class InlineField extends Field {
+  focused = false;
+  spans: Span[] = [];
+  selection = { start: 0, end: 0 };
+  static new(options: {value?: string}) { return new InlineField(options); }
+  focus() { this.focused = true; }
+  content() { return { text: this.v, tokens: this.tokens() }; }
+  tokens() { return this.spans.map(span => ({ ...span, range: { ...span.range } })); }
+  set_value(value: string | { text: string; tokens: Span[] }) {
+    super.set_value(typeof value === "string" ? value : value.text);
+    this.spans = typeof value === "string" ? [] : value.tokens;
+    this.selection = { start: this.v.length, end: this.v.length };
+  }
+  set_selected_range(range: { start: number; end: number }) { this.selection = range; }
+  replace_with_token(token: Token) { this.apply(token.text, token); }
+  replace_range_with_token(range: typeof this.selection, token: Token) {
+    this.set_selected_range(range);
+    this.replace_with_token(token);
+  }
+  replace(text: string) { this.apply(text); }
+  writeText(text: string) {
+    this.set_selected_range({ start: this.spans.at(-1)?.range.end ?? 0, end: this.v.length });
+    this.replace(text);
+  }
+  apply(text: string, token?: Token) {
+    const { start, end } = this.selection;
+    const delta = text.length - end + start;
+    this.spans = this.spans.filter(span => span.range.end <= start || span.range.start >= end)
+      .map(span => span.range.start >= end
+        ? { token: span.token, range: { start: span.range.start + delta, end: span.range.end + delta } } : span);
+    if (token) this.spans.push({ range: { start, end: start + text.length }, token });
+    this.spans.sort((a, b) => a.range.start - b.range.start);
+    this.v = this.v.slice(0, start) + text + this.v.slice(end);
+    this.selection = { start: start + text.length, end: start + text.length };
+    this.listeners.get("change")?.({}, cx);
+  }
+}
 mock.module("gpui-kit", () => ({ View: class {}, div: element, svg: element }));
-mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: Field, TextareaState: Field, Input: { new: element }, Textarea: { new: element } }));
+mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: Field, TextareaState: InlineField, Input: { new: element }, Textarea: { new: element } }));
 mock.module("herdr", () => ({
   theme: () => ({}), BrowserSurface: { new: element },
   browserActivate: () => {}, browserRelease: () => {},
   browserFocus: () => { focusCount++; },
   browserRegion: (_id: string, active: boolean) => { regionMode.push(active); },
   browserRequest: async (_id: string, method: string, params: unknown) => {
+    if (method === "screenshot" && (params as GroupRequest)?.selected) {
+      groupRequests.push({ tab: _id, params: params as GroupRequest });
+      return groupCapture(params as GroupRequest);
+    }
+    if (method === "annotations") {
+      annotations.push(params as (typeof annotations)[number]);
+      return null;
+    }
     calls.push({ method, params });
     if (bridgeError) throw bridgeError;
     if (method === "screenshot") return {path: "C:/scratch/region.png"};
@@ -70,13 +127,16 @@ mock.module("herdr", () => ({
   props: () => panelProps,
   shared: () => opening,
   run: (name: string, args: unknown) => { commands.push({ name, args }); },
-  hc: async (args: string[]) => {
-    const code = sendCode;
-    sends.push(args);
-    if (sendWait) await sendWait;
-    return { code, stderr: code ? "agent is gone" : "" };
-  },
   notify: () => {},
+}));
+mock.module("../defaults/mods/browser/delivery.js", () => ({
+  submitBrowserNotes: async (target: { address: string }, notes: Parameters<typeof noteMessage>[0]) => {
+    const code = sendCode;
+    submitted.push(notes);
+    sends.push(["send", target.address, noteMessage(notes)]);
+    if (sendWait) await sendWait;
+    if (code) throw new Error("agent is gone");
+  },
 }));
 const { default: Browser } = await import("../defaults/mods/browser/main.js");
 const cx = {
@@ -102,6 +162,7 @@ function render(view: any) {
   noteKeyContext = undefined;
   renderedText.clear();
   renderedIds.clear();
+  renderedLabels.clear();
   renderedSizing.clear();
   withCallContext((cx) => view.render(cx));
   return renderedText;
@@ -114,6 +175,19 @@ function click(view: any, id: string) {
   withCallContext((cx) => handler!({}, cx), { ...cx, notify: () => { notifications++; } });
   return notifications;
 }
+function openMenu(view: any, menu: "settings" | "queue" | "composer") {
+  if (view.noteContext().menu === menu) return;
+  click(view, menu === "settings" ? "browser-annotation-settings" : menu === "queue" ? "browser-annotation-queue" : "browser-note-options");
+}
+function choose(view: any, address: string) {
+  if (view.page.inspecting) openMenu(view, view.draft ? "composer" : "settings");
+  click(view, "browser-recipient");
+  click(view, "browser-recipient-" + address);
+  if (view.page.inspecting) openMenuClose(view);
+}
+function openMenuClose(view: any) {
+  view.key({ key: "escape", modifiers: {} }, cx);
+}
 function open() { const view = new Browser(); view.init({}, cx); return view; }
 function noteKey(view: any, key: "enter" | "shift-enter") {
   render(view);
@@ -122,21 +196,32 @@ function noteKey(view: any, key: "enter" | "shift-enter") {
   if (handler) withCallContext((cx) => handler({}, cx));
   else {
     // The native Textarea's unbound Enter variants insert a line before emitting submit.
-    view.noteInput.set_value(view.noteInput.value() + "\n");
+    view.noteInput.replace("\n");
     view.noteInput.listeners.get("submit")?.({ secondary: false, shift: key === "shift-enter" }, cx);
   }
 }
 function draftNote(view: any, note = "Use less padding.") {
   view.page.inspecting = true;
-  view.receive({ event: "selection", data: { kind: "pick", element: { selector: "#action", tag: "button", text: "Primary action" }, screenshot: { path: "C:/scratch/action.png" } } }, cx);
-  view.noteInput.set_value(note);
+  view.receive({ event: "selection", data: { kind: "pick", id: "live-action", element: { selector: "#action", tag: "button", text: "Primary action", rect: { x: 12, y: 20, width: 95, height: 28 } }, screenshot: { path: "C:/scratch/action.png" } } }, cx);
+  view.noteInput.writeText(note);
+}
+function liveDraft(view: any, note?: string) {
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  draftNote(view, note);
+}
+function pickTitle(view: any) {
+  view.receive({ event: "selection", data: { kind: "pick", id: "live-title", element: { selector: "#title", tag: "h1", text: "Title", rect: { x: 55, y: 18, width: 190, height: 32 } }, screenshot: { path: "C:/scratch/title.png" } } }, cx);
 }
 function pick(view: any) {
   draftNote(view);
-  click(view, "browser-note-add");
+  openMenu(view, "composer");
+  click(view, "browser-note-queue-menu");
 }
 beforeEach(() => {
   calls = []; commands = []; sends = []; tasks = []; bridgeError = null; sendCode = 0; stopped = false;
+  submitted = [];
+  groupRequests = [];
+  groupCapture = async () => crop();
   sendWait = null;
   opening = undefined; activeSpace = "project"; panelProps = {};
   focusedAddress = "t2";
@@ -146,6 +231,8 @@ beforeEach(() => {
   actionHandlers = new Map(); keyBindings = [];
   renderedText = new Set();
   renderedIds = new Set();
+  renderedLabels = new Map();
+  annotations = [];
   renderedSizing = new Map();
   state = { url: "http://localhost:5173/", title: "Fixture", loading: false, canBack: true, canForward: false, error: null, inspecting: false };
   entries = ["t1", "t2"].map((address) => ({ address, space: "project", tab_name: address, program: {name: address} }));
@@ -155,12 +242,302 @@ beforeEach(() => {
   Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: { getItem: (k: string) => session.get(k) ?? null, setItem: (k: string, v: string) => session.set(k, v) } });
 });
 
-test("clicking Queue note uses a live event context after render returns", () => {
+test("direct filing takes one fresh crop after resize and debounces duplicate Enter", async () => {
+  const view = open();
+  liveDraft(view);
+  expect(groupRequests).toEqual([]);
+  let finish!: (image: GroupImage) => void;
+  groupCapture = () => new Promise(resolve => { finish = resolve; });
+  view.previewSize = { width: 720, height: 480 };
+  noteKey(view, "enter");
+  await Promise.resolve();
+  const filing = tasks.at(-1);
+  view.previewSize = { width: 950, height: 600 };
+  noteKey(view, "enter");
+  expect(sends).toEqual([]);
+  expect(groupRequests).toEqual([{ tab: view.tab.id, params: { url: state.url, selected: [{ selector: "#action", selectionId: "live-action" }] } }]);
+  const fresh = crop("after-resize", 302);
+  finish(fresh);
+  await filing;
+  expect(submitted).toHaveLength(1);
+  expect(submitted[0][0]).toMatchObject({ groupScreenshot: fresh, note: "Use less padding." });
+  expect(screenshotPaths(submitted[0])).toEqual([fresh.path]);
+  expect(sends[0][2]).not.toContain("action.png");
+});
+
+test("batch filing stores one union for two chips; reopen and header Send reuse it", async () => {
+  const view = open();
+  liveDraft(view, "Line up both elements.");
+  pickTitle(view);
+  view.toggleBatch(cx);
+  noteKey(view, "enter");
+  await tasks.at(-1);
+  expect(groupRequests).toEqual([{ tab: view.tab.id, params: { url: state.url, selected: [
+    { selector: "#action", selectionId: "live-action" }, { selector: "#title", selectionId: "live-title" },
+  ] } }]);
+  expect(sends).toEqual([]);
+  const persisted = storage.get("browser.notes")!;
+  expect(persisted).not.toContain("action.png");
+  expect(persisted).not.toContain("title.png");
+  expect(JSON.parse(persisted).project[0]).toMatchObject({ groupScreenshot: crop() });
+  const reopened = open();
+  reopened.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  const id = reopened.pins()[0].id;
+  reopened.receive({ event: "annotation-open", data: { id } }, cx);
+  reopened.noteInput.writeText("Keep their spacing consistent.");
+  noteKey(reopened, "enter");
+  expect(groupRequests).toHaveLength(1);
+  expect(screenshotPaths(reopened.pins())).toEqual([crop().path]);
+  click(reopened, "browser-send");
+  await tasks.at(-1);
+  expect(groupRequests).toHaveLength(1);
+  expect(submitted).toHaveLength(1);
+  expect(screenshotPaths(submitted[0])).toEqual([crop().path]);
+  expect(sends[0][2]).toContain("#action");
+  expect(sends[0][2]).toContain("#title");
+  expect(sends[0][2]).toContain("Keep their spacing consistent.");
+});
+
+test("failed group capture still sends both elements and never falls back to pick previews", async () => {
+  const view = open();
+  liveDraft(view);
+  pickTitle(view);
+  groupCapture = async () => { throw new Error("The selected elements are no longer visible."); };
+  noteKey(view, "enter");
+  await tasks.at(-1);
+  expect(groupRequests).toHaveLength(1);
+  expect(submitted).toHaveLength(1);
+  expect(submitted[0][0]).toMatchObject({ groupScreenshot: null });
+  expect(screenshotPaths(submitted[0])).toEqual([]);
+  expect(sends[0][2]).toContain("#action");
+  expect(sends[0][2]).toContain("#title");
+  expect(sends[0][2]).not.toContain(".png");
+});
+
+test("a late crop from a tab switched away from cannot dispatch its direct draft", async () => {
+  const view = open();
+  liveDraft(view);
+  const original = view.tab;
+  let finish!: (image: GroupImage) => void;
+  groupCapture = () => new Promise(resolve => { finish = resolve; });
+  noteKey(view, "enter");
+  await Promise.resolve();
+  const filing = tasks.at(-1);
+  view.addTab(cx, true);
+  draftNote(view, "Only in the new tab.");
+  view.selectTab(original, cx);
+  expect(groupRequests).toHaveLength(1);
+  finish(crop("stale"));
+  await filing;
+  expect(sends).toEqual([]);
+  expect(view.draftPin().note).toBe("Use less padding.");
+});
+
+test("a same-URL reload drops a late queued crop but saves the note and both chips", async () => {
+  const view = open();
+  liveDraft(view);
+  pickTitle(view);
+  let finish!: (image: GroupImage) => void;
+  groupCapture = () => new Promise(resolve => { finish = resolve; });
+  view.toggleBatch(cx);
+  noteKey(view, "enter");
+  const filing = tasks.at(-1);
+  view.receive({ event: "state", data: { ...state, inspecting: true, loading: true } }, cx);
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  finish(crop("old-document"));
+  await filing;
+  expect(groupRequests).toHaveLength(1);
+  expect(view.pins()).toEqual([expect.objectContaining({ groupScreenshot: null, elements: [
+    expect.objectContaining({ selector: "#action" }), expect.objectContaining({ selector: "#title" }),
+  ] })]);
+  expect(storage.get("browser.notes")).not.toContain("old-document.png");
+  expect(sends).toEqual([]);
+});
+
+test("changing chips on a saved note replaces its image, and batch sends one crop per note", async () => {
+  const view = open();
+  liveDraft(view);
+  view.toggleBatch(cx);
+  groupCapture = async () => crop(`filed-${groupRequests.length}`);
+  noteKey(view, "enter");
+  await tasks.at(-1);
+  const id = view.pins()[0].id;
+  view.receive({ event: "annotation-open", data: { id } }, cx);
+  pickTitle(view);
+  noteKey(view, "enter");
+  await tasks.at(-1);
+  expect(view.pins()).toEqual([expect.objectContaining({ id, number: 1, groupScreenshot: crop("filed-2") })]);
+  expect(groupRequests[1].params.selected).toHaveLength(2);
+  draftNote(view, "Second note with its own crop.");
+  noteKey(view, "enter");
+  await tasks.at(-1);
+  click(view, "browser-send");
+  await tasks.at(-1);
+  expect(groupRequests).toHaveLength(3);
+  expect(submitted).toHaveLength(1);
+  expect(submitted[0]).toHaveLength(2);
+  expect(screenshotPaths(submitted[0])).toEqual([crop("filed-2").path, crop("filed-3").path]);
+  expect(view.pins()).toEqual([]);
+});
+
+test("design mode replaces browsing chrome with a compact one-line editor", () => {
+  const view = open();
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  view.previewSize = { width: 600, height: 400 };
+  view.receive({ event: "selection", data: { kind: "pick", viewport: view.previewSize,
+    element: { selector: "main > section > p", tag: "p", rect: { x: 35, y: 70, width: 200, height: 35 } },
+  } }, cx);
+  expect(render(view).has("Hold Space to use page · Esc to cancel")).toBe(true);
+  expect(renderedText.has("Describe the change")).toBe(true);
+  expect(renderedIds.has("browser-batch-edits")).toBe(false);
+  expect(renderedIds.has("browser-tabs")).toBe(false);
+  expect(renderedText.has("main > section > p")).toBe(false);
+  expect(renderedIds.has("browser-note-cancel")).toBe(false);
+  expect(renderedIds.has("browser-note-copy")).toBe(false);
+  expect(renderedIds.has("browser-anchored-editor")).toBe(true);
+  expect(parseFloat(String(renderedSizing.get("browser-anchored-editor")?.h)) / 100 * 400).toBeLessThan(54);
+});
+
+test("page picks keep the same editor, replace an empty draft, and distinguish Shift and Alt", () => {
+  const view = open();
+  draftNote(view, "");
+  const input = view.noteInput;
+  const pick = (selector: string, modifiers = {}) => view.receive({ event: "selection", data: {
+    kind: "pick", modifiers, element: { selector, tag: "p", rect: { x: 14, y: 40, width: 120, height: 70 } },
+  } }, cx);
+  const keys = () => view.draftPin().elements.map((pin: { selector: string }) => pin.selector);
+  pick("#replacement");
+  expect(view.noteInput).toBe(input);
+  expect(keys()).toEqual(["#replacement"]);
+  pick("#other", { shift: true });
+  pick("#other", { alt: true });
+  expect(keys()).toEqual(["#replacement", "#other"]);
+  pick("#other", { shift: true });
+  expect(keys()).toEqual(["#replacement"]);
+  input.replace("change the color");
+  pick("#other");
+  expect(keys()).toEqual(["#replacement", "#other"]);
+  pick("#other");
+  expect(keys()).toEqual(["#replacement"]);
+  expect(view.draftPin().note).toBe("change the color");
+});
+
+test("a caret pick inserts an atomic chip in the comment and sends the ordered runs once", async () => {
+  const view = open();
+  draftNote(view, "change the color later");
+  const input = view.noteInput;
+  const caret = input.value().indexOf(" later");
+  input.set_selected_range({ start: caret, end: caret });
+  view.receive({ event: "selection", data: { id: "node-main", kind: "pick",
+    element: { selector: "main", tag: "main", text: "Kavex Browser preview" },
+  } }, cx);
+  const note = view.draftPin();
+  const [action, main] = note.elements;
+  expect(note.commentRich).toEqual([
+    { type: "element", elementId: action.id }, { type: "text", text: "change the color" },
+    { type: "element", elementId: main.id }, { type: "text", text: " later" },
+  ]);
+  expect(main.selectionId).toBe("node-main");
+  noteKey(view, "enter");
+  noteKey(view, "enter");
+  await tasks.at(-1);
+  expect(submitted).toHaveLength(1);
+  expect(submitted[0]).toHaveLength(1);
+  expect(submitted[0][0].commentRich).toEqual(note.commentRich);
+  expect(submitted[0][0].note).toBe("change the color later");
+  expect(sends[0][2]).toMatch(/change the color.*(?:main|Kavex Browser preview).* later/);
+});
+
+test("picking with highlighted comment text inserts a chip without replacing the words", () => {
+  const view = open();
+  draftNote(view, "Keep 🚀 these words.");
+  const input = view.noteInput;
+  const start = input.value().indexOf("these");
+  input.set_selected_range({ start, end: start + "these".length });
+  view.receive({ event: "selection", data: { kind: "pick", element: { selector: "main", tag: "main" } } }, cx);
+  const note = view.draftPin();
+  expect(note.commentRich.slice(1)).toEqual([
+    { type: "text", text: "Keep 🚀 " }, { type: "element", elementId: note.elements[1].id },
+    { type: "text", text: "these words." },
+  ]);
+  expect(note.note).toBe("Keep 🚀 these words.");
+  expect(input.selection).toEqual({ start: start + 1, end: start + 1 });
+});
+
+test("a saved mixed comment reopens with the chips in place and can remove one without losing text", () => {
+  const view = open();
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  draftNote(view, "Use the same color as ");
+  view.receive({ event: "selection", data: { kind: "pick", element: { selector: "main", tag: "main" } } }, cx);
+  const saved = view.draftPin();
+  const repeated = saved.elements[1];
+  view.toggleBatch(cx);
+  noteKey(view, "enter");
+  draftNote(view, "");
+  view.receive({ event: "annotation-open", data: { id: saved.id } }, cx);
+  const input = view.noteInput;
+  expect(view.draftPin().commentRich).toEqual(saved.commentRich);
+  const span = input.tokens().find((item: Span) => item.token.id === repeated.id);
+  input.set_selected_range(span.range);
+  input.replace("");
+  expect(view.draftPin().elements.map((pin: { selector: string }) => pin.selector)).toEqual(["#action"]);
+  expect(view.draftPin().note).toBe("Use the same color as");
+  expect(sends).toEqual([]);
+});
+
+test("clicking Batch edits restores editor focus without moving the caret or selection", async () => {
+  const view = open();
+  liveDraft(view, "Move the button.");
+  const input: InlineField = view.noteInput;
+  for (const range of [{ start: 6, end: 6 }, { start: 6, end: 9 }, { start: 10, end: 10 }]) {
+    input.set_selected_range(range);
+    input.focused = false; // The button's pointer press has moved focus off the editor.
+    click(view, "browser-batch-edits");
+    expect(view.noteInput).toBe(input);
+    expect(input.focused).toBe(true);
+    expect(input.selection).toEqual(range);
+  }
+  noteKey(view, "enter");
+  await tasks.at(-1);
+  expect(view.pins()).toEqual([expect.objectContaining({ note: "Move the button." })]);
+  expect(sends).toEqual([]);
+});
+
+test("batch preference persists and Enter and + create numbered pins for this page", async () => {
+  const view = open();
+  view.previewSize = { width: 600, height: 400 };
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  expect(view.batchEdits).toBe(false);
+  draftNote(view, "First queued comment.");
+  click(view, "browser-batch-edits");
+  expect(storage.get("browser.batch-edits")).toBe("true");
+  noteKey(view, "enter");
+  await tasks.at(-1);
+  draftNote(view, "Second queued comment.");
+  click(view, "browser-note-add");
+  await tasks.at(-1);
+  expect(sends).toEqual([]);
+  const firstPage = view.page.url;
+  expect(annotations.at(-1)).toMatchObject({ url: firstPage, selected: [], pins: [{ number: 1 }, { number: 2 }] });
+  const pin = view.pins()[1];
+  view.receive({ event: "annotation-open", data: { id: pin.id } }, cx);
+  expect(view.noteInput.value().replaceAll("\uFFFC", "")).toBe("Second queued comment.");
+  view.cancelNote(cx);
+  view.receive({ event: "state", data: { ...state, inspecting: true, url: "http://localhost:5173/elsewhere" } }, cx);
+  expect(annotations.at(-1)?.pins).toEqual([]);
+  view.receive({ event: "annotation-open", data: { id: pin.id } }, cx);
+  expect(view.draft).toBeNull();
+  expect(open().batchEdits).toBe(true);
+});
+
+test("clicking Queue note uses a live event context after render returns", async () => {
   const view = open();
   view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
   view.receive({ event: "selection", data: { kind: "pick", element: { selector: "#action", tag: "button" } } }, cx);
-  view.noteInput.set_value("Use less padding.");
-  expect(click(view, "browser-note-add")).toBeGreaterThan(0);
+  view.noteInput.writeText("Use less padding.");
+  openMenu(view, "composer");
+  expect(click(view, "browser-note-queue-menu")).toBeGreaterThan(0);
+  await tasks.at(-1);
   expect(view.pins()).toEqual([expect.objectContaining({ selector: "#action", note: "Use less padding." })]);
   expect(view.draft).toBeNull();
   expect(sends).toEqual([]);
@@ -209,6 +586,7 @@ test("the choice to send targets the current local agent and a failed send keeps
   const view = open();
   view.receive({ event: "state", data: state }, cx);
   pick(view);
+  await tasks.at(-1);
   expect(view.pins()).toHaveLength(1);
   expect(sends).toEqual([]);
   expect(view.recipient().address).toBe("t2");
@@ -219,64 +597,51 @@ test("the choice to send targets the current local agent and a failed send keeps
   expect(sends[0][0]).toBe("send");
   expect(sends[0][1]).toBe("t2");
   expect(sends[0][2]).toContain("#action");
-  expect(sends[0][2]).toContain("C:/scratch/action.png");
+  expect(sends[0][2]).toContain(crop().path);
   sendCode = 0;
   click(view, "browser-send");
   await tasks.at(-1);
   expect(view.pins()).toEqual([]);
 });
 
-test("Design Mode names the recipient before selecting and sends only the current note on request", async () => {
-  entries[0].program.name = "Claude";
-  entries[1].program.name = "Codex";
+test("compact Design Mode resolves a named local recipient without interposing a picker", async () => {
+  entries[0].tab_name = "Studio";
+  entries[0].program.name = "Node";
+  entries[1].tab_name = "Review";
+  entries[1].program.name = "Node";
   entries.push({ address: "remote/t3", space: "project", tab_name: "Remote", program: { name: "Remote" } });
-  entries.push({ address: "t4", space: "other", tab_name: "Other", program: { name: "Other" } });
   const view = open();
-  view.receive({ event: "state", data: state }, cx);
-  state.inspecting = true;
-  click(view, "browser-inspect");
-  await tasks.at(-1);
-  expect([...render(view)].some((text) => text.includes("Codex"))).toBe(true);
-  expect([...renderedText].some((text) => text.includes("click to add a note"))).toBe(true);
-  expect(clickHandlers.has("browser-send-note")).toBe(false);
-  click(view, "browser-recipient");
-  render(view);
-  expect([...renderedText].join(" ")).toContain("Claude");
-  expect(clickHandlers.has("browser-recipient-remote/t3")).toBe(false);
-  expect(clickHandlers.has("browser-recipient-t4")).toBe(false);
-  click(view, "browser-recipient-t1");
-  pick(view);
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  expect(render(view).has("Hold Space to use page · Esc to cancel")).toBe(true);
+  expect(renderedIds.has("browser-recipient")).toBe(false);
   draftNote(view, "Use a stronger border.");
-  expect(render(view).has("Send note to Claude")).toBe(true);
+  render(view);
+  expect(renderedLabels.get("browser-send-note")).toBe("Send note to Review");
+  expect(renderedText.has("To Node")).toBe(false);
+  openMenu(view, "composer");
   click(view, "browser-recipient");
-  click(view, "browser-recipient-t2");
-  expect(render(view).has("Send note to Codex")).toBe(true);
-  expect(view.noteInput.value()).toBe("Use a stronger border.");
-  view.noteInput.listeners.get("submit")!({ secondary: false }, cx);
+  expect(clickHandlers.has("browser-recipient-remote/t3")).toBe(false);
+  click(view, "browser-recipient-t1");
+  openMenuClose(view);
+  render(view);
+  expect(renderedLabels.get("browser-send-note")).toBe("Send note to Studio");
+  expect(view.noteInput.value().replaceAll("\uFFFC", "")).toBe("Use a stronger border.");
   expect(sends).toEqual([]);
   click(view, "browser-send-note");
-  expect(render(view).has("Sending…")).toBe(true);
-  expect(clickHandlers.has("browser-send-note")).toBe(false);
   await tasks.at(-1);
-  expect(sends).toHaveLength(1);
-  expect(sends[0].slice(0, 2)).toEqual(["send", "t2"]);
+  expect(sends[0].slice(0, 2)).toEqual(["send", "t1"]);
   expect(sends[0][2]).toContain("Use a stronger border.");
-  expect(sends[0][2]).toContain("#action");
-  expect(sends[0][2]).toContain("C:/scratch/action.png");
-  expect(sends[0][2]).not.toContain("Use less padding.");
-  expect(view.pins()).toHaveLength(1);
   expect(view.draft).toBeNull();
-  expect(render(view).has("Note sent to Codex.")).toBe(true);
 });
 
 test("direct send failure keeps the draft and permits an explicit retry", async () => {
   const view = open();
-  draftNote(view);
+  liveDraft(view);
   sendCode = 1;
   click(view, "browser-send-note");
   await tasks.at(-1);
   expect([...render(view)].join(" ")).toContain("agent is gone");
-  expect(view.noteInput.value()).toBe("Use less padding.");
+  expect(view.noteInput.value().replaceAll("\uFFFC", "")).toBe("Use less padding.");
   expect(view.pins()).toEqual([]);
   expect(view.draft.pin.selector).toBe("#action");
   sendCode = 0;
@@ -284,6 +649,7 @@ test("direct send failure keeps the draft and permits an explicit retry", async 
   await tasks.at(-1);
   expect(sends).toHaveLength(2);
   expect(sends[1]).toEqual(sends[0]);
+  expect(groupRequests).toHaveLength(1);
   expect(view.draft).toBeNull();
 });
 
@@ -291,10 +657,11 @@ test("two tabs retain recipients, drafts and queues without cross-tab delivery",
   const view = open();
   const a = view.tab;
   pick(view);
-  click(view, "browser-recipient");
-  click(view, "browser-recipient-t1");
+  choose(view, "t1");
+  openMenu(view, "queue");
   expect(render(view).has("Send queued note to t1")).toBe(false);
   expect(renderedText.has("Assign 1 queued note to t1")).toBe(true);
+  if (view.page.inspecting) openMenu(view, "queue");
   click(view, "browser-assign-notes");
   render(view);
   const sendFromA = clickHandlers.get("browser-send")!;
@@ -312,10 +679,10 @@ test("two tabs retain recipients, drafts and queues without cross-tab delivery",
   await tasks.at(-1);
   expect(sends[0].slice(0, 2)).toEqual(["send", "t1"]);
   expect(sends[0][2]).not.toContain("Only tab B.");
-  focusedAddress = "t1";
   view.selectTab(b, cx);
-  expect(view.noteInput.value()).toBe("Only tab B.");
-  expect(render(view).has("Send note to t2")).toBe(true);
+  expect(view.noteInput.value().replaceAll("\uFFFC", "")).toBe("Only tab B.");
+  render(view);
+  expect(renderedLabels.get("browser-send-note")).toBe("Send note to t2");
   click(view, "browser-send-note");
   await tasks.at(-1);
   expect(sends[1].slice(0, 2)).toEqual(["send", "t2"]);
@@ -339,23 +706,25 @@ test("Enter sends an eligible draft, Shift+Enter writes a line, and failure is r
   draftNote(view, "");
   noteKey(view, "enter");
   expect(sends).toEqual([]);
-  expect(view.noteInput.value()).toBe("");
-  view.noteInput.set_value("First line.");
+  expect(view.noteInput.value().replaceAll("\uFFFC", "")).toBe("");
+  view.noteInput.writeText("First line.");
   noteKey(view, "shift-enter");
   expect(sends).toEqual([]);
-  expect(view.noteInput.value()).toBe("First line.\n");
-  view.noteInput.set_value(view.noteInput.value() + "Second line.");
+  expect(view.noteInput.value().replaceAll("\uFFFC", "")).toBe("First line.\n");
+  view.noteInput.replace("Second line.");
+  openMenu(view, "composer");
   click(view, "browser-recipient");
   noteKey(view, "enter");
   expect(sends).toEqual([]);
   view.key({ key: "escape", modifiers: {} }, cx);
+  openMenuClose(view);
   expect(view.draft).not.toBeNull();
   sendCode = 1;
   noteKey(view, "enter");
   await tasks.at(-1);
   expect(sends[0][1]).toBe("t2");
   expect(sends[0][2]).toContain("First line.\nSecond line.");
-  expect(view.noteInput.value()).toBe("First line.\nSecond line.");
+  expect(view.noteInput.value().replaceAll("\uFFFC", "")).toBe("First line.\nSecond line.");
   sendCode = 0;
   noteKey(view, "enter");
   await tasks.at(-1);
@@ -371,9 +740,11 @@ test("saved legacy notes keep evidence and require explicit assignment before se
   expect(view.pins()).toHaveLength(1);
   render(view);
   expect(clickHandlers.has("browser-send")).toBe(false);
+  if (view.page.inspecting) openMenu(view, "queue");
   click(view, "browser-review");
   click(view, "browser-copy-draft");
   expect(copies[0]).toContain("C:/scratch/old.png");
+  if (view.page.inspecting) openMenu(view, "queue");
   click(view, "browser-assign-notes");
   expect(sends).toEqual([]);
   click(view, "browser-send");
@@ -399,6 +770,7 @@ test("a closed tab's failed in-flight queue cannot be assigned until its send se
   expect(view.pins()).toHaveLength(1);
   render(view);
   expect(clickHandlers.has("browser-send")).toBe(false);
+  if (view.page.inspecting) openMenu(view, "queue");
   click(view, "browser-assign-notes");
   expect(sends).toHaveLength(1);
   expect(sends[0][1]).toBe("t2");
@@ -410,9 +782,11 @@ test("a closed tab's failed in-flight queue cannot be assigned until its send se
   expect(view.pins()).toEqual([]);
 });
 
-test("a restarted preview can recover saved evidence without claiming its old tab's delivery", () => {
+test("a restarted preview can recover saved evidence without claiming its old tab's delivery", async () => {
   const first = open();
+  first.receive({ event: "state", data: state }, cx);
   pick(first);
+  await tasks.at(-1);
   sessionStorage.setItem("browser.tabs", "null");
   focusedAddress = "t1";
   const view = open();
@@ -421,15 +795,17 @@ test("a restarted preview can recover saved evidence without claiming its old ta
   expect(view.pins()).toHaveLength(1);
   render(view);
   expect(clickHandlers.has("browser-send")).toBe(false);
+  if (view.page.inspecting) openMenu(view, "queue");
   click(view, "browser-review");
   click(view, "browser-copy-draft");
-  expect(copies[0]).toContain("C:/scratch/action.png");
+  expect(copies[0]).toContain(crop().path);
   expect(sends).toEqual([]);
 });
 
 test("recipient and queue rows have non-shrinking height inside a bounded viewport", () => {
   const view = open();
   view.page.inspecting = true;
+  openMenu(view, "settings");
   click(view, "browser-recipient");
   render(view);
   expect(renderedSizing.get("browser-recipient-list")).toMatchObject({ h: 58, flex_none: true, overflow_y_scrollbar: true });
@@ -439,7 +815,10 @@ test("recipient and queue rows have non-shrinking height inside a bounded viewpo
   expect(renderedSizing.get("browser-recipient-list")?.h).toBe(110);
   click(view, "browser-recipient-t1");
   draftNote(view);
-  click(view, "browser-note-add");
+  openMenu(view, "composer");
+  click(view, "browser-note-queue-menu");
+  render(view);
+  openMenu(view, "queue");
   render(view);
   expect(renderedSizing.get("browser-pin-list")).toMatchObject({ h: 28, flex_none: true });
   expect(renderedSizing.get(view.pins()[0].id)).toMatchObject({ h: 27, flex_none: true });
@@ -457,13 +836,13 @@ test("the editor beside an element keeps the recipient and direct send together"
   view.receive({ event: "selection", data: { kind: "pick", viewport: view.previewSize,
     element: { selector: "#action", tag: "button", rect: { x: 70, y: 110, width: 120, height: 32 } },
   } }, cx);
-  view.noteInput.set_value("Make the label bolder.");
-  expect(render(view).has("Send note to t2")).toBe(true);
+  view.noteInput.writeText("Make the label bolder.");
+  render(view);
+  expect(renderedLabels.get("browser-send-note")).toBe("Send note to t2");
   expect(renderedIds.has("browser-anchored-editor")).toBe(true);
-  expect(parseFloat(String(renderedSizing.get("browser-anchored-editor")?.h)) / 100 * view.previewSize.height).toBeGreaterThan(145);
-  expect(renderedSizing.get("browser-anchor-scroll")).toMatchObject({ size_full: true, flex_none: true, overflow_y_scrollbar: true });
-  expect(clickHandlers.has("browser-recipient")).toBe(true);
-  expect(clickHandlers.has("browser-note-add")).toBe(true);
+  expect(parseFloat(String(renderedSizing.get("browser-anchored-editor")?.h)) / 100 * view.previewSize.height).toBeLessThan(78);
+  expect(renderedIds.has("browser-recipient")).toBe(false);
+  expect(renderedIds.has("browser-note-add")).toBe(false);
   expect(sends).toEqual([]);
   click(view, "browser-send-note");
   await tasks.at(-1);
@@ -485,7 +864,7 @@ test("the same editor follows anchor geometry and clears on Escape without exiti
   expect(renderedIds.has("browser-anchored-editor")).toBe(false);
   update("pick");
   const draft = view.draft;
-  view.noteInput.set_value("Keep the note while moving.");
+  view.noteInput.writeText("Keep the note while moving.");
   update("leave");
   render(view);
   expect(renderedIds.has("browser-anchored-editor")).toBe(true);
@@ -497,7 +876,7 @@ test("the same editor follows anchor geometry and clears on Escape without exiti
   render(view);
   expect(renderedIds.has("browser-anchored-editor")).toBe(true);
   expect(view.draft).toBe(draft);
-  expect(view.noteInput.value()).toBe("Keep the note while moving.");
+  expect(view.noteInput.value().replaceAll("\uFFFC", "")).toBe("Keep the note while moving.");
   view.key({ key: "escape", modifiers: {} }, cx);
   await tasks.at(-1);
   expect(calls.at(-1)).toEqual({ method: "pointer", params: { kind: "clear", x: 0, y: 0 } });
@@ -522,12 +901,12 @@ test("text entered while the previous version is sending stays in a draft", asyn
   const view = open();
   draftNote(view);
   click(view, "browser-send-note");
-  view.noteInput.set_value("This edit has not been sent.");
+  view.noteInput.writeText("This edit has not been sent.");
   await tasks.at(-1);
   expect(sends[0][2]).toContain("Use less padding.");
   expect(sends[0][2]).not.toContain("This edit has not been sent.");
   expect(view.draft).not.toBeNull();
-  expect(view.noteInput.value()).toBe("This edit has not been sent.");
+  expect(view.noteInput.value().replaceAll("\uFFFC", "")).toBe("This edit has not been sent.");
   expect([...render(view)].join(" ")).toContain("Your newer edit is still a draft.");
 });
 
@@ -535,18 +914,18 @@ test("an unavailable recipient leaves copy and queue usable without submitting",
   const view = open();
   entries = [{ address: "remote/t1", space: "project", program: { name: "Remote" }, tab_name: "Remote" }];
   draftNote(view);
-  expect([...render(view)].join(" ")).toContain("Start a local agent in this space");
+  expect([...render(view)].join(" ")).toContain("No local recipient");
   expect(clickHandlers.has("browser-send-note")).toBe(false);
+  openMenu(view, "composer");
   click(view, "browser-copy-note");
   expect(copies[0]).toContain("Use less padding.");
   expect(copies[0]).toContain("C:/scratch/action.png");
-  click(view, "browser-note-add");
+  openMenu(view, "composer");
+  click(view, "browser-note-queue-menu");
   expect(view.pins()).toHaveLength(1);
   expect(sends).toEqual([]);
   entries.push({ address: "t3", space: "project", tab_name: "Builder", program: { name: "Builder" } });
-  expect([...render(view)].join(" ")).toContain("t2 is unavailable");
-  click(view, "browser-recipient");
-  click(view, "browser-recipient-t3");
+  openMenu(view, "queue");
   expect([...render(view)].join(" ")).toContain("Builder");
   expect(clickHandlers.has("browser-send")).toBe(false);
   click(view, "browser-assign-notes");
@@ -558,6 +937,7 @@ test("an unavailable recipient leaves copy and queue usable without submitting",
 test("a dismissed recipient or a stale send control cannot submit to a different agent or space", () => {
   const view = open();
   draftNote(view);
+  choose(view, "t2");
   render(view);
   const send = clickHandlers.get("browser-send-note")!;
   expect(send).toBeDefined();
@@ -569,12 +949,12 @@ test("a dismissed recipient or a stale send control cannot submit to a different
   entries = entries.filter((entry) => entry.space !== "project" || entry.address !== "t2");
   withCallContext((cx) => send({}, cx));
   expect(sends).toEqual([]);
-  expect([...render(view)].join(" ")).toContain("Choose another local agent");
+  expect([...render(view)].join(" ")).toContain("Note not sent to t2");
   expect(clickHandlers.has("browser-send-note")).toBe(false);
-  click(view, "browser-recipient");
-  click(view, "browser-recipient-t1");
-  expect(render(view).has("Send note to t1")).toBe(true);
-  expect(view.noteInput.value()).toBe("Use less padding.");
+  choose(view, "t1");
+  render(view);
+  expect(renderedLabels.get("browser-send-note")).toBe("Send note to t1");
+  expect(view.noteInput.value().replaceAll("\uFFFC", "")).toBe("Use less padding.");
 });
 
 test("a full queue permits a direct note without overwriting queued notes", async () => {
@@ -594,8 +974,10 @@ test("queued notes keep an explicit count and send together only with the batch 
   draftNote(view, "First change.");
   view.noteInput.listeners.get("submit")!({ secondary: true }, cx);
   draftNote(view, "Second change.");
-  click(view, "browser-note-add");
-  expect(render(view).has("Send 2 queued notes to t2")).toBe(true);
+  openMenu(view, "composer");
+  click(view, "browser-note-queue-menu");
+  expect(render(view).has("2")).toBe(true);
+  expect(renderedLabels.get("browser-send")).toBe("Send queued notes to t2");
   expect(sends).toEqual([]);
   click(view, "browser-send");
   await tasks.at(-1);
@@ -611,7 +993,8 @@ test("a reopened queue sends to the displayed agent even if focus shifts before 
   pick(first);
   focusedAddress = "t1";
   const view = open();
-  expect(render(view).has("Send queued note to t2")).toBe(true);
+  expect(render(view).has("1")).toBe(true);
+  expect(renderedLabels.get("browser-send")).toBe("Send queued notes to t2");
   const send = clickHandlers.get("browser-send")!;
   withCallContext((cx) => send({}, cx));
   await tasks.at(-1);
@@ -659,12 +1042,12 @@ test("closing hides the stock panel or closes just the Browser fallback tab", ()
   expect(commands.at(-1)).toEqual({ name: "tab.close", args: undefined });
 });
 
-test("a chosen agent that disappears is not silently replaced, and notes stay in their space", () => {
+test("a chosen agent that disappears is not silently replaced, and notes stay in their space", async () => {
   const view = open();
   view.receive({ event: "state", data: state }, cx);
   pick(view);
-  click(view, "browser-recipient");
-  click(view, "browser-recipient-t1");
+  await tasks.at(-1);
+  choose(view, "t1");
   expect(view.recipient().address).toBe("t1");
   entries = entries.filter(({ address }) => address !== "t1");
   render(view);
@@ -678,8 +1061,7 @@ test("a chosen agent that disappears is not silently replaced, and notes stay in
   activeSpace = "project";
   expect(view.pins()).toHaveLength(1);
   expect(view.recipient()).toBeNull();
-  click(view, "browser-recipient");
-  click(view, "browser-recipient-t2");
+  choose(view, "t2");
   expect(view.recipient()?.address).toBe("t2");
 });
 
@@ -690,30 +1072,51 @@ test("a native drag makes a queued region screenshot without sending", async () 
   click(view, "browser-inspect");
   await tasks.at(-1);
   expect(calls.at(-1)).toEqual({ method: "inspect", params: { enabled: true } });
+  openMenu(view, "settings");
   click(view, "browser-region");
   expect(regionMode).toEqual([true]);
   const rect = { x: 12, y: 21, width: 220, height: 94 };
   view.receive({ event: "region", data: { rect } }, cx);
   await tasks.at(-1);
   expect(calls.at(-1)).toEqual({ method: "screenshot", params: { rect } });
-  view.noteInput.set_value("Crop this region.");
-  click(view, "browser-note-add");
+  view.noteInput.writeText("Crop this region.");
+  openMenu(view, "composer");
+  click(view, "browser-note-queue-menu");
   expect(view.pins()[0]).toMatchObject({kind: "region", rect, screenshot: "C:/scratch/region.png", note: "Crop this region."});
   expect(sends).toEqual([]);
+});
+
+test("a failed region capture leaves a note with bounds and no image", async () => {
+  const view = open();
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  bridgeError = new Error("No screenshot available");
+  const rect = { x: 12, y: 21, width: 220, height: 94 };
+  view.receive({ event: "region", data: { rect, implicit: true } }, cx);
+  await tasks.at(-1);
+  view.noteInput.writeText("Line up this section.");
+  click(view, "browser-send-note");
+  await tasks.at(-1);
+  expect(groupRequests).toEqual([]);
+  expect(submitted[0][0]).toMatchObject({ kind: "region", rect, note: "Line up this section." });
+  expect(screenshotPaths(submitted[0])).toEqual([]);
 });
 
 test("an edited queued region can be sent directly without consuming another queued note", async () => {
   const view = open();
   view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  openMenu(view, "settings");
   click(view, "browser-region");
   const rect = { x: 12, y: 21, width: 220, height: 94 };
   view.receive({ event: "region", data: { rect } }, cx);
   await tasks.at(-1);
-  view.noteInput.set_value("Unedited crop.");
-  click(view, "browser-note-add");
+  view.noteInput.writeText("Unedited crop.");
+  openMenu(view, "composer");
+  click(view, "browser-note-queue-menu");
   pick(view);
+  await tasks.at(-1);
+  openMenu(view, "queue");
   click(view, "browser-edit-" + view.pins()[0].id);
-  view.noteInput.set_value("Crop just the label.");
+  view.noteInput.writeText("Crop just the label.");
   click(view, "browser-send-note");
   await tasks.at(-1);
   expect(sends[0][2]).toContain("Crop just the label.");
@@ -726,19 +1129,28 @@ test("edit, copy an individual draft without submitting, then send just that not
   const view = open();
   view.receive({ event: "state", data: state }, cx);
   pick(view);
+  await tasks.at(-1);
   pick(view);
+  await tasks.at(-1);
   const id = view.pins()[0].id;
+  openMenu(view, "queue");
   click(view, "browser-edit-" + id);
-  view.noteInput.set_value("Discard this edit.");
-  click(view, "browser-note-cancel");
+  view.noteInput.writeText("Discard this edit.");
+  openMenu(view, "composer");
+  click(view, "browser-note-discard");
   expect(view.pins()[0].note).toBe("Use less padding.");
+  openMenu(view, "queue");
   click(view, "browser-edit-" + id);
-  view.noteInput.set_value("Change only this one.");
-  click(view, "browser-note-add");
+  view.noteInput.writeText("Change only this one.");
+  openMenu(view, "composer");
+  click(view, "browser-note-queue-menu");
+  openMenu(view, "queue");
   click(view, "browser-select-" + id);
   click(view, "browser-note-all");
   expect(view.batch()).toHaveLength(2);
+  openMenu(view, "queue");
   click(view, "browser-select-" + id);
+  if (view.page.inspecting) openMenu(view, "queue");
   click(view, "browser-review");
   click(view, "browser-copy-draft");
   expect(copies[0]).toContain("Change only this one.");

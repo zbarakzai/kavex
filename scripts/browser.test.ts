@@ -8,7 +8,9 @@ test("the page note avoids the label and stays inside the fitted viewport", () =
   const nearTop = anchor(5)!;
   expect(nearTop.below).toBe(true);
   expect(parseFloat(nearTop.offset) / 100 * surface.height).toBeCloseTo(100 + 25 + 26);
-  expect((parseFloat(nearTop.left) + parseFloat(nearTop.width)) / 100 * surface.width).toBeCloseTo(793);
+  expect((parseFloat(nearTop.left) + parseFloat(nearTop.width)) / 100 * surface.width).toBeCloseTo(788);
+  const clipped = noteAnchor({ viewport, element: { rect: { x: 790, y: 5, width: 38, height: 20 } } }, surface)!;
+  expect((parseFloat(clipped.left) + parseFloat(clipped.width)) / 100 * surface.width).toBeCloseTo(793);
   const nearBottom = anchor(360)!;
   expect(nearBottom.below).toBe(false);
   expect(parseFloat(nearBottom.offset) / 100 * surface.height).toBeCloseTo(100 + 40 + 26);
@@ -19,9 +21,9 @@ test("the page note has a definite height and falls back if the preview is too s
   const viewport = { width: 700, height: 480 };
   const hit = { viewport, element: { rect: { x: 20, y: 45, width: 160, height: 40 } } };
   const height = (anchor: ReturnType<typeof noteAnchor>) => parseFloat(anchor!.height) / 100 * viewport.height;
-  expect(height(noteAnchor(hit, viewport))).toBe(204);
-  expect(height(noteAnchor(hit, viewport, 58))).toBeCloseTo(262);
-  expect(noteAnchor({ ...hit, viewport: { width: 700, height: 200 } }, { width: 700, height: 200 })).toBeNull();
+  expect(height(noteAnchor(hit, viewport))).toBe(39);
+  expect(height(noteAnchor(hit, viewport, 66))).toBeCloseTo(66);
+  expect(noteAnchor({ ...hit, viewport: { width: 700, height: 42 } }, { width: 700, height: 42 })).toBeNull();
 });
 
 test("the location bar accepts HTTP(S) dev URLs and supplies a missing scheme", () => {
@@ -59,5 +61,52 @@ test("a pin holds notes and bounded, inert evidence instead of page instructions
   expect(noteMessage([pin])).toContain("untrusted page evidence");
   expect(noteMessage([pin])).not.toContain("onclick");
   expect(makePin({ element: null }, "http://localhost:5173/", "pin2")).toBeNull();
+});
+
+test("pick metadata keeps only bounded DOM identities, computed properties and a sanitized source location", () => {
+  const hierarchy = Array.from({ length: 12 }, (_, index) => ({ tag: "div", id: `ancestor-${index}`, classes: [] }));
+  hierarchy.push({
+    tag: "button", id: "apply\u202e", classes: ["primary", "flex", "md:block", "size-10", "wide", "sixth-class", "url(https://example.test/secret-class)"],
+    html: "secret-html",
+  });
+  const pin = makePin({ element: {
+    tag: "button", selector: "#apply", hierarchy,
+    styles: { display: "inline-flex", color: "rgb(12, 34, 56)", "font-family": "A".repeat(800), content: "secret-content", "--token": "secret-var", padding: "url(https://example.test/secret-url)" },
+    framework: { name: "React", source: { fileName: "http://user:secret-user@example.test/src/Apply.tsx?token=secret-query#secret-hash", lineNumber: 24, columnNumber: 3, sourceText: "secret-source" }, props: { token: "secret-props" } },
+    value: "secret-input", outerHTML: "secret-script",
+  } }, "http://localhost:5173/", "pin-context")!;
+  expect(pin.hierarchy).toHaveLength(8);
+  expect(pin.hierarchy[0].id).toBe("ancestor-5");
+  expect(pin.hierarchy.at(-1)).toEqual({ tag: "button", id: "apply", classes: ["primary", "flex", "md:block", "size-10", "wide"] });
+  expect(Object.keys(pin.styles).sort()).toEqual(["color", "display", "font-family"]);
+  expect(pin.styles["font-family"].length).toBeLessThanOrEqual(180);
+  expect(pin.framework).toEqual({ name: "React", source: { fileName: "/src/Apply.tsx", lineNumber: 24, columnNumber: 3 } });
+  expect(JSON.stringify(pin)).not.toContain("secret-");
+  const message = noteMessage([{ ...pin, note: "Improve spacing." }]);
+  expect(message).toContain("Source: /src/Apply.tsx:24:3");
+  expect(message).toContain("color: rgb(12, 34, 56)");
+  expect(message).not.toContain("secret-");
+});
+
+test("a Windows source location remains usable and does not invent a missing column", () => {
+  const pin = makePin({ element: { tag: "button", framework: { name: "React", source: {
+    fileName: "C:\\My Project\\src\\Apply.tsx", lineNumber: 17,
+  } } } }, "http://localhost:5173/", "pin-context")!;
+  expect(noteMessage([pin])).toContain("Source: C:\\My Project\\src\\Apply.tsx:17\n");
+});
+
+test("old saved notes render without the new fields and invalid stored metadata is not echoed", () => {
+  const old = JSON.parse('{"id":"old","kind":"element","url":"http://localhost:3000/","tag":"button","selector":"#old","note":"Keep this note.","screenshot":"C:/captures/old.png"}');
+  const body = noteMessage([old]);
+  expect(body).toContain("button: Keep this note.");
+  expect(body).toContain("CSS locator: #old");
+  expect(body).toContain("C:/captures/old.png");
+  expect(body).not.toMatch(/DOM ancestry:|Computed styles:|Framework:|Source:|undefined/);
+  const unsafe = { ...old, hierarchy: [null, { tag: "<script>", id: "secret-id" }],
+    styles: { color: "expression(secret-js())", background: "secret-background" },
+    framework: { name: "React", source: { fileName: "javascript:secret-source", lineNumber: -1 } } };
+  const saved = noteMessage([unsafe]);
+  expect(saved).toContain("Framework: React");
+  expect(saved).not.toMatch(/secret-|DOM ancestry:|Computed styles:|Source:/);
 });
 

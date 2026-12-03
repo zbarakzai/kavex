@@ -339,26 +339,27 @@ a lost server at the same URL.
 Use **Restart preview** if the browser helper stops responding. **Console** and
 **Network** show recent entries on demand. Network shows metadata, not bodies or headers.
 
-**Design mode** outlines and labels the element on the page. Click or press
-Enter to select it without activating the page. Up and Down move between a
-nested element and its parent. Scroll normally, or hold Space for ordinary page
-pointer input. The note opens beside the selection when there is room.
-Drag to capture part of the page instead, or use the **Region** button.
-The **To** row names the local recipient for this tab in this space. A fresh
-tab defaults to the focused local agent when available. **Change recipient**
-or **Choose recipient** lets you pick a local agent without sending.
-Write a note and choose **Send note to …**, or press Enter in the note editor
-when sending is available. Shift+Enter adds a line. Use **Queue note** to save
-for later. The queue holds up to ten notes per space across Browser tabs.
-Use the pencil or cross to edit or remove a note. Select one note or **All
-notes**, then use **Send queued note** or **Send … queued notes** for notes
-assigned to this tab and recipient. Changing the recipient doesn't move queued
-notes. Use **Assign … to …** to move selected notes before sending them separately.
-The message includes the note, bounded DOM evidence when selecting an element,
-and a local PNG file path when captured. **Review draft** and **Copy draft** let
-you paste into the agent yourself. Nothing is sent on selection, queueing,
-reviewing or copying. A failed send keeps the notes.
-Escape dismisses the active edit or Design mode before returning focus to the agent.
+**Design mode** opens a compact blue annotation bar. Click an element to
+write a comment beside it, or drag to capture a region. Plain click replaces
+the pick in an empty comment and toggles it once you've typed. Shift-click
+always toggles. Alt/Option-click in an open comment adds without removing.
+New chips appear at the caret. Click a chip and press Backspace or Delete to
+remove it. Hold Space to use the page. Escape closes the active menu or draft
+before leaving Design Mode.
+
+Enter or the send arrow sends the comment to the named local agent.
+Shift+Enter adds a line. Turn on **Batch edits** to have Enter or **+** save a
+numbered pin instead. Click a pin to reopen it, or use the counted **Send**
+button and its dropdown to inspect, assign, or send queued notes. The dropdown
+opens the queue without sending. Changing the recipient doesn't move queued
+notes. The annotation settings provide recipient selection and browser recovery.
+Feedback reaches one bound agent in one turn, with ordered comments and DOM
+evidence. Each element note gets one crop of its selected elements when filed,
+if available. Batch Send uses the saved image. A verified, loaded local Codex
+app-server thread gets PNG attachments.
+Safe text sends include local PNG references instead. Use **Copy draft** if
+the active prompt cannot be addressed safely. Failures keep your notes. If
+delivery was not confirmed, check the agent before resending.
 
 Agents can use `kavex browser list` to find selected localhost tabs in visible
 Browser panels, then `kavex browser state`, `kavex browser snapshot`,

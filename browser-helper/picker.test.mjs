@@ -7,11 +7,14 @@ import { test } from 'node:test'
 import { setTimeout as wait } from 'node:timers/promises'
 import { createContext, runInContext } from 'node:vm'
 import { PageContext } from './page-context.mjs'
+import { makePin, noteMessage, withFilingScreenshot } from '../defaults/mods/browser/state.js'
 
-async function fixture(t) {
+async function fixture(t, react = false) {
   const profile = await mkdtemp(join(tmpdir(), 'kavex-picker-test-'))
+  const url = 'http://localhost/example'
   let viewport = { width: 480, height: 300 }
   let scroll = 0
+  let duringCrop
   const events = [], pageInput = []
   const element = (localName, id, parentElement, x, y, width, height) => {
     const node = {
@@ -24,9 +27,10 @@ async function fixture(t) {
   }
   const body = element('body', '', null, 0, 0, 500, 800)
   const container = element('button', 'outer', body, 20, 60, 180, 64)
-  const leaf = element('span', 'leaf', container, 40, 80, 45, 24)
-  const world = createContext({ CSS: { escape: text => text }, getComputedStyle: () => ({ visibility: 'visible' }), document: {
-    body,
+  let leaf = element('span', 'leaf', container, 40, 80, 45, 24)
+  const world = createContext({ CSS: { escape: text => text }, scrollX: 0, scrollY: 0,
+    getComputedStyle: () => ({ visibility: 'visible', getPropertyValue: name => name === 'display' ? 'block' : '' }), document: {
+    body, documentElement: body,
     elementFromPoint: (x, y) => [leaf, container].find(el => {
       const r = el.getBoundingClientRect()
       return el.isConnected && x >= r.x && x < r.x + r.width && y >= r.y && y < r.y + r.height
@@ -34,8 +38,10 @@ async function fixture(t) {
     querySelector: selector => [leaf, container].find(el => selector === '#' + el.id),
   } })
   const page = Object.assign(new EventEmitter(), {
+    url: () => url,
     viewportSize: () => viewport, setViewportSize: async v => { viewport = v }, isClosed: () => false,
     screenshot: async ({ clip }) => {
+      if (clip) duringCrop?.()
       const png = Buffer.alloc(24)
       png.writeUInt32BE(clip?.width ?? viewport.width, 16)
       png.writeUInt32BE(clip?.height ?? viewport.height, 20)
@@ -44,7 +50,7 @@ async function fixture(t) {
     mouse: {
       move: async () => {}, click: async () => pageInput.push('click'),
       down: async () => pageInput.push('down'), up: async () => pageInput.push('up'),
-      wheel: async (_x, y) => { scroll += y },
+      wheel: async (_x, y) => { scroll += y; world.scrollY = scroll },
     },
     keyboard: { press: async () => pageInput.push('press'), insertText: async () => pageInput.push('text') },
   })
@@ -52,15 +58,35 @@ async function fixture(t) {
   const cdp = { send: async (method, params) => {
     if (method === 'Page.getFrameTree') return { frameTree: { frame: { id: 'main' } } }
     if (method === 'Page.createIsolatedWorld') return { executionContextId: 1 }
+    if (method === 'DOM.describeNode') return { node: { backendNodeId: 1 } }
+    if (method === 'DOM.resolveNode') return { object: { objectId: 'main-node' } }
+    if (method === 'Runtime.releaseObjectGroup') return {}
+    if (method === 'Runtime.getProperties') {
+      const value = (name, value) => ({ name, isOwn: true, value })
+      const properties = {
+        'main-node': [value('__reactFiber$fixture', { objectId: 'fiber' })],
+        fiber: [value('tag', { type: 'number', value: 5 }), value('_debugSource', { objectId: 'source' })],
+        source: [value('fileName', { type: 'string', value: '/src/Button.tsx' }), value('lineNumber', { type: 'number', value: 24 }), { name: 'columnNumber', isOwn: true, get: { type: 'function' } }],
+      }
+      return { result: properties[params.objectId] }
+    }
     world.args = params.arguments[0].value
-    return { result: { value: await runInContext(`(${params.functionDeclaration})(args)`, world) } }
+    const result = await runInContext(`(${params.functionDeclaration})(args)`, world)
+    return { result: react && params.returnByValue === false && result ? { objectId: 'isolated-node' } : { value: result } }
   } }
+  const overlays = []
   const view = new PageContext(page, cdp, profile, (event, data) => {
     if (event === 'selection') events.push(JSON.parse(JSON.stringify(data)))
+    if (event === 'annotations') overlays.push(JSON.parse(JSON.stringify(data)))
     return true
   })
   t.after(async () => { view.dispose(); await rm(profile, { recursive: true, force: true }) })
-  return { view, page, events, pageInput, leaf }
+  return {
+    view, page, url, events, overlays, pageInput, leaf,
+    duringCrop: hook => { duringCrop = hook },
+    replaceRoot: () => { world.document.documentElement = {} },
+    replaceLeaf: () => { leaf.isConnected = false; leaf = element('em', 'leaf', container, 44, 80, 45, 24) },
+  }
 }
 
 async function eventually(check) {
@@ -133,11 +159,142 @@ test('leave, navigation and visibility never revive geometry from an old page or
   await pointer('click')
   assert.equal(events.at(-1).kind, 'pick')
   page.emit('framenavigated', page.mainFrame())
-  view.clearPick() // The controller's main-frame navigation handler.
   assert.equal(events.at(-1).kind, 'clear')
   await pointer('click')
   view.visibility(false)
   view.visibility(true)
   await wait(160)
   assert.equal(events.at(-1).kind, 'clear')
+})
+
+test('Shift picks keep independent live targets and the UI can retain their numbered pins', async t => {
+  const { view, url, overlays, pageInput, replaceRoot } = await fixture(t)
+  view.inspect(true)
+  view.visibility(true)
+  const click = (x, modifiers = []) => view.pointer({ kind: 'click', x, y: 90, modifiers })
+  const first = await click(50)
+  const second = await click(125, ['shift'])
+  assert.match(first.id, /^[-\w]+$/)
+  assert.notEqual(second.id, first.id)
+  assert.equal(second?.additive, true)
+  assert.equal(second.element.selector, '#outer')
+  assert.equal(first.additive, false)
+  assert.deepEqual(Array.from(first.element.hierarchy, node => node.tag), ['body', 'button', 'span'])
+  assert.equal(second.element.styles.display, 'block')
+  assert.equal(second.element.framework, undefined)
+  assert.ok(first.screenshot && second.screenshot)
+  assert.deepEqual(pageInput, [])
+  const selected = [first.element, second.element]
+  const pins = selected.map(({ selector, rect }, i) => ({ id: `p${i}`, number: i + 1, selector, rect, kind: 'element' }))
+  await view.annotations({ selected, pins, url })
+  assert.deepEqual(overlays.at(-1).selected.map(item => item.selector), ['#leaf', '#outer'])
+  const seen = overlays.length
+  await view.annotations({ selected, pins, url })
+  assert.equal(overlays.length, seen + 1)
+  await view.pointer({ kind: 'wheel', x: 50, y: 90, deltaY: 24 })
+  await eventually(() => overlays.at(-1).selected[0]?.rect.y === 56)
+  assert.deepEqual(overlays.at(-1).pins.map(item => [item.id, item.number, item.rect.y]), [['p0', 1, 56], ['p1', 2, 36]])
+  await view.resize(380, 260)
+  await eventually(() => overlays.at(-1).pins[0]?.rect.x === 80)
+  replaceRoot()
+  await eventually(() => overlays.at(-1).pins.length === 0 && overlays.at(-1).selected.length === 0)
+  await view.annotations({ selected, pins, url })
+  assert.deepEqual(overlays.at(-1).pins, [])
+})
+
+test('managed selection replaces on plain click without retargeting an existing pin', async t => {
+  const { view, url, overlays, replaceLeaf } = await fixture(t)
+  view.inspect(true)
+  view.visibility(true)
+  const click = x => view.pointer({ kind: 'click', x, y: 90 })
+  const first = await click(50)
+  const pins = [{ ...first.element, id: 'original', number: 1, kind: 'element' }]
+  await view.annotations({ url, pins, selected: [first.element] })
+  const second = await click(125)
+  assert.equal(second?.element?.selector, '#outer')
+  await eventually(() => overlays.at(-1).selected[0]?.selector === '#outer')
+  assert.equal(overlays.at(-1).selected.length, 1)
+  replaceLeaf()
+  await eventually(() => overlays.at(-1).pins.length === 0)
+  assert.equal(overlays.at(-1).nextNumber, 2)
+  const replacement = await click(50)
+  assert.equal(replacement.element.tag, 'em')
+  assert.notEqual(replacement.id, first.id)
+  await view.annotations({ url, pins, selected: [replacement.element] })
+  assert.deepEqual(overlays.at(-1).pins, [])
+})
+
+test('region pins track capture scroll and cannot be restored into a new document at the same URL', async t => {
+  const { view, url, page, overlays } = await fixture(t)
+  view.inspect(true)
+  view.visibility(true)
+  const rect = { x: 20, y: 50, width: 120, height: 70 }
+  const pins = [{ id: 'crop', number: 1, kind: 'region', rect }]
+  await view.screenshot(rect)
+  await view.pointer({ kind: 'wheel', x: 50, y: 90, deltaY: 24 })
+  await view.annotations({ url, pins, selected: [{ selector: '', rect }] })
+  assert.equal(overlays.at(-1).pins[0].rect.y, 26)
+  assert.equal(overlays.at(-1).selected[0].rect.y, 26)
+  await view.annotations({ url: url + '/stale', pins: [], selected: [] })
+  assert.equal(overlays.at(-1).pins[0].id, 'crop')
+  page.emit('framenavigated', page.mainFrame())
+  assert.deepEqual(overlays.at(-1).pins, [])
+  await view.annotations({ url, pins, selected: [] })
+  assert.deepEqual(overlays.at(-1).pins, [])
+})
+
+test('an Alt press survives release and the group screenshot crops live, viewport-clipped geometry', async t => {
+  const { view, url, pageInput, replaceLeaf } = await fixture(t)
+  view.inspect(true)
+  view.visibility(true)
+  const first = await view.pointer({ kind: 'click', x: 50, y: 90 })
+  await view.pointer({ kind: 'down', x: 125, y: 90, modifiers: ['alt'] })
+  const second = await view.pointer({ kind: 'up', x: 125, y: 90 })
+  assert.deepEqual(second?.modifiers, { shift: false, alt: true })
+  assert.equal(second.element.selector, '#outer')
+  assert.deepEqual(pageInput, [])
+  await view.pointer({ kind: 'wheel', x: 50, y: 90, deltaY: 70 })
+  const selected = [first, second].map(({ id, element }) => ({ selector: element.selector, selectionId: id }))
+  const screenshot = await view.screenshotSelection({ url, selected })
+  assert.equal(screenshot.width, 180)
+  assert.equal(screenshot.height, 54)
+  replaceLeaf()
+  await assert.rejects(view.screenshotSelection({ url, selected }), /no longer available/)
+})
+
+test('a pick carries ancestry, styles and explicit React source into a saved note message without reading accessors', async t => {
+  const { view, leaf, url } = await fixture(t, true)
+  leaf.parentElement.classList.push('toolbar')
+  leaf.classList.push('label', 'md:block')
+  view.inspect(true)
+  const pick = await view.pointer({ kind: 'click', x: 50, y: 90 })
+  assert.deepEqual(pick.element.framework, { name: 'React', source: { fileName: '/src/Button.tsx', lineNumber: 24 } })
+  const pin = makePin(pick, url, 'pin1')
+  const filed = withFilingScreenshot({ ...pin, note: 'Increase the hit area.', elements: [pin] }, pick.screenshot)
+  const saved = JSON.parse(JSON.stringify(filed))
+  assert.deepEqual(saved.elements[0].hierarchy.at(-1), { tag: 'span', id: 'leaf', classes: ['label', 'md:block'] })
+  const message = noteMessage([saved])
+  assert.ok(message.includes('DOM ancestry: body > button#outer.toolbar > span#leaf.label.md:block'))
+  assert.ok(message.includes('Computed styles: display: block'))
+  assert.ok(message.includes('Framework: React'))
+  assert.ok(message.includes('Source: /src/Button.tsx:24'))
+})
+
+test('a document replaced during automatic capture never produces a pick for the old element', async t => {
+  const { view, events, duringCrop, replaceRoot } = await fixture(t)
+  view.inspect(true)
+  duringCrop(replaceRoot)
+  const pick = await view.pointer({ kind: 'click', x: 50, y: 90 })
+  assert.equal(pick.element, null)
+  assert.equal(events.some(event => event.kind === 'pick'), false)
+})
+
+test('a failed screenshot still reports the selected element once for its chip', async t => {
+  const { view, events, duringCrop } = await fixture(t)
+  view.inspect(true)
+  duringCrop(() => { throw new Error('The screenshot timed out') })
+  const pick = await view.pointer({ kind: 'click', x: 50, y: 90 })
+  assert.equal(pick.element.selector, '#leaf')
+  assert.equal(pick.screenshot, null)
+  assert.deepEqual(events.filter(event => event.kind === 'pick').map(event => event.id), [pick.id])
 })

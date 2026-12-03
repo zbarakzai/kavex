@@ -153,21 +153,25 @@ Forward work within each tab. Closing a tab closes its page, and closing the
 last tab leaves a fresh blank tab. Hiding the panel keeps the live tabs. Kavex
 remembers the selected address after restarting, but not the tabs or history.
 
-Turn on **Design mode** to see an outline and label on the page. Point and click
-an element to describe the change beside it without activating its page action.
-Use Up and Down to walk between a nested element and its parent, or Enter to
-pick the highlight. Hold Space to interact with the page temporarily. Drag to
-capture a region instead, or use the **Region** button. The **To** row names
-the tab's local recipient. **Change recipient** or **Choose recipient** picks
-an agent without sending. In the note editor, choose **Send note to …** or
-press Enter when sending is available. Shift+Enter adds a line. **Queue note**
-saves for later. Select one queued note or **All notes** to review, assign, or
-send notes assigned to the current tab and recipient. Changing the recipient
-does not move queued notes. The message includes your notes, element evidence,
-and screenshot paths when available. **Review draft** and **Copy draft** let
-you paste and submit yourself instead.
-Escape dismisses the active edit or Design mode first. **Console** and **Network**
-show recent diagnostics. **Restart preview** recovers a broken browser session.
+**Design mode** opens an annotation bar. Click an element to write a comment
+beside it, or drag to capture a region. Plain click replaces an empty pick or
+toggles an element in a typed comment. Shift-click always toggles and Alt/Option
+adds without removing in an open comment. The chip goes at the caret. Click a
+chip and press Backspace or Delete to remove it. Hold Space to use the page.
+Escape closes the active menu or draft before leaving Design Mode.
+
+Enter or the send arrow sends the comment to the named local agent.
+Shift+Enter adds a line. Turn on **Batch edits** to have Enter or **+** save a
+numbered pin instead. Click a pin to reopen it, or use the counted **Send**
+button and its dropdown to inspect, assign, or send queued notes. The dropdown
+opens the queue without sending. Changing the recipient doesn't move queued
+notes. The annotation settings provide recipient selection and browser recovery.
+Each filed element note has at most one PNG crop, covering the combined visible
+bounds of its chips. Batch Send uses saved images, without retaking them. The
+note batch stays in a single turn. Loaded local Codex app-server sessions can
+receive PNG attachments. Safe text-only sends include local PNG paths.
+If automatic delivery is unavailable, use **Copy draft**. If delivery could
+not be confirmed, the draft stays and you should check the agent before retrying.
 
 To work with the selected localhost tab of a visible Browser panel, use `kavex browser list`
 and then `kavex browser state`, `kavex browser snapshot`, `kavex browser screenshot`,

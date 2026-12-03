@@ -1,6 +1,6 @@
 import { chromium } from 'playwright-core'
 import { randomUUID } from 'node:crypto'
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { PageContext, viewportSize } from './page-context.mjs'
 
@@ -9,9 +9,9 @@ const navigationTimeout = 12_000
 const popupTimeout = 5_000
 const knownMethods = new Set([
   'state', 'navigate', 'back', 'forward', 'reload', 'stop', 'restart', 'close', 'history', 'adopt',
-  'resize', 'visibility', 'pointer', 'key', 'text', 'inspect', 'pick', 'screenshot', 'snapshot', 'console', 'network',
+  'resize', 'visibility', 'pointer', 'key', 'text', 'inspect', 'pick', 'screenshot', 'snapshot', 'console', 'network', 'annotations',
 ])
-const localMethods = new Set([...knownMethods].filter(method => !['resize', 'visibility', 'adopt'].includes(method)))
+const localMethods = new Set([...knownMethods].filter(method => !['resize', 'visibility', 'adopt', 'annotations'].includes(method)))
 const manualNetworkActions = new Set(['navigate', 'back', 'forward', 'reload', 'restart', 'pointer', 'key'])
 
 function localUrl(value) {
@@ -109,6 +109,17 @@ export class BrowserController {
     if (this.#context) return this.#context
     if (!this.#starting) this.#starting = (async () => {
       await mkdir(this.#profile, { recursive: true, mode: 0o700 })
+      // The Browser mod cannot see the app's executable or environment. Leave
+      // it the runtime actually selected for this helper, including a bundled
+      // Node or KAVEX_BROWSER_NODE, without involving the page or Chromium.
+      const runtime = join(this.#profile, 'runtime.json')
+      const staging = `${runtime}.${process.pid}.tmp`
+      try {
+        await writeFile(staging, JSON.stringify({ node: process.execPath }), { mode: 0o600 })
+        await rename(staging, runtime)
+      } catch {
+        await rm(staging, { force: true }).catch(() => {})
+      }
       const context = await chromium.launchPersistentContext(join(this.#profile, 'chromium'), {
         headless: true,
         chromiumSandbox: true,
@@ -174,7 +185,7 @@ export class BrowserController {
       if (!mainNavigation(request)) return
       const url = request.url()
       if (tab.localOnly && !localUrl(url)) return
-      if (view.inspecting) view.clearPick()
+      view.resetDocument()
       tab.loading = true
       tab.requested = url
       tab.error = null
@@ -190,7 +201,6 @@ export class BrowserController {
     page.on('framenavigated', frame => {
       if (frame !== page.mainFrame()) return
       const url = frame.url()
-      if (tab.view.inspecting) tab.view.clearPick()
       if (url === 'about:blank' || /^https?:/i.test(url)) this.#save(id, url)
       this.#changed(tab)
     })
@@ -326,7 +336,9 @@ export class BrowserController {
       tab.loading = false
       this.#changed(tab)
     }
-    return this.#state(tab)
+    // The command can be followed immediately by annotations for the new
+    // document. Let the native surface leave its loading state first.
+    return this.#publishState(tab, await this.#state(tab))
   }
 
   async #close(tab) {
@@ -382,6 +394,17 @@ export class BrowserController {
     const startup = params.localStartup === true
     if (local && (!localMethods.has(method) || !existing || !this.#visible.has(id) || !localUrl(this.#tabUrl(existing)))) {
       throw new Error(localError)
+    }
+    // Annotation data is visual state of an already open human preview.
+    if (method === 'annotations') {
+      if (!existing || !this.#visible.has(id) || existing.loading || existing.error) return null
+      return existing.view.annotations(params)
+    }
+    if (method === 'screenshot' && !local && params.selected !== undefined) {
+      if (!existing || !this.#visible.has(id) || existing.loading || existing.error) {
+        throw new Error('The selected elements are no longer available on this page.')
+      }
+      return existing.view.screenshotSelection(params)
     }
     const url = method === 'navigate' ? normalizeUrl(params.url) : undefined
     if (local && url !== undefined && !localUrl(url)) throw new Error(localError)

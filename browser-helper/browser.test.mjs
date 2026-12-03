@@ -342,6 +342,36 @@ test('normal browser input, diagnostics, and region screenshot use the same rend
   assert.equal(shot.width, 31)
   assert.equal(shot.height, 29)
 })
+
+test('automatic element PNG and viewport pixels stay clean with design outlines and pins', async t => {
+  const base = await fixture(t)
+  const url = base + '/design-targets'
+  const child = launch(await profile(t))
+  await child.call('navigate', { url })
+  await child.call('resize', { width: 480, height: 300 })
+  await child.call('visibility', { visible: true })
+  const leaf = (await child.call('snapshot')).elements.find(e => e.selector === '#outer')
+  const viewBefore = await child.call('screenshot')
+  const regionBefore = await child.call('screenshot', { rect: leaf.rect })
+  await child.call('inspect', { enabled: true })
+  await child.call('pointer', { kind: 'move', x: 30, y: 80 })
+  const pick = await child.call('pointer', { kind: 'click', x: 30, y: 80 })
+  assert.equal(pick.element.selector, '#outer')
+  await child.call('annotations', {
+    url, selected: [pick.element], pins: [{ ...pick.element, id: 'one', number: 1, kind: 'element' }],
+  })
+  const nested = await child.call('pointer', { kind: 'click', x: 110, y: 100, modifiers: ['shift'] })
+  assert.equal(nested.element.selector, '#leaf')
+  const grouped = await child.call('screenshot', { url, selected: [pick, nested].map(({ element, id }) => ({
+    selector: element.selector, selectionId: id,
+  })) })
+  const viewAfter = await child.call('screenshot')
+  assert.deepEqual(await readFile(pick.screenshot.path), await readFile(regionBefore.path))
+  assert.deepEqual(await readFile(grouped.path), await readFile(regionBefore.path))
+  assert.deepEqual(await readFile(viewAfter.path), await readFile(viewBefore.path))
+  assert.equal((await child.call('console')).some(e => e.text.startsWith('clicked:')), false)
+  assert.equal((await child.send('annotations', { url, pins: [], selected: [], localOnly: true })).ok, false)
+})
 test('agent mode requires a visible loopback tab and stops a non-loopback redirect', async t => {
   const url = await fixture(t)
   const child = launch(await profile(t))

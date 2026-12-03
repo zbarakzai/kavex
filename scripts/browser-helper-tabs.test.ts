@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { expect, mock, test } from "bun:test";
 
@@ -49,6 +49,7 @@ test("hiding a tab takes effect even while Chromium is opening it", async () => 
     const wasHiddenBeforeLaunch = hiddenBeforeLaunch;
     resume.resolve(context);
     await Promise.all([read, hidden]);
+    expect(JSON.parse(await readFile(join(profile, "runtime.json"), "utf8"))).toEqual({ node: process.execPath });
     expect(wasHiddenBeforeLaunch).toBe(true);
     await Bun.sleep(30);
     expect(page.captures).toBe(0);

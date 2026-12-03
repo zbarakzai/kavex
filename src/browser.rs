@@ -120,10 +120,15 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
                 .and_then(HostValue::as_bool)
                 .ok_or_else(|| HostError::new("Browser region mode needs a boolean"))?;
             session.region.store(enabled, Relaxed);
-            session.clear_highlight();
             if enabled {
+                session
+                    .highlight
+                    .lock()
+                    .unwrap()
+                    .apply(&json!({"kind":"clear"}), true);
                 session.input("pointer", json!({"kind":"clear","x":0,"y":0}));
             }
+            let _ = session.frames.0.try_send(FrameUpdate::Redraw);
             Ok(HostValue::Null)
         })
         .async_function("browserRequest", move |args| {
@@ -132,7 +137,7 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
             }
             let session = get(copy, args.string(0)?).map_err(HostError::new)?;
             let method = args.string(1)?.to_owned();
-            if method != "adopt" {
+            if !matches!(method.as_str(), "adopt" | "annotations") {
                 validate_method(&method).map_err(HostError::new)?;
             }
             let params = args
@@ -544,13 +549,16 @@ impl Session {
     }
 
     fn inspecting(&self) -> bool {
-        self.shown.load(Relaxed) && self.state.lock().unwrap()["inspecting"] == true
+        self.shown.load(Relaxed) && ready_to_inspect(&self.state.lock().unwrap())
     }
 
     fn event(&self, event: &str, data: Value) {
         if event == "state" {
             let mut state = self.state.lock().unwrap();
-            if data["url"] != state["url"] || data["loading"] == true || data["inspecting"] == false
+            if data["url"] != state["url"]
+                || data["loading"] == true
+                || data["inspecting"] == false
+                || data["error"].is_string()
             {
                 self.clear_highlight();
             }
@@ -560,11 +568,31 @@ impl Session {
             *state = data.clone();
         }
         if event == "selection" {
-            if !self.shown.load(Relaxed) {
+            let state = self.state.lock().unwrap();
+            let mut highlight = self.highlight.lock().unwrap();
+            if !self.shown.load(Relaxed) || (data["url"].is_string() && data["url"] != state["url"])
+            {
                 return;
             }
-            let inspecting = self.inspecting();
-            self.highlight.lock().unwrap().apply(&data, inspecting);
+            highlight.apply(&data, ready_to_inspect(&state));
+        }
+        if event == "annotations" {
+            // Geometry changes are for the native overlay only. In particular,
+            // scrolling many pins must not evict UI actions from the event queue.
+            let state = self.state.lock().unwrap();
+            let mut highlight = self.highlight.lock().unwrap();
+            if self.shown.load(Relaxed)
+                && ready_to_inspect(&state)
+                && data["url"].is_string()
+                && data["url"] == state["url"]
+            {
+                highlight.update_annotations(&data);
+                let _ = self.frames.0.try_send(FrameUpdate::Redraw);
+            }
+            return;
+        }
+        if event == "annotation-open" && !self.inspecting() {
+            return;
         }
         let _ = self.events.0.force_send(json!({"event":event,"data":data}));
         // There may be no new pixels on an inspector-only event.
@@ -573,6 +601,10 @@ impl Session {
             let _ = self.frames.0.try_send(FrameUpdate::Redraw);
         }
     }
+}
+
+fn ready_to_inspect(state: &Value) -> bool {
+    state["inspecting"] == true && state["loading"] != true && state["error"].is_null()
 }
 
 struct Service {

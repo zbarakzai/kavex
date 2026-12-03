@@ -58,6 +58,8 @@ test:
     bun test scripts/tab-menu.test.ts
     bun test scripts/new-menu.test.ts
     bun test scripts/browser.test.ts scripts/browser-ui.test.ts
+    bun test scripts/browser-delivery.test.ts
+    node --test --test-isolation=none scripts/browser-delivery-codex.test.cjs
     bun test scripts/browser-tabs.test.ts scripts/browser-helper-tabs.test.ts
     bun test scripts/settings.test.ts
     bun test scripts/file-menu.test.ts

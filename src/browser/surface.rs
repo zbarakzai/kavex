@@ -16,6 +16,8 @@ pub(super) struct Surface {
     target: Rc<Cell<Option<(Bounds<Pixels>, Viewport)>>>,
     drag: Option<(Point<f32>, Point<f32>)>,
     inspect_press: Option<Point<f32>>,
+    pin_press: PinPress,
+    over_pin: bool,
     in_page: bool,
     browsing: bool,
     was_inspecting: bool,
@@ -25,39 +27,99 @@ pub(super) struct Surface {
 struct Target {
     rect: Rect,
     label: String,
+    selector: Option<String>,
+    selection_id: Option<String>,
     viewport: Option<(u32, u32)>,
+}
+
+fn read_rect(r: &Value) -> Option<Rect> {
+    let rect = Rect {
+        x: r["x"].as_f64()? as f32,
+        y: r["y"].as_f64()? as f32,
+        width: r["width"].as_f64()? as f32,
+        height: r["height"].as_f64()? as f32,
+    };
+    ([
+        rect.x,
+        rect.y,
+        rect.width,
+        rect.height,
+        rect.x + rect.width,
+        rect.y + rect.height,
+    ]
+    .iter()
+    .all(|v| v.is_finite())
+        && rect.width > 0.
+        && rect.height > 0.)
+        .then_some(rect)
+}
+
+fn read_viewport(data: &Value) -> Option<(u32, u32)> {
+    let view = &data["viewport"];
+    Some((
+        view["width"].as_u64()?.try_into().ok()?,
+        view["height"].as_u64()?.try_into().ok()?,
+    ))
+}
+
+fn matches_viewport(expected: Option<(u32, u32)>, viewport: Viewport) -> bool {
+    expected.is_none_or(|size| size == (viewport.width, viewport.height))
 }
 
 impl Target {
     fn read(data: &Value) -> Option<Self> {
         let el = &data["element"];
-        let r = &el["rect"];
-        let rect = Rect {
-            x: r["x"].as_f64()? as f32,
-            y: r["y"].as_f64()? as f32,
-            width: r["width"].as_f64()? as f32,
-            height: r["height"].as_f64()? as f32,
-        };
-        if ![rect.x, rect.y, rect.width, rect.height]
-            .iter()
-            .all(|v| v.is_finite())
-            || rect.width <= 0.
-            || rect.height <= 0.
-        {
-            return None;
-        }
-        let viewport = data["viewport"]["width"]
-            .as_u64()
-            .zip(data["viewport"]["height"].as_u64())
-            .and_then(|(w, h)| Some((w.try_into().ok()?, h.try_into().ok()?)));
         let label = data["label"]
             .as_str()
             .or_else(|| el["tag"].as_str())
             .unwrap_or("");
         Some(Self {
-            rect,
-            label: label.chars().filter(|c| !c.is_control()).take(80).collect(),
-            viewport,
+            rect: read_rect(&el["rect"])?,
+            label: label.chars().filter(|c| !c.is_control()).take(36).collect(),
+            selector: el["selector"].as_str().map(str::to_owned),
+            selection_id: data["id"].as_str().map(str::to_owned),
+            viewport: read_viewport(data),
+        })
+    }
+
+    fn same_element(&self, other: &Self) -> bool {
+        if let (Some(left), Some(right)) = (&self.selection_id, &other.selection_id) {
+            left == right
+        } else {
+            self.selector == other.selector
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Pin {
+    id: String,
+    number: u64,
+    rect: Rect,
+    selection_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Badge {
+    Draft,
+    Retained(String),
+}
+
+#[derive(Default)]
+struct PinPress(Option<Badge>);
+
+impl PinPress {
+    fn begin(&mut self, badge: Option<Badge>) -> bool {
+        self.0 = badge;
+        self.0.is_some()
+    }
+
+    // The outer option indicates that the badge owned the gesture, even if
+    // the pointer moved away or the geometry changed before release.
+    fn end(&mut self, badge: Option<Badge>) -> Option<Option<String>> {
+        self.0.take().map(|pressed| match badge {
+            Some(Badge::Retained(id)) if pressed == Badge::Retained(id.clone()) => Some(id),
+            _ => None,
         })
     }
 }
@@ -65,26 +127,146 @@ impl Target {
 #[derive(Default)]
 pub(super) struct Highlight {
     hover: Option<Target>,
-    anchor: Option<Target>,
-    selected: bool,
+    selected: Vec<Target>,
+    pins: Vec<Pin>,
+    viewport: Option<(u32, u32)>,
+    draft_number: Option<u64>,
 }
 
 impl Highlight {
+    fn has_selection(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
     pub(super) fn apply(&mut self, data: &Value, inspecting: bool) {
         match data["kind"].as_str() {
-            Some("hover") if inspecting && !self.selected => self.hover = Target::read(data),
+            Some("hover") if inspecting => self.hover = Target::read(data),
             Some("pick") if inspecting => {
-                if let Some(anchor) = Target::read(data) {
-                    self.anchor = Some(anchor);
-                    self.selected = true;
+                if let Some(target) = Target::read(data) {
+                    if data["additive"] != true {
+                        self.selected.clear();
+                    }
+                    self.selected.retain(|other| !other.same_element(&target));
+                    self.selected.push(target);
                     self.hover = None;
                 }
             }
-            Some("anchor") if self.selected => self.anchor = Target::read(data),
             Some("leave") => self.hover = None,
-            Some("clear") => *self = Self::default(),
+            Some("clear") => {
+                self.hover = None;
+                self.selected.clear();
+            }
             _ => {}
         }
+    }
+
+    pub(super) fn update_annotations(&mut self, data: &Value) {
+        self.viewport = read_viewport(data);
+        self.draft_number = data["nextNumber"].as_u64().filter(|number| *number > 0);
+        self.selected = data["selected"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(64)
+            .filter_map(|item| {
+                Some(Target {
+                    rect: read_rect(&item["rect"])?,
+                    selector: Some(item["selector"].as_str()?.to_owned()),
+                    selection_id: item["selectionId"].as_str().map(str::to_owned),
+                    label: String::new(),
+                    viewport: self.viewport,
+                })
+            })
+            .collect();
+        self.pins = data["pins"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(64)
+            .filter_map(|item| {
+                let id = item["id"].as_str()?;
+                let number = item["number"].as_u64()?;
+                (!id.is_empty() && id.len() <= 512 && number > 0).then_some(Pin {
+                    id: id.to_owned(),
+                    number,
+                    rect: read_rect(&item["rect"])?,
+                    selection_id: item["selectionId"].as_str().map(str::to_owned),
+                })
+            })
+            .collect();
+    }
+
+    fn badges(
+        &self,
+        page: Bounds<Pixels>,
+        viewport: Viewport,
+    ) -> Vec<(Option<&str>, u64, Bounds<Pixels>)> {
+        let mut result: Vec<(Option<&str>, u64, Bounds<Pixels>)> = Vec::new();
+        let pins = self
+            .pins
+            .iter()
+            .filter(|_| matches_viewport(self.viewport, viewport));
+        let draft = self.selected.first().filter(|target| {
+            matches_viewport(target.viewport, viewport)
+                && !self.pins.iter().any(|pin| {
+                    if pin.selection_id.is_some() {
+                        pin.selection_id == target.selection_id
+                    } else {
+                        project(pin.rect, page, viewport) == project(target.rect, page, viewport)
+                    }
+                })
+        });
+        let next = self.draft_number.unwrap_or_else(|| {
+            self.pins
+                .iter()
+                .map(|pin| pin.number)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1)
+        });
+        for (id, number, rect) in pins
+            .map(|pin| (Some(pin.id.as_str()), pin.number, pin.rect))
+            .chain(draft.map(|target| (None, next, target.rect)))
+        {
+            let visible = project(rect, page, viewport).intersect(&page);
+            if visible.is_empty() {
+                continue;
+            }
+            let width = px(23.) + px(6.) * number.ilog10() as f32;
+            let height = px(23.);
+            if page.size.width < width || page.size.height < height {
+                continue;
+            }
+            let x = (visible.right() + px(3.)).min(page.right() - width);
+            let row = height + px(3.);
+            let start = visible.top().min(page.bottom() - height);
+            // Shared placement for paint and input. Coincident anchors stack
+            // their badges so every retained note still has a click target.
+            let bounds = (0..=result.len())
+                .flat_map(|offset| {
+                    let dy = row * offset as f32;
+                    [start + dy, start - dy]
+                })
+                .filter(|y| *y >= page.top() && *y + height <= page.bottom())
+                .map(|y| Bounds::new(point(x, y), size(width, height)))
+                .find(|bounds| !result.iter().any(|(_, _, other)| other.intersects(bounds)));
+            if let Some(bounds) = bounds {
+                result.push((id, number, bounds));
+            }
+        }
+        result
+    }
+
+    fn pin_at(
+        &self,
+        position: Point<Pixels>,
+        page: Bounds<Pixels>,
+        viewport: Viewport,
+    ) -> Option<Badge> {
+        self.badges(page, viewport)
+            .into_iter()
+            .find(|(_, _, bounds)| bounds.contains(&position))
+            .map(|(id, _, _)| id.map_or(Badge::Draft, |id| Badge::Retained(id.to_owned())))
     }
 }
 
@@ -125,6 +307,8 @@ impl Surface {
             target: Default::default(),
             drag: None,
             inspect_press: None,
+            pin_press: PinPress::default(),
+            over_pin: false,
             in_page: false,
             browsing: false,
             was_inspecting: false,
@@ -142,6 +326,23 @@ impl Surface {
         cx.notify();
     }
 
+    fn pin_at(&self, position: Point<Pixels>) -> Option<Badge> {
+        if self.frame.is_none()
+            || !self.session.inspecting()
+            || self.browsing
+            || self.session.region.load(Relaxed)
+            || self.drag.is_some()
+        {
+            return None;
+        }
+        let (page, viewport) = self.target.get()?;
+        self.session
+            .highlight
+            .lock()
+            .unwrap()
+            .pin_at(position, page, viewport)
+    }
+
     fn region_pointer(
         &mut self,
         kind: &str,
@@ -155,7 +356,7 @@ impl Surface {
         }
         let can_drag = self.session.inspecting()
             && !self.browsing
-            && !self.session.highlight.lock().unwrap().selected;
+            && !self.session.highlight.lock().unwrap().has_selection();
         if !explicit && !can_drag {
             self.inspect_press = None;
             return false;
@@ -331,6 +532,10 @@ impl Render for Surface {
             self.drag = None;
             self.inspect_press = None;
         }
+        self.over_pin = matches!(
+            self.pin_at(window.mouse_position()),
+            Some(Badge::Retained(_))
+        );
         let region = self.drag.map(|(start, end)| region_rect(start, end));
 
         let mut view = div()
@@ -341,7 +546,15 @@ impl Render for Surface {
             .track_focus(&self.focus)
             .key_context("Browser")
             .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                if !this.session.highlight.lock().unwrap().selected || this.browsing {
+                if ev.button == MouseButton::Left {
+                    let pin = this.pin_at(ev.position);
+                    if this.pin_press.begin(pin) {
+                        this.leave_page();
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                if !this.session.highlight.lock().unwrap().has_selection() || this.browsing {
                     this.focus(window, cx);
                 }
                 this.session.touched();
@@ -358,6 +571,16 @@ impl Render for Surface {
                 );
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                let badge = this.pin_at(ev.position);
+                let over_pin = matches!(badge, Some(Badge::Retained(_)));
+                if this.over_pin != over_pin {
+                    this.over_pin = over_pin;
+                    cx.notify();
+                }
+                if badge.is_some() || this.pin_press.0.is_some() {
+                    this.leave_page();
+                    return;
+                }
                 if this.region_pointer(
                     "move",
                     ev.position,
@@ -377,6 +600,7 @@ impl Render for Surface {
             }))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if !hovered {
+                    this.over_pin = false;
                     if this.drag.is_none() {
                         this.inspect_press = None;
                     }
@@ -431,7 +655,7 @@ impl Render for Surface {
                     }
                     if !this.session.region.load(Relaxed) {
                         this.session
-                            .input("key", json!({"kind":"down","key":stroke.key}));
+                            .input("key", json!({"kind":"down","key":stroke.key,"modifiers":modifiers(stroke.modifiers)}));
                     }
                     cx.stop_propagation();
                 } else if this.key("down", stroke) {
@@ -463,11 +687,16 @@ impl Render for Surface {
                 }
             }));
         if selecting_region || inspecting && !self.browsing {
-            view.style().mouse_cursor = Some(CursorStyle::Crosshair);
+            view.style().mouse_cursor = Some(if !selecting_region && self.over_pin {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::Crosshair
+            });
         }
         view = view.on_mouse_up_out(
             MouseButton::Left,
             cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                let _ = this.pin_press.end(None);
                 if this.drag.is_some() {
                     this.region_pointer("up", ev.position, true, cx);
                 }
@@ -477,6 +706,17 @@ impl Render for Surface {
             view = view.on_mouse_up(
                 button,
                 cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                    if ev.button == MouseButton::Left {
+                        let pin = this.pin_at(ev.position);
+                        if let Some(open) = this.pin_press.end(pin) {
+                            if let Some(id) = open {
+                                this.session.touched();
+                                this.session.event("annotation-open", json!({"id":id}));
+                            }
+                            cx.stop_propagation();
+                            return;
+                        }
+                    }
                     if this.region_pointer("up", ev.position, ev.button == MouseButton::Left, cx) {
                         return;
                     }
@@ -541,23 +781,34 @@ impl Render for Surface {
                             ));
                         }
                     } else if inspecting && !selecting_region && frame.is_some() {
-                        let (target, selected) = {
-                            let highlight = paint_session.highlight.lock().unwrap();
-                            (
-                                highlight
-                                    .anchor
-                                    .as_ref()
-                                    .or(highlight.hover.as_ref())
-                                    .cloned(),
-                                highlight.selected,
-                            )
-                        };
-                        if let Some(target) = target.filter(|t| {
-                            t.viewport
-                                .is_none_or(|v| v == (viewport.width, viewport.height))
-                        }) {
-                            paint_highlight(&target, selected, fit, viewport, window, cx);
-                        }
+                        let highlight = paint_session.highlight.lock().unwrap();
+                        window.with_content_mask(Some(ContentMask { bounds: fit }), |window| {
+                            for target in highlight
+                                .selected
+                                .iter()
+                                .filter(|target| matches_viewport(target.viewport, viewport))
+                            {
+                                paint_highlight(target, true, fit, viewport, window);
+                            }
+                            if let Some(hover) = highlight
+                                .hover
+                                .as_ref()
+                                .filter(|target| matches_viewport(target.viewport, viewport))
+                            {
+                                // A hover over a selected element contributes only its label.
+                                let already_outlined = highlight
+                                    .selected
+                                    .iter()
+                                    .any(|target| target.same_element(hover));
+                                if !already_outlined {
+                                    paint_highlight(hover, false, fit, viewport, window);
+                                }
+                                paint_hover_label(hover, fit, viewport, window, cx);
+                            }
+                            for (_, number, badge) in highlight.badges(fit, viewport) {
+                                paint_pin(number, badge, window, cx);
+                            }
+                        });
                     }
                     if focused && !inspecting && !selecting_region {
                         window.handle_input(
@@ -603,8 +854,8 @@ fn label_bounds(
     page: Bounds<Pixels>,
     text_width: Pixels,
 ) -> Bounds<Pixels> {
-    let height = px(19.);
-    let width = (text_width + px(12.)).min(page.size.width);
+    let height = px(17.);
+    let width = (text_width + px(10.)).min(page.size.width);
     let x = target.left().min(page.right() - width).max(page.left());
     let above = target.top() - height - px(3.);
     let y = if above >= page.top() {
@@ -618,74 +869,105 @@ fn label_bounds(
     )
 }
 
+const ANNOTATION_BLUE: u32 = 0x3894d5;
+
 fn paint_highlight(
     target: &Target,
     selected: bool,
     page: Bounds<Pixels>,
     viewport: Viewport,
     window: &mut Window,
-    cx: &mut App,
 ) {
     let outline = project(target.rect, page, viewport);
-    let visible = outline.intersect(&page);
-    if visible.is_empty() {
+    if outline.intersect(&page).is_empty() {
         return;
     }
-    let (edge, wash, badge, thickness) = if selected {
-        (0xa68cff, 0x9a76ff29, 0x6452b9, 2.)
-    } else {
-        (0xb9a6ff, 0x9a76ff14, 0x30264c, 1.)
-    };
     // Clip, don't redraw a border at the edge of the viewport if the real
-    // element continues past it. The badge itself stays fully on the page.
-    window.with_content_mask(Some(ContentMask { bounds: page }), |window| {
-        window.paint_quad(quad(
-            outline,
-            px(2.),
-            rgba(wash),
-            px(thickness),
-            rgb(edge),
-            BorderStyle::Solid,
-        ));
-        if target.label.is_empty() || page.size.height < px(19.) || page.size.width < px(30.) {
-            return;
-        }
-        let text = &target.label;
-        let run = TextRun {
-            len: text.len(),
-            font: font("Geist Mono"),
-            color: rgb(0xf8f5ff).into(),
-            background_color: None,
-            underline: None,
-            strikethrough: None,
-        };
-        let line = window
-            .text_system()
-            .shape_line(text.clone().into(), px(11.), &[run], None);
-        let badge_bounds = label_bounds(visible, page, line.width);
-        window.paint_quad(quad(
-            badge_bounds,
-            px(3.),
-            rgb(badge),
-            px(0.),
-            rgb(badge),
-            BorderStyle::Solid,
-        ));
-        let inset = Bounds::new(
-            badge_bounds.origin + point(px(6.), px(0.)),
-            size(badge_bounds.size.width - px(12.), badge_bounds.size.height),
+    // element continues past it.
+    window.paint_quad(quad(
+        outline,
+        px(0.),
+        rgba(0),
+        px(if selected { 2. } else { 1. }),
+        rgb(ANNOTATION_BLUE),
+        BorderStyle::Solid,
+    ));
+}
+
+fn label_line(text: String, font_size: Pixels, window: &Window) -> ShapedLine {
+    let run = TextRun {
+        len: text.len(),
+        font: font("Geist Mono"),
+        color: rgb(0xffffff).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    window
+        .text_system()
+        .shape_line(text.into(), font_size, &[run], None)
+}
+
+fn paint_hover_label(
+    target: &Target,
+    page: Bounds<Pixels>,
+    viewport: Viewport,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let visible = project(target.rect, page, viewport).intersect(&page);
+    if visible.is_empty()
+        || target.label.is_empty()
+        || page.size.height < px(17.)
+        || page.size.width < px(24.)
+    {
+        return;
+    }
+    let line = label_line(target.label.clone(), px(10.), window);
+    let badge = label_bounds(visible, page, line.width);
+    window.paint_quad(quad(
+        badge,
+        px(3.),
+        rgb(0x226ca3),
+        px(0.),
+        rgb(0x226ca3),
+        BorderStyle::Solid,
+    ));
+    let inset = Bounds::new(
+        badge.origin + point(px(5.), px(0.)),
+        size(badge.size.width - px(10.), badge.size.height),
+    );
+    window.with_content_mask(Some(ContentMask { bounds: inset }), |window| {
+        let _ = line.paint(
+            inset.origin,
+            inset.size.height,
+            TextAlign::Left,
+            None,
+            window,
+            cx,
         );
-        window.with_content_mask(Some(ContentMask { bounds: inset }), |window| {
-            let _ = line.paint(
-                inset.origin,
-                badge_bounds.size.height,
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
-        });
     });
+}
+
+fn paint_pin(number: u64, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+    window.paint_quad(quad(
+        bounds,
+        px(11.5),
+        rgb(ANNOTATION_BLUE),
+        px(2.),
+        rgb(0xffffff),
+        BorderStyle::Solid,
+    ));
+    let line = label_line(number.to_string(), px(11.), window);
+    let origin = bounds.origin + point((bounds.size.width - line.width) / 2., px(0.));
+    let _ = line.paint(
+        origin,
+        bounds.size.height,
+        TextAlign::Left,
+        None,
+        window,
+        cx,
+    );
 }
 
 fn region_rect(start: Point<f32>, end: Point<f32>) -> Rect {
@@ -783,7 +1065,8 @@ impl EntityInputHandler for Surface {
 #[cfg(test)]
 mod tests {
     use super::{
-        Highlight, Rect, Viewport, contained, drag_started, label_bounds, project, region_rect,
+        Badge, Highlight, Rect, Viewport, contained, drag_started, label_bounds, project,
+        region_rect,
     };
     use gpui::{Bounds, point, px, size};
     use serde_json::json;
@@ -833,30 +1116,171 @@ mod tests {
         let target = Bounds::new(point(px(100.), px(22.)), size(px(8.), px(16.)));
         assert_eq!(
             label_bounds(target, page, px(28.)).origin,
-            point(px(70.), px(41.))
+            point(px(72.), px(41.))
         );
         let target = Bounds::new(point(px(28.), px(80.)), size(px(40.), px(30.)));
         assert_eq!(
             label_bounds(target, page, px(28.)).origin,
-            point(px(28.), px(58.))
+            point(px(28.), px(60.))
         );
     }
 
     #[test]
-    fn inspector_keeps_the_selected_anchor_when_hover_leaves_or_moves() {
+    fn inspector_keeps_its_selected_outline_separate_from_hover() {
         let mut highlight = Highlight::default();
         let pick = |kind, x| json!({"kind":kind,"label":"button#example","element":{"rect":{"x":x,"y":4,"width":120,"height":20}}});
         highlight.apply(&pick("hover", 8), true);
         assert_eq!(highlight.hover.as_ref().unwrap().label, "button#example");
         highlight.apply(&pick("pick", 8), true);
         highlight.apply(&json!({"kind":"leave"}), true);
-        highlight.apply(&pick("hover", 22), true);
         assert!(highlight.hover.is_none());
-        assert_eq!(highlight.anchor.as_ref().unwrap().rect.x, 8.);
-        highlight.apply(&pick("anchor", 14), true);
-        assert_eq!(highlight.anchor.as_ref().unwrap().rect.x, 14.);
+        highlight.apply(&pick("hover", 22), true);
+        assert_eq!(highlight.hover.as_ref().unwrap().rect.x, 22.);
+        assert_eq!(highlight.selected[0].rect.x, 8.);
         highlight.apply(&json!({"kind":"clear"}), true);
-        highlight.apply(&pick("anchor", 8), false);
-        assert!(!highlight.selected && highlight.anchor.is_none());
+        highlight.apply(&pick("pick", 8), false);
+        assert!(!highlight.has_selection() && highlight.hover.is_none());
+    }
+
+    #[test]
+    fn annotation_geometry_replaces_individual_outlines_and_moves_pin_hitboxes() {
+        let mut highlight = Highlight::default();
+        let viewport = Viewport {
+            width: 200,
+            height: 100,
+            scale: 1.,
+        };
+        let page = Bounds::new(point(px(10.), px(20.)), size(px(200.), px(100.)));
+        let item = |selector, x, y| json!({"selector":selector,"rect":{"x":x,"y":y,"width":36,"height":18}});
+        let leaf = item("#leaf", 30, 35);
+        highlight.apply(&json!({"kind":"pick","element":leaf}), true);
+        let draft_badges = highlight.badges(page, viewport);
+        assert_eq!(draft_badges.len(), 1);
+        assert_eq!(draft_badges[0].1, 1);
+        assert_eq!(
+            highlight.pin_at(draft_badges[0].2.center(), page, viewport),
+            Some(Badge::Draft)
+        );
+        let other = item("#other", 130, 55);
+        highlight.apply(
+            &json!({"kind":"pick","additive":true,"element":other}),
+            true,
+        );
+        assert_eq!(highlight.selected.len(), 2);
+        assert_eq!(highlight.selected[0].rect.x, 30.);
+        assert_eq!(highlight.selected[1].rect.x, 130.);
+
+        let geometry = |y| {
+            json!({
+                "viewport":{"width":200,"height":100},
+                "selected":[item("#leaf", 30, y), item("#other", 130, 55)],
+                "pins":[
+                    {"id":"first","number":1,"rect":item("#leaf", 30, y)["rect"]},
+                    {"id":"second","number":2,"rect":item("#other", 130, 55)["rect"]},
+                ]
+            })
+        };
+        highlight.update_annotations(&geometry(35));
+        let pin_bounds = highlight.badges(page, viewport);
+        assert_eq!(pin_bounds.len(), 2);
+        let first = pin_bounds[0].2.center();
+        assert!(first.x > px(76.)); // The element ends at x=76 after projection.
+        assert_eq!(
+            highlight.pin_at(first, page, viewport),
+            Some(Badge::Retained("first".into()))
+        );
+        assert_eq!(
+            highlight.pin_at(pin_bounds[1].2.center(), page, viewport),
+            Some(Badge::Retained("second".into()))
+        );
+        highlight.update_annotations(&geometry(0));
+        assert_eq!(highlight.selected[0].rect.y, 0.);
+        assert!(highlight.pin_at(first, page, viewport).is_none());
+        assert!(
+            highlight
+                .badges(
+                    page,
+                    Viewport {
+                        width: 180,
+                        ..viewport
+                    }
+                )
+                .is_empty()
+        );
+        highlight.update_annotations(&json!({"pins":[],"selected":[]}));
+        assert!(!highlight.has_selection() && highlight.badges(page, viewport).is_empty());
+    }
+
+    #[test]
+    fn pins_on_the_same_right_edge_keep_distinct_click_targets() {
+        let mut highlight = Highlight::default();
+        let viewport = Viewport {
+            width: 200,
+            height: 100,
+            scale: 1.,
+        };
+        let page = Bounds::new(point(px(0.), px(0.)), size(px(200.), px(100.)));
+        let rect = json!({"x":175,"y":20,"width":25,"height":18});
+        highlight.update_annotations(&json!({"pins":[
+            {"id":"a","number":3,"rect":rect},
+            {"id":"b","number":4,"rect":rect}
+        ]}));
+        let badges = highlight.badges(page, viewport);
+        assert_eq!(badges.len(), 2);
+        assert!(!badges[0].2.intersects(&badges[1].2));
+        assert_eq!(badges[0].2.right(), page.right());
+        assert_eq!(
+            highlight.pin_at(badges[1].2.center(), page, viewport),
+            Some(Badge::Retained("b".into()))
+        );
+    }
+
+    #[test]
+    fn pin_gesture_only_opens_the_badge_pressed_and_consumes_a_missed_release() {
+        let mut press = super::PinPress::default();
+        let first = Badge::Retained("first".into());
+        let second = Badge::Retained("second".into());
+        assert!(press.begin(Some(first.clone())));
+        assert_eq!(press.end(Some(second.clone())), Some(None));
+        assert_eq!(press.end(Some(first)), None);
+        assert!(press.begin(Some(second.clone())));
+        assert_eq!(press.end(Some(second)), Some(Some("second".into())));
+        assert!(press.begin(Some(Badge::Draft)));
+        assert_eq!(press.end(Some(Badge::Draft)), Some(None));
+    }
+
+    #[test]
+    fn only_the_visible_document_can_redraw_annotations_without_touching_its_raster() {
+        use super::super::{FrameUpdate, get, release, select};
+
+        let session = get(1473, "annotation-native-test").unwrap();
+        select(&session, true);
+        let url = "http://localhost:4215/annotations";
+        session.event("state", json!({"url":url,"inspecting":true}));
+        let _ = session.frames.1.try_recv();
+        let _ = session.events.1.try_recv();
+        let mut overlay = json!({"url":url,"pins":[],"selected":[{
+            "selector":"#current","rect":{"x":10,"y":20,"width":30,"height":40}
+        }]});
+        session.event("annotations", overlay.clone());
+        assert!(session.highlight.lock().unwrap().has_selection());
+        assert!(matches!(
+            session.frames.1.try_recv(),
+            Ok(FrameUpdate::Redraw)
+        ));
+        assert!(session.events.1.try_recv().is_err());
+
+        session.event("state", json!({"url":url,"inspecting":true,"loading":true}));
+        session.event("annotations", overlay.clone());
+        assert!(!session.highlight.lock().unwrap().has_selection());
+        session.event("state", json!({"url":url,"inspecting":true}));
+        overlay["url"] = json!("http://localhost:4215/stale");
+        session.event("annotations", overlay.clone());
+        assert!(!session.highlight.lock().unwrap().has_selection());
+        session.update_visibility(false);
+        overlay["url"] = json!(url);
+        session.event("annotations", overlay);
+        assert!(!session.highlight.lock().unwrap().has_selection());
+        release(&session);
     }
 }

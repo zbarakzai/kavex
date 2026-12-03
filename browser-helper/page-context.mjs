@@ -4,6 +4,11 @@ import { join } from 'node:path'
 
 const viewMax = { width: 1600, height: 1000 }
 const frameInterval = 125
+const maxAnnotations = 64
+const styleFields = [
+  'display', 'position', 'color', 'background-color', 'font-family', 'font-size',
+  'font-weight', 'line-height', 'text-align', 'padding', 'margin', 'border-radius',
+]
 const inputModifiers = new Map([
   ['alt', 'Alt'], ['control', 'Control'], ['ctrl', 'Control'], ['meta', 'Meta'], ['shift', 'Shift'],
 ])
@@ -27,14 +32,14 @@ function record(records, value, max = 150) {
 }
 
 // Evaluated inside Chromium as inert page-side code, never from caller-supplied input.
-function readPage({ point, action, direction }) {
+function readPage({ point, action, direction, entries, styleFields, documentEpoch, namespace }) {
   function selectorFor(element) {
-    if (element.id && document.querySelector('#' + CSS.escape(element.id)) === element) {
+    if (element.id && element.id.length <= 128 && document.querySelector('#' + CSS.escape(element.id)) === element) {
       return '#' + CSS.escape(element.id)
     }
     const segments = []
     for (let node = element; node && segments.length < 12; node = node.parentElement) {
-      if (node.id && document.querySelector('#' + CSS.escape(node.id)) === node) {
+      if (node.id && node.id.length <= 128 && document.querySelector('#' + CSS.escape(node.id)) === node) {
         segments.unshift('#' + CSS.escape(node.id))
         break
       }
@@ -49,29 +54,94 @@ function readPage({ point, action, direction }) {
     }
     return segments.join(' > ').slice(0, 1024)
   }
-  function describe(el) {
+  function identity(el) {
+    return { tag: el.localName, ...(el.id ? { id: el.id.slice(0, 128) } : {}), classes: [...el.classList].slice(0, 5).map(c => c.slice(0, 80)) }
+  }
+  function rectOf(el) {
     const rect = el.getBoundingClientRect()
+    return { x: rect.x, y: rect.y, width: rect.width, height: rect.height }
+  }
+  function describe(el, detailed = false) {
+    const rect = rectOf(el)
     const tag = el.localName
     const text = String(el.innerText ?? el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 260)
     const privateValue = tag === 'input' && ['password', 'hidden', 'file'].includes(el.type)
     const attributes = Object.fromEntries(Array.from(el.attributes).filter(({ name }) =>
       name !== 'value' && !name.startsWith('on') && !name.startsWith('data-')
     ).slice(0, 24).map(({ name, value }) => [name.slice(0, 100), value.slice(0, 320)]))
-    return {
-      selector: selectorFor(el), tag, text, attributes,
-      rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+    const result = {
+      selector: selectorFor(el), tag, text, attributes, rect,
       ...(!privateValue && ['input', 'textarea', 'select'].includes(tag) ? { value: String(el.value).slice(0, 512) } : {}),
     }
+    if (detailed) {
+      const hierarchy = []
+      let framework
+      for (let node = el; node && hierarchy.length < 8; node = node.parentElement) {
+        hierarchy.unshift(identity(node))
+        // Only use framework-owned markers on the inspected ancestry.
+        if (!framework && /^\d+\.\d+\.\d+/.test(node.getAttribute?.('ng-version') ?? '')) framework = { name: 'Angular' }
+        if (!framework && node.hasAttribute?.('data-v-app')) framework = { name: 'Vue' }
+      }
+      const computed = getComputedStyle(el)
+      result.hierarchy = hierarchy
+      result.styles = Object.fromEntries(styleFields.map(field => [field, computed.getPropertyValue(field).slice(0, 180)]).filter(([, value]) => value))
+      if (framework) result.framework = framework
+    }
+    return result
   }
   if (action) {
     // References live only in this isolated world, and never retarget a
     // selection to a replacement node that happens to reuse its selector.
-    const picker = globalThis.kavexPicker ??= { children: [] }
+    const createPicker = () => ({
+      documentEpoch, root: document.documentElement, children: [], next: 0,
+      identities: new WeakMap(), nodes: new Map(), selectors: new Map(), pinNodes: new Map(),
+    })
+    if (globalThis.kavexPicker?.documentEpoch !== documentEpoch) globalThis.kavexPicker = createPicker()
+    const picker = globalThis.kavexPicker
+    if (picker.root !== document.documentElement) {
+      globalThis.kavexPicker = createPicker()
+      return { documentChanged: true }
+    }
     const hit = () => point && document.elementFromPoint(point.x, point.y)
     const live = ref => { const node = ref?.deref(); return node?.isConnected ? node : null }
+    const reference = item => picker.nodes.get(item.selectionId ?? picker.selectors.get(item.selector))
+    const paintable = el => {
+      if (!el) return null
+      const rect = rectOf(el)
+      return rect.width > 0 && rect.height > 0 && getComputedStyle(el).visibility === 'visible' ? rect : null
+    }
+    const scroll = () => ({ x: scrollX, y: scrollY })
+    if (action === 'scroll') return scroll()
+    if (action === 'node') return live(reference(entries))
+    if (action === 'live') return entries.every(item => paintable(live(reference(item))))
+    if (action === 'geometry') {
+      const offset = scroll()
+      const position = ({ rect, origin }) => ({ ...rect, x: rect.x + origin.x - offset.x, y: rect.y + origin.y - offset.y })
+      const selected = entries.selected.map(item => {
+        if (item.origin) return { selector: '', kind: 'region', rect: position(item) }
+        const node = live(reference(item))
+        const rect = paintable(node)
+        return rect ? { selector: selectorFor(node), selectionId: picker.identities.get(node), rect } : null
+      }).filter(Boolean)
+      const pins = entries.pins.flatMap(pin => {
+        const { rect, origin, ...display } = pin
+        if (origin) return [{ ...display, rect: position({ rect, origin }) }]
+        let bound = picker.pinNodes.get(pin.id)
+        const key = pin.selectionId ?? pin.selector
+        if (bound?.key !== key) {
+          bound = { key, node: reference(pin) }
+          picker.pinNodes.set(pin.id, bound)
+          if (picker.pinNodes.size > 256) picker.pinNodes.delete(picker.pinNodes.keys().next().value)
+        }
+        const node = live(bound.node)
+        const liveRect = paintable(node)
+        return liveRect ? [{ ...display, selectionId: picker.identities.get(node), rect: liveRect }] : []
+      })
+      return { selected, pins }
+    }
     const parent = el => el?.parentElement
     let el
-    if (action === 'anchor') el = live(picker.selected)
+    if (action === 'anchor') el = live(reference(entries))
     else if (action === 'walk') {
       el = live(picker.hovered) ?? hit()
       if (el && direction === 'up') {
@@ -87,12 +157,30 @@ function readPage({ point, action, direction }) {
     } else if (action === 'current' || action === 'pick-current') el = live(picker.hovered) ?? hit()
     else { el = hit(); picker.children = [] }
     if (!el || action !== 'evidence' && (el === document.body || el === document.documentElement)) return null
-    if (action === 'pick' || action === 'pick-current') picker.selected = new WeakRef(el)
-    else if (action !== 'anchor' && action !== 'evidence') picker.hovered = new WeakRef(el)
-    const rect = el.getBoundingClientRect()
-    if (!rect.width || !rect.height || getComputedStyle(el).visibility !== 'visible') return null
-    const ident = el.id ? '#' + CSS.escape(el.id) : [...el.classList].slice(0, 2).map(c => '.' + CSS.escape(c)).join('')
-    return { element: describe(el), label: (el.localName + ident).slice(0, 80) }
+    const rect = paintable(el)
+    if (!rect) return null
+    const picking = action === 'pick' || action === 'pick-current'
+    if (!picking && action !== 'anchor' && action !== 'evidence') picker.hovered = new WeakRef(el)
+    const element = describe(el, picking || action === 'evidence')
+    let id = picker.identities.get(el)
+    if (picking) {
+      if (!id) {
+        id = `${namespace}-${documentEpoch}-${++picker.next}`
+        picker.identities.set(el, id)
+      }
+      picker.nodes.delete(id)
+      picker.nodes.set(id, new WeakRef(el))
+      if (picker.nodes.size > 256) picker.nodes.delete(picker.nodes.keys().next().value)
+      // Keep the exact selector and the bounded display locator used by older
+      // consumers. Neither lookup interprets the strings as CSS.
+      for (const key of new Set([element.selector, element.selector.slice(0, 350).trim()])) {
+        picker.selectors.delete(key)
+        picker.selectors.set(key, id)
+        if (picker.selectors.size > 512) picker.selectors.delete(picker.selectors.keys().next().value)
+      }
+    }
+    const ident = el.id ? '#' + CSS.escape(el.id.slice(0, 80)) : [...el.classList].slice(0, 2).map(c => '.' + CSS.escape(c.slice(0, 80))).join('')
+    return { element, label: (el.localName + ident).slice(0, 80), ...(id ? { id } : {}) }
   }
   const nodes = document.querySelectorAll('a[href],button,input:not([type=hidden]),textarea,select,[role],[contenteditable],h1,h2,h3,h4,iframe,summary')
   const elements = []
@@ -137,6 +225,26 @@ function originRect(rect, viewport) {
   return { x, y, width, height }
 }
 
+function rectKey(rect) {
+  if (!rect || ![rect.x, rect.y, rect.width, rect.height].every(Number.isFinite) || rect.width <= 0 || rect.height <= 0) return null
+  return JSON.stringify([rect.x, rect.y, rect.width, rect.height])
+}
+
+function elementReference(item) {
+  const { selector, selectionId } = item ?? {}
+  if (typeof selector !== 'string' || !selector.length || selector.length > 1024) return null
+  return { selector, ...(typeof selectionId === 'string' && selectionId.length > 0 && selectionId.length <= 128 ? { selectionId } : {}) }
+}
+
+function selectionKey(item) {
+  return item.selectionId ?? item.selector ?? rectKey(item.rect)
+}
+
+function pickModifiers(input) {
+  const held = Array.isArray(input) ? input.map(value => inputModifiers.get(String(value).toLowerCase())) : []
+  return { shift: held.includes('Shift'), alt: held.includes('Alt') }
+}
+
 async function capture(page, rect) {
   const clip = originRect(rect, page.viewportSize())
   return page.screenshot({ type: 'png', scale: 'css', timeout: 2500, caret: 'initial', ...(clip ? { clip } : {}) })
@@ -154,10 +262,20 @@ export class PageContext {
   #lastFrame
   #hoverKey = ''
   #anchorKey = ''
+  #annotationKey = ''
+  #annotationRevision = 0
+  #managedAnnotations = false
+  #pins = []
+  #draftNumber = 1
+  #pinScopes = new Map()
+  #regionEvidence = new Map()
+  #regionPins = new Map()
   #point
   #walked = false
-  #selected = false
+  #selected = []
   #inspectorEpoch = 0
+  #documentEpoch = 0
+  #selectionNamespace = randomUUID()
   #space = false
   #pageButtons = new Set()
   #pressed = new Set()
@@ -173,7 +291,7 @@ export class PageContext {
     this.#page = page
     this.#cdp = cdp
     page.on('framenavigated', frame => {
-      if (frame === page.mainFrame()) this.#world = undefined
+      if (frame === page.mainFrame()) this.resetDocument()
     })
     this.#out = publish
     this.#evidence = join(profile, 'evidence')
@@ -222,15 +340,33 @@ export class PageContext {
   inspect(enabled) {
     if (this.#inspecting === enabled) return
     this.#inspecting = enabled
-    this.clearPick()
+    this.#clearAnnotations()
   }
 
   clearPick() {
     this.#leave()
     this.#space = false
-    this.#selected = false
+    this.#selected = []
+    ++this.#annotationRevision
     this.#anchorKey = ''
     this.#out('selection', { kind: 'clear' })
+    void this.#refreshGeometry().catch(() => {})
+  }
+
+  resetDocument() {
+    ++this.#documentEpoch
+    ++this.#frameEpoch
+    this.#lastFrame = undefined
+    this.#world = undefined
+    this.#regionEvidence.clear()
+    this.#regionPins.clear()
+    if (this.#inspecting) this.#clearAnnotations()
+  }
+
+  #clearAnnotations() {
+    this.#pins = []
+    this.#draftNumber = 1
+    this.clearPick()
   }
 
   #leave(emit = false) {
@@ -262,7 +398,7 @@ export class PageContext {
   visibility(visible) {
     if (this.#visible === visible) return
     this.#visible = visible
-    if (!visible && this.#inspecting) this.clearPick()
+    if (!visible && this.#inspecting) this.#clearAnnotations()
     ++this.#frameEpoch
     clearTimeout(this.#timer)
     this.#timer = undefined
@@ -287,8 +423,8 @@ export class PageContext {
       if (!this.#visible || epoch !== this.#frameEpoch) return
       if (!this.#lastFrame?.equals(png) && this.#out('frame', { ...dimensions(png), png: png.toString('base64') })) this.#lastFrame = png
       if (this.#inspecting) {
-        if (this.#selected) await this.#refreshAnchor()
-        else if (this.#point && !this.#space) await this.#hover(this.#walked ? 'current' : 'hover')
+        if (this.#selected.length || this.#pins.length) await this.#refreshGeometry()
+        if (this.#point && !this.#space) await this.#hover(this.#walked ? 'current' : 'hover')
       }
     } catch {
       // A closing, crashed or navigating page may not have a paintable frame yet.
@@ -298,12 +434,48 @@ export class PageContext {
     }
   }
 
-  async screenshot(rect) {
+  async screenshot(rect, rememberRegion = true) {
+    const key = rememberRegion && this.#inspecting && this.#visible && rectKey(rect)
+    const document = this.#documentEpoch
+    const origin = key ? await this.#readPage(null, 'scroll').catch(() => null) : null
     const png = await capture(this.#page, rect)
     await mkdir(this.#evidence, { recursive: true, mode: 0o700 })
     const path = join(this.#evidence, randomUUID() + '.png')
     await writeFile(path, png, { flag: 'wx', mode: 0o600 })
+    if (origin && document === this.#documentEpoch) {
+      this.#regionEvidence.delete(key)
+      this.#regionEvidence.set(key, origin)
+      if (this.#regionEvidence.size > maxAnnotations) this.#regionEvidence.delete(this.#regionEvidence.keys().next().value)
+    }
     return { path, ...dimensions(png), mimeType: 'image/png' }
+  }
+
+  async screenshotSelection({ url, selected }) {
+    const unavailable = () => new Error('The selected elements are no longer available on this page.')
+    if (!this.#visible || !this.#inspecting || url !== this.#page.url() ||
+        !Array.isArray(selected) || !selected.length || selected.length > maxAnnotations) throw unavailable()
+    const elements = selected.map(elementReference)
+    if (elements.some(item => !item)) throw unavailable()
+    const document = this.#documentEpoch
+    const viewport = this.#page.viewportSize()
+    const geometry = await this.#readPage(null, 'geometry', null, { pins: [], selected: elements })
+    if (geometry?.selected.length !== elements.length) throw unavailable()
+    let left = viewport.width, top = viewport.height, right = 0, bottom = 0
+    for (const { rect } of geometry.selected) {
+      // Elements can scroll away independently. Only visible portions should
+      // expand the evidence, including the gaps between those portions.
+      let clip
+      try { clip = originRect(rect, viewport) } catch { continue }
+      left = Math.min(left, clip.x)
+      top = Math.min(top, clip.y)
+      right = Math.max(right, clip.x + clip.width)
+      bottom = Math.max(bottom, clip.y + clip.height)
+    }
+    if (right <= left || bottom <= top) throw new Error('The selected elements are outside the page viewport.')
+    const image = await this.screenshot({ x: left, y: top, width: right - left, height: bottom - top }, false)
+    if (document !== this.#documentEpoch || !this.#visible || !this.#inspecting ||
+        !await this.#readPage(null, 'live', null, elements)) throw unavailable()
+    return image
   }
 
   async #pickerWorld() {
@@ -314,7 +486,8 @@ export class PageContext {
     })
   }
 
-  async #readPage(point, action, direction) {
+  async #readPage(point, action, direction, entries, objectGroup) {
+    const document = this.#documentEpoch
     for (let attempt = 0; ; attempt++) {
       const world = this.#world ??= this.#pickerWorld()
       try {
@@ -322,58 +495,191 @@ export class PageContext {
         const response = await this.#cdp.send('Runtime.callFunctionOn', {
           functionDeclaration: readPage.toString(),
           executionContextId,
-          arguments: [{ value: { point, action, direction } }],
-          returnByValue: true,
+          arguments: [{ value: { point, action, direction, entries, styleFields, documentEpoch: document, namespace: this.#selectionNamespace } }],
+          ...(objectGroup ? { objectGroup, returnByValue: false } : { returnByValue: true }),
         })
         if (response.exceptionDetails) throw new Error('Could not read the browser document.')
-        return response.result.value ?? null
+        if (document !== this.#documentEpoch) return null
+        if (objectGroup) return response.result
+        const result = response.result.value ?? null
+        if (result?.documentChanged) {
+          this.resetDocument()
+          return null
+        }
+        return result
       } catch (error) {
         if (this.#world === world) this.#world = undefined
+        if (document !== this.#documentEpoch) return null
         if (attempt !== 0 || !/Execution context|Cannot find context|Frame.*not found/i.test(error.message)) throw error
       }
+    }
+  }
+
+  async #framework(target) {
+    if (target.element.framework || !target.id) return target.element.framework
+    const objectGroup = `kavex-picker-${target.id}`
+    const properties = async objectId => {
+      const response = await this.#cdp.send('Runtime.getProperties', { objectId, ownProperties: true, generatePreview: false })
+      return new Map(response.result.filter(entry => entry.value).map(({ name, value }) => [name, value]))
+    }
+    try {
+      const isolated = await this.#readPage(null, 'node', null, { selectionId: target.id }, objectGroup)
+      if (!isolated?.objectId) return undefined
+      const { node } = await this.#cdp.send('DOM.describeNode', { objectId: isolated.objectId })
+      const { object } = await this.#cdp.send('DOM.resolveNode', { backendNodeId: node.backendNodeId, objectGroup })
+      // Read DevTools property descriptors in the page world. Do not call
+      // page functions, invoke getters, or evaluate arbitrary expressions.
+      const inspected = await properties(object.objectId)
+      const fiberId = [...inspected].find(([name, value]) => name.startsWith('__reactFiber$') && value.objectId)?.[1].objectId
+      if (!fiberId) return undefined
+      const fiber = await properties(fiberId)
+      if (fiber.get('tag')?.type !== 'number') return undefined
+      const framework = { name: 'React' }
+      const sourceId = fiber.get('_debugSource')?.objectId
+      if (sourceId) {
+        const source = await properties(sourceId)
+        const fileName = source.get('fileName')?.value
+        const lineNumber = source.get('lineNumber')?.value
+        const columnNumber = source.get('columnNumber')?.value
+        if (typeof fileName === 'string' && fileName.trim()) {
+          framework.source = { fileName: fileName.slice(0, 320) }
+          if (Number.isSafeInteger(lineNumber) && lineNumber > 0) framework.source.lineNumber = lineNumber
+          if (Number.isSafeInteger(columnNumber) && columnNumber > 0) framework.source.columnNumber = columnNumber
+        }
+      }
+      return framework
+    } catch {
+      // Production builds and documents without framework debug data are normal.
+      return undefined
+    } finally {
+      await this.#cdp.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
     }
   }
 
   snapshot() { return this.#readPage(null) }
 
   async #hover(action, direction) {
+    if (!this.#point || this.#selected.length && !this.#managedAnnotations && !this.#point.additive) return
     const epoch = this.#inspectorEpoch
     const target = await this.#readPage(this.#point, action, direction)
-    if (epoch !== this.#inspectorEpoch || this.#selected || !this.#point) return
-    const data = target && { ...target, viewport: this.#page.viewportSize() }
+    if (epoch !== this.#inspectorEpoch || !this.#point) return
+    const data = target && { ...target, viewport: this.#page.viewportSize(), additive: this.#point.additive }
     const key = data ? JSON.stringify([data.label, data.element.selector, data.element.rect, data.viewport]) : ''
     if (key === this.#hoverKey) return
     this.#hoverKey = key
     this.#out('selection', data ? { kind: 'hover', ...data } : { kind: 'leave' })
   }
 
-  async #refreshAnchor() {
+  async annotations({ pins, selected, url }) {
+    if (!this.#visible || !this.#inspecting || url !== this.#page.url()) return null
+    this.#managedAnnotations = true
+    const elements = Array.isArray(selected) ? selected.slice(0, maxAnnotations) : []
+    this.#selected = [...new Map(elements.flatMap(item => {
+      const target = elementReference(item) ?? (!item?.selector && this.#regionReference(item?.rect))
+      return target ? [[selectionKey(target), target]] : []
+    })).values()]
+    const ids = new Set()
+    const updates = Array.isArray(pins) ? pins.slice(0, maxAnnotations) : []
+    this.#draftNumber = 1
+    for (const pin of updates) {
+      if (Number.isSafeInteger(pin?.number) && pin.number >= this.#draftNumber && pin.number < Number.MAX_SAFE_INTEGER) {
+        this.#draftNumber = pin.number + 1
+      }
+    }
+    this.#pins = updates.flatMap(pin => {
+      const { id, number, kind, rect } = pin ?? {}
+      if (typeof id !== 'string' || !id.length || id.length > 128 || ids.has(id) || !Number.isSafeInteger(number) || number < 1) return []
+      const scope = this.#pinScopes.get(id)
+      if (scope !== undefined && scope !== this.#documentEpoch) return []
+      if (scope === undefined) {
+        this.#pinScopes.set(id, this.#documentEpoch)
+        if (this.#pinScopes.size > 512) this.#pinScopes.delete(this.#pinScopes.keys().next().value)
+      }
+      const target = kind === 'element' ? elementReference(pin) : kind === 'region' ? this.#regionReference(rect, id) : null
+      if (!target) return []
+      ids.add(id)
+      return [{ id, number, kind, ...target }]
+    })
+    ++this.#annotationRevision
+    this.#anchorKey = ''
+    await this.#refreshGeometry(true)
+    return null
+  }
+
+  #regionReference(rect, id) {
+    const key = rectKey(rect)
+    const saved = this.#regionPins.get(id)
+    const origin = key && (saved?.key === key ? saved.origin : this.#regionEvidence.get(key))
+    if (!origin) return null
+    if (id) {
+      this.#regionPins.set(id, { key, origin })
+      if (this.#regionPins.size > maxAnnotations * 2) this.#regionPins.delete(this.#regionPins.keys().next().value)
+    }
+    return { origin, rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } }
+  }
+
+  async #refreshGeometry(force = false) {
+    const revision = this.#annotationRevision
+    const document = this.#documentEpoch
+    const viewport = this.#page.viewportSize()
+    const entries = { selected: this.#selected, pins: this.#pins }
+    const active = this.#visible && this.#inspecting && (entries.selected.length || entries.pins.length)
+    const geometry = active ? await this.#readPage(null, 'geometry', null, entries) : { selected: [], pins: [] }
+    if (!geometry || revision !== this.#annotationRevision || document !== this.#documentEpoch ||
+        viewport.width !== this.#page.viewportSize().width || viewport.height !== this.#page.viewportSize().height) return
+    const url = this.#page.url()
+    const data = { ...geometry, url, viewport, nextNumber: this.#draftNumber }
+    const key = JSON.stringify(data)
+    if (force || (key !== this.#annotationKey && (active || this.#annotationKey))) {
+      this.#annotationKey = active ? key : ''
+      this.#out('annotations', data)
+    }
+    const last = entries.selected.at(-1)
+    if (active && last) await this.#refreshAnchor(last, revision, geometry.selected)
+  }
+
+  async #refreshAnchor(last, revision, selected) {
     const epoch = this.#inspectorEpoch
-    const target = await this.#readPage(null, 'anchor')
-    if (epoch !== this.#inspectorEpoch || !this.#selected) return
-    const data = { element: target?.element ?? null, label: target?.label, viewport: this.#page.viewportSize() }
+    const target = last.origin
+      ? { element: selected.findLast(item => item.kind === 'region') }
+      : await this.#readPage(null, 'anchor', null, last)
+    if (epoch !== this.#inspectorEpoch || revision !== this.#annotationRevision) return
+    const data = { element: target?.element ?? null, label: target?.label, id: target?.id, viewport: this.#page.viewportSize() }
     const key = JSON.stringify([data.label, data.element?.rect, data.viewport])
     if (key === this.#anchorKey) return
     this.#anchorKey = key
     this.#out('selection', { kind: 'anchor', ...data })
   }
 
-  async pick(x, y, current = false) {
+  async pick(x, y, current = false, gesture = null) {
     const point = { x: coordinate(x, 'pointer x'), y: coordinate(y, 'pointer y') }
-    const keepSelection = this.#selected
+    const modifiers = gesture ?? pickModifiers()
+    const additive = modifiers.shift || modifiers.alt
+    const keepSelection = this.#selected.length > 0 && !additive && !(gesture && this.#managedAnnotations)
     const select = this.#inspecting && !keepSelection
     const epoch = ++this.#inspectorEpoch
     const target = await this.#readPage(point, !select ? 'evidence' : current ? 'pick-current' : 'pick')
     if (!target || epoch !== this.#inspectorEpoch) {
-      if (!target && epoch === this.#inspectorEpoch && this.#inspecting && !this.#selected) this.#leave(true)
+      if (!target && epoch === this.#inspectorEpoch && this.#inspecting && !this.#selected.length) this.#leave(true)
       return { kind: 'pick', element: null, screenshot: null }
     }
     const viewport = this.#page.viewportSize()
-    const screenshot = await this.screenshot(target.element.rect).catch(() => null)
+    const [screenshot, framework] = await Promise.all([
+      this.screenshot(target.element.rect, false).catch(() => null),
+      this.#framework(target),
+    ])
+    const item = { selector: target.element.selector, selectionId: target.id }
+    if (select && epoch === this.#inspectorEpoch && !await this.#readPage(null, 'live', null, [item])) {
+      return { kind: 'pick', element: null, screenshot: null }
+    }
     if (epoch !== this.#inspectorEpoch) return { kind: 'pick', element: null, screenshot: null }
-    const result = { kind: 'pick', ...target, viewport, screenshot }
+    if (framework) target.element.framework = framework
+    const result = { kind: 'pick', ...target, viewport, screenshot, additive, modifiers, url: this.#page.url() }
     if (select) {
-      this.#selected = true
+      this.#selected = additive
+        ? [...this.#selected.filter(old => old.selector !== item.selector || old.selectionId && old.selectionId !== item.selectionId), item].slice(-maxAnnotations)
+        : [item]
+      ++this.#annotationRevision
       this.#anchorKey = JSON.stringify([target.label, target.element.rect, viewport])
       this.#leave()
     }
@@ -402,7 +708,13 @@ export class PageContext {
     if (kind === 'clear') { this.clearPick(); return null }
     if (kind === 'leave') { this.#leave(true); return null }
     if (this.#inspecting && !this.#space && kind !== 'wheel' && !(kind === 'up' && this.#pageButtons.has(button))) {
-      if (this.#selected) return null
+      const keys = pickModifiers(modifiers)
+      const additive = keys.shift || keys.alt
+      const pressed = this.#press?.modifiers
+      if (this.#selected.length && !this.#managedAnnotations && !additive && !(kind === 'up' && (pressed?.shift || pressed?.alt))) {
+        this.#leave(true)
+        return null
+      }
       const size = this.#page.viewportSize()
       // A resize may reach Chromium before the matching raster reaches GPUI.
       // Don't pick whatever happens to be under the old frame's coordinates.
@@ -413,16 +725,16 @@ export class PageContext {
       if (kind === 'move') {
         ++this.#inspectorEpoch
         if (this.#press && Math.hypot(x - this.#press.x, y - this.#press.y) > 5) this.#press = undefined
-        this.#point = { x, y }
+        this.#point = { x, y, additive }
         this.#walked = false
         await this.#hover('hover')
       } else if (kind === 'down') {
-        if (button === 'left') this.#press = { x, y }
+        if (button === 'left') this.#press = { x, y, modifiers: keys }
       } else if (button === 'left' && (kind === 'click' || kind === 'up')) {
         const press = this.#press
         this.#press = undefined
         if (kind === 'click' || press && Math.hypot(x - press.x, y - press.y) <= 5) {
-          return this.pick(x, y, this.#walked && this.#point?.x === x && this.#point?.y === y)
+          return this.pick(x, y, this.#walked && this.#point?.x === x && this.#point?.y === y, press?.modifiers ?? keys)
         }
       }
       return null
@@ -446,18 +758,18 @@ export class PageContext {
     const name = specialKeys.get(raw) ?? (/^f\d{1,2}$/.test(raw) ? raw.toUpperCase() : key)
     if (this.#inspecting) {
       if (name === 'Escape' && kind !== 'up') {
-        if (this.#selected) this.clearPick()
+        if (this.#selected.length) this.clearPick()
         else this.inspect(false)
       } else if (name === 'Space') {
         if (kind === 'down' && !this.#space) { this.#space = true; this.#leave(true) }
         if (kind === 'up') this.#space = false
-      } else if (!this.#space && kind !== 'up' && !this.#selected && this.#point) {
+      } else if (!this.#space && kind !== 'up' && (!this.#selected.length || this.#managedAnnotations) && this.#point) {
         if (name === 'ArrowUp' || name === 'ArrowDown') {
           ++this.#inspectorEpoch
           this.#walked = true
           await this.#hover('walk', name === 'ArrowUp' ? 'up' : 'down')
         } else if (name === 'Enter') {
-          return this.pick(this.#point.x, this.#point.y, this.#walked)
+          return this.pick(this.#point.x, this.#point.y, this.#walked, pickModifiers(modifiers))
         }
       } else if (kind === 'up' && this.#pressed.delete(name)) {
         await this.#page.keyboard.up(name)
