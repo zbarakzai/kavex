@@ -22,4 +22,15 @@ A disposable local fixture verified open, reload, separate titled editor tabs, p
 
 The 3.33.7 classic editor ships bookmarks and drag-reordering, area/viewport captures, **Select element** into a composer mention, per-tab console/network getters and **Restart Browser** for one webview. The equivalent Agents restart button, arbitrary drag-to-reparent page editing, automatic writeback to project sources, complete session restoration, and 3.33.7 live agent receipt remain **unverified**.
 
+### Kavex parity for the reported workflow
+
+| Workflow | Kavex evidence on Windows | Known difference from Grok Build |
+| --- | --- | --- |
+| Open, switch and close previews | A disposable server served two distinct pages. Each kept its DOM state and navigation history when switching. Back and Forward worked. Closing one kept the other live. | Kavex has a Browser-only tab strip. Closing the last page leaves a blank tab. |
+| Select and annotate | A selected fixture button displayed its outline, label and anchored editor. The recipient picker listed two local agents by name. The test selected Studio while Review remained available. | Kavex offers element and region notes. The Grok CSS inspector, responsive device controls and editable rich chat chips are outside the implemented workflow. |
+| Send to the intended agent | Independent runs clicked **Send note to Studio** and pressed **Enter** in the editor. Each delivered one note to the Studio terminal recorder. Review received zero bytes and an unrelated queued note was preserved. The message contained the URL, selector, tag, text, attributes, bounds and path to the verified 152 ? 40 selection PNG. | Kavex delivers text and a local file path through the chosen terminal. Grok uses structured chat attachments and can create an agent when a browser is unbound. |
+| Diagnostics, agent access and restoration | Kavex exposes per-tab Console and Network lists and an agent command interface for the selected visible localhost page. The helper tests cover private cookie/URL restoration and retiring a closed tab. | Kavex restores the selected address on app restart. It does not recreate the whole tab set or the reference DevTools dock. |
+
+The receiving terminals recorded bytes without executing them. These tests establish which local terminal received the message and which evidence it contained. Model interpretation, live Grok agent delivery and macOS execution remain unverified.
+
 **Evidence landmarks.** Under the installed `resources/app`, see `molten/dist/renderer/assets/boot-Zukw2xMM.js` (`apps-tab-strip`), `browser-pane-C6Kc9z7a.js` (toolbar, CSS inspector, queue), `device-stage-CMJUa9X6.js` and `startup-shared-vAlHACJW.js` (chat and retention). Native page handlers and the agent tool list are in `molten/dist/electron-main/browser-views.cjs`. Classic handlers are in `out/vs/workbench/workbench.desktop.main.js`. The [detailed inventory](browser-reference-evidence.md) records the module offsets and REA evidence identifiers.
