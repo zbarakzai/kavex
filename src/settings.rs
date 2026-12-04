@@ -130,6 +130,30 @@ fn parse_theme_file(name: &str, text: &str) -> Result<(Palette, BTreeMap<String,
 }
 
 #[test]
+fn a_text_selection_shows_on_every_surface_a_field_sits_on() {
+    // WCAG relative luminance, and the contrast ratio between two colors.
+    fn luminance(rgb: u32) -> f64 {
+        let channel = |shift: u32| {
+            let c = ((rgb >> shift) & 0xff) as f64 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+    }
+    let contrast = |a: u32, b: u32| {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    };
+    for name in [DARK, LIGHT] {
+        let (palette, colors) = shipped_palette(name);
+        let color = |k: &str| u32::from_str_radix(colors[k].trim_start_matches('#'), 16).unwrap();
+        for (surface, under) in [("background", palette.background), ("well", color("well")), ("card", color("card")), ("popover", color("popover"))] {
+            let ratio = contrast(palette.selection, under);
+            assert!(ratio >= 1.4, "{name}: a selection is {ratio:.2}:1 on {surface}, too faint to see");
+        }
+    }
+}
+
+#[test]
 fn shipped_theme_files() {
     let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("defaults/themes");
     let mut found = std::collections::BTreeSet::new();
