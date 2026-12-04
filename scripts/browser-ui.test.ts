@@ -267,6 +267,13 @@ function queueDraft(view: any) {
   noteKey(view, "enter");
   if (!batch) view.toggleBatch(cx);
 }
+// Notes that wait to be assigned can't go out from Send: it opens the queue that assigns them.
+function sendOpensQueue(view: any) {
+  render(view);
+  click(view, "browser-send");
+  expect(view.noteContext().sending).toBeFalsy();
+  expect(view.noteContext().menu).toBe("queue");
+}
 function choose(view: any, address: string) {
   openMenu(view, view.page.inspecting ? "settings" : "browser");
   click(view, "browser-recipient");
@@ -1443,7 +1450,7 @@ test("saved legacy notes keep evidence and require explicit assignment before se
   const view = open();
   expect(view.pins()).toHaveLength(1);
   render(view);
-  expect(clickHandlers.has("browser-send")).toBe(false);
+  sendOpensQueue(view);
   openMenu(view, "queue");
   click(view, "browser-review");
   click(view, "browser-copy-draft");
@@ -1457,7 +1464,7 @@ test("saved legacy notes keep evidence and require explicit assignment before se
   expect(view.pins()).toEqual([]);
 });
 
-test("a blank tab never displays another tab's Send count, including after its source closes", async () => {
+test("a blank tab never displays another tab's Send count; closing that tab moves its notes into this one", async () => {
   const view = open(), source = view.tab;
   view.receive({ event: "state", data: state }, cx);
   pick(view); await tasks.at(-1);
@@ -1472,18 +1479,17 @@ test("a blank tab never displays another tab's Send count, including after its s
   expect(renderedIds.has("browser-send-count")).toBe(true);
   view.selectTab(blank, cx);
   view.closeTab(source, cx);
+  // They move to the tab that takes its place, numbers kept, and wait there to be assigned.
   render(view);
-  expect(renderedIds.has("browser-send-split")).toBe(false);
+  expect(renderedIds.has("browser-send-count")).toBe(true);
   expect(view.storedPins(activeSpace)).toHaveLength(2);
+  expect(view.pins().map((pin: any) => pin.number)).toEqual([1, 2]);
   openMenu(view, "browser");
-  expect(render(view).has("Saved notes")).toBe(true);
-  click(view, "browser-saved-notes");
-  expect(render(view).has("2 queued")).toBe(true);
+  expect(render(view).has("Saved notes")).toBe(false);
+  openMenuClose(view);
   expect(sends).toEqual([]);
   view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
-  expect(view.paintedPins(blank, activeSpace)).toEqual([]);
-  render(view);
-  expect(renderedIds.has("browser-send-count")).toBe(false);
+  expect(view.paintedPins(blank, activeSpace).map((pin: any) => pin.number)).toEqual([1, 2]);
 });
 
 test("a closed tab's failed in-flight queue cannot be assigned until its send settles", async () => {
@@ -1502,7 +1508,7 @@ test("a closed tab's failed in-flight queue cannot be assigned until its send se
   await delivery;
   expect(view.pins()).toHaveLength(1);
   render(view);
-  expect(clickHandlers.has("browser-send")).toBe(false);
+  sendOpensQueue(view);
   openMenu(view, "queue");
   click(view, "browser-assign-notes");
   expect(sends).toHaveLength(1);
@@ -1525,13 +1531,15 @@ test("a restarted preview can recover saved evidence without claiming its old ta
   expect(view.tab.id).toBe(first.tab.id);
   expect(view.recipient().address).toBe("t2");
   expect(view.pins()).toHaveLength(1);
+  // The note moved to the reopened tab. Terminal addresses can change across a restart, so it
+  // waits to be assigned: Send opens the queue that assigns it, and sends nothing.
   render(view);
-  expect(clickHandlers.has("browser-send")).toBe(false);
-  openMenu(view, "queue");
+  expect(renderedIds.has("browser-send-count")).toBe(true);
+  sendOpensQueue(view);
+  expect(render(view).has("Assign 1 queued note to t2")).toBe(true);
   click(view, "browser-review");
   click(view, "browser-copy-draft");
   expect(copies[0]).toContain(crop().path);
-  expect(renderedIds.has("browser-send-split")).toBe(false);
   expect(sends).toEqual([]);
 });
 
@@ -1654,7 +1662,7 @@ test("an unavailable recipient leaves queueing usable without submitting", () =>
   entries.push({ address: "t3", space: "project", tab_name: "Builder", program: { name: "Builder" } });
   openMenu(view, "queue");
   expect([...render(view)].join(" ")).toContain("Builder");
-  expect(clickHandlers.has("browser-send")).toBe(false);
+  sendOpensQueue(view);
   click(view, "browser-assign-notes");
   expect(sends).toEqual([]);
   render(view);
@@ -2088,4 +2096,42 @@ test("a one-line comment sits on the buttons' center line and each wrapped line 
   const grown = layout().field - one.field;
   expect(grown).toBeGreaterThan(0);
   expect(grown % 20).toBe(0);
+});
+
+test("a tab's notes show only in that tab; a closed or restarted tab's notes move to the one that takes its place", async () => {
+  const view = open();
+  view.previewSize = { width: 600, height: 400 };
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  const a = view.tab;
+  pick(view);
+  await tasks.at(-1);
+  expect(view.pins()).toEqual([expect.objectContaining({ note: "Use less padding.", number: 1 })]);
+
+  // Another tab on the same page shows none of them: no pin, no queue, no count.
+  const b = view.addTab(cx);
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  expect(view.tab).toBe(b);
+  expect(view.pins()).toEqual([]);
+  expect(view.paintedPins(b, view.currentSpace())).toEqual([]);
+  render(view);
+  expect(clickHandlers.has("browser-annotation-queue")).toBe(false);
+
+  // Closing tab A moves its note here, number kept; it waits to be assigned before it can be sent.
+  view.closeTab(a, cx);
+  expect(view.pins()).toEqual([expect.objectContaining({ note: "Use less padding.", number: 1 })]);
+  expect(view.paintedPins(b, view.currentSpace())).toEqual([expect.objectContaining({ number: 1 })]);
+  expect(view.pins()[0].delivery).toMatchObject({ tab: b.noteScope, moved: true });
+  expect(view.pinMatches(view.pins()[0], b, view.pins()[0].delivery.target ?? { address: "t2" })).toBe(false);
+
+  // A new tab still shows nothing.
+  view.addTab(cx);
+  expect(view.pins()).toEqual([]);
+
+  // After a restart one tab opens, and the notes of every tab that didn't come back move to it.
+  sessionStorage.setItem("browser.tabs:" + view.owner, "null");
+  const reopened = open();
+  expect(reopened.pins()).toEqual([expect.objectContaining({ note: "Use less padding.", number: 1 })]);
+  reopened.addTab(cx);
+  expect(reopened.pins()).toEqual([]);
+  expect(sends).toEqual([]);
 });

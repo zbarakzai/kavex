@@ -187,9 +187,11 @@ button and its dropdown in browsing or Design Mode to inspect, assign, or send
 queued notes. The dropdown opens the queue without sending. Changing the
 recipient doesn't move queued notes. Annotation settings provide recipient
 selection and browser recovery.
-Send counts and page markers belong only to the selected Browser tab. Find
-notes from closed or restarted tabs under **Browser options → Saved notes**;
-explicitly assign them before sending from another tab.
+Notes, their Send count and page markers belong only to the Browser tab they
+were made in. Closing a tab moves its notes, numbers kept, to the tab that takes
+its place; after a restart they move to the reopened tab. Moved notes must be
+assigned (Send opens the queue that does it) before they are sent. A closed
+agent's notes are under **Browser options → Saved notes**.
 Each filed element note has at most one PNG crop, covering the combined visible
 bounds of its chips. Batch Send uses saved images, without retaking them. The
 note batch stays in a single turn. Loaded local Codex app-server sessions can

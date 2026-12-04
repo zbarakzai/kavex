@@ -101,10 +101,12 @@ doesn't move queued notes. Explicitly assign them before sending to a different
 agent. You can queue up to ten notes per space and still send directly when
 the queue is full.
 
-The Send count and page markers belong only to the selected Browser tab.
-After closing a tab or restarting Kavex, its saved notes remain under
-**Browser options → Saved notes**. They do not add a Send badge to another tab;
-explicitly assign them before sending from that tab.
+Notes, the Send count and page markers belong only to the Browser tab the notes
+were made in. When you close a tab, its notes move to the tab that takes its
+place, keeping their numbers; after restarting Kavex they move to the reopened
+tab. A moved note keeps its recipient but must be assigned before it's sent:
+**Send** opens the queue with the **Assign** button. A closed agent's notes stay
+under **Browser options → Saved notes**.
 
 Kavex takes one screenshot when you send or queue an element note. If the note
 has multiple chips, the image covers their combined visible bounds on the page

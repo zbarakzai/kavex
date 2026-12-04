@@ -225,8 +225,9 @@ export default class Browser extends View {
       return [axis, input];
     }));
     this.queue = readQueue();
-    this.claimLegacyPins(space());
     this.pendingPins = new Set();
+    this.claimLegacyPins(space());
+    this.adoptNotes(context);
     this.batchEdits = savedValue(BATCH_MODE) === "true";
     const dockWidth = Number(savedValue(DEVTOOLS_WIDTH));
     this.dockWidth = Number.isFinite(dockWidth) && dockWidth > 0 ? dockWidth : undefined;
@@ -330,6 +331,7 @@ export default class Browser extends View {
     this.tabs = context.tabs;
     this.tab = context.tab;
     this.claimLegacyPins(spaceId);
+    this.adoptNotes(context);
     this.designAnchor = this.captureError = this.deviceMenu = this.deviceDrag = this.dockDrag = null;
     this.addressInput.set_value(this.tab.address);
     this.refreshDeviceInputs();
@@ -434,6 +436,7 @@ export default class Browser extends View {
     for (const context of tab.noteContexts.values()) {
       if (!noteBusy(context)) context.draft?.input.release?.();
     }
+    this.adoptNotes();
     browserRelease(tab.id);
     this.saveTabs();
     cx.notify();
@@ -777,6 +780,23 @@ export default class Browser extends View {
     }
   }
 
+  // A note shows only in the tab it was made in. When that tab is gone (closed, or not the one
+  // reopened after a restart), its notes move to the owner's current tab, numbers and recipient
+  // kept, and are marked `moved`: they wait to be assigned there (which clears it) before they
+  // can be sent, as terminal addresses can change across a restart.
+  adoptNotes(context = this.contexts.get(this.owner)) {
+    if (!context) return;
+    const into = context.key === this.owner ? this.tab : context.tab;
+    const scopes = new Set(context.tabs.filter(tab => !tab.closed).map(tab => tab.noteScope));
+    const pins = this.storedPins(context.space);
+    const moved = pins.filter(pin => pin.delivery?.owner === context.key && !scopes.has(pin.delivery?.tab)
+      && !this.pendingPins.has(pin));
+    if (!moved.length || !into || into.closed) return;
+    // In place: an open draft keeps pointing at its note.
+    for (const pin of moved) pin.delivery = { ...pin.delivery, tab: into.noteScope, moved: true };
+    this.writePins(context.space, pins);
+  }
+
   pins(id = this.currentSpace(), tab = this.tab) {
     let liveOwners;
     const visible = pin => {
@@ -788,8 +808,7 @@ export default class Browser extends View {
           ...spaces().flatMap(item => (item.tabs ?? []).map(tab => tab.id))]);
         try { return !liveOwners.has(JSON.parse(pin.delivery.owner)[1]); } catch { return false; }
       }
-      return pin.delivery?.tab === tab.noteScope
-        || (!this.pendingPins.has(pin) && !this.tabs.some(item => item.noteScope === pin.delivery?.tab));
+      return pin.delivery?.tab === tab.noteScope;
     };
     if (this._frame && id === this._frame.id && tab === this._frame.tab) {
       if (!this._frame.pins) {
@@ -806,7 +825,7 @@ export default class Browser extends View {
   }
 
   pinMatches(pin, tab, target) {
-    return Boolean(target && this.pinBelongs(pin, tab) && pin.delivery.target?.address === target.address);
+    return Boolean(target && this.pinBelongs(pin, tab) && !pin.delivery.moved && pin.delivery.target?.address === target.address);
   }
 
   nextPinId() { return Date.now().toString(36) + "-" + (++this.pinId); }
@@ -1217,7 +1236,11 @@ export default class Browser extends View {
       } finally {
         for (const pin of queued) this.pendingPins.delete(pin);
         context.sending = false;
-        if (tab.closed) context.draft?.input.release?.();
+        if (tab.closed) {
+          context.draft?.input.release?.();
+          // Notes its tab couldn't send go to the tab that took its place.
+          this.adoptNotes(this.contexts.get(tab.owner));
+        }
         if (this.ownsSelection(tab) && space() === id) this.syncAnnotations(cx);
         cx.notify();
       }
@@ -1722,8 +1745,8 @@ export default class Browser extends View {
   // shows it, on the pill fill with faint text while there is nothing to send.
   sendSplit(k, design) {
     const tab = this.tab, id = this.currentSpace(), context = this.noteContext(tab, id);
-    // Recoverable notes from closed/restarted tabs belong in Saved notes, not
-    // in this page's Send badge. A disabled Send still looks like a live queue.
+    // Only this tab's notes: a gone tab's notes have moved to the tab that took its place, and a
+    // closed agent's are in Saved notes.
     const pending = this.batch(id, tab).filter(pin => this.pinBelongs(pin, tab));
     if (!pending.length && !design) return null;
     const target = this.recipient(this.recipients(id), id, tab);
@@ -1742,7 +1765,12 @@ export default class Browser extends View {
         .when(!count || !this.narrowChrome, el => el.child(context.sending ? "Sending" : "Send"))
         .when(eligible.length > 0 && !noteBusy(context) && !context.picker,
           button => activateButton(button.cursor_pointer().hover(style => style.opacity(0.88)),
-            cx => this.send(cx, tab, id, target, eligible, eligible), k)))
+            cx => this.send(cx, tab, id, target, eligible, eligible), k))
+        // Notes that wait to be assigned (moved here from a tab that's gone): Send opens the queue
+        // that assigns them, rather than doing nothing.
+        .when(!eligible.length && pending.length > 0 && Boolean(target) && !noteBusy(context) && !context.picker,
+          button => activateButton(button.cursor_pointer().hover(style => style.opacity(0.88)),
+            cx => { if (context.menu !== "queue") this.annotationMenu("queue", cx); }, k)))
       .child(div().w(1).h(14).flex_none().bg(count ? fg : k.hover_strong).when(count > 0, el => el.opacity(0.22)))
       .child(h_flex().id("browser-annotation-queue").role("button").accessibility_label("Show pending annotations")
         .tooltip("Show pending annotations").size(28).flex_none().items_center().justify_center()
