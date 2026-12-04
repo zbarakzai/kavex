@@ -1,5 +1,18 @@
 # Kavex changelog
 
+## [0.9.0] - 2026-12-04
+
+### New
+
+- **Browser beside your agents.** Click the globe in the tab bar to open a running development server, or run `kavex do browser.open --url http://localhost:5173`. Each space and agent keeps its own Browser tabs, with Back and Forward, device previews and Chromium DevTools docked beside the page. (#49, #50)
+- **Send design comments to your agent.** In Browser, choose **Design mode** (Ctrl+Shift+D, Cmd+Shift+D on macOS), click an element or drag over a region, write what should change, and send it to your agent with the page's details and a screenshot. Turn on **Batch** to collect several comments into one message. Each tab keeps its own comments. (#49, #50)
+- **A new look, in light and dark.** Every panel, Settings and the welcome page are redrawn, with Figtree as the interface font. Kavex's own theme follows your appearance setting (system, light or dark) and replaces the other themes. Colors you set yourself still apply; theme files you edited stay in your themes folder but are no longer used. (#50)
+- **One input bar for every agent.** Codex, Claude Code, Antigravity and any agent that draws its input the same way show it as one rounded bar in the theme's colors. (#50)
+
+### Fixed
+
+- Claude Opus 4.8 in fast mode reads "no price" instead of an estimate: Anthropic's pricing page no longer lists a fast-mode price for it. (#52)
+
 ## [0.8.1] - 2026-12-01
 
 ### Fixed
