@@ -73,8 +73,9 @@ Choose **Design mode** in the browsing toolbar. It becomes a picker icon in
 a narrow panel. When notes are queued, the same slot shows the counted **Send**
 button. Ctrl+Shift+D (Cmd+Shift+D on macOS) also enters Design mode. A single blue bar replaces the tabs and address controls.
 Click an element to open **Describe the change** beside it. Plain click replaces the
-pick while the comment is empty. Once you've typed, plain click toggles the
-element in the same comment. Shift-click always toggles. Alt-click (Option-click
+pick while the comment is empty. Once you've typed, a plain click on another
+element saves the comment as a numbered pin and starts a new one there.
+Shift-click toggles an element in the open comment. Alt-click (Option-click
 on macOS) with the editor open adds new elements and leaves existing chips
 alone. New chips appear at the caret, with the words on either side
 preserved. Select a chip and press Backspace or Delete to remove it. Drag on the
