@@ -198,7 +198,21 @@ mod tests {
         drop(desktop);
         assert!(!screen.load(Ordering::SeqCst));
         drop(hold);
-        assert_eq!(peer.read(&mut [0]).unwrap(), 0);
+        // The bus and the service each pass the lock on through a copy of their own, and may
+        // close that copy a moment after the reply arrives: the lock ends when the last copy does.
+        let deadline = std::time::Instant::now() + TIMEOUT;
+        loop {
+            match peer.read(&mut [0]) {
+                Ok(read) => break assert_eq!(read, 0),
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(10))
+                }
+                Err(e) => panic!("the sleep lock is still held after it was dropped: {e}"),
+            }
+        }
     }
 }
 
