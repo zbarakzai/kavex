@@ -5,17 +5,19 @@ mod surface;
 #[cfg(test)]
 mod tabs_tests;
 
-use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::borrow::Cow;
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use gpui::{AnyElement, App, Window, div, prelude::*};
 use gpui_shell::{ComponentArgs, HostError, HostModule, HostValue};
+use serde::Deserialize;
 use serde_json::{Value, json};
 
 const MAX_LINE: u64 = 8 * 1024 * 1024;
@@ -256,6 +258,7 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
         frames: async_channel::bounded(1),
         dock: Dock {
             open: AtomicBool::new(false),
+            epoch: AtomicU64::new(0),
             viewport: Mutex::new(None),
             frames: async_channel::bounded(1),
         },
@@ -315,6 +318,7 @@ fn release(session: &Session) {
     session.events.0.close();
     session.frames.0.close();
     session.dock.open.store(false, Relaxed);
+    session.dock.epoch.fetch_add(1, Relaxed);
     session.dock.frames.0.close();
     SESSIONS.lock().unwrap().retain(|s| s.key != session.key);
 }
@@ -350,6 +354,7 @@ pub fn close_copy(copy: u64, window: &mut Window, cx: &mut App) {
 pub fn shutdown() {
     if let Some(service) = SERVICE.lock().unwrap().take() {
         service.write.close();
+        service.decoder.close();
         std::thread::spawn(move || {
             let deadline = Instant::now() + Duration::from_secs(5);
             let mut child = service.child.lock().unwrap();
@@ -493,6 +498,7 @@ struct Session {
 
 struct Dock {
     open: AtomicBool,
+    epoch: AtomicU64,
     viewport: Mutex<Option<Viewport>>,
     frames: (
         async_channel::Sender<FrameUpdate>,
@@ -505,7 +511,7 @@ impl Session {
         self.recent.store(RECENCY.fetch_add(1, Relaxed), Relaxed);
     }
 
-    async fn request(&self, method: &str, params: Value) -> Reply {
+    async fn request(&self, method: &str, mut params: Value) -> Reply {
         let (service, recv) = {
             let retired = self.retired.lock().unwrap();
             if *retired {
@@ -535,6 +541,28 @@ impl Session {
             }
             if method == "navigate" {
                 self.touched();
+            }
+            if method == "devtoolsOpen" {
+                // Pass the window's known display scale so DevTools opens at
+                // native HiDPI on its very first frame instead of restarting
+                // the screencast when the mounted surface reports its scale.
+                if let Some(scale) = self
+                    .dock
+                    .viewport
+                    .lock()
+                    .unwrap()
+                    .or_else(|| *self.viewport.lock().unwrap())
+                    .map(|vp| vp.scale)
+                {
+                    if !params.is_object() {
+                        params = json!({});
+                    }
+                    if let Some(obj) = params.as_object_mut()
+                        && !obj.contains_key("scale")
+                    {
+                        obj.insert("scale".into(), json!(scale));
+                    }
+                }
             }
             let (sender, recv) = async_channel::bounded(1);
             service.send(&self.key, method, params, Some(sender))?;
@@ -670,8 +698,15 @@ impl Session {
     }
 
     fn event(&self, event: &str, data: Value) {
+        // Console and network logs are fetched on demand via RPC. Streaming
+        // events are unused by the Browser mod and on noisy pages can evict
+        // state/selection events from the bounded event queue.
+        if matches!(event, "console" | "network") {
+            return;
+        }
         if event == "devtools" {
             let open = data["open"] == true;
+            self.dock.epoch.fetch_add(1, Relaxed);
             self.dock.open.store(open, Relaxed);
             if open {
                 if let Some(viewport) = *self.dock.viewport.lock().unwrap()
@@ -753,10 +788,283 @@ fn ready_to_inspect(state: &Value) -> bool {
     state["inspecting"] == true && state["loading"] != true && state["error"].is_null()
 }
 
+struct QueuedWrite {
+    id: u64,
+    session: String,
+    method: String,
+    params: Value,
+    has_sender: bool,
+}
+
+struct WriteState {
+    queue: VecDeque<QueuedWrite>,
+    closed: bool,
+}
+
+struct WriteQueue {
+    state: Mutex<WriteState>,
+    ready: Condvar,
+}
+
+impl WriteQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(WriteState {
+                queue: VecDeque::new(),
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        }
+    }
+
+    fn push(&self, item: QueuedWrite, bound: Option<usize>) -> Result<(), String> {
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return Err("browser helper disconnected".into());
+        }
+        if !item.has_sender
+            && let Some(back) = state.queue.back_mut()
+            && try_coalesce_write(back, &item)
+        {
+            return Ok(());
+        }
+        if bound.is_some_and(|limit| state.queue.len() >= limit) {
+            return Err("browser helper is busy".into());
+        }
+        state.queue.push_back(item);
+        self.ready.notify_one();
+        Ok(())
+    }
+
+    fn drain_batch(&self, out: &mut Vec<QueuedWrite>) -> bool {
+        let mut state = self.state.lock().unwrap();
+        while state.queue.is_empty() && !state.closed {
+            state = self.ready.wait(state).unwrap();
+        }
+        if state.queue.is_empty() {
+            return false;
+        }
+        out.extend(state.queue.drain(..));
+        true
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        state.queue.clear();
+        self.ready.notify_all();
+    }
+}
+
+fn try_coalesce_write(back: &mut QueuedWrite, next: &QueuedWrite) -> bool {
+    if back.has_sender || next.has_sender || back.session != next.session || back.method != next.method {
+        return false;
+    }
+    match back.method.as_str() {
+        "pointer" | "devtoolsPointer" => {
+            let kind = back.params["kind"].as_str();
+            if kind != next.params["kind"].as_str() {
+                return false;
+            }
+            if kind == Some("move")
+                && back.params["button"] == next.params["button"]
+                && back.params["modifiers"] == next.params["modifiers"]
+                && back.params["viewport"] == next.params["viewport"]
+            {
+                back.params = next.params.clone();
+                return true;
+            }
+            if kind == Some("wheel")
+                && back.params["modifiers"] == next.params["modifiers"]
+                && back.params["viewport"] == next.params["viewport"]
+                && let (Some(dx0), Some(dy0), Some(dx1), Some(dy1)) = (
+                    back.params["deltaX"].as_f64(),
+                    back.params["deltaY"].as_f64(),
+                    next.params["deltaX"].as_f64(),
+                    next.params["deltaY"].as_f64(),
+                )
+            {
+                let dx = dx0 + dx1;
+                let dy = dy0 + dy1;
+                if dx.is_finite() && dy.is_finite() {
+                    back.params["x"] = next.params["x"].clone();
+                    back.params["y"] = next.params["y"].clone();
+                    back.params["deltaX"] = json!(dx);
+                    back.params["deltaY"] = json!(dy);
+                    return true;
+                }
+            }
+            false
+        }
+        "resize" | "devtoolsResize" => {
+            back.params = next.params.clone();
+            true
+        }
+        _ => false,
+    }
+}
+
+struct PendingFrame {
+    session: Arc<Session>,
+    dock: bool,
+    dock_epoch: u64,
+    raw: Vec<u8>,
+}
+
+struct FrameDecodeState {
+    slots: HashMap<(String, bool), PendingFrame>,
+    order: VecDeque<(String, bool)>,
+    pool: Vec<Vec<u8>>,
+    closed: bool,
+}
+
+struct FrameDecoder {
+    state: Mutex<FrameDecodeState>,
+    ready: Condvar,
+}
+
+impl FrameDecoder {
+    fn start() -> Arc<Self> {
+        let decoder = Arc::new(Self {
+            state: Mutex::new(FrameDecodeState {
+                slots: HashMap::new(),
+                order: VecDeque::new(),
+                pool: Vec::new(),
+                closed: false,
+            }),
+            ready: Condvar::new(),
+        });
+        let worker = decoder.clone();
+        std::thread::spawn(move || {
+            let mut b64_buf = Vec::new();
+            let mut scratch = Vec::new();
+            while let Some(pending) = worker.take_next() {
+                let current = |p: &PendingFrame| {
+                    p.session.shown.load(Relaxed)
+                        && (!p.dock
+                            || (p.session.dock.open.load(Relaxed)
+                                && p.session.dock.epoch.load(Relaxed) == p.dock_epoch))
+                };
+                if current(&pending)
+                    && let Some(decoded) =
+                        decode_frame_json(&pending.raw, &mut b64_buf, &mut scratch)
+                    && current(&pending)
+                {
+                    if pending.dock {
+                        let _ = pending
+                            .session
+                            .dock
+                            .frames
+                            .0
+                            .force_send(FrameUpdate::Image(decoded));
+                    } else {
+                        let _ = pending
+                            .session
+                            .frames
+                            .0
+                            .force_send(FrameUpdate::Image(decoded));
+                    }
+                }
+                worker.recycle(pending.raw);
+            }
+        });
+        decoder
+    }
+
+    fn take_buffer(&self) -> Vec<u8> {
+        self.state
+            .lock()
+            .unwrap()
+            .pool
+            .pop()
+            .unwrap_or_default()
+    }
+
+    fn recycle(&self, mut buf: Vec<u8>) {
+        if buf.capacity() == 0 || buf.capacity() > 2 * 1024 * 1024 {
+            return;
+        }
+        buf.clear();
+        let mut state = self.state.lock().unwrap();
+        if !state.closed && state.pool.len() < 4 {
+            state.pool.push(buf);
+        }
+    }
+
+    fn push(&self, session: Arc<Session>, dock: bool, raw: Vec<u8>) {
+        let dock_epoch = session.dock.epoch.load(Relaxed);
+        let mut state = self.state.lock().unwrap();
+        if state.closed {
+            return;
+        }
+        let key = (session.key.clone(), dock);
+        let replaced = state.slots.insert(
+            key.clone(),
+            PendingFrame {
+                session,
+                dock,
+                dock_epoch,
+                raw,
+            },
+        );
+        if let Some(mut old) = replaced {
+            if old.raw.capacity() <= 2 * 1024 * 1024 && state.pool.len() < 4 {
+                old.raw.clear();
+                state.pool.push(old.raw);
+            }
+        } else {
+            state.order.push_back(key);
+            self.ready.notify_one();
+        }
+    }
+
+    fn take_next(&self) -> Option<PendingFrame> {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(key) = state.order.pop_front()
+                && let Some(frame) = state.slots.remove(&key)
+            {
+                return Some(frame);
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.ready.wait(state).unwrap();
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap();
+        state.closed = true;
+        state.slots.clear();
+        state.order.clear();
+        state.pool.clear();
+        self.ready.notify_all();
+    }
+}
+
+fn extract_frame_header(bytes: &[u8]) -> Option<(bool, &str)> {
+    let (dock, rest) = if let Some(rest) = bytes.strip_prefix(br#"{"event":"frame","session":""#) {
+        (false, rest)
+    } else if let Some(rest) = bytes.strip_prefix(br#"{"event":"devtoolsFrame","session":""#) {
+        (true, rest)
+    } else {
+        return None;
+    };
+    let head = &rest[..rest.len().min(200)];
+    let end = head.iter().position(|&b| b == b'"')?;
+    let key = &head[..end];
+    if key.is_empty() || key.contains(&b'\\') {
+        return None;
+    }
+    Some((dock, std::str::from_utf8(key).ok()?))
+}
+
 struct Service {
     generation: u64,
     child: Mutex<Child>,
-    write: async_channel::Sender<Value>,
+    write: Arc<WriteQueue>,
+    decoder: Arc<FrameDecoder>,
     pending: Mutex<HashMap<u64, Sender>>,
     next: AtomicU64,
     alive: AtomicBool,
@@ -785,21 +1093,23 @@ impl Service {
             .spawn()
             .map_err(|e| format!("cannot start Browser helper: {e}"))?;
         let out = child.stdout.take().ok_or("Browser helper has no stdout")?;
-        let mut input = child.stdin.take().ok_or("Browser helper has no stdin")?;
-        // Bound ordinary input, but don't drop a visibility transition or close
-        // behind a burst of pointer events. All messages still go out in order.
-        let (write, messages) = async_channel::unbounded::<Value>();
+        let input = child.stdin.take().ok_or("Browser helper has no stdin")?;
+        // Coalesce bursty pointer/wheel/resize traffic while keeping visibility
+        // transitions and close unbounded. All messages still go out in order.
+        let write = Arc::new(WriteQueue::new());
+        let decoder = FrameDecoder::start();
         let service = Arc::new(Self {
             generation: SERVICE_SEQUENCE.fetch_add(1, Relaxed),
             child: Mutex::new(child),
-            write,
+            write: write.clone(),
+            decoder,
             pending: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             alive: AtomicBool::new(true),
         });
         let receiver = service.clone();
         std::thread::spawn(move || {
-            let mut reader = BufReader::new(out);
+            let mut reader = BufReader::with_capacity(64 * 1024, out);
             let mut bytes = Vec::new();
             loop {
                 bytes.clear();
@@ -812,6 +1122,19 @@ impl Service {
                 if size == 0 || size as u64 > MAX_LINE {
                     break;
                 }
+                // Offload PNG frame decoding so large frames never head-of-line
+                // block input replies, hover picks, or the other surface.
+                if let Some((dock, key)) = extract_frame_header(&bytes) {
+                    if let Some(session) =
+                        find(key).filter(|s| s.generation.load(Relaxed) == receiver.generation)
+                        && session.shown.load(Relaxed)
+                        && (!dock || session.dock.open.load(Relaxed))
+                    {
+                        let raw = std::mem::replace(&mut bytes, receiver.decoder.take_buffer());
+                        receiver.decoder.push(session, dock, raw);
+                    }
+                    continue;
+                }
                 if let Ok(message) = serde_json::from_slice::<Value>(&bytes) {
                     receiver.receive(message);
                 }
@@ -820,10 +1143,25 @@ impl Service {
         });
         let writer = service.clone();
         std::thread::spawn(move || {
-            while let Ok(message) = messages.recv_blocking() {
-                if serde_json::to_writer(&mut input, &message).is_err()
-                    || input.write_all(b"\n").is_err()
-                {
+            let mut input = BufWriter::new(input);
+            let mut batch = Vec::new();
+            while write.drain_batch(&mut batch) {
+                let mut failed = false;
+                for item in batch.drain(..) {
+                    let wire = json!({
+                        "id": item.id,
+                        "session": item.session,
+                        "method": item.method,
+                        "params": item.params,
+                    });
+                    if serde_json::to_writer(&mut input, &wire).is_err()
+                        || input.write_all(b"\n").is_err()
+                    {
+                        failed = true;
+                        break;
+                    }
+                }
+                if failed || input.flush().is_err() {
                     break;
                 }
             }
@@ -840,14 +1178,11 @@ impl Service {
         params: Value,
         sender: Option<Sender>,
     ) -> Result<(), String> {
-        if self.write.len() >= 128 {
-            return Err("browser helper is busy".into());
-        }
-        self.enqueue(session, method, params, sender)
+        self.enqueue(session, method, params, sender, Some(128))
     }
 
     fn send_control(&self, session: &str, method: &str, params: Value) -> Result<(), String> {
-        self.enqueue(session, method, params, None)
+        self.enqueue(session, method, params, None, None)
     }
 
     fn enqueue(
@@ -856,11 +1191,13 @@ impl Service {
         method: &str,
         params: Value,
         sender: Option<Sender>,
+        bound: Option<usize>,
     ) -> Result<(), String> {
         if !self.alive.load(Relaxed) {
             return Err("browser helper disconnected".into());
         }
         let id = self.next.fetch_add(1, Relaxed);
+        let has_sender = sender.is_some();
         if let Some(sender) = sender {
             self.pending.lock().unwrap().insert(id, sender);
         }
@@ -869,13 +1206,18 @@ impl Service {
         } else {
             json!({})
         };
-        if self
-            .write
-            .try_send(json!({"id":id,"session":session,"method":method,"params":params}))
-            .is_err()
-        {
-            self.pending.lock().unwrap().remove(&id);
-            return Err("browser helper is busy".into());
+        let queued = QueuedWrite {
+            id,
+            session: session.to_owned(),
+            method: method.to_owned(),
+            params,
+            has_sender,
+        };
+        if let Err(err) = self.write.push(queued, bound) {
+            if has_sender {
+                self.pending.lock().unwrap().remove(&id);
+            }
+            return Err(err);
         }
         Ok(())
     }
@@ -926,6 +1268,7 @@ impl Service {
             return;
         }
         self.write.close();
+        self.decoder.close();
         for (_, sender) in self.pending.lock().unwrap().drain() {
             let _ = sender.try_send(Err("browser helper disconnected".into()));
         }
@@ -949,17 +1292,96 @@ impl Service {
     }
 }
 
+#[derive(Deserialize)]
+struct FrameViewport {
+    width: u64,
+    height: u64,
+}
+
+#[derive(Deserialize)]
+struct FramePayload<'a> {
+    width: u64,
+    height: u64,
+    #[serde(default)]
+    emulated: bool,
+    viewport: Option<FrameViewport>,
+    #[serde(borrow)]
+    png: Cow<'a, str>,
+    #[serde(rename = "visualScale")]
+    visual_scale: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct FrameMessage<'a> {
+    #[serde(borrow)]
+    data: FramePayload<'a>,
+}
+
+fn decode_frame_json(raw: &[u8], b64_buf: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Option<Frame> {
+    let parsed: FrameMessage<'_> = serde_json::from_slice(raw).ok()?;
+    let data = parsed.data;
+    let viewport = data.viewport.map(|vp| (vp.width, vp.height));
+    build_frame(
+        data.width,
+        data.height,
+        data.emulated,
+        viewport,
+        &data.png,
+        data.visual_scale,
+        b64_buf,
+        scratch,
+    )
+}
+
 fn frame(data: &Value) -> Option<Frame> {
-    let width = u32::try_from(data["width"].as_u64()?).ok()?;
-    let height = u32::try_from(data["height"].as_u64()?).ok()?;
+    let width = data["width"].as_u64()?;
+    let height = data["height"].as_u64()?;
+    let emulated = data["emulated"] == true;
+    let viewport = if let Some(vp) = data.get("viewport") {
+        Some((vp["width"].as_u64()?, vp["height"].as_u64()?))
+    } else {
+        None
+    };
+    let png = data["png"].as_str()?;
+    let visual_scale = data["visualScale"].as_f64();
+    let mut b64_buf = Vec::new();
+    let mut scratch = Vec::new();
+    build_frame(
+        width,
+        height,
+        emulated,
+        viewport,
+        png,
+        visual_scale,
+        &mut b64_buf,
+        &mut scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_frame(
+    width: u64,
+    height: u64,
+    emulated: bool,
+    viewport: Option<(u64, u64)>,
+    png_base64: &str,
+    visual_scale: Option<f64>,
+    b64_buf: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> Option<Frame> {
+    let width = u32::try_from(width).ok()?;
+    let height = u32::try_from(height).ok()?;
     if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
         return None;
     }
-    let emulated = data["emulated"] == true;
-    let css_size = if let Some(viewport) = data.get("viewport") {
-        let w = u32::try_from(viewport["width"].as_u64()?).ok()?;
-        let h = u32::try_from(viewport["height"].as_u64()?).ok()?;
-        let (max_width, max_height) = if emulated { (MAX_SIDE, MAX_SIDE) } else { (MAX_CSS_WIDTH, MAX_CSS_HEIGHT) };
+    let css_size = if let Some((w, h)) = viewport {
+        let w = u32::try_from(w).ok()?;
+        let h = u32::try_from(h).ok()?;
+        let (max_width, max_height) = if emulated {
+            (MAX_SIDE, MAX_SIDE)
+        } else {
+            (MAX_CSS_WIDTH, MAX_CSS_HEIGHT)
+        };
         if !(1..=max_width).contains(&w) || !(1..=max_height).contains(&h) {
             return None;
         }
@@ -968,32 +1390,128 @@ fn frame(data: &Value) -> Option<Frame> {
         // Older helpers sent CSS-sized images with no separate viewport.
         (width, height)
     };
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data["png"].as_str()?)
+    b64_buf.clear();
+    base64::engine::general_purpose::STANDARD
+        .decode_vec(png_base64, b64_buf)
         .ok()?;
-    let mut reader =
-        image::ImageReader::with_format(std::io::Cursor::new(bytes), image::ImageFormat::Png);
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(width);
-    limits.max_image_height = Some(height);
-    limits.max_alloc = Some(u64::from(width) * u64::from(height) * 8 + 4 * 1024 * 1024);
-    reader.limits(limits);
-    let mut rgba = reader.decode().ok()?.into_rgba8();
-    if rgba.dimensions() != (width, height) {
-        return None;
-    }
-    for pixel in rgba.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
-    }
+    let bgra = decode_png_to_bgra(b64_buf, width, height, scratch)?;
     Some(Frame {
         image: Arc::new(gpui::RenderImage::new(smallvec::smallvec![
-            image::Frame::new(rgba),
+            image::Frame::new(bgra),
         ])),
         css_size,
         emulated,
-        visual_scale: data["visualScale"].as_f64().filter(|scale| (0.01..=100.).contains(scale))
+        visual_scale: visual_scale
+            .filter(|scale| (0.01..=100.).contains(scale))
             .map_or(1., |scale| scale as f32),
     })
+}
+
+fn decode_png_to_bgra(
+    png_bytes: &[u8],
+    width: u32,
+    height: u32,
+    scratch: &mut Vec<u8>,
+) -> Option<image::RgbaImage> {
+    let max_alloc =
+        usize::try_from(u64::from(width) * u64::from(height) * 8 + 4 * 1024 * 1024).ok()?;
+    let mut decoder = png::Decoder::new_with_limits(
+        std::io::Cursor::new(png_bytes),
+        png::Limits { bytes: max_alloc },
+    );
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let header = reader.info();
+    if header.width != width || header.height != height {
+        return None;
+    }
+    let (color_type, bit_depth) = reader.output_color_type();
+    if bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    let pixel_count = usize::try_from(u64::from(width) * u64::from(height)).ok()?;
+    let out_bytes = pixel_count.checked_mul(4)?;
+    let frame_len = reader.output_buffer_size();
+    let bgra = match color_type {
+        png::ColorType::Rgba => {
+            if frame_len != out_bytes {
+                return None;
+            }
+            let mut buf = vec![0u8; out_bytes];
+            let info = reader.next_frame(&mut buf).ok()?;
+            if info.width != width || info.height != height || info.buffer_size() != out_bytes {
+                return None;
+            }
+            for px in buf.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            buf
+        }
+        png::ColorType::Rgb => {
+            let expected = pixel_count.checked_mul(3)?;
+            if frame_len != expected {
+                return None;
+            }
+            scratch.resize(expected, 0);
+            let info = reader.next_frame(scratch).ok()?;
+            if info.width != width || info.height != height || info.buffer_size() != expected {
+                return None;
+            }
+            let mut buf = vec![0u8; out_bytes];
+            for (dst, rgb) in buf
+                .chunks_exact_mut(4)
+                .zip(scratch[..expected].chunks_exact(3))
+            {
+                dst[0] = rgb[2];
+                dst[1] = rgb[1];
+                dst[2] = rgb[0];
+                dst[3] = 255;
+            }
+            buf
+        }
+        png::ColorType::Grayscale => {
+            if frame_len != pixel_count {
+                return None;
+            }
+            scratch.resize(pixel_count, 0);
+            let info = reader.next_frame(scratch).ok()?;
+            if info.width != width || info.height != height || info.buffer_size() != pixel_count {
+                return None;
+            }
+            let mut buf = vec![0u8; out_bytes];
+            for (dst, &g) in buf.chunks_exact_mut(4).zip(&scratch[..pixel_count]) {
+                dst[0] = g;
+                dst[1] = g;
+                dst[2] = g;
+                dst[3] = 255;
+            }
+            buf
+        }
+        png::ColorType::GrayscaleAlpha => {
+            if frame_len != pixel_count.checked_mul(2)? {
+                return None;
+            }
+            let expected = pixel_count * 2;
+            scratch.resize(expected, 0);
+            let info = reader.next_frame(scratch).ok()?;
+            if info.width != width || info.height != height || info.buffer_size() != expected {
+                return None;
+            }
+            let mut buf = vec![0u8; out_bytes];
+            for (dst, ga) in buf
+                .chunks_exact_mut(4)
+                .zip(scratch[..expected].chunks_exact(2))
+            {
+                dst[0] = ga[0];
+                dst[1] = ga[0];
+                dst[2] = ga[0];
+                dst[3] = ga[1];
+            }
+            buf
+        }
+        png::ColorType::Indexed => return None,
+    };
+    image::RgbaImage::from_raw(width, height, bgra)
 }
 
 fn helper_command() -> Result<Command, String> {
@@ -1152,5 +1670,93 @@ mod tests {
             Some(older.key.as_str())
         );
         assert!(agent_target(&sessions, Some(&latest.key)).is_none());
+    }
+
+    #[test]
+    fn write_queue_coalesces_pointer_moves_wheels_and_resizes_without_merging_awaited_or_clicks() {
+        let q = WriteQueue::new();
+        let make = |id, session: &str, method: &str, params: Value, has_sender| QueuedWrite {
+            id,
+            session: session.into(),
+            method: method.into(),
+            params,
+            has_sender,
+        };
+        // Consecutive fire-and-forget moves coalesce to latest coordinates.
+        q.push(make(1, "1-a", "pointer", json!({"kind":"move","x":10,"y":20,"button":"left"}), false), Some(8)).unwrap();
+        q.push(make(2, "1-a", "pointer", json!({"kind":"move","x":30,"y":40,"button":"left"}), false), Some(8)).unwrap();
+        // A click boundary stops coalescing.
+        q.push(make(3, "1-a", "pointer", json!({"kind":"down","x":30,"y":40,"button":"left"}), false), Some(8)).unwrap();
+        // Consecutive wheel deltas accumulate while preserving latest cursor position.
+        q.push(make(4, "1-a", "devtoolsPointer", json!({"kind":"wheel","x":10,"y":15,"deltaX":0.0,"deltaY":60.0}), false), Some(8)).unwrap();
+        q.push(make(5, "1-a", "devtoolsPointer", json!({"kind":"wheel","x":12,"y":18,"deltaX":5.0,"deltaY":40.0}), false), Some(8)).unwrap();
+        // Consecutive resizes collapse to the latest viewport.
+        q.push(make(6, "1-a", "resize", json!({"width":500,"height":400,"scale":1.5}), false), Some(8)).unwrap();
+        q.push(make(7, "1-a", "resize", json!({"width":600,"height":450,"scale":1.5}), false), Some(8)).unwrap();
+        // Requests expecting a reply are never coalesced.
+        q.push(make(8, "1-a", "resize", json!({"width":700,"height":500,"scale":1.5}), true), Some(8)).unwrap();
+
+        let mut drained = Vec::new();
+        assert!(q.drain_batch(&mut drained));
+        assert_eq!(drained.len(), 5);
+        assert_eq!((drained[0].params["x"].as_i64(), drained[0].params["y"].as_i64()), (Some(30), Some(40)));
+        assert_eq!(drained[1].params["kind"].as_str(), Some("down"));
+        assert_eq!(drained[2].params["deltaX"].as_f64(), Some(5.0));
+        assert_eq!(drained[2].params["deltaY"].as_f64(), Some(100.0));
+        assert_eq!((drained[2].params["x"].as_i64(), drained[2].params["y"].as_i64()), (Some(12), Some(18)));
+        assert_eq!(drained[3].params["width"].as_i64(), Some(600));
+        assert_eq!(drained[4].params["width"].as_i64(), Some(700));
+    }
+
+    #[test]
+    fn extract_frame_header_matches_only_well_formed_frame_lines() {
+        assert_eq!(
+            extract_frame_header(br#"{"event":"frame","session":"12-tab-1","data":{}}"#),
+            Some((false, "12-tab-1"))
+        );
+        assert_eq!(
+            extract_frame_header(br#"{"event":"devtoolsFrame","session":"12-tab-1","data":{}}"#),
+            Some((true, "12-tab-1"))
+        );
+        assert_eq!(extract_frame_header(br#"{"event":"state","session":"12-tab-1"}"#), None);
+        assert_eq!(extract_frame_header(br#"{"event":"frame","session":"bad\"key"}"#), None);
+        assert_eq!(extract_frame_header(br#"{"event":"frame","session":""}"#), None);
+    }
+
+    #[test]
+    fn decode_png_to_bgra_supports_rgb_rgba_grayscale_and_grayscale_alpha() {
+        let encode = |color: png::ColorType, pixels: &[u8]| {
+            let mut out = Vec::new();
+            let mut enc = png::Encoder::new(&mut out, 2, 1);
+            enc.set_color(color);
+            enc.write_header().unwrap().write_image_data(pixels).unwrap();
+            out
+        };
+        let mut scratch = Vec::new();
+        let rgb = decode_png_to_bgra(&encode(png::ColorType::Rgb, &[10, 20, 30, 40, 50, 60]), 2, 1, &mut scratch).unwrap();
+        assert_eq!(rgb.as_raw().as_slice(), &[30, 20, 10, 255, 60, 50, 40, 255]);
+
+        let rgba = decode_png_to_bgra(&encode(png::ColorType::Rgba, &[10, 20, 30, 128, 40, 50, 60, 200]), 2, 1, &mut scratch).unwrap();
+        assert_eq!(rgba.as_raw().as_slice(), &[30, 20, 10, 128, 60, 50, 40, 200]);
+
+        let gray = decode_png_to_bgra(&encode(png::ColorType::Grayscale, &[77, 199]), 2, 1, &mut scratch).unwrap();
+        assert_eq!(gray.as_raw().as_slice(), &[77, 77, 77, 255, 199, 199, 199, 255]);
+
+        let ga = decode_png_to_bgra(&encode(png::ColorType::GrayscaleAlpha, &[77, 90, 199, 180]), 2, 1, &mut scratch).unwrap();
+        assert_eq!(ga.as_raw().as_slice(), &[77, 77, 77, 90, 199, 199, 199, 180]);
+    }
+
+    #[test]
+    fn noisy_console_and_network_events_do_not_evict_state_events() {
+        let session = get(78099, "event-filter").unwrap();
+        session.event("state", json!({"url":"http://localhost:3000/","loading":false}));
+        for i in 0..100 {
+            session.event("console", json!({"level":"log","text":format!("spam {i}")}));
+            session.event("network", json!({"url":"http://localhost:3000/api","status":200}));
+        }
+        let first = session.events.1.try_recv().unwrap();
+        assert_eq!(first["event"].as_str(), Some("state"));
+        assert!(session.events.1.try_recv().is_err());
+        release(&session);
     }
 }

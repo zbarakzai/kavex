@@ -23,6 +23,56 @@ const manualNetworkActions = new Set(['navigate', 'back', 'forward', 'reload', '
 const previewInput = new Set(['pointer', 'key', 'text'])
 const dockInput = new Set(['devtoolsPointer', 'devtoolsKey', 'devtoolsText'])
 
+function modifiersKey(modifiers) {
+  if (!Array.isArray(modifiers) || !modifiers.length) return ''
+  return [...new Set(modifiers.map(m => String(m).toLowerCase()))].sort().join(',')
+}
+
+function viewportKey(viewport) {
+  if (!viewport || typeof viewport !== 'object') return ''
+  return `${viewport.width ?? ''}x${viewport.height ?? ''}`
+}
+
+export function coalesceQueued(prev, method, params) {
+  if (!prev || prev.method !== method || prev.params.localOnly || params.localOnly ||
+      prev.params.localStartup || params.localStartup) return null
+  if (method === 'pointer' || method === 'devtoolsPointer') {
+    if (prev.params.kind === 'move' && params.kind === 'move' &&
+        (prev.params.button ?? 'left') === (params.button ?? 'left') &&
+        Number.isFinite(prev.params.x) && Number.isFinite(prev.params.y) &&
+        Number.isFinite(params.x) && Number.isFinite(params.y) &&
+        modifiersKey(prev.params.modifiers) === modifiersKey(params.modifiers) &&
+        viewportKey(prev.params.viewport) === viewportKey(params.viewport)) {
+      return { merged: params, supersededResult: null }
+    }
+    if (prev.params.kind === 'wheel' && params.kind === 'wheel' &&
+        Number.isFinite(prev.params.x) && Number.isFinite(prev.params.y) &&
+        Number.isFinite(params.x) && Number.isFinite(params.y) &&
+        Number.isFinite(prev.params.deltaX ?? 0) && Number.isFinite(prev.params.deltaY ?? 0) &&
+        Number.isFinite(params.deltaX ?? 0) && Number.isFinite(params.deltaY ?? 0) &&
+        modifiersKey(prev.params.modifiers) === modifiersKey(params.modifiers) &&
+        viewportKey(prev.params.viewport) === viewportKey(params.viewport)) {
+      return {
+        merged: {
+          ...params,
+          deltaX: (prev.params.deltaX ?? 0) + (params.deltaX ?? 0),
+          deltaY: (prev.params.deltaY ?? 0) + (params.deltaY ?? 0),
+        },
+        supersededResult: null,
+      }
+    }
+  }
+  if ((method === 'resize' || method === 'devtoolsResize') &&
+      Number.isFinite(prev.params.width) && Number.isFinite(prev.params.height) &&
+      Number.isFinite(params.width) && Number.isFinite(params.height)) {
+    return { merged: params, supersededResult: viewportSize(prev.params.width, prev.params.height) }
+  }
+  if (method === 'annotations') {
+    return { merged: params, supersededResult: null }
+  }
+  return null
+}
+
 function localUrl(value) {
   try {
     const url = new URL(value)
@@ -409,10 +459,11 @@ export class BrowserController {
     if (method === 'devtoolsOpen') {
       if (!tab.dock) {
         let dock
-        const { width, height } = params
+        const { width, height, scale } = params
         const viewport = [width, height].every(side => Number.isFinite(side) && side > 0) ? viewportSize(width, height) : undefined
+        const initialScale = Number.isFinite(scale) ? deviceScale(scale) : tab.view.displayScale
         dock = await openDevTools({
-          target: tab.page, profile: this.#profile, executablePath: this.#executable, viewport,
+          target: tab.page, profile: this.#profile, executablePath: this.#executable, viewport, scale: initialScale,
           emit: (_event, data) => !this.#closing && this.#visible.has(tab.id) && tab.dock === dock &&
             this.#emit(tab.id, 'devtoolsFrame', data),
           onClose: () => {
@@ -582,6 +633,51 @@ export class BrowserController {
     }
   }
 
+  #enqueue(queues, id, entry) {
+    let state = queues.get(id)
+    if (!state) {
+      state = { running: null, items: [], tail: Promise.resolve() }
+      queues.set(id, state)
+    }
+    const last = state.items.at(-1)
+    const coalesced = entry.method ? coalesceQueued(last, entry.method, entry.params) : null
+    if (coalesced) {
+      last.releaseInput?.()
+      last.releaseInput = undefined
+      last.resolve(coalesced.supersededResult)
+      last.params = coalesced.merged
+      last.promise = entry.promise
+      last.execute = entry.execute
+      last.resolve = entry.resolve
+      last.reject = entry.reject
+      last.releaseInput = entry.releaseInput
+      state.tail = entry.promise.catch(() => {})
+      return state.tail
+    }
+    state.items.push(entry)
+    const done = entry.promise.catch(() => {})
+    state.tail = done
+    if (!state.running) {
+      const drain = (async () => {
+        while (state.items.length) {
+          const item = state.items.shift()
+          try {
+            item.resolve(await item.execute(item.params))
+          } catch (error) {
+            item.reject(error)
+          } finally {
+            item.releaseInput?.()
+            item.releaseInput = undefined
+          }
+        }
+        state.running = null
+        if (queues.get(id) === state) queues.delete(id)
+      })()
+      state.running = drain
+    }
+    return done
+  }
+
   request(id, method, params) {
     if (id.endsWith(':devtools')) throw new Error('A DevTools surface is not a browser tab.')
     if (!knownMethods.has(method)) throw new Error(`Unknown browser method: ${method}`)
@@ -599,29 +695,31 @@ export class BrowserController {
     }
     if (method === 'stop' && this.#entries.has(id)) return this.#run(id, method, params)
     const dock = devToolsMethods.has(method)
-    const queue = dock ? this.#dockQueues : this.#queues
-    const pending = (queue.get(id) ?? Promise.resolve()).catch(() => {})
+    const queues = dock ? this.#dockQueues : this.#queues
     const tab = this.#entries.get(id)
     const inputView = dockInput.has(method) ? tab?.dock?.view : previewInput.has(method) ? tab?.view : undefined
     const releaseInput = inputView?.queueInput()
     // Establish the owner after earlier preview requests, but don't put the
     // expensive frontend attach on the preview input's serial queue.
-    const request = dock ? Promise.all([
-      pending,
-      (this.#queues.get(id) ?? Promise.resolve()).catch(() => {}).then(() => this.#entries.get(id)),
-    ]).then(([, owner]) => this.#runDock(id, owner, method, params)) :
-      pending.then(() => this.#run(id, method, params))
-    queue.set(id, request)
+    const previewSnapshot = dock ? (this.#queues.get(id)?.tail ?? Promise.resolve()).then(() => this.#entries.get(id)) : null
+    const { promise, resolve, reject } = Promise.withResolvers()
+    this.#enqueue(queues, id, {
+      method, params, promise, resolve, reject, releaseInput,
+      execute: dock
+        ? async currentParams => this.#runDock(id, await previewSnapshot, method, currentParams)
+        : currentParams => this.#run(id, method, currentParams),
+    })
     // Closing a live dock or toggling its picker changes how Chromium handles
     // preview clicks. Preserve that order without gating input on cold opens.
     const changesPreviewInput = (method === 'devtoolsClose' || method === 'devtoolsInspect') && tab?.dock
-    if (changesPreviewInput) this.#queues.set(id, request)
-    request.finally(() => {
-      releaseInput?.()
-      if (queue.get(id) === request) queue.delete(id)
-      if (changesPreviewInput && this.#queues.get(id) === request) this.#queues.delete(id)
-    }).catch(() => {})
-    return request
+    if (changesPreviewInput) {
+      const barrier = Promise.withResolvers()
+      this.#enqueue(this.#queues, id, {
+        method: null, params: {}, promise: barrier.promise, resolve: barrier.resolve, reject: barrier.reject,
+        execute: () => promise.catch(() => {}),
+      })
+    }
+    return promise
   }
 
   async dispose() {
@@ -631,7 +729,10 @@ export class BrowserController {
     for (const token of this.#popups.keys()) await this.#discardPopup(token)
     const context = this.#context ?? await this.#starting?.catch(() => undefined)
     if (context) await context.close()
-    await Promise.allSettled([...this.#queues.values(), ...this.#dockQueues.values()])
+    await Promise.allSettled([
+      ...[...this.#queues.values()].map(state => state.running),
+      ...[...this.#dockQueues.values()].map(state => state.running),
+    ])
     await this.#writing
     this.#entries.clear()
     this.#visible.clear()

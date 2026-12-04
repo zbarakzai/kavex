@@ -2,11 +2,52 @@ use super::{DEVTOOLS_SUFFIX, Frame, MAX_CSS_HEIGHT, MAX_CSS_WIDTH, Rect, Session
 use gpui::{prelude::*, *};
 use serde_json::{Value, json};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     ops::Range,
     rc::Rc,
     sync::{Arc, atomic::Ordering::Relaxed},
 };
+
+#[derive(Default)]
+struct LabelCache {
+    color: Option<Hsla>,
+    hover: Option<(String, ShapedLine)>,
+    pins: HashMap<u64, ShapedLine>,
+}
+
+impl LabelCache {
+    fn sync_color(&mut self, color: Hsla) {
+        if self.color != Some(color) {
+            self.color = Some(color);
+            self.hover = None;
+            self.pins.clear();
+        }
+    }
+
+    fn hover_line(&mut self, text: &str, color: Hsla, window: &Window) -> &ShapedLine {
+        self.sync_color(color);
+        let matches = self
+            .hover
+            .as_ref()
+            .is_some_and(|(cached, _)| cached == text);
+        if !matches {
+            let line = label_line(text.to_owned(), px(11.), color, window);
+            self.hover = Some((text.to_owned(), line));
+        }
+        &self.hover.as_ref().unwrap().1
+    }
+
+    fn pin_line(&mut self, number: u64, color: Hsla, window: &Window) -> &ShapedLine {
+        self.sync_color(color);
+        if self.pins.len() >= 128 && !self.pins.contains_key(&number) {
+            self.pins.clear();
+        }
+        self.pins
+            .entry(number)
+            .or_insert_with(|| label_line(number.to_string(), px(11.), color, window))
+    }
+}
 
 pub(super) struct Surface {
     session: Arc<Session>,
@@ -15,6 +56,9 @@ pub(super) struct Surface {
     focus: FocusHandle,
     marked: String,
     target: Rc<Cell<Option<(Bounds<Pixels>, Bounds<Pixels>, Viewport)>>>,
+    labels: Rc<RefCell<LabelCache>>,
+    cached_ink: Option<(Rc<crate::settings::Theme>, Ink)>,
+    last_move: Option<(u32, u32, Option<MouseButton>, Modifiers, (u32, u32))>,
     device_size: Option<(u32, u32)>,
     drag: Option<(Point<f32>, Point<f32>)>,
     inspect_press: Option<Point<f32>>,
@@ -41,8 +85,7 @@ struct Ink {
 }
 
 impl Ink {
-    fn from_theme() -> Self {
-        let theme = crate::settings::theme();
+    fn from_theme(theme: &crate::settings::Theme) -> Self {
         let get = |name: &str| theme.get(name).and_then(|value| crate::settings::parse_hex(value));
         let accent = get("accent").unwrap_or_else(|| rgb(0x8f7bff).into());
         let token = |name: &str, fallback: Hsla| get(name).unwrap_or(fallback);
@@ -343,6 +386,9 @@ impl Highlight {
         page: Bounds<Pixels>,
         viewport: Viewport,
     ) -> Option<Badge> {
+        if self.pins.is_empty() && self.selected.is_empty() {
+            return None;
+        }
         self.badges(page, viewport)
             .into_iter()
             .find(|(_, _, bounds)| bounds.contains(&position))
@@ -386,6 +432,9 @@ impl Surface {
             focus: cx.focus_handle(),
             marked: String::new(),
             target: Default::default(),
+            labels: Default::default(),
+            cached_ink: None,
+            last_move: None,
             device_size: None,
             drag: None,
             inspect_press: None,
@@ -506,6 +555,18 @@ impl Surface {
         true
     }
 
+    fn ink(&mut self) -> Ink {
+        let theme = crate::settings::theme();
+        if let Some((cached, ink)) = &self.cached_ink
+            && Rc::ptr_eq(cached, &theme)
+        {
+            return *ink;
+        }
+        let ink = Ink::from_theme(&theme);
+        self.cached_ink = Some((theme, ink));
+        ink
+    }
+
     fn pointer(
         &mut self,
         kind: &str,
@@ -527,6 +588,21 @@ impl Surface {
             }
         }
         let point = surface_point(position, bounds, viewport);
+        if kind == "move" {
+            let key = (
+                point.x.to_bits(),
+                point.y.to_bits(),
+                button,
+                state,
+                (viewport.width, viewport.height),
+            );
+            if self.last_move == Some(key) {
+                return;
+            }
+            self.last_move = Some(key);
+        } else {
+            self.last_move = None;
+        }
         let mut params = json!({
             "kind":kind,"x":point.x,"y":point.y,"modifiers":modifiers(state),"count":click_count,
             "viewport":{"width":viewport.width,"height":viewport.height},
@@ -549,6 +625,7 @@ impl Surface {
     }
 
     fn leave_page(&mut self) {
+        self.last_move = None;
         if std::mem::take(&mut self.in_page) {
             if !self.dock {
                 self.session.highlight.lock().unwrap().hover = None;
@@ -666,8 +743,10 @@ impl Render for Surface {
         let entity = cx.entity();
         let selecting_region = !dock && self.session.region.load(Relaxed);
         let inspecting = !dock && self.session.inspecting();
-        let ink = Ink::from_theme();
+        let ink = self.ink();
+        let labels = self.labels.clone();
         if inspecting && !self.was_inspecting && !selecting_region {
+            self.last_move = None;
             self.pointer(
                 "move",
                 window.mouse_position(),
@@ -1063,10 +1142,14 @@ impl Render for Surface {
                                 if !already_outlined {
                                     paint_highlight(hover, false, fit, viewport, ink, window);
                                 }
-                                paint_hover_label(hover, fit, viewport, ink, window, cx);
+                                paint_hover_label(hover, fit, viewport, ink, &mut labels.borrow_mut(), window, cx);
                             }
-                            for (_, number, badge) in highlight.badges(fit, viewport) {
-                                paint_pin(number, badge, ink, window, cx);
+                            let badges = highlight.badges(fit, viewport);
+                            if !badges.is_empty() {
+                                let mut cache = labels.borrow_mut();
+                                for (_, number, badge) in badges {
+                                    paint_pin(number, badge, ink, &mut cache, window, cx);
+                                }
                             }
                         }
                         if focused && !inspecting && !selecting_region {
@@ -1361,6 +1444,7 @@ fn paint_hover_label(
     page: Bounds<Pixels>,
     viewport: Viewport,
     ink: Ink,
+    cache: &mut LabelCache,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -1372,7 +1456,7 @@ fn paint_hover_label(
     {
         return;
     }
-    let line = label_line(target.label.clone(), px(11.), ink.label_text, window);
+    let line = cache.hover_line(&target.label, ink.label_text, window);
     let badge = label_bounds(visible, page, line.width);
     window.paint_quad(quad(
         badge,
@@ -1399,7 +1483,14 @@ fn paint_hover_label(
 }
 
 // Queued notes' numbers: the label's colours in a ringed circle.
-fn paint_pin(number: u64, bounds: Bounds<Pixels>, ink: Ink, window: &mut Window, cx: &mut App) {
+fn paint_pin(
+    number: u64,
+    bounds: Bounds<Pixels>,
+    ink: Ink,
+    cache: &mut LabelCache,
+    window: &mut Window,
+    cx: &mut App,
+) {
     window.paint_quad(quad(
         bounds,
         px(11.5),
@@ -1408,7 +1499,7 @@ fn paint_pin(number: u64, bounds: Bounds<Pixels>, ink: Ink, window: &mut Window,
         ink.label_text,
         BorderStyle::Solid,
     ));
-    let line = label_line(number.to_string(), px(11.), ink.label_text, window);
+    let line = cache.pin_line(number, ink.label_text, window);
     let origin = bounds.origin + point((bounds.size.width - line.width) / 2., px(0.));
     let _ = line.paint(
         origin,

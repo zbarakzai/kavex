@@ -1863,7 +1863,7 @@ test("diagnostic buttons load, refresh and close logs, and restart the preview",
 
 test("typing in an annotation draft skips redundant annotation syncs until chips change", async () => {
   const view = open();
-  await startInspecting(view);
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
   const element = { selector: "#cta", tag: "button", text: "Save", rect: { x: 40, y: 80, width: 120, height: 36 } };
   view.receive({ event: "selection", data: { kind: "pick", id: "sel-a", url: state.url, viewport: { width: 600, height: 500 }, element } }, cx);
   render(view);
@@ -1882,7 +1882,7 @@ test("typing in an annotation draft skips redundant annotation syncs until chips
 
 test("offscreen anchor updates avoid redundant re-renders while still restoring when back in view", async () => {
   const view = open();
-  await startInspecting(view);
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
   view.previewSize = { width: 600, height: 500 };
   const element = { selector: "#cta", tag: "button", text: "Save", rect: { x: 40, y: 80, width: 120, height: 36 } };
   view.receive({ event: "selection", data: { kind: "pick", id: "sel-b", url: state.url, viewport: { width: 600, height: 500 }, element } }, cx);

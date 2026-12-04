@@ -34,6 +34,19 @@ const NOTE_WIDTH = 380, NOTE_CONTROLS = 174, NOTE_CHAR = 6.6, NOTE_ROWS = 4;
 const helperError = error => /^(?:cannot start )?browser (?:helper|needs|dependencies)/i.test(error ?? "");
 const NOTE_CONTEXT = "KavexBrowserNote";
 const SEND_NOTE = "kavex-browser-send-note";
+const tokenKey = (tokens) => tokens.map(span => span.token.id).join("\0");
+const sameTheme = (a, b) => {
+  if (!a || !b) return false;
+  let countA = 0, countB = 0;
+  for (const key in a) {
+    countA++;
+    if (a[key] !== b[key]) return false;
+  }
+  for (const _ in b) countB++;
+  return countA === countB;
+};
+const sameAnchor = (a, b) => a === b || Boolean(a && b && a.left === b.left && a.width === b.width
+  && a.offset === b.offset && a.height === b.height && a.below === b.below);
 const space = () => spaces().find((item) => item.active)?.id ?? "";
 const agentName = (agent) => cleanText(agent?.tab_name || agent?.program?.name || agent?.address, 44) || "agent";
 const targetFor = (agent) => ({ address: agent.address, program: { name: agentName(agent) }, tab_name: agent.tab_name });
@@ -222,7 +235,20 @@ export default class Browser extends View {
   get diagnostic() { return this.tab.diagnostic; }
   set diagnostic(kind) { this.tab.diagnostic = kind; }
 
-  noteContext(tab = this.tab, id = space()) {
+  currentSpace() {
+    return this._frame ? this._frame.id : space();
+  }
+
+  themeLook() {
+    const raw = theme();
+    if (!sameTheme(this._rawTheme, raw)) {
+      this._rawTheme = { ...raw };
+      this._look = look(raw);
+    }
+    return this._look;
+  }
+
+  noteContext(tab = this.tab, id = this.currentSpace()) {
     if (!tab.noteContexts.has(id)) tab.noteContexts.set(id, {});
     return tab.noteContexts.get(id);
   }
@@ -463,19 +489,33 @@ export default class Browser extends View {
     else if (event?.event === "selection") {
       const selection = event.data;
       if (selection?.kind === "clear") this.designAnchor = null;
-      else if (selection?.kind === "anchor" && this.designAnchor?.tab === tab && this.draft) {
-        if (!selection.element || this.draft.pin.kind === "region"
-          || this.draft.elements.some(pin => sameElement(pin, { ...selection.element, selectionId: selection.id })))
-          this.designAnchor.geometry = this.draft.geometry = selection;
+      else if (selection?.kind === "anchor" && this.designAnchor?.tab === tab) {
+        const draft = this.draft;
+        if (!draft) return;
+        if (!selection.element || draft.pin.kind === "region"
+          || draft.elements.some(pin => sameElement(pin, { ...selection.element, selectionId: selection.id }))) {
+          const prevGeometry = this.designAnchor.geometry;
+          this.designAnchor.geometry = draft.geometry = selection;
+          if (this.previewSize && this._lastAnchorHeight) {
+            const zoom = tab.devicePreview ? this.deviceZoom : undefined;
+            const prevVp = prevGeometry?.viewport, nextVp = selection?.viewport, device = tab.device;
+            const prevValid = !tab.devicePreview || (prevVp?.width === device.width && prevVp?.height === device.height);
+            const nextValid = !tab.devicePreview || (nextVp?.width === device.width && nextVp?.height === device.height);
+            const before = prevValid ? noteAnchor(prevGeometry, this.previewSize, this._lastAnchorHeight, zoom) : null;
+            const after = nextValid ? noteAnchor(selection, this.previewSize, this._lastAnchorHeight, zoom) : null;
+            if (sameAnchor(before, after)) return;
+          }
+        } else return;
       } else if (selection?.kind === "pick" && this.page.inspecting && !this.page.loading && !this.sending && !this.region && !this.capture) {
         if (selection.url && tab.page.url && selection.url !== tab.page.url) return;
         const pin = makePin(selection, selection.url || this.page.url || this.lastAddress, this.nextPinId());
         if (!pin) return;
-        if (!this.draft) {
-          this.editNote(pin, space(), false);
-          this.setDesignAnchor(this.draft, selection);
-        } else if (this.draft.pin.kind === "element" && this.draft.pin.url === pin.url) {
-          this.pickIntoComment(selection, pin, this.draft);
+        const id = space(), current = this.noteContext(tab, id).draft ?? null;
+        if (!current) {
+          this.editNote(pin, id, false);
+          this.setDesignAnchor(this.noteContext(tab, id).draft, selection);
+        } else if (current.pin.kind === "element" && current.pin.url === pin.url) {
+          this.pickIntoComment(selection, pin, current);
         } else if (!this.designAnchor) this.clearDesignPick(cx, tab);
         this.syncAnnotations(cx);
       } else return;
@@ -574,6 +614,7 @@ export default class Browser extends View {
       evidence.set(pin.id, pin);
       insertChip(input, pin);
     }
+    draft.tokenKey = tokenKey(input.tokens());
     const selected = draft.elements;
     this.setDesignAnchor(draft, { ...selection, element: selected.find(item => sameElement(item, pin)) ?? selected.at(-1) });
     input.focus();
@@ -608,7 +649,7 @@ export default class Browser extends View {
   }
 
   syncAnnotations(cx, tab = this.tab) {
-    const url = tab.page.url, draft = this.draft, id = space();
+    const url = tab.page.url, id = this.currentSpace(), draft = this.noteContext(tab, id).draft ?? null;
     if (tab !== this.tab || tab.closed || !url) return;
     const showing = tab.page.inspecting && !tab.page.loading && !tab.page.error;
     if (!showing && !tab.annotations) return;
@@ -627,7 +668,14 @@ export default class Browser extends View {
 
   storedPins(id) { return this.queue.get(id) ?? []; }
 
-  pins(id = space(), tab = this.tab) {
+  pins(id = this.currentSpace(), tab = this.tab) {
+    if (this._frame && id === this._frame.id && tab === this._frame.tab) {
+      if (!this._frame.pins) {
+        this._frame.pins = this.storedPins(id).filter((pin) => pin.delivery?.tab === tab.noteScope
+          || (!this.pendingPins.has(pin) && !this.tabs.some((item) => item.noteScope === pin.delivery?.tab)));
+      }
+      return this._frame.pins;
+    }
     // A saved note with no live owner can be recovered, never sent by default.
     return this.storedPins(id).filter((pin) => pin.delivery?.tab === tab.noteScope
       || (!this.pendingPins.has(pin) && !this.tabs.some((item) => item.noteScope === pin.delivery?.tab)));
@@ -691,16 +739,28 @@ export default class Browser extends View {
     context.feedback = null;
     const input = TextareaState.new({ placeholder: "Describe the change", rows: 1 });
     const evidence = new Map(evidenceFor(pin).map(item => [item.id, item]));
-    const draft = context.draft = { pin, space: id, editing, input, evidence,
-      get elements() { return readComment(input.content(), evidence).elements; } };
+    const draft = context.draft = { pin, space: id, editing, input, evidence, tokenKey: "",
+      get elements() {
+        const elements = [], seen = new Set();
+        for (const { token } of input.tokens()) {
+          const item = evidence.get(token.id);
+          if (item && !seen.has(item.id)) { elements.push(item); seen.add(item.id); }
+        }
+        return elements;
+      } };
     seedComment(input, pin, evidence);
+    draft.tokenKey = tokenKey(input.tokens());
     input.on("change", (_e, cx) => {
       if (this.tab === tab && this.draft === draft) {
-        if (pin.kind === "element" && !draft.elements.length) {
-          draft.geometry = null;
-          this.designAnchor = null;
+        const tokens = input.tokens(), nextKey = tokenKey(tokens);
+        if (nextKey !== draft.tokenKey) {
+          draft.tokenKey = nextKey;
+          if (pin.kind === "element" && !tokens.some(span => evidence.has(span.token.id))) {
+            draft.geometry = null;
+            this.designAnchor = null;
+          }
+          this.syncAnnotations(cx);
         }
-        this.syncAnnotations(cx);
       }
       cx.notify();
     });
@@ -864,7 +924,7 @@ export default class Browser extends View {
     cx.notify();
   }
 
-  onlyPinId() { return this.noteContext().onlyPin ?? null; }
+  onlyPinId(id = this.currentSpace(), tab = this.tab) { return this.noteContext(tab, id).onlyPin ?? null; }
 
   selectPin(id, cx) {
     const context = this.noteContext();
@@ -873,9 +933,9 @@ export default class Browser extends View {
     cx.notify();
   }
 
-  batch() {
-    const id = this.onlyPinId(), pins = this.pins();
-    return id ? pins.filter((pin) => pin.id === id) : pins;
+  batch(id = this.currentSpace(), tab = this.tab) {
+    const chosen = this.onlyPinId(id, tab), pins = this.pins(id, tab);
+    return chosen ? pins.filter((pin) => pin.id === chosen) : pins;
   }
 
   copyDraft(cx, notes) {
@@ -887,14 +947,23 @@ export default class Browser extends View {
     cx.notify();
   }
 
-  recipients() {
+  recipients(id = this.currentSpace()) {
+    if (this._frame && id === this._frame.id) {
+      if (!this._frame.recipients) {
+        const f = focused();
+        const list = agents();
+        const selected = f?.shown || f?.terminal || list.find((agent) => agent.focused)?.address;
+        this._frame.recipients = eligibleRecipients(list, id, selected);
+      }
+      return this._frame.recipients;
+    }
     const f = focused();
     const list = agents();
     const selected = f?.shown || f?.terminal || list.find((agent) => agent.focused)?.address;
-    return eligibleRecipients(list, space(), selected);
+    return eligibleRecipients(list, id, selected);
   }
 
-  recipient(all = this.recipients(), id = space(), tab = this.tab) {
+  recipient(all = this.recipients(), id = this.currentSpace(), tab = this.tab) {
     const context = this.noteContext(tab, id);
     return context.target ? all.find(item => item.address === context.target.address) ?? null : all[0] ?? null;
   }
@@ -1489,11 +1558,12 @@ export default class Browser extends View {
   // Send: the count of notes in a dark circle, and a ▾ half that opens the queue. Design mode always
   // shows it, on the pill fill with faint text while there is nothing to send.
   sendSplit(k, design) {
-    const tab = this.tab, id = space(), context = this.noteContext(tab, id);
-    const target = this.recipient(), pending = this.batch();
+    const tab = this.tab, id = this.currentSpace(), context = this.noteContext(tab, id);
+    const pending = this.batch(id, tab);
+    if (!pending.length && !design) return null;
+    const target = this.recipient(this.recipients(id), id, tab);
     const eligible = pending.filter(pin => this.pinMatches(pin, tab, target));
     const count = eligible.length || pending.length;
-    if (!count && !design) return null;
     const label = "Send queued notes" + (target ? " to " + agentName(target) : "");
     const [bg, fg] = count ? [k.solid, k.solid_foreground] : [k.pill, k.text_faint];
     const pressed = soft(k.muted, "40");
@@ -1570,7 +1640,7 @@ export default class Browser extends View {
   // The prompt: the element chip and the text, note options, Batch, and the round send, which is
   // solid once it can send. Status and errors take a line below.
   compactNote(k, draft, layout) {
-    const tab = this.tab, id = space(), context = this.noteContext(tab, id);
+    const tab = this.tab, id = this.currentSpace(), context = this.noteContext(tab, id);
     const { target, ready } = layout;
     const label = this.batchEdits ? (draft.editing ? "Save note" : "Add to stack")
       : target ? "Send note to " + agentName(target) : "Send note";
@@ -1608,10 +1678,10 @@ export default class Browser extends View {
 
   composeLayout(draft, context) {
     if (!draft) return null;
-    const tab = this.tab, id = space();
+    const tab = this.tab, id = this.currentSpace();
     const content = draft.input.content(), { note, elements } = readComment(content, draft.evidence);
     const hasText = Boolean(note), hasEvidence = draft.pin.kind === "region" || elements.length > 0;
-    const busy = noteBusy(context), target = this.recipient();
+    const busy = noteBusy(context), target = this.recipient(this.recipients(id), id, tab);
     const full = !draft.editing && this.storedPins(id).length >= MAX_PINS;
     const canSend = target && !context.picker && (!draft.editing || this.pinMatches(draft.pin, tab, target));
     const ready = hasText && hasEvidence && !busy && (this.batchEdits ? !full : Boolean(canSend));
@@ -1629,14 +1699,28 @@ export default class Browser extends View {
 
   // Rows the prompt's text fills once it wraps at the card's width, chips included.
   noteRows(content) {
-    const width = Math.min(NOTE_WIDTH, (this.previewSize?.width ?? NOTE_WIDTH + 14) - 14) - NOTE_CONTROLS;
-    const chips = new Map(content.tokens.map(({ range, token }) => [range.start, chipWidth(token.label) + 4]));
-    let rows = 0, offset = 0;
-    for (const line of content.text.split("\n")) {
-      let used = 0;
-      for (let i = 0; i < line.length; i++) used += chips.get(offset + i) ?? NOTE_CHAR;
-      rows += Math.max(1, Math.ceil(used / Math.max(NOTE_CHAR, width)));
-      offset += line.length + 1;
+    const width = Math.max(NOTE_CHAR, Math.min(NOTE_WIDTH, (this.previewSize?.width ?? NOTE_WIDTH + 14) - 14) - NOTE_CONTROLS);
+    const tokens = content.tokens;
+    let rows = 0, offset = 0, ti = 0;
+    const text = content.text;
+    while (true) {
+      const nl = text.indexOf("\n", offset);
+      const end = nl < 0 ? text.length : nl;
+      let tokenCount = 0, chipSum = 0, lastPos = -1;
+      while (ti < tokens.length && tokens[ti].range.start < offset) ti++;
+      while (ti < tokens.length && tokens[ti].range.start < end) {
+        const pos = tokens[ti].range.start;
+        if (pos !== lastPos) {
+          lastPos = pos;
+          tokenCount++;
+          chipSum += chipWidth(tokens[ti].token.label) + 4;
+        }
+        ti++;
+      }
+      const used = (end - offset - tokenCount) * NOTE_CHAR + chipSum;
+      rows += Math.max(1, Math.ceil(used / width));
+      if (nl < 0) break;
+      offset = nl + 1;
     }
     return rows;
   }
@@ -1646,8 +1730,10 @@ export default class Browser extends View {
   // is on the comment itself. A menu needs a definite height to scroll, so each part brings its
   // height along.
   inspectorMenu(k, context) {
-    const tab = this.tab, id = space(), draft = this.draft, pending = this.pins();
-    const target = this.recipient(), all = this.recipients(), mode = context.menu;
+    const tab = this.tab, id = this.currentSpace(), draft = this.draft, pending = this.pins(id, tab);
+    const mode = context.menu;
+    const all = (mode === "composer" || mode === "settings") ? this.recipients(id) : null;
+    const target = all ? this.recipient(all, id, tab) : null;
     const current = () => tab === this.tab && id === space() && this.draft === draft;
     const parts = [];
     const row = (rowId, label, action, opts) => parts.push([menuRow(k, rowId, label, action, opts), MENU_ROW]);
@@ -1736,9 +1822,9 @@ export default class Browser extends View {
 
   // The queue behind Send ▾: the recipient, the queued notes, and what to do with them.
   notes(k) {
-    const tab = this.tab, id = space(), context = this.noteContext(tab, id);
-    const all = this.recipients(), target = this.recipient(all, id, tab);
-    const pins = this.pins(id, tab), batch = this.batch(), chosen = this.onlyPinId();
+    const tab = this.tab, id = this.currentSpace(), context = this.noteContext(tab, id);
+    const all = this.recipients(id), target = this.recipient(all, id, tab);
+    const pins = this.pins(id, tab), batch = this.batch(id, tab), chosen = this.onlyPinId(id, tab);
     const eligible = batch.filter((pin) => this.pinMatches(pin, tab, target));
     const recovery = batch.filter((pin) => !eligible.includes(pin));
     const { draft, picker, reviewing, sending } = context;
@@ -1812,7 +1898,14 @@ export default class Browser extends View {
       .when(kind === id, el => el.bg(k.pill))
       .when(kind !== id, el => activateButton(el.cursor_pointer().hover(s => s.text_color(k.foreground)), (cx) => this.diagnose(id, cx), k))
       .child(label);
-    const failed = entry => kind === "console" ? /error/i.test(entry.level ?? "") : Boolean(entry.error) || Number(entry.status) >= 400;
+    const cached = this.tab._diagRows;
+    const rows = cached?.kind === kind && cached.logs === logs ? cached.rows : (this.tab._diagRows = {
+      kind, logs,
+      rows: logs.map(entry => kind === "console"
+        ? { failed: /error/i.test(entry.level ?? ""), badge: cleanText(entry.level, 12), method: "", text: cleanText(entry.text, 220), okStatus: false }
+        : { failed: Boolean(entry.error) || Number(entry.status) >= 400, badge: String(entry.status ?? ""), method: cleanText(entry.method, 12),
+            text: cleanText([entry.error, entry.url].filter(Boolean).join("  "), 220), okStatus: Boolean(entry.status) }),
+    }).rows;
     return v_flex().id("browser-diagnostics").flex_none().pt(4).pb(8).border_t_1().border_color(k.border)
       .child(h_flex().h(34).px(10).gap(2).items_center()
         .child(source("console", "Console")).child(source("network", "Network"))
@@ -1821,18 +1914,18 @@ export default class Browser extends View {
           { kind: "ghost", path: hero("arrow-path") })))
       .child(h_flex().h(30).pl(18).pr(10).gap(4).items_center()
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(diagnosticError ? k.failed_text : k.muted)
-          .child(diagnosticError || (logs.length ? "Most recent first" : "No entries")))
+          .child(diagnosticError || (rows.length ? "Most recent first" : "No entries")))
         .child(textButton(k, "browser-refresh-logs", "Refresh", (cx) => this.diagnose(kind, cx), { kind: "ghost" }))
         .child(iconControl(k, "browser-close-logs", "Close diagnostics", hero("x-mark"), (cx) => { this.diagnostic = null; cx.notify(); }, { size: 24 })))
-      .when(logs.length > 0, (el) => el.child(scrollRows("browser-diagnostics-list", logs.length, LOG_ROW, LOG_MAX).px(18)
-        .children(logs.map((entry, index) => h_flex().id("browser-log-" + index).h(LOG_ROW).flex_none().gap(10).items_center()
+      .when(rows.length > 0, (el) => el.child(scrollRows("browser-diagnostics-list", rows.length, LOG_ROW, LOG_MAX).px(18)
+        .children(rows.map((entry, index) => h_flex().id("browser-log-" + index).h(LOG_ROW).flex_none().gap(10).items_center()
           .font_family(MONO).text_size(11.5)
           .child(div().w(kind === "console" ? 44 : 30).flex_none().truncate()
-            .text_color(failed(entry) ? k.failed_text : kind === "network" && entry.status ? k.done : k.muted)
-            .child(kind === "console" ? cleanText(entry.level, 12) : String(entry.status ?? "")))
-          .when(kind === "network", row => row.child(div().w(40).flex_none().truncate().text_color(k.muted).child(cleanText(entry.method, 12))))
+            .text_color(entry.failed ? k.failed_text : entry.okStatus ? k.done : k.muted)
+            .child(entry.badge))
+          .when(kind === "network", row => row.child(div().w(40).flex_none().truncate().text_color(k.muted).child(entry.method)))
           .child(div().flex_1().min_w(0).truncate().text_color(k.text_secondary)
-            .child(cleanText(kind === "console" ? entry.text : [entry.error, entry.url].filter(Boolean).join("  "), 220)))))));
+            .child(entry.text))))));
   }
 
   // Couldn't open the page: why, the error itself, and Try again. A helper failure says what to set
@@ -1858,89 +1951,96 @@ export default class Browser extends View {
   }
 
   render() {
-    const k = look(theme()), context = this.noteContext(), design = this.page.inspecting;
-    const draft = this.draft, error = this.page.error;
-    const responsive = this.tab.devicePreview, dock = this.devtoolsSurface;
-    const showDock = this.tab.devtoolsWanted;
-    const toolError = this.tab.devtoolsError || this.tab.deviceError;
-    const notice = (design && this.captureError) || ((design || context.feedback?.error) && context.feedback?.text);
-    const picked = this.designAnchor, layout = this.composeLayout(draft, context);
-    const vp = picked?.geometry?.viewport, device = this.tab.device;
-    const zoom = responsive ? this.deviceZoom : undefined;
-    const resizeDevice = responsive && device.preset === "responsive" && !error;
-    const anchor = design && !error && picked?.tab === this.tab && picked.space === space()
-      && picked.pin === draft?.pin.id && (!responsive || (vp?.width === device.width && vp?.height === device.height))
-      && noteAnchor(picked.geometry, this.previewSize, layout.height, zoom);
-    const frame = v_flex().id("browser-page-frame").relative().size_full().min_h(0).min_w(0).overflow_hidden()
-      .when(responsive, el => el.bg(k.well))
-      .on_size_change((size, cx) => { this.previewSize = size; if (resizeDevice || this.draft || this.deviceMenu === "scale") cx.notify(); })
-      .child(error ? this.pageError(k, error) : this.started ? BrowserSurface.new(this.tab.id).size_full() : this.emptyState(k))
-      .when(resizeDevice, el => el.children(this.gripElements(k)))
-      .when(Boolean(draft && (design || draft.editing)), el => el.child(pageOverlay(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock")).absolute()
-        .flex_none().rounded(16).bg(k.popover).border_1().border_color(k.accent).shadow_lg().overflow_hidden()
-        .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width).h(anchor.height)
-          .when(anchor.below, el => el.top(anchor.offset)).when(!anchor.below, el => el.bottom(anchor.offset)))
-        .when(!anchor, el => el.right(8).bottom(8).w(NOTE_WIDTH).max_w("95%").h(layout.height))
-        .child(this.compactNote(k, draft, layout))));
-    const viewport = v_flex().id("browser-viewport").relative().flex_1().min_h(0).min_w(0).overflow_hidden()
-      .on_size_change(({ width, height }, cx) => {
-        this.bodyWidth = width;
-        this.bodyHeight = height;
-        if (showDock || this.deviceMenu || this.noteContext().menu) cx.notify();
-      })
-      .child(h_flex().id("browser-split").size_full().min_w(0).min_h(0).overflow_hidden()
-        .child(div().id("browser-preview-pane").h_full().flex_1().min_w(0).min_h(0).overflow_hidden().child(frame))
-        .when(showDock, row => row.child(this.devtoolsSplitter(k))
-          .child(div().id("browser-devtools-dock").accessibility_label("Chromium DevTools")
-            .h_full().w(this.toolsWidth).min_w(0).flex_none().overflow_hidden().bg(k.well)
-            .child(dock ? BrowserSurface.new(dock).size_full()
-              : h_flex().size_full().items_center().justify_center().text_size(12).text_color(k.muted)
-                .child("Opening DevTools…")))))
-      // GPUI clips the browser texture to a rectangle. These decorative corners round it into the
-      // panel's 16 px corners, in the window color around the panel; they sit below the controls
-      // and don't install pointer handlers.
-      .when(!design && !this.diagnostic && !showDock, el => el
-        .child(svg(BROWSER_ICONS + "corner-left.svg").size(16).absolute().bottom(0).left(0).text_color(k.canvas ?? k.background))
-        .child(svg(BROWSER_ICONS + "corner-right.svg").size(16).absolute().bottom(0).right(0).text_color(k.canvas ?? k.background)))
-      .when(Boolean(context.menu), el => el.child(this.inspectorMenu(k, context)))
-      .when(Boolean(this.deviceMenu), el => el
-        .child(pageOverlay(div().id("browser-device-menu-backdrop").absolute().inset(0))
-          .on_click((_event, cx) => this.closeDeviceMenu(cx)))
-        .child(this.devicePopup(k)))
-      .when(Boolean(this.dockDrag && showDock), el => el.child(this.devtoolsDragLayer()))
-      .when(Boolean(this.deviceDrag && resizeDevice), el => el.child(this.deviceDragLayer()))
-      .when(Boolean(toolError) && !this.deviceMenu, el => el.child(pageOverlay(h_flex().id("browser-tool-error"))
-        .absolute().bottom(8).left(8).max_w("95%").pl(12).pr(4).py(4).gap(10).items_center().rounded(10)
-        .bg(k.status.failed.bg).text_size(12).text_color(k.failed_text)
-        .child(icon(kx("warn"))).child(div().min_w(0).truncate().tooltip(toolError).child(toolError))
-        .child(iconControl(k, "browser-tool-dismiss", "Dismiss", hero("x-mark"), cx => {
-          this.tab.devtoolsError = this.tab.deviceError = null;
-          cx.notify();
-        }, { size: 24, color: k.failed_text }))))
-      .when(!context.menu && !draft && Boolean(notice), el =>
-        el.child(pageOverlay(div().id("browser-note-notice")).absolute().bottom(8).right(8).max_w("95%").px(4).py(8)
-          .rounded(14).bg(k.popover).shadow_md()
-          .child(feedbackLine(k, { error: Boolean(this.captureError || context.feedback?.error), text: notice }, context.sending))));
-    return v_flex().id("browser-panel").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
-      .size_full().min_h(0).min_w(0).overflow_hidden().rounded(16).bg(k.panel).text_color(k.foreground).text_size(13)
-      .on_size_change(({ width }, cx) => { if (width !== this.chromeWidth) { this.chromeWidth = width; cx.notify(); } })
-      .child(this.tabStrip(k))
-      .child(this.toolbar(k))
-      // Design mode frames everything below the address row in the accent. Its lower corners are
-      // drawn again over the page: the accent band of the 12 px curve, then the panel outside it.
-      .when(design, el => el.child(v_flex().id("browser-design-frame").relative().flex_1().min_h(0).min_w(0).mx(8).mb(8)
-        .rounded(12).border_2().border_color(k.accent).overflow_hidden()
-        .child(this.annotationHeader(k))
-        .when(responsive, frame => frame.child(this.deviceToolbar(k)))
-        .child(viewport)
-        .when(Boolean(this.diagnostic), frame => frame.child(this.diagnostics(k)))
-        .children(["left", "right"].flatMap(side => [
-          svg(BROWSER_ICONS + `corner-${side}.svg`).size(10).absolute().bottom(0)[side](0).text_color(k.accent),
-          svg(BROWSER_ICONS + `corner-${side}.svg`).size(12).absolute().bottom(-2)[side](-2).text_color(k.panel),
-        ]))))
-      .when(!design, el => el
-        .when(responsive, panel => panel.child(this.deviceToolbar(k)))
-        .child(viewport)
-        .when(Boolean(this.diagnostic), panel => panel.child(this.diagnostics(k))));
+    const id = space();
+    this._frame = { id, tab: this.tab, recipients: null, pins: null };
+    try {
+      const k = this.themeLook(), context = this.noteContext(this.tab, id), design = this.page.inspecting;
+      const draft = context.draft ?? null, error = this.page.error;
+      const responsive = this.tab.devicePreview, dock = this.devtoolsSurface;
+      const showDock = this.tab.devtoolsWanted;
+      const toolError = this.tab.devtoolsError || this.tab.deviceError;
+      const notice = (design && this.captureError) || ((design || context.feedback?.error) && context.feedback?.text);
+      const picked = this.designAnchor, layout = this.composeLayout(draft, context);
+      this._lastAnchorHeight = layout?.height ?? 0;
+      const vp = picked?.geometry?.viewport, device = this.tab.device;
+      const zoom = responsive ? this.deviceZoom : undefined;
+      const resizeDevice = responsive && device.preset === "responsive" && !error;
+      const anchor = design && !error && picked?.tab === this.tab && picked.space === id
+        && picked.pin === draft?.pin.id && (!responsive || (vp?.width === device.width && vp?.height === device.height))
+        && noteAnchor(picked.geometry, this.previewSize, layout.height, zoom);
+      const frame = v_flex().id("browser-page-frame").relative().size_full().min_h(0).min_w(0).overflow_hidden()
+        .when(responsive, el => el.bg(k.well))
+        .on_size_change((size, cx) => { this.previewSize = size; if (resizeDevice || this.draft || this.deviceMenu === "scale") cx.notify(); })
+        .child(error ? this.pageError(k, error) : this.started ? BrowserSurface.new(this.tab.id).size_full() : this.emptyState(k))
+        .when(resizeDevice, el => el.children(this.gripElements(k)))
+        .when(Boolean(draft && (design || draft.editing)), el => el.child(pageOverlay(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock")).absolute()
+          .flex_none().rounded(16).bg(k.popover).border_1().border_color(k.accent).shadow_lg().overflow_hidden()
+          .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width).h(anchor.height)
+            .when(anchor.below, el => el.top(anchor.offset)).when(!anchor.below, el => el.bottom(anchor.offset)))
+          .when(!anchor, el => el.right(8).bottom(8).w(NOTE_WIDTH).max_w("95%").h(layout.height))
+          .child(this.compactNote(k, draft, layout))));
+      const viewport = v_flex().id("browser-viewport").relative().flex_1().min_h(0).min_w(0).overflow_hidden()
+        .on_size_change(({ width, height }, cx) => {
+          this.bodyWidth = width;
+          this.bodyHeight = height;
+          if (showDock || this.deviceMenu || this.noteContext().menu) cx.notify();
+        })
+        .child(h_flex().id("browser-split").size_full().min_w(0).min_h(0).overflow_hidden()
+          .child(div().id("browser-preview-pane").h_full().flex_1().min_w(0).min_h(0).overflow_hidden().child(frame))
+          .when(showDock, row => row.child(this.devtoolsSplitter(k))
+            .child(div().id("browser-devtools-dock").accessibility_label("Chromium DevTools")
+              .h_full().w(this.toolsWidth).min_w(0).flex_none().overflow_hidden().bg(k.well)
+              .child(dock ? BrowserSurface.new(dock).size_full()
+                : h_flex().size_full().items_center().justify_center().text_size(12).text_color(k.muted)
+                  .child("Opening DevTools…")))))
+        // GPUI clips the browser texture to a rectangle. These decorative corners round it into the
+        // panel's 16 px corners, in the window color around the panel; they sit below the controls
+        // and don't install pointer handlers.
+        .when(!design && !this.diagnostic && !showDock, el => el
+          .child(svg(BROWSER_ICONS + "corner-left.svg").size(16).absolute().bottom(0).left(0).text_color(k.canvas ?? k.background))
+          .child(svg(BROWSER_ICONS + "corner-right.svg").size(16).absolute().bottom(0).right(0).text_color(k.canvas ?? k.background)))
+        .when(Boolean(context.menu), el => el.child(this.inspectorMenu(k, context)))
+        .when(Boolean(this.deviceMenu), el => el
+          .child(pageOverlay(div().id("browser-device-menu-backdrop").absolute().inset(0))
+            .on_click((_event, cx) => this.closeDeviceMenu(cx)))
+          .child(this.devicePopup(k)))
+        .when(Boolean(this.dockDrag && showDock), el => el.child(this.devtoolsDragLayer()))
+        .when(Boolean(this.deviceDrag && resizeDevice), el => el.child(this.deviceDragLayer()))
+        .when(Boolean(toolError) && !this.deviceMenu, el => el.child(pageOverlay(h_flex().id("browser-tool-error"))
+          .absolute().bottom(8).left(8).max_w("95%").pl(12).pr(4).py(4).gap(10).items_center().rounded(10)
+          .bg(k.status.failed.bg).text_size(12).text_color(k.failed_text)
+          .child(icon(kx("warn"))).child(div().min_w(0).truncate().tooltip(toolError).child(toolError))
+          .child(iconControl(k, "browser-tool-dismiss", "Dismiss", hero("x-mark"), cx => {
+            this.tab.devtoolsError = this.tab.deviceError = null;
+            cx.notify();
+          }, { size: 24, color: k.failed_text }))))
+        .when(!context.menu && !draft && Boolean(notice), el =>
+          el.child(pageOverlay(div().id("browser-note-notice")).absolute().bottom(8).right(8).max_w("95%").px(4).py(8)
+            .rounded(14).bg(k.popover).shadow_md()
+            .child(feedbackLine(k, { error: Boolean(this.captureError || context.feedback?.error), text: notice }, context.sending))));
+      return v_flex().id("browser-panel").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
+        .size_full().min_h(0).min_w(0).overflow_hidden().rounded(16).bg(k.panel).text_color(k.foreground).text_size(13)
+        .on_size_change(({ width }, cx) => { if (width !== this.chromeWidth) { this.chromeWidth = width; cx.notify(); } })
+        .child(this.tabStrip(k))
+        .child(this.toolbar(k))
+        // Design mode frames everything below the address row in the accent. Its lower corners are
+        // drawn again over the page: the accent band of the 12 px curve, then the panel outside it.
+        .when(design, el => el.child(v_flex().id("browser-design-frame").relative().flex_1().min_h(0).min_w(0).mx(8).mb(8)
+          .rounded(12).border_2().border_color(k.accent).overflow_hidden()
+          .child(this.annotationHeader(k))
+          .when(responsive, frame => frame.child(this.deviceToolbar(k)))
+          .child(viewport)
+          .when(Boolean(this.diagnostic), frame => frame.child(this.diagnostics(k)))
+          .children(["left", "right"].flatMap(side => [
+            svg(BROWSER_ICONS + `corner-${side}.svg`).size(10).absolute().bottom(0)[side](0).text_color(k.accent),
+            svg(BROWSER_ICONS + `corner-${side}.svg`).size(12).absolute().bottom(-2)[side](-2).text_color(k.panel),
+          ]))))
+        .when(!design, el => el
+          .when(responsive, panel => panel.child(this.deviceToolbar(k)))
+          .child(viewport)
+          .when(Boolean(this.diagnostic), panel => panel.child(this.diagnostics(k))));
+    } finally {
+      this._frame = null;
+    }
   }
 }

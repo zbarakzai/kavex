@@ -45,7 +45,7 @@ function readPack(bytes, resources) {
 }
 
 const cache = new Map()
-const maxDecodedBytes = 16 * 1024 * 1024
+const maxDecodedBytes = 48 * 1024 * 1024
 
 export async function bundledFrontend(executablePath) {
   const dir = dirname(chromiumExecutable(executablePath))
@@ -62,8 +62,10 @@ export async function bundledFrontend(executablePath) {
     }
     const paths = new Map(frontendPaths.map((name, index) => [name, firstResource + index]))
     // A fresh dock context still requests the same bundled bytes. Keep a
-    // bounded cache of decoded assets, never the dock context or its state.
+    // bounded cache of decoded assets and their CDP base64 encoding, never the
+    // dock context or its state.
     const decoded = new Map()
+    const encodedCache = new Map()
     let decodedBytes = 0
     const assets = path => {
       const cached = decoded.get(path)
@@ -85,11 +87,23 @@ export async function bundledFrontend(executablePath) {
           const oldest = decoded.keys().next().value
           decodedBytes -= decoded.get(oldest).body.length
           decoded.delete(oldest)
+          encodedCache.delete(oldest)
         }
         decoded.set(path, asset)
         decodedBytes += body.length
       }
       return asset
+    }
+    assets.encoded = path => {
+      const cached = encodedCache.get(path)
+      if (cached) return cached
+      const asset = assets(path)
+      if (!asset) return null
+      const entry = { base64: asset.body.toString('base64'), contentType: asset.contentType }
+      if (decoded.has(path) || asset.body.length <= maxDecodedBytes) {
+        encodedCache.set(path, entry)
+      }
+      return entry
     }
     if (resources.size !== frontendPaths.length ||
         !assets('devtools_app.html')?.body.includes('src="./entrypoints/devtools_app/devtools_app.js"')) {
