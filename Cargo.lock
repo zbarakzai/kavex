@@ -4279,6 +4279,40 @@ dependencies = [
 ]
 
 [[package]]
+name = "kavex"
+version = "0.8.1"
+dependencies = [
+ "anyhow",
+ "async-channel",
+ "base64",
+ "fancy-regex 0.19.2",
+ "ghostty-sys",
+ "gpui-base",
+ "gpui-pre",
+ "gpui-pre-linux",
+ "gpui-pre-macos",
+ "gpui-pre-platform",
+ "gpui-pre-windows",
+ "gpui-shell",
+ "image",
+ "libc",
+ "notify",
+ "png 0.17.16",
+ "raw-window-handle",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "smallvec",
+ "tracing",
+ "tracing-subscriber",
+ "ttf-parser",
+ "uds_windows",
+ "windows-sys 0.61.2",
+ "winresource",
+ "zbus",
+]
+
+[[package]]
 name = "khronos-egl"
 version = "6.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -10066,40 +10100,6 @@ dependencies = [
  "quote",
  "syn 2.0.119",
  "synstructure",
-]
-
-[[package]]
-name = "kavex"
-version = "0.8.1"
-dependencies = [
- "anyhow",
- "async-channel",
- "base64",
- "fancy-regex 0.19.2",
- "ghostty-sys",
- "gpui-base",
- "gpui-pre",
- "gpui-pre-linux",
- "gpui-pre-macos",
- "gpui-pre-platform",
- "gpui-pre-windows",
- "gpui-shell",
- "image",
- "libc",
- "notify",
- "png 0.17.16",
- "raw-window-handle",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "smallvec",
- "tracing",
- "tracing-subscriber",
- "ttf-parser",
- "uds_windows",
- "windows-sys 0.61.2",
- "winresource",
- "zbus",
 ]
 
 [[package]]

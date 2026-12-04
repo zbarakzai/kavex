@@ -7,32 +7,41 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { agents, spaces, terminals, run, hc, theme, props, closeOverlay } from "herdr";
-import { loader } from "./loader.js";
-import { badge, look, MONO, spaced, tile } from "./look.js";
+import { agentLogo, badge, inputFrame, keyHint, look, MONO, spinner } from "./look.js";
 
-const GUTTER = 5;
-const EDGE = GUTTER + 14;
-const SEARCH = 44;
-const FOOTER = 42;
-const ROW = 34;
-const HEAD = 38;
-const EARLIER = 30;
-const CARD_EDGE = 5;
+const I = (name) => `mods/workspace-chrome/icons/${name}.svg`;
+
+// Heights the list's room is worked out from (the board's: rows 32 in 6 px cards, 1 px apart).
+const GAP = 8;
+const ROW = 32;
+const NEW = 30;
+const EARLIER = 24;
+const CARD_EDGE = 6;
 const MOST = 440;
-
-const caption = (text) => spaced(text.toUpperCase(), 9.5, 0.05);
 
 // One card per space, one for new work, with the fold for quiet spaces between them.
 function cardsOf(rows) {
   const cards = [];
   for (const r of rows) {
-    if (r.kind === "head" || r.kind === "new" || r.kind === "earlier") cards.push([r]);
+    if (r.kind === "head" || r.kind === "earlier" || r.kind === "new") cards.push([r]);
     else cards.at(-1).push(r);
   }
   return cards;
 }
 
-const cardHeight = (card) => (card[0].kind === "earlier" ? EARLIER : CARD_EDGE * 2 + card.reduce((sum, r) => sum + (r.kind === "head" ? HEAD : ROW), 0));
+const rowHeight = (r) => (r.kind === "new" || r.kind === "space" ? NEW : ROW);
+const cardHeight = (card) => (card[0].kind === "earlier" ? EARLIER
+  : CARD_EDGE * 2 + card.reduce((sum, r) => sum + rowHeight(r), 0) + card.length - 1);
+
+// The tab's status as the pane header shows it; working turns its spinner in place of the dot.
+function status(k, name) {
+  if (name !== "working") return badge(k, name);
+  const s = k.status.working;
+  return h_flex().h(18).px(7).gap(5).flex_none().items_center().rounded(9).bg(s.bg).text_color(s.fg)
+    .font_family(MONO).text_size(10).font_medium()
+    .child(spinner(k, 9, s.fg))
+    .child(s.label);
+}
 
 export default class Picker extends View {
   init(_props, cx) {
@@ -105,11 +114,6 @@ export default class Picker extends View {
     else if (r.kind === "space") run("space.new", r.machine ? { machine: r.machine } : {});
   }
 
-  status(k, status) {
-    if (status === "working") return h_flex().flex_none().gap(6).items_center().child(loader(k.accent)).child(badge(k, status));
-    return badge(k, status);
-  }
-
   render() {
     const k = look(theme());
     const rows = this.rows();
@@ -119,64 +123,64 @@ export default class Picker extends View {
     this.at = Math.min(this.at, pickable.length - 1);
     const sel = pickable[this.at];
 
-    const picks = (el, r) => el.h(ROW).px(8).gap(10).flex_none().items_center().rounded(7).cursor_pointer()
-      .when(r === sel, (row) => row.bg(k.row_selected_strong))
-      .hover((s) => s.bg(r === sel ? k.row_active_hover : k.hover))
+    // A row you can go to: the pill grey when it's the one Enter takes, a lighter shade under the pointer.
+    const picks = (el, r) => el.h(rowHeight(r)).px(10).gap(10).flex_none().items_center().rounded(9).cursor_pointer()
+      .when(r === sel, (row) => row.bg(k.pill))
+      .when(r !== sel, (row) => row.hover((s) => s.bg(k.hover)))
       .on_click(() => this.go(r));
 
     const row = (r) => {
       if (r.kind === "head") {
-        return h_flex().h(HEAD).px(8).gap(10).flex_none().items_center()
-          .child(h_flex().size(22).flex_none().rounded(6).bg(r.w.active ? k.accent : k.tile).items_center().justify_center().font_family(MONO).text_size(10.5)
-            .text_color(r.w.active ? k.accent_foreground : k.tile_text).child([...r.w.name][0]?.toUpperCase() ?? "?"))
-          .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(k.text_secondary).child(r.w.name))
-          .when(Boolean(r.w.machine), (el) => el.child(caption(r.w.machine).text_color(k.text_faint)));
+        return h_flex().h(ROW).px(10).gap(10).flex_none().items_center()
+          .child(h_flex().size(20).flex_none().rounded(7).items_center().justify_center().text_size(11).font_semibold()
+            .bg(r.w.active ? k.solid : k.pill).text_color(r.w.active ? k.solid_foreground : k.text_secondary)
+            .child([...r.w.name][0]?.toUpperCase() ?? "?"))
+          .child(div().flex_none().max_w(280).truncate().font_semibold().text_color(k.foreground).child(r.w.name))
+          .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(k.muted).child(r.w.machine ?? "This computer"));
       }
       if (r.kind === "new" || r.kind === "space") {
         const label = r.kind === "new" ? "New tab" : r.machine ? `New space on ${r.machine}` : "New space";
         return picks(h_flex().id(r.kind === "new" ? "pk-new" : `pk-space-${r.machine ?? "here"}`), r)
-          .child(h_flex().size(22).flex_none().rounded(6).bg(k.tile).items_center().justify_center().text_color(k.tile_text)
-            .child(svg("mods/workspace-chrome/icons/heroicons/plus.svg").size(16).flex_none()))
-          .child(div().flex_1().min_w(0).truncate().text_color(k.text_secondary).child(label));
+          .child(svg(I(r.machine ? "heroicons/server-stack" : "heroicons/plus")).size(16).flex_none().text_color(k.text_secondary))
+          .child(div().flex_1().min_w(0).truncate().text_color(k.foreground).child(label));
       }
       const others = Math.max(0, r.mine.length - 1) + r.team, here = r.w.active && r.ctx.active;
+      const program = r.mine[0]?.program;
       return picks(h_flex().id(`pk-${r.ctx.id}`), r)
-        .child(tile(r.mine[0]?.program, 22, k))
-        .child(div().flex_1().min_w(0).truncate().text_color(k.row_name).when(here, (d) => d.font_medium()).child(r.ctx.name))
-        .when(others > 0, (el) => el.child(caption(`+${others}`).text_color(k.text_faint)))
-        .when(Boolean(r.ctx.status), (el) => el.child(this.status(k, r.ctx.status)));
+        .child(program ? agentLogo(program, 20, k)
+          : h_flex().size(20).flex_none().items_center().justify_center().text_color(k.muted).child(svg(I("terminal")).size(16)))
+        .child(div().flex_1().min_w(0).truncate().text_color(k.foreground).when(here, (d) => d.font_medium()).child(r.ctx.name))
+        .when(others > 0, (el) => el.child(div().flex_none().text_size(12).text_color(k.muted).child(`+${others}`)))
+        .when(Boolean(r.ctx.status), (el) => el.child(status(k, r.ctx.status)));
     };
 
     const card = (rows) => {
       const [first] = rows;
       if (first.kind === "earlier") {
-        return h_flex().id("pk-earlier").h(EARLIER).px(14).gap(6).flex_none().items_center().text_color(k.text_faint).cursor_pointer()
+        return h_flex().id("pk-earlier").h(EARLIER).px(12).gap(6).flex_none().items_center().text_size(12).font_medium().text_color(k.muted).cursor_pointer()
           .hover((s) => s.text_color(k.foreground))
           .on_click((_e, cx) => {
             this.showEarlier = !this.showEarlier;
             cx.notify();
           })
-          .child(caption(`Earlier · ${first.count} quiet space${first.count > 1 ? "s" : ""}`))
+          .child(`Earlier · ${first.count} quiet space${first.count > 1 ? "s" : ""}`)
           .child(svg(`mods/workspace-chrome/icons/chevron-${this.showEarlier ? "down" : "right"}.svg`).size(12).flex_none());
       }
-      return v_flex().flex_none().p(CARD_EDGE - 1).rounded(10).bg(k.card).border_1().border_color(k.card_border).children(rows.map(row));
+      return v_flex().flex_none().p(CARD_EDGE).gap(1).rounded(14).bg(k.card).children(rows.map(row));
     };
 
-    const hint = (keys, label) => h_flex().flex_none().gap(6).items_center()
-      .child(h_flex().h(18).px(5).flex_none().items_center().rounded(5).border_1().border_color(k.pill_ring).text_color(k.muted).child(caption(keys)))
-      .child(caption(label).text_color(k.text_faint));
-
     const cards = cardsOf(rows);
-    const tall = cards.reduce((sum, c) => sum + cardHeight(c), GUTTER * (cards.length - 1));
+    const tall = cards.reduce((sum, c) => sum + cardHeight(c), GAP * (cards.length - 1));
 
     return v_flex()
       .id("picker")
       .track_focus(this.handle)
       .w_full()
       .min_h(0)
-      .rounded(13)
-      .bg(k.canvas)
+      .p(10)
+      .gap(GAP)
       .text_size(13)
+      .text_color(k.foreground)
       .on_key_down((e, cx) => {
         const key = e.key;
         if (key === "escape") return this.close();
@@ -191,15 +195,15 @@ export default class Picker extends View {
         cx.stop_propagation();
         cx.notify();
       })
-      .child(h_flex().h(SEARCH).flex_none().m(GUTTER).px(14).gap(10).items_center().rounded(10).bg(k.card).border_1().border_color(k.card_border)
-        .child(svg("mods/workspace-chrome/icons/heroicons/magnifying-glass.svg").size(16).flex_none().text_color(k.text_faint))
+      .child(inputFrame(k, { focused: true }).h(40).px(12).flex_none()
+        .child(svg(I("heroicons/magnifying-glass")).size(16).flex_none().text_color(k.muted))
         .child(Input.new(this.input).flex_1().h_full().text_size(13).text_color(k.foreground)))
-      .child(v_flex().h(Math.min(MOST, tall)).min_h(0).flex_shrink(1).px(GUTTER).gap(GUTTER).overflow_y_scrollbar().children(cards.map(card)))
-      .child(h_flex().h(FOOTER).flex_none().px(EDGE).gap(14).items_center()
-        .child(hint("↑↓", "Move"))
-        .child(hint("Enter", "Go"))
-        .child(hint("Ctrl D", "Close tab"))
+      .child(v_flex().h(Math.min(MOST, tall)).min_h(0).flex_shrink(1).gap(GAP).overflow_y_scrollbar().children(cards.map(card)))
+      .child(h_flex().flex_none().px(6).pt(4).gap(14).items_center()
+        .child(keyHint(k, "↑↓", "Move"))
+        .child(keyHint(k, "Enter", "Go"))
+        .child(keyHint(k, ["Ctrl", "D"], "Close tab"))
         .child(div().flex_1())
-        .child(hint("Esc", "Leave")));
+        .child(keyHint(k, "Esc", "Leave")));
   }
 }

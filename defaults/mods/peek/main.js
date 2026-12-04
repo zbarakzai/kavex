@@ -3,17 +3,13 @@
 // go to its pane (or, without one, keep it as a tab of the shown space), ✕ to
 // close. Props: { terminal, overlay }.
 
-import { View, div, image, svg } from "gpui-kit";
+import { View, div } from "gpui-kit";
 import { h_flex } from "gpui-base";
 import { agents, terminals, panes, run, theme, props, closeOverlay } from "herdr";
+import { agentLogo, badge, button, iconButton, look } from "./look.js";
 import { loader } from "./loader.js";
 
-// The icon from the app's program table: a one-color glyph or a picture.
-function icon(p, size, color) {
-  if (!p?.icon) return null;
-  return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
-}
-const WORDS = { working: "working", blocked: "needs you", done: "finished", idle: "idle" };
+const CLOSE = "mods/workspace-chrome/icons/close.svg";
 
 export default class Peek extends View {
   init(_props, cx) {
@@ -28,49 +24,40 @@ export default class Peek extends View {
     return agents().find((a) => a.address === addr)?.status ?? this.term()?.status ?? null;
   }
 
-  button(t, id, label, onClick) {
-    return div()
-      .id(id)
-      .px(8)
-      .py(2)
-      .rounded(5)
-      .text_color(t.muted)
-      .cursor_pointer()
-      .hover((s) => s.bg(t.hover).text_color(t.foreground))
-      .on_click(onClick)
-      .child(label);
-  }
-
+  // The Peek board's 34 px bar, on the dialog's own fill: the status glyph, the agent's logo and
+  // name, its status in the kit's mono capitals, where it came from, then go to / keep and close.
   render() {
-    const t = theme();
+    const k = look(theme());
     const { terminal, overlay } = props() ?? {};
-    const k = this.term();
+    const term = this.term();
     const st = this.status();
-    const pic = icon(k?.program, 14, t.foreground);
-    const parent = k?.parent ? terminals().find((p) => p.address === k.parent) : null;
+    const parent = term?.parent ? terminals().find((p) => p.address === term.parent) : null;
     const home = panes().some((p) => p.terminal === terminal);
     const glyph = st === "idle" ? "○" : st ? "●" : "·";
+    const color = (k.status[st] ?? k.status.idle).fg;
     return h_flex()
       .size_full()
-      .px(12)
-      .gap(8)
+      .pl(12)
+      .pr(6)
+      .gap(10)
       .items_center()
-      .bg(t.surface)
-      .border_b(1)
-      .border_color(t.border)
-      .text_size(12)
-      .child(st === "working" ? loader(t.accent) : div().w(12).flex_none().text_color(t[st] ?? t.dim).child(glyph))
-      .when(Boolean(pic), (el) => el.child(pic))
-      .child(div().truncate().font_semibold().text_color(t.foreground).child(k?.name || k?.template || k?.program?.name || terminal || ""))
-      .when(Boolean(st), (el) => el.child(div().flex_none().text_color(t[st] ?? t.dim).child(WORDS[st] ?? st)))
-      .when(Boolean(parent), (el) => el.child(div().truncate().text_color(t.dim).child(`from ${parent.name || parent.address}`)))
+      .text_size(13)
+      .text_color(k.foreground)
+      .child(st === "working"
+        ? h_flex().size(12).flex_none().items_center().justify_center().child(loader(k.agent_ring_arc_working, 12, k.agent_ring_track))
+        : div().w(12).flex_none().text_center().text_size(12).text_color(color).child(glyph))
+      .when(Boolean(term?.program?.icon), (el) => el.child(agentLogo(term.program, 18, k)))
+      .child(div().min_w(0).truncate().font_medium().child(term?.name || term?.template || term?.program?.name || terminal || ""))
+      .when(Boolean(st), (el) => el.child(badge(k, st)))
+      .when(Boolean(parent), (el) => el.child(div().min_w(0).truncate().text_color(k.muted).child(`from ${parent.name || parent.address}`)))
       .child(div().flex_1())
-      .child(
-        this.button(t, "keep", home ? "↗ go to" : "↗ keep", () => {
+      .child(button(k, "keep", home ? "↗ go to" : "↗ keep", "ghost", {
+        small: true,
+        onClick: () => {
           run(home ? "pane.focus" : "terminal.keep", { terminal });
           closeOverlay(overlay);
-        }),
-      )
-      .child(this.button(t, "close", svg("mods/workspace-chrome/icons/close.svg").size(16), () => closeOverlay(overlay)));
+        },
+      }))
+      .child(iconButton(k, "close", CLOSE, { size: 26, label: "Close", onClick: () => closeOverlay(overlay) }));
   }
 }

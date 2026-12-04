@@ -2,46 +2,50 @@ import { test, expect } from "bun:test";
 import { fitRow } from "../defaults/mods/agents/fit.js";
 import { SIDEBAR_MIN, SIDEBAR_RAIL, snapTarget } from "../defaults/mods/workspace-chrome/snap.js";
 
-// The shipped sidebar is 230px: a row gets 206 after the sidebar's padding and the scrollbar's room.
-const DEFAULT = 206;
-const row = (over: object = {}) => ({ name: "atelier", tab: 4, status: "working", label: "WORKING", percent: "11%", time: "23m", hot: false, hovered: false, extra: 0, ...over });
+// The shipped sidebar is 272px: a row gets 248 after the sidebar's padding and the scrollbar's room.
+const DEFAULT = 248;
+const row = (over: object = {}) => ({ name: "Claude Code", number: 6, machine: null, kids: 0, percent: "55%", time: "1d", loud: null, open: null, hovered: false, pin: "Pin", ...over });
 
 test("a wide row shows everything", () => {
-  expect(fitRow(320, row())).toEqual({ gap: 9, spinner: true, time: true, percent: true, word: true });
-  expect(fitRow(Infinity, row())).toEqual({ gap: 9, spinner: true, time: true, percent: true, word: true });
+  expect(fitRow(320, row({ loud: "Needs you" }))).toEqual({ percent: true, time: true });
+  expect(fitRow(Infinity, row({ loud: "Needs you", kids: 4 }))).toEqual({ percent: true, time: true });
 });
 
-test("an idle row at the default width is as designed", () => {
-  expect(fitRow(DEFAULT, row({ status: "idle", label: "IDLE", percent: "19%" }))).toEqual({ gap: 9, spinner: false, time: true, percent: true, word: true });
+test("rows at the default width are as designed", () => {
+  expect(fitRow(DEFAULT, row())).toEqual({ percent: true, time: true });
+  expect(fitRow(DEFAULT, row({ name: "Codex", number: 4, percent: "41%", time: "5m", loud: "Needs you" }))).toEqual({ percent: true, time: true });
+  expect(fitRow(DEFAULT, row({ number: 11, kids: 4, percent: "62%", time: "4h" }))).toEqual({ percent: true, time: true });
 });
 
-test("a working row at the default width keeps its name: the spinner and the time give way", () => {
-  expect(fitRow(DEFAULT, row())).toEqual({ gap: 6, spinner: false, time: false, percent: true, word: true });
-  // A short name needs less: the time stays.
-  expect(fitRow(DEFAULT, row({ name: "web" }))).toEqual({ gap: 6, spinner: false, time: true, percent: true, word: true });
+test("narrowing drops the percent first, then the time: the name shortens only after both", () => {
+  expect(fitRow(190, row())).toEqual({ percent: false, time: true });
+  expect(fitRow(170, row())).toEqual({ percent: false, time: false });
+  expect(fitRow(60, row())).toEqual({ percent: false, time: false });
 });
 
-test("just above the rail, a row is its name and a dot", () => {
-  expect(fitRow(136, row())).toEqual({ gap: 6, spinner: false, time: false, percent: false, word: false });
-  expect(fitRow(136, row({ status: "blocked", label: "BLOCKED" }))).toEqual({ gap: 6, spinner: false, time: false, percent: false, word: false });
+test("Needs you and Failed are always spelled out, so the numbers make room for them", () => {
+  expect(fitRow(DEFAULT, row({ loud: "Needs you" }))).toEqual({ percent: false, time: true });
+  expect(fitRow(DEFAULT, row({ loud: "Failed" }))).toEqual({ percent: false, time: true });
+  expect(fitRow(DEFAULT, row({ name: "Codex", number: 4, loud: "Failed" }))).toEqual({ percent: true, time: true });
 });
 
-test("an idle row turns into a dot before it loses its numbers", () => {
-  expect(fitRow(180, row({ status: "idle", label: "IDLE" }))).toEqual({ gap: 6, spinner: false, time: true, percent: true, word: false });
+test("an opened status word takes room, and closing it gives the room back", () => {
+  expect(fitRow(220, row({ open: "Working" }))).toEqual({ percent: false, time: false });
+  expect(fitRow(220, row())).toEqual({ percent: true, time: true });
 });
 
-test("a context at 90% or more is a warning: it outlasts the badge", () => {
-  expect(fitRow(145, row({ percent: "92%", hot: true }))).toEqual({ gap: 6, spinner: false, time: false, percent: true, word: false });
-  expect(fitRow(145, row())).toEqual({ gap: 6, spinner: false, time: false, percent: false, word: false });
+test("a hovered row shows its pin in place of the time and the status, and keeps its percent while it fits", () => {
+  expect(fitRow(DEFAULT, row({ hovered: true }))).toEqual({ percent: true, time: false });
+  expect(fitRow(200, row({ hovered: true }))).toEqual({ percent: false, time: false });
 });
 
-test("a hovered row keeps its pin", () => {
-  expect(fitRow(DEFAULT, row({ hovered: true })).time).toBe(true);
-  expect(fitRow(136, row({ hovered: true, time: null })).time).toBe(true);
+test("a remote machine's name and a sub-agent count need room as the name does", () => {
+  expect(fitRow(DEFAULT, row({ machine: "build-box" }))).toEqual({ percent: false, time: true });
+  expect(fitRow(DEFAULT, row({ kids: 12, loud: "Needs you" }))).toEqual({ percent: false, time: false });
 });
 
 test("a row with nothing extra to show drops nothing it doesn't have", () => {
-  expect(fitRow(DEFAULT, row({ percent: null, time: null }))).toEqual({ gap: 9, spinner: true, time: false, percent: false, word: true });
+  expect(fitRow(DEFAULT, row({ percent: null, time: null }))).toEqual({ percent: false, time: false });
 });
 
 test("the sidebar is the rail or at least the minimum", () => {
@@ -54,6 +58,6 @@ test("the sidebar is the rail or at least the minimum", () => {
   expect(snapTarget(undefined)).toBeNull();
 });
 
-test("at the minimum, a working row still shows its name and its badge", () => {
-  expect(fitRow(SIDEBAR_MIN - 24, row())).toMatchObject({ word: true });
+test("at the minimum, a quiet row still shows how long ago it changed", () => {
+  expect(fitRow(SIDEBAR_MIN - 24, row())).toEqual({ percent: false, time: true });
 });

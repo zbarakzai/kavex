@@ -96,9 +96,10 @@ function element(initialId?: string) {
 }
 class Field {
   v: string;
+  placeholder: string;
   listeners = new Map<string, Function>();
-  constructor(options: {value?: string}) { this.v = options.value ?? ""; }
-  static new(options: {value?: string}) { return new Field(options); }
+  constructor(options: {value?: string; placeholder?: string}) { this.v = options.value ?? ""; this.placeholder = options.placeholder ?? ""; }
+  static new(options: {value?: string; placeholder?: string}) { return new Field(options); }
   on(event: string, fn: Function) { this.listeners.set(event, fn); }
   value() { return this.v; }
   set_value(v: string) { this.v = v; }
@@ -111,7 +112,7 @@ class InlineField extends Field {
   focused = false;
   spans: Span[] = [];
   selection = { start: 0, end: 0 };
-  static new(options: {value?: string}) { return new InlineField(options); }
+  static new(options: {value?: string; placeholder?: string}) { return new InlineField(options); }
   focus() { this.focused = true; }
   content() { return { text: this.v, tokens: this.tokens() }; }
   tokens() { return this.spans.map(span => ({ ...span, range: { ...span.range } })); }
@@ -144,11 +145,15 @@ class InlineField extends Field {
     this.listeners.get("change")?.({}, cx);
   }
 }
-mock.module("gpui-kit", () => ({ View: class {}, div: element, svg: (path: string) => { renderedSvg.add(path); return element(); } }));
+// The Browser draws from the window's tokens: give it the Kavex dark theme, flattened as the app does.
+const kavex = await Bun.file(new URL("../defaults/themes/kavex.json", import.meta.url)).json();
+const colors: Record<string, string> = { background: kavex.background, foreground: kavex.foreground, ...kavex.colors,
+  ...Object.fromEntries(kavex.ansi.map((color: string, i: number) => [`ansi${i}`, color])) };
+mock.module("gpui-kit", () => ({ View: class {}, div: element, image: element, svg: (path: string) => { renderedSvg.add(path); return element(); } }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: Field, TextareaState: InlineField,
   Input: { new: () => element("web-address-field") }, Textarea: { new: element } }));
 mock.module("herdr", () => ({
-  theme: () => ({}), BrowserSurface: { new: (id: string) => { surfaceIds.push(id); return element(id); } },
+  theme: () => colors, BrowserSurface: { new: (id: string) => { surfaceIds.push(id); return element(id); } },
   browserActivate: () => {}, browserRelease: () => {},
   browserFocus: (id: string) => { focusCount++; browserFocusIds.push(id); },
   browserRegion: (_id: string, active: boolean) => { regionMode.push(active); },
@@ -175,6 +180,8 @@ mock.module("herdr", () => ({
   spaces: () => [{ active: true, id: activeSpace }],
   focused: () => ({ terminal: focusedAddress }),
   agents: () => entries,
+  terminals: () => entries,
+  panes: () => entries.map(entry => ({ terminal: entry.address })),
   window: () => ({ platform: "windows" }),
   layout: () => ({ id: "root", children: [hostPanel] }),
   props: () => panelProps,
@@ -235,13 +242,40 @@ function click(view: any, id: string) {
   withCallContext((cx) => handler!({}, cx), { ...cx, notify: () => { notifications++; } });
   return notifications;
 }
-function openMenu(view: any, menu: "settings" | "queue" | "composer" | "browser") {
+function openMenu(view: any, menu: "settings" | "queue" | "browser") {
   if (view.noteContext().menu === menu) return;
+  if (menu === "queue") {
+    render(view);
+    if (!clickHandlers.has("browser-annotation-queue")) {
+      if (view.page.inspecting) {
+        openMenu(view, "settings");
+        click(view, "browser-annotation-open-queue");
+      } else {
+        openMenu(view, "browser");
+        click(view, "browser-saved-notes");
+      }
+      return;
+    }
+  }
   click(view, menu === "browser" ? "browser-overflow" : menu === "settings" ? "browser-annotation-settings"
-    : menu === "queue" ? "browser-annotation-queue" : "browser-note-options");
+    : "browser-annotation-queue");
+}
+// Queue the open comment as a person does: Batch on, then Enter. Batch is left as it was.
+function queueDraft(view: any) {
+  const batch = view.batchEdits;
+  if (!batch) view.toggleBatch(cx);
+  noteKey(view, "enter");
+  if (!batch) view.toggleBatch(cx);
+}
+// Notes that wait to be assigned can't go out from Send: it opens the queue that assigns them.
+function sendOpensQueue(view: any) {
+  render(view);
+  click(view, "browser-send");
+  expect(view.noteContext().sending).toBeFalsy();
+  expect(view.noteContext().menu).toBe("queue");
 }
 function choose(view: any, address: string) {
-  openMenu(view, view.page.inspecting ? view.draft ? "composer" : "settings" : "browser");
+  openMenu(view, view.page.inspecting ? "settings" : "browser");
   click(view, "browser-recipient");
   click(view, "browser-recipient-" + address);
   openMenuClose(view);
@@ -276,10 +310,13 @@ function liveDraft(view: any, note?: string) {
 function pickTitle(view: any) {
   view.receive({ event: "selection", data: { kind: "pick", id: "live-title", element: { selector: "#title", tag: "h1", text: "Title", rect: { x: 55, y: 18, width: 190, height: 32 } }, screenshot: { path: "C:/scratch/title.png" } } }, cx);
 }
+// Alt-click adds an element to the open comment; a plain click after typing starts the next one.
+function addTitle(view: any) {
+  view.receive({ event: "selection", data: { kind: "pick", id: "live-title", modifiers: { alt: true }, element: { selector: "#title", tag: "h1", text: "Title", rect: { x: 55, y: 18, width: 190, height: 32 } }, screenshot: { path: "C:/scratch/title.png" } } }, cx);
+}
 function pick(view: any) {
   draftNote(view);
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
 }
 beforeEach(() => {
   calls = []; commands = []; sends = []; tasks = []; bridgeError = null; sendCode = 0; stopped = false;
@@ -316,17 +353,33 @@ beforeEach(() => {
   Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: { getItem: (k: string) => session.get(k) ?? null, setItem: (k: string, v: string) => session.set(k, v) } });
 });
 
-test("ordinary browsing has two dark chrome rows and no duplicate title or diagnostic footer", () => {
+test("ordinary browsing has the tab strip and address row on the panel and no duplicate title or diagnostic footer", () => {
   const view = open();
   view.receive({ event: "state", data: state }, cx);
   render(view);
-  expect(renderedSizing.get("browser-tabs")).toMatchObject({ h: 45, bg: "#141414" });
-  expect(renderedSizing.get("browser-toolbar")).toMatchObject({ h: 43, bg: "#191919" });
+  expect(renderedSizing.get("browser-tabs")).toMatchObject({ h: 43 });
+  expect(renderedSizing.get("browser-tabs")?.bg).toBeUndefined();
+  expect(renderedSizing.get("browser-toolbar")?.bg).toBeUndefined();
+  expect(renderedSizing.get("browser-panel")?.bg).toBe(colors.panel);
   expect(renderedIds.has("browser-address")).toBe(true);
   expect(renderedIds.has("browser-go")).toBe(false);
   expect(renderedIds.has("browser-diagnostics")).toBe(false);
   expect(renderedLabels.get("browser-tab-preview")).toBe("Fixture");
   expect(renderedIds.has("browser-send-split")).toBe(false);
+});
+
+test("a mistyped address shows its error under the field and keeps the page", () => {
+  const view = open();
+  view.receive({ event: "state", data: state }, cx);
+  withCallContext(cx => view.go(cx, "ftp://example.test"));
+  render(view);
+  expect(view.page.error).toBeNull();
+  expect(renderedText.has("Use an HTTP or HTTPS address.")).toBe(true);
+  expect(renderedText.has("Couldn't open this page")).toBe(false);
+  expect(view.addressInput.value()).toBe("ftp://example.test");
+  view.addressInput.set_value("http://localhost:5173/");
+  view.addressInput.listeners.get("change")({}, cx);
+  expect(render(view).has("Use an HTTP or HTTPS address.")).toBe(false);
 });
 
 test("the normal toolbar swaps its accessible Design mode action for counted Send", async () => {
@@ -338,11 +391,11 @@ test("the normal toolbar swaps its accessible Design mode action for counted Sen
 
   const browsing = state;
   view.receive({ event: "state", data: browsing }, cx);
-  expect(render(view).has("Design mode")).toBe(true);
+  expect(render(view).has("Design")).toBe(true);
   expect(renderedSizing.get(inspect)?.tab_index).toBe(0);
   view.chromeWidth = 280;
-  expect(render(view).has("Design mode")).toBe(false);
-  expect(renderedSvg.has("mods/browser/icons/pick.svg")).toBe(true);
+  expect(render(view).has("Design")).toBe(false);
+  expect(renderedSvg.has("mods/workspace-chrome/icons/kx/target.svg")).toBe(true);
   expect(renderedLabels.get(inspect)).toBe("Design mode");
   expect(renderedSizing.get(inspect)?.tab_index).toBe(0);
   state = { ...browsing, inspecting: true };
@@ -350,7 +403,9 @@ test("the normal toolbar swaps its accessible Design mode action for counted Sen
   await tasks.at(-1);
   expect(calls.filter(({ method }) => method === "inspect")).toEqual([{ method: "inspect", params: { enabled: true } }]);
   render(view);
-  expect(renderedIds.has(inspect)).toBe(false);
+  // The address row stays in Design mode, with Design pressed.
+  expect(renderedIds.has(inspect)).toBe(true);
+  expect(renderedSizing.get(inspect)?.bg).toBe(colors.accent);
 
   pick(view);
   await tasks.at(-1);
@@ -358,11 +413,12 @@ test("the normal toolbar swaps its accessible Design mode action for counted Sen
   view.chromeWidth = 512;
   expect(render(view).has("Send")).toBe(true);
   expect(renderedText.has("1")).toBe(true);
-  expect(renderedSizing.get("browser-send-split")).toMatchObject({ h: 24, bg: "#3697df" });
-  expect(renderedIds.has(inspect)).toBe(false);
+  expect(renderedSizing.get("browser-send-split")).toMatchObject({ h: 28, bg: colors.solid });
+  expect(renderedIds.has(inspect)).toBe(true);
+  // Design mode is the address row's button, not a Browser options row as well.
   openMenu(view, "browser");
   render(view);
-  expect(renderedLabels.get("browser-inspect")).toBe("Design mode");
+  expect(renderedIds.has("browser-inspect")).toBe(false);
   openMenuClose(view);
   withCallContext(cx => view.key({ key: "d", modifiers: { control: true, shift: true } }, cx));
   await tasks.at(-1);
@@ -370,21 +426,48 @@ test("the normal toolbar swaps its accessible Design mode action for counted Sen
   expect(sends).toEqual([]);
 });
 
-test("browsing uses Browser-owned outline icons and mutes the URL without changing its value", async () => {
+test("browsing uses the design's outline icons and mutes the URL without changing its value", async () => {
   const view = open();
   view.receive({ event: "state", data: state }, cx);
   render(view);
-  for (const file of ["expand", "console", "device"]) {
-    const path = `mods/browser/icons/${file}.svg`;
+  for (const file of ["zoom", "term", "phone"]) {
+    const path = `mods/workspace-chrome/icons/kx/${file}.svg`;
     expect(renderedSvg.has(path)).toBe(true);
     expect(await Bun.file(new URL(`../defaults/${path}`, import.meta.url)).text()).toContain('stroke="currentColor"');
   }
-  expect(renderedSizing.get("web-address-field")?.text_color).toBe("#a6a6a6");
+  expect(renderedSizing.get("web-address-field")?.text_color).toBe(colors.text_secondary);
   expect(view.addressInput.value()).toBe(state.url);
   view.addressInput.listeners.get("focus")({}, cx);
   render(view);
-  expect(renderedSizing.get("web-address-field")?.text_color).toBe("#e9e9e9");
+  expect(renderedSizing.get("web-address-field")?.text_color).toBe(colors.foreground);
   expect(view.addressInput.value()).toBe(state.url);
+});
+
+test("Browser options opens at the top right with the page tools only; Batch stays on the comment", () => {
+  const view = open();
+  view.tab.started = true;
+  view.receive({ event: "state", data: state }, cx);
+  openMenu(view, "browser");
+  render(view);
+  // The card is placed and its rows scroll inside it: a scrollbar wraps the element it's on and
+  // keeps only its size, so on the card it dropped the card under the page, at the bottom left.
+  expect(renderedSizing.get("browser-annotation-menu")).toMatchObject({ absolute: true, w: 300, flex_none: true });
+  expect(renderedSizing.get("browser-annotation-menu")?.overflow_y_scrollbar).toBeUndefined();
+  expect(renderedSizing.get("browser-annotation-menu-rows")).toMatchObject({ size_full: true, overflow_y_scrollbar: true });
+  expect(["browser-console", "browser-network", "browser-restart"].every((id) => renderedIds.has(id))).toBe(true);
+  for (const gone of ["browser-inspect", "browser-batch-edits", "browser-recipient"]) expect(renderedIds.has(gone)).toBe(false);
+  expect(renderedText.has("No local agent available")).toBe(false);
+  openMenuClose(view);
+  // Design mode's menu keeps the recipient for its notes, and Batch is on the comment itself.
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  openMenu(view, "settings");
+  render(view);
+  expect(renderedIds.has("browser-region")).toBe(true);
+  expect(renderedIds.has("browser-batch-edits")).toBe(false);
+  openMenuClose(view);
+  draftNote(view);
+  render(view);
+  expect(renderedIds.has("browser-batch-edits")).toBe(true);
 });
 
 test("keyboard opens Browser options and toggles Device preview at both widths", () => {
@@ -432,6 +515,7 @@ test("normal Send split opens the queue independently and keeps routing bound to
   expect(renderedIds.has("browser-send-split")).toBe(false);
   withCallContext(cx => sendFirst({}, cx));
   expect(sends).toEqual([]);
+  focusedAddress = "t2";
   click(view, "browser-tab-" + first.id);
   click(view, "browser-send");
   await tasks.at(-1);
@@ -446,12 +530,11 @@ test("normal browsing can reopen and save a queued note without sending it", () 
   const id = view.pins()[0].id;
   openMenu(view, "queue");
   click(view, "browser-edit-" + id);
-  expect(render(view).has("Batch edits")).toBe(true);
+  expect(render(view).has("Batch")).toBe(true);
   expect(renderedIds.has("browser-note-dock")).toBe(true);
   expect(renderedIds.has("browser-toolbar")).toBe(true);
   view.noteInput.writeText("Revised from the browsing queue.");
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
   expect(view.pins()).toEqual([expect.objectContaining({ id, note: "Revised from the browsing queue." })]);
   expect(sends).toEqual([]);
 });
@@ -511,7 +594,7 @@ test("responsive toolbar applies CSS dimensions and toggles native display overl
   expect(renderedSizing.get("browser-device-dpr")?.bg).toBeUndefined();
   view.chromeWidth = 540;
   render(view);
-  expect(renderedSizing.get("browser-device-preset")?.w).toBe(83);
+  expect(renderedSizing.get("browser-device-preset")?.w).toBe(92);
   expect(renderedText.has("DPR 2 · Touch")).toBe(true);
   expect(renderedLabels.get("browser-device-rulers")).toBe("Rulers");
   expect(surfaceIds).toEqual(["preview"]);
@@ -522,8 +605,8 @@ test("responsive toolbar applies CSS dimensions and toggles native display overl
   await tasks.at(-1);
   expect(last()).toMatchObject({ xray: true, rulers: true });
   render(view);
-  expect(renderedSizing.get("browser-device-xray")?.bg).toBe("#3697df");
-  expect(renderedSizing.get("browser-device-rulers")?.bg).toBe("#3697df");
+  expect(renderedSizing.get("browser-device-xray")?.bg).toBe(colors.accent);
+  expect(renderedSizing.get("browser-device-rulers")?.bg).toBe(colors.accent);
   click(view, "browser-device-dpr");
   click(view, "browser-device-dpr-touch");
   await tasks.at(-1);
@@ -818,7 +901,7 @@ test("direct filing takes one fresh crop after resize and debounces duplicate En
 test("batch filing stores one union for two chips; reopen and header Send reuse it", async () => {
   const view = open();
   liveDraft(view, "Line up both elements.");
-  pickTitle(view);
+  addTitle(view);
   view.toggleBatch(cx);
   noteKey(view, "enter");
   await tasks.at(-1);
@@ -851,7 +934,7 @@ test("batch filing stores one union for two chips; reopen and header Send reuse 
 test("failed group capture still sends both elements and never falls back to pick previews", async () => {
   const view = open();
   liveDraft(view);
-  pickTitle(view);
+  addTitle(view);
   groupCapture = async () => { throw new Error("The selected elements are no longer visible."); };
   noteKey(view, "enter");
   await tasks.at(-1);
@@ -886,7 +969,7 @@ test("a late crop from a tab switched away from cannot dispatch its direct draft
 test("a same-URL reload drops a late queued crop but saves the note and both chips", async () => {
   const view = open();
   liveDraft(view);
-  pickTitle(view);
+  addTitle(view);
   let finish!: (image: GroupImage) => void;
   groupCapture = () => new Promise(resolve => { finish = resolve; });
   view.toggleBatch(cx);
@@ -913,7 +996,7 @@ test("changing chips on a saved note replaces its image, and batch sends one cro
   await tasks.at(-1);
   const id = view.pins()[0].id;
   view.receive({ event: "annotation-open", data: { id } }, cx);
-  pickTitle(view);
+  addTitle(view);
   noteKey(view, "enter");
   await tasks.at(-1);
   expect(view.pins()).toEqual([expect.objectContaining({ id, number: 1, groupScreenshot: crop("filed-2") })]);
@@ -937,10 +1020,14 @@ test("design mode replaces browsing chrome with a compact one-line editor", () =
   view.receive({ event: "selection", data: { kind: "pick", viewport: view.previewSize,
     element: { selector: "main > section > p", tag: "p", rect: { x: 35, y: 70, width: 200, height: 35 } },
   } }, cx);
-  expect(render(view).has("Hold Space to use page · Esc to cancel")).toBe(true);
+  // The hint is drawn in runs, its key words bold.
+  expect([...render(view)].join("")).toContain("Hold Space to use page · Esc to cancel");
   expect(renderedText.has("Describe the change")).toBe(true);
-  expect(renderedIds.has("browser-batch-edits")).toBe(false);
-  expect(renderedIds.has("browser-tabs")).toBe(false);
+  // The prompt holds Batch and its send button, and no options menu of its own.
+  expect(renderedIds.has("browser-batch-edits")).toBe(true);
+  expect(renderedIds.has("browser-note-options")).toBe(false);
+  expect(renderedIds.has("browser-tabs")).toBe(true);
+  expect(renderedIds.has("browser-design-frame")).toBe(true);
   expect(renderedText.has("main > section > p")).toBe(false);
   expect(renderedIds.has("browser-note-cancel")).toBe(false);
   expect(renderedIds.has("browser-note-copy")).toBe(false);
@@ -948,7 +1035,7 @@ test("design mode replaces browsing chrome with a compact one-line editor", () =
   expect(parseFloat(String(renderedSizing.get("browser-anchored-editor")?.h)) / 100 * 400).toBeLessThan(54);
 });
 
-test("page picks keep the same editor, replace an empty draft, and distinguish Shift and Alt", () => {
+test("page picks keep the same editor, replace an empty draft, and distinguish Shift and Alt", async () => {
   const view = open();
   draftNote(view, "");
   const input = view.noteInput;
@@ -965,11 +1052,14 @@ test("page picks keep the same editor, replace an empty draft, and distinguish S
   pick("#other", { shift: true });
   expect(keys()).toEqual(["#replacement"]);
   input.replace("change the color");
-  pick("#other");
-  expect(keys()).toEqual(["#replacement", "#other"]);
-  pick("#other");
+  pick("#replacement");
   expect(keys()).toEqual(["#replacement"]);
-  expect(view.draftPin().note).toBe("change the color");
+  // Once there's text, a plain click elsewhere starts the next comment and saves this one.
+  pick("#other");
+  await tasks.at(-1);
+  expect(view.pins()).toEqual([expect.objectContaining({ selector: "#replacement", note: "change the color" })]);
+  expect(keys()).toEqual(["#other"]);
+  expect(view.draftPin().note).toBe("");
 });
 
 test("a caret pick inserts an atomic chip in the comment and sends the ordered runs once", async () => {
@@ -978,7 +1068,7 @@ test("a caret pick inserts an atomic chip in the comment and sends the ordered r
   const input = view.noteInput;
   const caret = input.value().indexOf(" later");
   input.set_selected_range({ start: caret, end: caret });
-  view.receive({ event: "selection", data: { id: "node-main", kind: "pick",
+  view.receive({ event: "selection", data: { id: "node-main", kind: "pick", modifiers: { alt: true },
     element: { selector: "main", tag: "main", text: "Kavex Browser preview" },
   } }, cx);
   const note = view.draftPin();
@@ -1004,7 +1094,7 @@ test("picking with highlighted comment text inserts a chip without replacing the
   const input = view.noteInput;
   const start = input.value().indexOf("these");
   input.set_selected_range({ start, end: start + "these".length });
-  view.receive({ event: "selection", data: { kind: "pick", element: { selector: "main", tag: "main" } } }, cx);
+  view.receive({ event: "selection", data: { kind: "pick", modifiers: { alt: true }, element: { selector: "main", tag: "main" } } }, cx);
   const note = view.draftPin();
   expect(note.commentRich.slice(1)).toEqual([
     { type: "text", text: "Keep 🚀 " }, { type: "element", elementId: note.elements[1].id },
@@ -1018,7 +1108,7 @@ test("a saved mixed comment reopens with the chips in place and can remove one w
   const view = open();
   view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
   draftNote(view, "Use the same color as ");
-  view.receive({ event: "selection", data: { kind: "pick", element: { selector: "main", tag: "main" } } }, cx);
+  view.receive({ event: "selection", data: { kind: "pick", modifiers: { alt: true }, element: { selector: "main", tag: "main" } } }, cx);
   const saved = view.draftPin();
   const repeated = saved.elements[1];
   view.toggleBatch(cx);
@@ -1096,11 +1186,14 @@ test("a Batch edits click over a heading files only the paragraph and its crop",
   expect(screenshotPaths(submitted[0])).toEqual([crop("paragraph").path]);
   view.receive({ event: "selection", data: paragraph }, cx);
   view.noteInput.writeText("Align these elements");
-  // A click outside the floating card still reaches the page and adds a chip.
+  // A click outside the floating card still reaches the page: it saves this comment and starts
+  // the heading's own.
   render(view);
   expect(bubble("browser-page-frame", "on_mouse_down:left", () => {})).toBe(false);
   bubble("browser-page-frame", "on_mouse_up:left", () => view.receive({ event: "selection", data: heading }, cx));
-  expect(view.draft.elements.map((pin: { tag: string }) => pin.tag)).toEqual(["p", "h2"]);
+  await tasks.at(-1);
+  expect(view.pins()).toEqual([expect.objectContaining({ note: "Align these elements" })]);
+  expect(view.draft.elements.map((pin: { tag: string }) => pin.tag)).toEqual(["h2"]);
 });
 
 test("clicking Batch edits restores editor focus without moving the caret or selection", async () => {
@@ -1148,13 +1241,13 @@ test("batch preference persists and Enter and + create numbered pins for this pa
   expect(open().batchEdits).toBe(true);
 });
 
-test("clicking Queue note uses a live event context after render returns", async () => {
+test("clicking + with Batch on queues the note using a live event context after render returns", async () => {
   const view = open();
   view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
   view.receive({ event: "selection", data: { kind: "pick", element: { selector: "#action", tag: "button" } } }, cx);
   view.noteInput.writeText("Use less padding.");
-  openMenu(view, "composer");
-  expect(click(view, "browser-note-queue-menu")).toBeGreaterThan(0);
+  view.toggleBatch(cx);
+  expect(click(view, "browser-note-add")).toBeGreaterThan(0);
   await tasks.at(-1);
   expect(view.pins()).toEqual([expect.objectContaining({ selector: "#action", note: "Use less padding." })]);
   expect(view.draft).toBeNull();
@@ -1230,13 +1323,13 @@ test("compact Design Mode resolves a named local recipient without interposing a
   entries.push({ address: "remote/t3", space: "project", tab_name: "Remote", program: { name: "Remote" } });
   const view = open();
   view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
-  expect(render(view).has("Hold Space to use page · Esc to cancel")).toBe(true);
+  expect([...render(view)].join("")).toContain("Click or drag to select · Hold Space to use page · ↑↓ to adjust");
   expect(renderedIds.has("browser-recipient")).toBe(false);
   draftNote(view, "Use a stronger border.");
   render(view);
   expect(renderedLabels.get("browser-send-note")).toBe("Send note to Review");
   expect(renderedText.has("To Node")).toBe(false);
-  openMenu(view, "composer");
+  openMenu(view, "settings");
   click(view, "browser-recipient");
   expect(clickHandlers.has("browser-recipient-remote/t3")).toBe(false);
   click(view, "browser-recipient-t1");
@@ -1330,7 +1423,7 @@ test("Enter sends an eligible draft, Shift+Enter writes a line, and failure is r
   expect(sends).toEqual([]);
   expect(view.noteInput.value().replaceAll("\uFFFC", "")).toBe("First line.\n");
   view.noteInput.replace("Second line.");
-  openMenu(view, "composer");
+  openMenu(view, "settings");
   click(view, "browser-recipient");
   noteKey(view, "enter");
   expect(sends).toEqual([]);
@@ -1357,7 +1450,7 @@ test("saved legacy notes keep evidence and require explicit assignment before se
   const view = open();
   expect(view.pins()).toHaveLength(1);
   render(view);
-  expect(clickHandlers.has("browser-send")).toBe(false);
+  sendOpensQueue(view);
   openMenu(view, "queue");
   click(view, "browser-review");
   click(view, "browser-copy-draft");
@@ -1371,6 +1464,34 @@ test("saved legacy notes keep evidence and require explicit assignment before se
   expect(view.pins()).toEqual([]);
 });
 
+test("a blank tab never displays another tab's Send count; closing that tab moves its notes into this one", async () => {
+  const view = open(), source = view.tab;
+  view.receive({ event: "state", data: state }, cx);
+  pick(view); await tasks.at(-1);
+  pick(view); await tasks.at(-1);
+  render(view);
+  expect(renderedIds.has("browser-send-count")).toBe(true);
+  const blank = view.addTab(cx);
+  render(view);
+  expect(renderedIds.has("browser-send-split")).toBe(false);
+  view.selectTab(source, cx);
+  render(view);
+  expect(renderedIds.has("browser-send-count")).toBe(true);
+  view.selectTab(blank, cx);
+  view.closeTab(source, cx);
+  // They move to the tab that takes its place, numbers kept, and wait there to be assigned.
+  render(view);
+  expect(renderedIds.has("browser-send-count")).toBe(true);
+  expect(view.storedPins(activeSpace)).toHaveLength(2);
+  expect(view.pins().map((pin: any) => pin.number)).toEqual([1, 2]);
+  openMenu(view, "browser");
+  expect(render(view).has("Saved notes")).toBe(false);
+  openMenuClose(view);
+  expect(sends).toEqual([]);
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  expect(view.paintedPins(blank, activeSpace).map((pin: any) => pin.number)).toEqual([1, 2]);
+});
+
 test("a closed tab's failed in-flight queue cannot be assigned until its send settles", async () => {
   const view = open(), a = view.tab;
   pick(view);
@@ -1379,15 +1500,15 @@ test("a closed tab's failed in-flight queue cannot be assigned until its send se
   sendCode = 1;
   click(view, "browser-send");
   const delivery = tasks.at(-1);
-  focusedAddress = "t1";
   view.addTab(cx);
+  view.chooseRecipient(cx, view.tab, activeSpace, "t1");
   view.closeTab(a, cx);
   expect(view.pins()).toHaveLength(0);
   finish();
   await delivery;
   expect(view.pins()).toHaveLength(1);
   render(view);
-  expect(clickHandlers.has("browser-send")).toBe(false);
+  sendOpensQueue(view);
   openMenu(view, "queue");
   click(view, "browser-assign-notes");
   expect(sends).toHaveLength(1);
@@ -1405,15 +1526,17 @@ test("a restarted preview can recover saved evidence without claiming its old ta
   first.receive({ event: "state", data: state }, cx);
   pick(first);
   await tasks.at(-1);
-  sessionStorage.setItem("browser.tabs", "null");
-  focusedAddress = "t1";
+  sessionStorage.setItem("browser.tabs:" + first.owner, "null");
   const view = open();
   expect(view.tab.id).toBe(first.tab.id);
-  expect(view.recipient().address).toBe("t1");
+  expect(view.recipient().address).toBe("t2");
   expect(view.pins()).toHaveLength(1);
+  // The note moved to the reopened tab. Terminal addresses can change across a restart, so it
+  // waits to be assigned: Send opens the queue that assigns it, and sends nothing.
   render(view);
-  expect(clickHandlers.has("browser-send")).toBe(false);
-  openMenu(view, "queue");
+  expect(renderedIds.has("browser-send-count")).toBe(true);
+  sendOpensQueue(view);
+  expect(render(view).has("Assign 1 queued note to t2")).toBe(true);
   click(view, "browser-review");
   click(view, "browser-copy-draft");
   expect(copies[0]).toContain(crop().path);
@@ -1426,25 +1549,24 @@ test("recipient and queue rows have non-shrinking height inside a bounded viewpo
   openMenu(view, "settings");
   click(view, "browser-recipient");
   render(view);
-  expect(renderedSizing.get("browser-recipient-list")).toMatchObject({ h: 58, flex_none: true, overflow_y_scrollbar: true });
-  expect(renderedSizing.get("browser-recipient-t1")).toMatchObject({ h: 24, flex_none: true });
+  expect(renderedSizing.get("browser-recipient-list")).toMatchObject({ h: 76, flex_none: true, overflow_y_scrollbar: true });
+  expect(renderedSizing.get("browser-recipient-t1")).toMatchObject({ h: 32, flex_none: true });
   for (let i = 0; i < 6; ++i) entries.push({ address: `other${i}`, space: activeSpace, tab_name: `Other ${i}`, program: { name: "Other" } });
   render(view);
-  expect(renderedSizing.get("browser-recipient-list")?.h).toBe(110);
+  expect(renderedSizing.get("browser-recipient-list")?.h).toBe(144);
   click(view, "browser-recipient-t1");
   draftNote(view);
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
   render(view);
   openMenu(view, "queue");
   render(view);
-  expect(renderedSizing.get("browser-pin-list")).toMatchObject({ h: 28, flex_none: true });
-  expect(renderedSizing.get(view.pins()[0].id)).toMatchObject({ h: 27, flex_none: true });
+  expect(renderedSizing.get("browser-pin-list")).toMatchObject({ h: 35, flex_none: true });
+  expect(renderedSizing.get(view.pins()[0].id)).toMatchObject({ h: 34, flex_none: true });
   view.tab.diagnostic = "console";
   view.tab.logs = [{ text: "A fixture log", level: "info" }];
   render(view);
-  expect(renderedSizing.get("browser-diagnostics-list")).toMatchObject({ h: 18, flex_none: true });
-  expect(renderedSizing.get("browser-log-0")).toMatchObject({ h: 18, flex_none: true });
+  expect(renderedSizing.get("browser-diagnostics-list")).toMatchObject({ h: 22, flex_none: true });
+  expect(renderedSizing.get("browser-log-0")).toMatchObject({ h: 22, flex_none: true });
 });
 
 test("the editor beside an element keeps the recipient and direct send together", async () => {
@@ -1528,24 +1650,19 @@ test("text entered while the previous version is sending stays in a draft", asyn
   expect([...render(view)].join(" ")).toContain("Your newer edit is still a draft.");
 });
 
-test("an unavailable recipient leaves copy and queue usable without submitting", () => {
+test("an unavailable recipient leaves queueing usable without submitting", () => {
   const view = open();
   entries = [{ address: "remote/t1", space: "project", program: { name: "Remote" }, tab_name: "Remote" }];
   draftNote(view);
   expect([...render(view)].join(" ")).toContain("No local recipient");
   expect(clickHandlers.has("browser-send-note")).toBe(false);
-  openMenu(view, "composer");
-  click(view, "browser-copy-note");
-  expect(copies[0]).toContain("Use less padding.");
-  expect(copies[0]).toContain("C:/scratch/action.png");
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
   expect(view.pins()).toHaveLength(1);
   expect(sends).toEqual([]);
   entries.push({ address: "t3", space: "project", tab_name: "Builder", program: { name: "Builder" } });
   openMenu(view, "queue");
   expect([...render(view)].join(" ")).toContain("Builder");
-  expect(clickHandlers.has("browser-send")).toBe(false);
+  sendOpensQueue(view);
   click(view, "browser-assign-notes");
   expect(sends).toEqual([]);
   render(view);
@@ -1592,8 +1709,7 @@ test("queued notes keep an explicit count and send together only with the batch 
   draftNote(view, "First change.");
   view.noteInput.listeners.get("submit")!({ secondary: true }, cx);
   draftNote(view, "Second change.");
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
   expect(render(view).has("2")).toBe(true);
   expect(renderedLabels.get("browser-send")).toBe("Send queued notes to t2");
   expect(sends).toEqual([]);
@@ -1606,15 +1722,18 @@ test("queued notes keep an explicit count and send together only with the batch 
   expect(render(view).has("2 notes sent to t2.")).toBe(true);
 });
 
-test("a reopened queue sends to the displayed agent even if focus shifts before the click", async () => {
+test("a reopened queue stays with its owner and a stale send cannot cross contexts", async () => {
   const first = open();
   pick(first);
-  focusedAddress = "t1";
   const view = open();
   expect(render(view).has("1")).toBe(true);
   expect(renderedLabels.get("browser-send")).toBe("Send queued notes to t2");
   const send = clickHandlers.get("browser-send")!;
+  focusedAddress = "t1";
   withCallContext((cx) => send({}, cx));
+  expect(sends).toEqual([]);
+  focusedAddress = "t2";
+  click(view, "browser-send");
   await tasks.at(-1);
   expect(sends[0].slice(0, 2)).toEqual(["send", "t2"]);
 });
@@ -1687,8 +1806,7 @@ test("a native drag makes a queued region screenshot without sending", async () 
   const view = open();
   view.receive({ event: "state", data: state }, cx);
   state.inspecting = true;
-  openMenu(view, "browser");
-  click(view, "browser-inspect");
+  click(view, "browser-design-mode");
   await tasks.at(-1);
   expect(calls.at(-1)).toEqual({ method: "inspect", params: { enabled: true } });
   openMenu(view, "settings");
@@ -1699,8 +1817,7 @@ test("a native drag makes a queued region screenshot without sending", async () 
   await tasks.at(-1);
   expect(calls.at(-1)).toEqual({ method: "screenshot", params: { rect } });
   view.noteInput.writeText("Crop this region.");
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
   expect(view.pins()[0]).toMatchObject({kind: "region", rect, screenshot: "C:/scratch/region.png", note: "Crop this region."});
   expect(sends).toEqual([]);
 });
@@ -1729,8 +1846,7 @@ test("an edited queued region can be sent directly without consuming another que
   view.receive({ event: "region", data: { rect } }, cx);
   await tasks.at(-1);
   view.noteInput.writeText("Unedited crop.");
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
   pick(view);
   await tasks.at(-1);
   openMenu(view, "queue");
@@ -1755,14 +1871,13 @@ test("edit, copy an individual draft without submitting, then send just that not
   openMenu(view, "queue");
   click(view, "browser-edit-" + id);
   view.noteInput.writeText("Discard this edit.");
-  openMenu(view, "composer");
-  click(view, "browser-note-discard");
+  // Esc discards the open comment.
+  view.key({ key: "escape", modifiers: {} }, cx);
   expect(view.pins()[0].note).toBe("Use less padding.");
   openMenu(view, "queue");
   click(view, "browser-edit-" + id);
   view.noteInput.writeText("Change only this one.");
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
   openMenu(view, "queue");
   click(view, "browser-select-" + id);
   click(view, "browser-note-all");
@@ -1807,4 +1922,216 @@ test("diagnostic buttons load, refresh and close logs, and restart the preview",
   click(view, "browser-restart");
   await tasks.at(-1);
   expect(calls.map((call) => call.method)).toEqual(["navigate", "console", "network", "network", "restart"]);
+});
+
+test("typing in an annotation draft skips redundant annotation syncs until chips change", async () => {
+  const view = open();
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  const element = { selector: "#cta", tag: "button", text: "Save", rect: { x: 40, y: 80, width: 120, height: 36 } };
+  view.receive({ event: "selection", data: { kind: "pick", id: "sel-a", url: state.url, viewport: { width: 600, height: 500 }, element } }, cx);
+  render(view);
+  const afterPick = annotations.length;
+  for (const ch of "Make this wider") {
+    view.noteInput.replace(ch);
+  }
+  expect(annotations.length).toBe(afterPick);
+  // Deleting the element chip updates annotations and clears the anchor.
+  view.noteInput.set_selected_range({ start: 0, end: 1 });
+  view.noteInput.replace("");
+  expect(annotations.length).toBe(afterPick + 1);
+  expect(annotations.at(-1)?.selected).toEqual([]);
+  expect(view.designAnchor).toBeNull();
+});
+
+test("offscreen anchor updates avoid redundant re-renders while still restoring when back in view", async () => {
+  const view = open();
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  view.previewSize = { width: 600, height: 500 };
+  const element = { selector: "#cta", tag: "button", text: "Save", rect: { x: 40, y: 80, width: 120, height: 36 } };
+  view.receive({ event: "selection", data: { kind: "pick", id: "sel-b", url: state.url, viewport: { width: 600, height: 500 }, element } }, cx);
+  render(view);
+  let notifies = 0;
+  const spyCx = { ...cx, notify: () => { notifies++; } };
+  // Scroll offscreen once -> triggers 1 notify (switches from anchored to docked).
+  view.receive({ event: "selection", data: { kind: "anchor", id: "sel-b", viewport: { width: 600, height: 500 }, element: { ...element, rect: { ...element.rect, y: -120 } } } }, spyCx);
+  expect(notifies).toBe(1);
+  // Further offscreen updates produce the same null anchor -> no redundant notify.
+  view.receive({ event: "selection", data: { kind: "anchor", id: "sel-b", viewport: { width: 600, height: 500 }, element: { ...element, rect: { ...element.rect, y: -240 } } } }, spyCx);
+  view.receive({ event: "selection", data: { kind: "anchor", id: "sel-b", viewport: { width: 600, height: 500 }, element: { ...element, rect: { ...element.rect, y: -360 } } } }, spyCx);
+  expect(notifies).toBe(1);
+  // Moving back onscreen triggers notify and re-anchors the editor.
+  view.receive({ event: "selection", data: { kind: "anchor", id: "sel-b", viewport: { width: 600, height: 500 }, element } }, spyCx);
+  expect(notifies).toBe(2);
+  render(view);
+  expect(renderedIds.has("browser-anchored-editor")).toBe(true);
+});
+
+test("clicking another pin while one is open keeps the open one's edit and opens the other", async () => {
+  const view = open();
+  view.previewSize = { width: 600, height: 400 };
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  draftNote(view, "First queued comment.");
+  click(view, "browser-batch-edits");
+  noteKey(view, "enter");
+  await tasks.at(-1);
+  pickTitle(view);
+  view.noteInput.writeText("Second queued comment.");
+  noteKey(view, "enter");
+  await tasks.at(-1);
+  const [first, second] = view.pins();
+  const text = () => view.noteInput.value().replaceAll("￼", "");
+
+  view.receive({ event: "annotation-open", data: { id: first.id } }, cx);
+  expect(text()).toBe("First queued comment.");
+  view.noteInput.writeText("First, revised.");
+  view.receive({ event: "annotation-open", data: { id: second.id } }, cx);
+  await tasks.at(-1);
+  expect(view.draft?.pin.id).toBe(second.id);
+  expect(text()).toBe("Second queued comment.");
+  expect(view.pins().find((pin: any) => pin.id === first.id)).toMatchObject({ note: "First, revised." });
+  expect(annotations.at(-1)?.selected).toEqual([expect.objectContaining({ selector: "#title" })]);
+
+  // Back to the first, unchanged: the second stays as it was.
+  view.receive({ event: "annotation-open", data: { id: first.id } }, cx);
+  await tasks.at(-1);
+  expect(view.draft?.pin.id).toBe(first.id);
+  expect(text()).toBe("First, revised.");
+  expect(view.pins().find((pin: any) => pin.id === second.id)).toMatchObject({ note: "Second queued comment." });
+  expect(annotations.at(-1)?.selected).toEqual([expect.objectContaining({ selector: "#action" })]);
+  expect(sends).toEqual([]);
+});
+
+test("a plain click on another element after typing saves the comment as a pin and starts a new one", async () => {
+  const view = open();
+  view.previewSize = { width: 600, height: 400 };
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  const text = () => view.noteInput.value().replaceAll("￼", "");
+  draftNote(view, "First comment.");
+  pickTitle(view);
+  await tasks.at(-1);
+  expect(view.pins()).toEqual([expect.objectContaining({ selector: "#action", note: "First comment.", number: 1 })]);
+  expect(view.draft?.editing).toBe(false);
+  expect(view.draft?.elements.map((item: any) => item.selector)).toEqual(["#title"]);
+  expect(text()).toBe("");
+  expect(annotations.at(-1)?.selected).toEqual([expect.objectContaining({ selector: "#title" })]);
+  expect(annotations.at(-1)?.pins).toEqual([expect.objectContaining({ number: 1 })]);
+
+  // The new comment is its own: clearing it leaves the first as it was.
+  view.noteInput.writeText("Second comment.");
+  view.noteInput.writeText("");
+  expect(view.pins()).toEqual([expect.objectContaining({ note: "First comment." })]);
+
+  // A plain click on the element already in the comment changes nothing; Shift-click still adds.
+  view.noteInput.writeText("Second comment.");
+  pickTitle(view);
+  expect(view.draft?.elements.map((item: any) => item.selector)).toEqual(["#title"]);
+  view.receive({ event: "selection", data: { kind: "pick", id: "live-action", modifiers: { shift: true }, element: { selector: "#action", tag: "button", text: "Primary action", rect: { x: 12, y: 20, width: 95, height: 28 } } } }, cx);
+  expect(view.draft?.elements.map((item: any) => item.selector)).toEqual(["#title", "#action"]);
+  // The page highlights only what was clicked; a plain click on an element in the comment puts
+  // the whole comment back.
+  const sent = annotations.length;
+  pickTitle(view);
+  await tasks.at(-1);
+  expect(annotations.length).toBe(sent + 1);
+  expect(annotations.at(-1)?.selected.map((item: any) => item.selector)).toEqual(["#title", "#action"]);
+  expect(view.pins()).toHaveLength(1);
+  expect(sends).toEqual([]);
+});
+
+test("switching agents during next-comment capture saves the old note without opening its successor", async () => {
+  const view = open();
+  view.previewSize = { width: 600, height: 400 };
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  draftNote(view, "Keep this with the original agent.");
+  const original = view.tab;
+  let finish!: (image: GroupImage) => void;
+  groupCapture = () => new Promise(resolve => { finish = resolve; });
+  pickTitle(view);
+  const filing = tasks.at(-1);
+  // Focus can change before the deferred Browser context switch has rendered.
+  focusedAddress = "t1";
+  finish(crop("previous-owner"));
+  await filing;
+  expect(view.draft).toBeNull();
+  expect(view.storedPins(activeSpace)).toEqual([expect.objectContaining({
+    note: "Keep this with the original agent.", groupScreenshot: null,
+    delivery: expect.objectContaining({ owner: original.owner, tab: original.noteScope }),
+  })]);
+  expect(sends).toEqual([]);
+});
+
+test("an empty comment shows one placeholder: the field's own, or the label after a single chip", async () => {
+  const view = open();
+  view.previewSize = { width: 600, height: 400 };
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  view.receive({ event: "region", data: { implicit: true, rect: { x: 20, y: 30, width: 120, height: 100 } } }, cx);
+  await tasks.at(-1);
+  expect(view.draft.pin).toMatchObject({ kind: "region" });
+  // The Region chip sits outside the field, so the empty field draws its own placeholder.
+  expect(view.noteInput.placeholder).toBe("Describe the change");
+  expect(render(view).has("Describe the change")).toBe(false);
+  view.cancelNote(cx);
+
+  // A chip fills the field, so the placeholder is drawn after it.
+  draftNote(view, "");
+  expect(render(view).has("Describe the change")).toBe(true);
+  // With the chip deleted the field is empty again and draws its own.
+  view.noteInput.set_selected_range({ start: 0, end: view.noteInput.value().length });
+  view.noteInput.replace("");
+  expect(view.noteInput.tokens()).toEqual([]);
+  expect(render(view).has("Describe the change")).toBe(false);
+});
+
+test("a one-line comment sits on the buttons' center line and each wrapped line adds a whole line", () => {
+  const view = open();
+  view.previewSize = { width: 600, height: 400 };
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  draftNote(view, "");
+  const layout = () => view.composeLayout(view.draft, view.noteContext());
+  // The buttons are 28px and bottom-aligned with the field; a line is 20px.
+  const one = layout();
+  const row = Math.max(28, one.field);
+  expect(row - one.field + 20 / 2).toBe(row - 28 / 2);
+  view.noteInput.writeText("A comment long enough to wrap onto a second line of the comment field for sure.");
+  const grown = layout().field - one.field;
+  expect(grown).toBeGreaterThan(0);
+  expect(grown % 20).toBe(0);
+});
+
+test("a tab's notes show only in that tab; a closed or restarted tab's notes move to the one that takes its place", async () => {
+  const view = open();
+  view.previewSize = { width: 600, height: 400 };
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  const a = view.tab;
+  pick(view);
+  await tasks.at(-1);
+  expect(view.pins()).toEqual([expect.objectContaining({ note: "Use less padding.", number: 1 })]);
+
+  // Another tab on the same page shows none of them: no pin, no queue, no count.
+  const b = view.addTab(cx);
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  expect(view.tab).toBe(b);
+  expect(view.pins()).toEqual([]);
+  expect(view.paintedPins(b, view.currentSpace())).toEqual([]);
+  render(view);
+  expect(clickHandlers.has("browser-annotation-queue")).toBe(false);
+
+  // Closing tab A moves its note here, number kept; it waits to be assigned before it can be sent.
+  view.closeTab(a, cx);
+  expect(view.pins()).toEqual([expect.objectContaining({ note: "Use less padding.", number: 1 })]);
+  expect(view.paintedPins(b, view.currentSpace())).toEqual([expect.objectContaining({ number: 1 })]);
+  expect(view.pins()[0].delivery).toMatchObject({ tab: b.noteScope, moved: true });
+  expect(view.pinMatches(view.pins()[0], b, view.pins()[0].delivery.target ?? { address: "t2" })).toBe(false);
+
+  // A new tab still shows nothing.
+  view.addTab(cx);
+  expect(view.pins()).toEqual([]);
+
+  // After a restart one tab opens, and the notes of every tab that didn't come back move to it.
+  sessionStorage.setItem("browser.tabs:" + view.owner, "null");
+  const reopened = open();
+  expect(reopened.pins()).toEqual([expect.objectContaining({ note: "Use less padding.", number: 1 })]);
+  reopened.addTab(cx);
+  expect(reopened.pins()).toEqual([]);
+  expect(sends).toEqual([]);
 });

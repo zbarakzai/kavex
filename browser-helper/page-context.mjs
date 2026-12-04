@@ -9,13 +9,19 @@ const maxFrameSide = 4096 // Same raster bound as src/browser.rs.
 // inside the 8 MiB line shared by main.mjs and the native bridge.
 const maxFramePngBytes = (8 * 1024 * 1024 - 64 * 1024) / 4 * 3
 const frameInterval = 125
+const inspectPollInterval = 200
+const emulatedActiveInterval = 33
+const emulatedIdleInterval = 250
 const streamRetryInterval = 16
 const streamStartupTimeout = 1800
-const streamMinInterval = 1000 / 30
-const streamBytesPerMs = 8 * 1024 * 1024 / 1000
-const denseDamageSide = 384
+const streamMinInterval = 1000 / 60
+const streamBytesPerMs = 32 * 1024 * 1024 / 1000
 const denseVerificationInterval = 1200
 const denseInputFrameInterval = 180
+const denseInteractiveWindow = 160
+const denseSettleInterval = 90
+// How far, in CSS px, a held pointer moves before it's a drag rather than a click (as in Kavex).
+const dragSlop = 5
 const maxAnnotations = 64
 const styleFields = [
   'display', 'position', 'color', 'background-color', 'font-family', 'font-size',
@@ -74,13 +80,19 @@ function readPage({ point, action, direction, entries, styleFields, documentEpoc
     x: (rect.x - offsetX) * scale, y: (rect.y - offsetY) * scale,
     width: rect.width * scale, height: rect.height * scale,
   })
+  function uniqueId(element) {
+    if (!element.id || element.id.length > 128) return false
+    return typeof document.getElementById === 'function'
+      ? document.getElementById(element.id) === element
+      : document.querySelector('#' + CSS.escape(element.id)) === element
+  }
   function selectorFor(element) {
-    if (element.id && element.id.length <= 128 && document.querySelector('#' + CSS.escape(element.id)) === element) {
+    if (uniqueId(element)) {
       return '#' + CSS.escape(element.id)
     }
     const segments = []
     for (let node = element; node && segments.length < 12; node = node.parentElement) {
-      if (node.id && node.id.length <= 128 && document.querySelector('#' + CSS.escape(node.id)) === node) {
+      if (uniqueId(node)) {
         segments.unshift('#' + CSS.escape(node.id))
         break
       }
@@ -101,9 +113,10 @@ function readPage({ point, action, direction, entries, styleFields, documentEpoc
   function rectOf(el) {
     return surfaceRect(el.getBoundingClientRect())
   }
-  function describe(el, detailed = false) {
+  function describe(el, detailed = false, light = false) {
     const rect = rectOf(el)
     const tag = el.localName
+    if (light) return { selector: selectorFor(el), tag, rect }
     const text = String(el.innerText ?? el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 260)
     const privateValue = tag === 'input' && ['password', 'hidden', 'file'].includes(el.type)
     const attributes = Object.fromEntries(Array.from(el.attributes).filter(({ name }) =>
@@ -161,10 +174,13 @@ function readPage({ point, action, direction, entries, styleFields, documentEpoc
         y: rect.y / origin.scale + origin.offsetY + origin.y - offset.y,
         width: rect.width / origin.scale, height: rect.height / origin.scale,
       })
+      const last = entries.selected.at(-1)
+      let anchorNode = null
       const selected = entries.selected.map(item => {
         if (item.origin) return { selector: '', kind: 'region', rect: position(item) }
         const node = live(reference(item))
         const rect = paintable(node)
+        if (item === last && rect) anchorNode = { node, rect }
         return rect ? { selector: selectorFor(node), selectionId: picker.identities.get(node), rect } : null
       }).filter(Boolean)
       const pins = entries.pins.flatMap(pin => {
@@ -181,7 +197,24 @@ function readPage({ point, action, direction, entries, styleFields, documentEpoc
         const liveRect = paintable(node)
         return liveRect ? [{ ...display, selectionId: picker.identities.get(node), rect: liveRect }] : []
       })
-      return { selected, pins }
+      let anchor
+      if (last) {
+        if (last.origin) {
+          anchor = { element: selected.findLast(item => item.kind === 'region') ?? null }
+        } else if (anchorNode && anchorNode.node !== document.body && anchorNode.node !== document.documentElement) {
+          const el = anchorNode.node
+          const ident = el.id ? '#' + CSS.escape(el.id.slice(0, 80)) : [...el.classList].slice(0, 2).map(c => '.' + CSS.escape(c.slice(0, 80))).join('')
+          const id = picker.identities.get(el)
+          anchor = {
+            element: { selector: selectorFor(el), tag: el.localName, rect: anchorNode.rect },
+            label: (el.localName + ident).slice(0, 80),
+            ...(id ? { id } : {}),
+          }
+        } else {
+          anchor = { element: null }
+        }
+      }
+      return { selected, pins, ...(anchor !== undefined ? { anchor } : {}) }
     }
     const parent = el => el?.parentElement
     let el
@@ -205,7 +238,8 @@ function readPage({ point, action, direction, entries, styleFields, documentEpoc
     if (!rect) return null
     const picking = action === 'pick' || action === 'pick-current'
     if (!picking && action !== 'anchor' && action !== 'evidence') picker.hovered = new WeakRef(el)
-    const element = describe(el, picking || action === 'evidence')
+    const light = !picking && action !== 'evidence'
+    const element = describe(el, picking || action === 'evidence', light)
     let id = picker.identities.get(el)
     if (picking) {
       if (!id) {
@@ -238,6 +272,10 @@ function readPage({ point, action, direction, entries, styleFields, documentEpoc
   }
   return { url: location.href, title: document.title, text: (document.body?.innerText ?? '').trim().slice(0, 16000), elements }
 }
+
+const readPageInstallDecl = `function(a){return (globalThis.__kavexReadPage=${readPage.toString()})(a)}`
+const readPageCallDecl = 'function(a){return globalThis.__kavexReadPage?globalThis.__kavexReadPage(a):{__reinstall:true}}'
+const readPageNodeDecl = 'function(a){return globalThis.__kavexReadPage(a)}'
 
 function dimensions(buffer) {
   return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) }
@@ -356,8 +394,12 @@ export class PageContext {
   #page
   #cdp
   #world
+  #worldReady = false
   #out
   #evidence
+  #evidenceReady = false
+  #inspectRefreshInFlight = false
+  #inspectRefreshPending = false
   #visible = false
   #frameEpoch = 0
   #displayScale = 1
@@ -391,6 +433,7 @@ export class PageContext {
   #selectionNamespace = randomUUID()
   #space = false
   #pageButtons = new Set()
+  #mousePos = null
   #touching = false
   #pressed = new Set()
   #console = []
@@ -404,10 +447,25 @@ export class PageContext {
   #stream
   #streamFallbackEpoch
   #queuedInputs = 0
+  #lastInputAt = 0
+  // Input that keeps changing the page while it lasts (scrolling, typing, dragging): only this
+  // streams CSS-resolution previews on a dense display. They read as blurry text, so a click or a
+  // pointer passing over the page waits a moment for the sharp capture instead.
+  #queuedActiveInputs = 0
+  #lastActiveInputAt = 0
+  // Where the queued press went down, until its release is queued (Chromium may still hold the
+  // button until it runs that release), and whether the pointer has since moved far enough to
+  // drag. Moves queued before the press runs count; nothing outlasts the release.
+  #pressAt = null
+  #dragging = false
+  #emulatedIdleCount = 0
+  #progressiveFirstFrame = false
 
-  constructor(page, cdp, profile, publish) {
+  constructor(page, cdp, profile, publish, scale = 1, { progressiveFirstFrame = false } = {}) {
     this.#page = page
     this.#cdp = cdp
+    this.#displayScale = deviceScale(scale)
+    this.#progressiveFirstFrame = Boolean(progressiveFirstFrame)
     this.#desktopViewport = page.viewportSize()
     page.on('framenavigated', frame => {
       if (frame === page.mainFrame()) this.resetDocument()
@@ -460,14 +518,44 @@ export class PageContext {
   console() { return [...this.#console] }
   network() { return [...this.#network] }
 
-  queueInput() {
+  // `method` and `params`: the request, to tell active input from a click or a pointer passing over.
+  queueInput(method, params) {
+    const pointer = method === 'pointer' || method === 'devtoolsPointer'
+    const kind = pointer ? params?.kind : undefined
+    if (kind === 'down') {
+      this.#pressAt = { x: params.x, y: params.y }
+      this.#dragging = false
+    } else if (kind === 'up' || kind === 'click' || kind === 'leave') {
+      // A press released outside the page sends no release; leaving the page ends it instead.
+      this.#pressAt = null
+      this.#dragging = false
+    } else if (kind === 'move' && this.#pressAt && !this.#dragging) {
+      const from = this.#pressAt
+      this.#dragging = !(Math.hypot(params.x - from.x, params.y - from.y) <= dragSlop)
+    }
+    const sharp = pointer && kind !== 'wheel' && !(kind === 'move' && this.#dragging)
     ++this.#queuedInputs
+    this.#lastInputAt = performance.now()
+    if (!sharp) {
+      ++this.#queuedActiveInputs
+      this.#lastActiveInputAt = performance.now()
+    }
     return () => {
       --this.#queuedInputs
-      if (this.#queuedInputs === 1 && this.#stream?.dirty) {
-        clearTimeout(this.#timer)
-        this.#timer = undefined
-        this.#scheduleFrame(0)
+      this.#lastInputAt = performance.now()
+      if (!sharp) {
+        --this.#queuedActiveInputs
+        this.#lastActiveInputAt = performance.now()
+      }
+      if (this.#queuedInputs <= 1 && this.#stream?.dirty) {
+        if (this.#stream.dense && this.#stream.hasSharp && this.#queuedInputs === 0) {
+          if (sharp) this.#scheduleFrame(0)
+          else this.#scheduleDenseRefine(this.#stream)
+        } else if (this.#queuedInputs === 1) {
+          clearTimeout(this.#timer)
+          this.#timer = undefined
+          this.#scheduleFrame(0)
+        }
       }
     }
   }
@@ -494,9 +582,11 @@ export class PageContext {
     ++this.#frameEpoch
     this.#stopStream()
     this.#lastFrame = undefined
+    this.#mousePos = null
     void this.#cancelTouch()
     this.#rasterScaleLimit = Infinity
     this.#world = undefined
+    this.#worldReady = false
     // This also runs for hidden tabs that have no display capture loop.
     if (this.#outlineUsed) void this.#withRaster(() => this.#syncOutline()).catch(() => {})
     this.#regionEvidence.clear()
@@ -605,6 +695,7 @@ export class PageContext {
       ++this.#frameEpoch
       this.#stopStream()
       this.#lastFrame = undefined
+      this.#mousePos = null
       const clearDesktopMetrics = !this.#emulation.enabled && scale === 1 && this.#displayMetrics !== undefined
       if (layoutChanged || metricsChanged || overlayChanged || clearDesktopMetrics) {
         this.#leave(true)
@@ -630,7 +721,7 @@ export class PageContext {
   visibility(visible) {
     if (this.#visible === visible) return
     this.#visible = visible
-    if (!visible) void this.#cancelTouch()
+    if (!visible) { this.#mousePos = null; void this.#cancelTouch() }
     if (!visible && this.#inspecting) this.#clearAnnotations()
     ++this.#frameEpoch
     this.#stopStream()
@@ -640,9 +731,34 @@ export class PageContext {
     if (visible) this.#scheduleFrame(0)
   }
 
+  #needsInspectPoll() {
+    return this.#inspecting && Boolean(this.#selected.length || this.#pins.length || (this.#point && !this.#space))
+  }
+
+  #triggerInspectRefresh() {
+    if (!this.#visible || !this.#needsInspectPoll()) return
+    if (this.#inspectRefreshInFlight) {
+      this.#inspectRefreshPending = true
+      return
+    }
+    this.#inspectRefreshInFlight = true
+    const run = async () => {
+      try {
+        do {
+          this.#inspectRefreshPending = false
+          await this.#refreshInFrame()
+        } while (this.#inspectRefreshPending && this.#visible && this.#needsInspectPoll())
+      } catch {}
+      finally {
+        this.#inspectRefreshInFlight = false
+      }
+    }
+    void run()
+  }
+
   #scheduleFrame(wait) {
     if (!this.#visible || this.#timer || this.#inFlight || this.#resizing || this.#navigating || this.#page.isClosed()) return
-    if (this.#stream && !this.#stream.dirty && !this.#inspecting) return
+    if (this.#stream && (!this.#stream.dirty || this.#stream.refine) && !this.#needsInspectPoll()) return
     this.#timer = setTimeout(() => {
       this.#timer = undefined
       void this.#frame()
@@ -667,7 +783,23 @@ export class PageContext {
     clearTimeout(stream.watchdog)
     clearTimeout(stream.retry)
     clearTimeout(stream.verify)
+    clearTimeout(stream.refine)
     if (stream.cdp) void stream.cdp.detach().catch(() => {})
+  }
+
+  #scheduleDenseRefine(stream, wait = denseSettleInterval) {
+    if (this.#stream !== stream || !stream.dense) return
+    clearTimeout(stream.refine)
+    stream.refine = setTimeout(() => {
+      stream.refine = undefined
+      if (this.#stream !== stream) return
+      if (this.#queuedInputs > 0) {
+        this.#scheduleDenseRefine(stream, wait)
+        return
+      }
+      stream.dirty = true
+      this.#scheduleFrame(0)
+    }, wait)
   }
 
   #fallbackFromStream(stream) {
@@ -683,7 +815,6 @@ export class PageContext {
       const stream = { viewport, dense: this.#displayScale !== 1, captureAgain: performance.now() + denseInputFrameInterval }
       this.#stream = stream
       try {
-        if (stream.dense) await this.#applyDisplayMetrics(viewport)
         if (this.#stream !== stream) return
         // An encode in flight can outlive Page.stopScreencast. A separate
         // attachment for each stream keeps those frames off the next surface.
@@ -693,7 +824,6 @@ export class PageContext {
         cdp.on('Page.screencastFrame', frame => this.#streamFrame(stream, frame))
         await cdp.send('Page.startScreencast', {
           format: 'png', maxFramesInFlight: 1, sendLastFrame: true,
-          ...(stream.dense ? { maxWidth: denseDamageSide, maxHeight: denseDamageSide } : {}),
         })
       } catch {
         this.#fallbackFromStream(stream)
@@ -726,12 +856,25 @@ export class PageContext {
     clearTimeout(stream.watchdog)
     if (stream.dense) {
       // Ignore damage during the temporary screenshot surface, including its
-      // queued encodes. Keep the CSS thumbnail only as a damage signal.
+      // queued encodes.
       if (stream.capturing || metadata.timestamp <= stream.captureThrough) return
       if (stream.damage !== data) {
         stream.damage = data
         stream.dirty = true
-        this.#scheduleFrame(0)
+        const interacting = this.#queuedActiveInputs > 0 || (performance.now() - this.#lastActiveInputAt) < denseInteractiveWindow
+        const allowPreview = stream.hasSharp ? interacting : this.#progressiveFirstFrame
+        if (allowPreview &&
+            pixels.width === viewport.width && pixels.height === viewport.height &&
+            data.length <= maxFramePngBytes * 4 / 3) {
+          // Stream live CSS-resolution compositor frames immediately during
+          // active input (or first DevTools paint) so scrolling, Console typing,
+          // and HiDPI DevTools open stay responsive, then refine to HiDPI.
+          this.#queueStreamFrame(stream, { ...pixels, viewport, png: data })
+          this.#scheduleDenseRefine(stream, stream.hasSharp ? denseSettleInterval : 40)
+          this.#triggerInspectRefresh()
+        } else {
+          this.#scheduleFrame(0)
+        }
       }
       return
     }
@@ -741,6 +884,7 @@ export class PageContext {
       return
     }
     this.#queueStreamFrame(stream, { ...pixels, viewport, png: data })
+    this.#triggerInspectRefresh()
   }
 
   #queueStreamFrame(stream, frame) {
@@ -767,7 +911,7 @@ export class PageContext {
     stream.pending = undefined
     // Large PNGs can occupy the same output pipe as input replies. Leave time
     // for the other surface and request replies, retaining the final paint.
-    stream.next = performance.now() + Math.max(streamMinInterval, Math.min(125, frame.png.length / streamBytesPerMs))
+    stream.next = performance.now() + Math.max(streamMinInterval, Math.min(60, frame.png.length / streamBytesPerMs))
   }
 
   #verifyDenseFrame(stream, wait = denseVerificationInterval) {
@@ -789,7 +933,7 @@ export class PageContext {
       const viewport = this.#page.viewportSize()
       if (this.#usesStream() && !this.#stream) await this.#startStream(epoch, viewport)
       stream = this.#stream
-      if (epoch !== this.#frameEpoch || stream && (!stream.dirty || this.#inputFrameDelay(stream) > 1)) {
+      if (epoch !== this.#frameEpoch || stream && (!stream.dirty || stream.refine || this.#inputFrameDelay(stream) > 1)) {
         if (this.#visible && epoch === this.#frameEpoch) await this.#refreshInFrame()
         return
       }
@@ -825,6 +969,9 @@ export class PageContext {
         return
       }
       if (stream) {
+        stream.hasSharp = true
+        clearTimeout(stream.refine)
+        stream.refine = undefined
         this.#queueStreamFrame(stream, { ...pixels, viewport, png: png.toString('base64') })
         this.#verifyDenseFrame(stream)
       } else if ((!this.#lastFrame?.equals(png) || this.#lastVisualScale !== visualScale) && this.#out('frame', {
@@ -833,6 +980,9 @@ export class PageContext {
       })) {
         this.#lastFrame = png
         this.#lastVisualScale = visualScale
+        this.#emulatedIdleCount = 0
+      } else if (this.#emulation.enabled) {
+        this.#emulatedIdleCount++
       }
       await this.#refreshInFrame()
     } catch {
@@ -840,7 +990,14 @@ export class PageContext {
       if (stream?.dense && this.#stream === stream) this.#verifyDenseFrame(stream, frameInterval)
     } finally {
       this.#inFlight = false
-      this.#scheduleFrame(epoch !== this.#frameEpoch ? 0 : this.#stream?.dirty ? streamMinInterval : frameInterval)
+      const nextWait = epoch !== this.#frameEpoch ? 0
+        : this.#stream?.dirty && !this.#stream.refine ? streamMinInterval
+          : this.#emulation.enabled
+            ? ((performance.now() - this.#lastInputAt) < 250 || this.#emulatedIdleCount === 0
+              ? emulatedActiveInterval
+              : this.#emulatedIdleCount < 4 ? frameInterval : emulatedIdleInterval)
+            : this.#stream ? inspectPollInterval : frameInterval
+      this.#scheduleFrame(nextWait)
     }
   }
 
@@ -867,7 +1024,10 @@ export class PageContext {
         if (outline && document === this.#documentEpoch) await this.#syncOutline()
       }
     })
-    await mkdir(this.#evidence, { recursive: true, mode: 0o700 })
+    if (!this.#evidenceReady) {
+      await mkdir(this.#evidence, { recursive: true, mode: 0o700 })
+      this.#evidenceReady = true
+    }
     const path = join(this.#evidence, randomUUID() + '.png')
     await writeFile(path, png, { flag: 'wx', mode: 0o600 })
     if (origin && document === this.#documentEpoch) {
@@ -918,26 +1078,44 @@ export class PageContext {
     const document = this.#documentEpoch
     for (let attempt = 0; ; attempt++) {
       const world = this.#world ??= this.#pickerWorld()
+      const useCached = this.#worldReady
       try {
         const { executionContextId } = await world
+        const functionDeclaration = useCached
+          ? (objectGroup ? readPageNodeDecl : readPageCallDecl)
+          : readPageInstallDecl
         const response = await this.#cdp.send('Runtime.callFunctionOn', {
-          functionDeclaration: readPage.toString(),
+          functionDeclaration,
           executionContextId,
           arguments: [{ value: { point, action, direction, entries, styleFields, documentEpoch: document,
             namespace: this.#selectionNamespace, emulated: this.#emulation.enabled } }],
           ...(objectGroup ? { objectGroup, returnByValue: false } : { returnByValue: true }),
         })
-        if (response.exceptionDetails) throw new Error('Could not read the browser document.')
+        if (response.exceptionDetails) {
+          if (useCached) {
+            this.#worldReady = false
+            continue
+          }
+          throw new Error('Could not read the browser document.')
+        }
+        this.#worldReady = true
         if (document !== this.#documentEpoch) return null
         if (objectGroup) return response.result
         const result = response.result.value ?? null
+        if (result?.__reinstall) {
+          this.#worldReady = false
+          continue
+        }
         if (result?.documentChanged) {
           this.resetDocument()
           return null
         }
         return result
       } catch (error) {
-        if (this.#world === world) this.#world = undefined
+        if (this.#world === world) {
+          this.#world = undefined
+          this.#worldReady = false
+        }
         if (document !== this.#documentEpoch) return null
         if (attempt !== 0 || !/Execution context|Cannot find context|Frame.*not found/i.test(error.message)) throw error
       }
@@ -981,7 +1159,7 @@ export class PageContext {
       // Production builds and documents without framework debug data are normal.
       return undefined
     } finally {
-      await this.#cdp.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
+      void this.#cdp.send('Runtime.releaseObjectGroup', { objectGroup }).catch(() => {})
     }
   }
 
@@ -990,7 +1168,7 @@ export class PageContext {
   async #hover(action, direction) {
     if (!this.#point || this.#selected.length && !this.#managedAnnotations && !this.#point.additive) return
     const epoch = this.#inspectorEpoch
-    const target = await this.#withRaster(() => this.#readPage(this.#point, action, direction))
+    const target = await this.#readPage(this.#point, action, direction)
     if (epoch !== this.#inspectorEpoch || !this.#point) return
     const data = target && { ...target, viewport: this.#page.viewportSize(), additive: this.#point.additive }
     const key = data ? JSON.stringify([data.label, data.element.selector, data.element.rect, data.viewport]) : ''
@@ -1032,6 +1210,7 @@ export class PageContext {
     ++this.#annotationRevision
     this.#anchorKey = ''
     await this.#refreshGeometry(true)
+    if (this.#needsInspectPoll()) this.#scheduleFrame(inspectPollInterval)
     return null
   }
 
@@ -1049,6 +1228,7 @@ export class PageContext {
 
   async #refreshGeometry(force = false) {
     const revision = this.#annotationRevision
+    const epoch = this.#inspectorEpoch
     const document = this.#documentEpoch
     const viewport = this.#page.viewportSize()
     const entries = { selected: this.#selected, pins: this.#pins }
@@ -1057,27 +1237,23 @@ export class PageContext {
     if (!geometry || revision !== this.#annotationRevision || document !== this.#documentEpoch ||
         viewport.width !== this.#page.viewportSize().width || viewport.height !== this.#page.viewportSize().height) return
     const url = this.#page.url()
-    const data = { ...geometry, url, viewport, nextNumber: this.#draftNumber }
+    const { selected, pins, anchor } = geometry
+    const data = { selected, pins, url, viewport, nextNumber: this.#draftNumber }
     const key = JSON.stringify(data)
     if (force || (key !== this.#annotationKey && (active || this.#annotationKey))) {
       this.#annotationKey = active ? key : ''
       this.#out('annotations', data)
     }
     const last = entries.selected.at(-1)
-    if (active && last) await this.#refreshAnchor(last, revision, geometry.selected)
-  }
-
-  async #refreshAnchor(last, revision, selected) {
-    const epoch = this.#inspectorEpoch
-    const target = last.origin
-      ? { element: selected.findLast(item => item.kind === 'region') }
-      : await this.#withRaster(() => this.#readPage(null, 'anchor', null, last))
-    if (epoch !== this.#inspectorEpoch || revision !== this.#annotationRevision) return
-    const data = { element: target?.element ?? null, label: target?.label, id: target?.id, viewport: this.#page.viewportSize() }
-    const key = JSON.stringify([data.label, data.element?.rect, data.viewport])
-    if (key === this.#anchorKey) return
-    this.#anchorKey = key
-    this.#out('selection', { kind: 'anchor', ...data })
+    if (active && last && epoch === this.#inspectorEpoch && revision === this.#annotationRevision) {
+      const target = anchor ?? (last.origin ? { element: selected.findLast(item => item.kind === 'region') } : null)
+      const anchorData = { element: target?.element ?? null, label: target?.label, id: target?.id, viewport }
+      const anchorKey = JSON.stringify([anchorData.label, anchorData.element?.rect, anchorData.viewport])
+      if (anchorKey !== this.#anchorKey) {
+        this.#anchorKey = anchorKey
+        this.#out('selection', { kind: 'anchor', ...anchorData })
+      }
+    }
   }
 
   async pick(x, y, current = false, gesture = null) {
@@ -1087,7 +1263,7 @@ export class PageContext {
     const keepSelection = this.#selected.length > 0 && !additive && !(gesture && this.#managedAnnotations)
     const select = this.#inspecting && !keepSelection
     const epoch = ++this.#inspectorEpoch
-    const target = await this.#withRaster(() => this.#readPage(point, !select ? 'evidence' : current ? 'pick-current' : 'pick'))
+    const target = await this.#readPage(point, !select ? 'evidence' : current ? 'pick-current' : 'pick')
     if (!target || epoch !== this.#inspectorEpoch) {
       if (!target && epoch === this.#inspectorEpoch && this.#inspecting && !this.#selected.length) this.#leave(true)
       return { kind: 'pick', element: null, screenshot: null }
@@ -1111,6 +1287,7 @@ export class PageContext {
       ++this.#annotationRevision
       this.#anchorKey = JSON.stringify([target.label, target.element.rect, viewport])
       this.#leave()
+      if (this.#needsInspectPoll()) this.#scheduleFrame(inspectPollInterval)
     }
     if (!keepSelection) this.#out('selection', result)
     return result
@@ -1164,7 +1341,7 @@ export class PageContext {
     if (!['left', 'middle', 'right'].includes(button)) throw new Error('Unknown pointer button.')
     if (kind === 'wheel') { coordinate(deltaX, 'wheel x'); coordinate(deltaY, 'wheel y') }
     if (kind === 'clear') { this.clearPick(); return null }
-    if (kind === 'leave') { this.#leave(true); return null }
+    if (kind === 'leave') { this.#mousePos = null; this.#leave(true); return null }
     const size = this.#page.viewportSize()
     // Reject input through a stale raster while Chromium is resizing.
     if (viewport && (viewport.width !== size.width || viewport.height !== size.height)) {
@@ -1190,6 +1367,7 @@ export class PageContext {
         this.#point = { x, y, additive }
         this.#walked = false
         await this.#hover('hover')
+        if (this.#needsInspectPoll()) this.#scheduleFrame(inspectPollInterval)
       } else if (kind === 'down') {
         if (button === 'left') this.#press = { x, y, modifiers: keys }
       } else if (button === 'left' && (kind === 'click' || kind === 'up')) {
@@ -1201,6 +1379,8 @@ export class PageContext {
       }
       return null
     }
+    if (this.#stream?.capturing) this.#stream.dirty = true
+    this.#lastInputAt = performance.now()
     return this.#withRaster(async () => {
       let scale = 1
       if (this.#emulation.enabled) {
@@ -1209,18 +1389,30 @@ export class PageContext {
         const { cssVisualViewport: visual } = await this.#cdp.send('Page.getLayoutMetrics')
         scale = visual.scale
       }
-      return this.#dispatchPointer(kind, x / scale, y / scale, button, modifiers, deltaX / scale, deltaY / scale)
+      const result = await this.#dispatchPointer(kind, x / scale, y / scale, button, modifiers, deltaX / scale, deltaY / scale)
+      if (kind === 'wheel' && this.#inspecting) this.#triggerInspectRefresh()
+      return result
     })
   }
 
   async #dispatchPointer(kind, x, y, button, modifiers, deltaX, deltaY) {
     if (this.#emulation.touch && button === 'left' && kind !== 'wheel' && !this.#pageButtons.has(button)) {
+      this.#mousePos = null
       return this.#touch(kind, x, y, modifiers)
     }
     await this.#modifiers(modifiers, async () => {
       const mouse = this.#page.mouse
-      if (kind === 'click') { await mouse.click(x, y, { button }); return }
-      await mouse.move(x, y)
+      if (kind === 'click') {
+        await mouse.click(x, y, { button })
+        this.#mousePos = { x, y }
+        return
+      }
+      const samePos = this.#mousePos && this.#mousePos.x === x && this.#mousePos.y === y
+      if (kind === 'move' && samePos) return
+      if (!samePos) {
+        await mouse.move(x, y)
+        this.#mousePos = { x, y }
+      }
       if (kind === 'down') { await mouse.down({ button }); this.#pageButtons.add(button) }
       if (kind === 'up') { await mouse.up({ button }); this.#pageButtons.delete(button) }
       if (kind === 'wheel') await mouse.wheel(deltaX, deltaY)
@@ -1258,6 +1450,7 @@ export class PageContext {
     // Keys do not use the pointer's raster lock. A key can change content
     // while damage from the temporary clip is suppressed, so refresh again.
     if (this.#stream?.capturing) this.#stream.dirty = true
+    this.#lastInputAt = performance.now()
     if (kind === 'up') {
       this.#pressed.delete(name)
       await keyboard.up(name)
@@ -1279,6 +1472,7 @@ export class PageContext {
     if (typeof text !== 'string' || text.length > 16_000) throw new Error('Browser text must be at most 16000 characters.')
     if (text && !this.#inspecting) {
       if (this.#stream?.capturing) this.#stream.dirty = true
+      this.#lastInputAt = performance.now()
       await this.#page.keyboard.insertText(text)
     }
     return null

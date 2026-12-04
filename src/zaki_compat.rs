@@ -1,6 +1,6 @@
 //! Kavex was called Zaki until 0.5.0. What a Zaki install left behind keeps
-//! working here: its home, its machines' layout documents, its theme's name
-//! and the labels on terminals it started. Remove once Zaki installs are gone.
+//! working here: its home, its machines' layout documents and the labels on
+//! terminals it started (its theme file is retired, settings.rs). Remove once Zaki installs are gone.
 
 use serde_json::{Map, Value};
 use std::path::{Path, PathBuf};
@@ -40,11 +40,6 @@ fn copy_dir(from: &Path, to: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Settings and layouts that name Zaki's theme get the same theme by its new name.
-pub fn theme(name: &str) -> &str {
-    if name == "zaki" { "kavex" } else { name }
 }
 
 /// Moves a terminal record's `zaki.*` labels to `kavex.*` (a `kavex.*` one
@@ -92,10 +87,5 @@ mod tests {
         let mut cleared = json!({"labels": {"zaki.space": ""}});
         assert!(labels(cleared.as_object_mut().unwrap()).is_none());
         assert_eq!(cleared["labels"], json!({}));
-    }
-
-    #[test]
-    fn the_old_theme_name_is_the_new_theme() {
-        assert_eq!((theme("zaki"), theme("ink")), ("kavex", "ink"));
     }
 }

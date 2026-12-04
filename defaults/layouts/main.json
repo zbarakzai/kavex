@@ -7,18 +7,19 @@
     21
   ],
   "background": "canvas",
-  "padding": 6,
-  "gap": 6,
+  "padding": 8,
+  "gap": 8,
   "terminal_padding": [
     18,
     12
   ],
+  "terminal_opacity": 0,
   "children": [
     {
       "id": "sidebar",
       "type": "column",
       "size": {
-        "px": 230
+        "px": 272
       },
       "min": 44,
       "max": 480,
@@ -72,7 +73,7 @@
           "id": "sidebar-footer",
           "type": "block",
           "size": {
-            "px": 40
+            "px": 38
           },
           "content": {
             "mod": "workspace-chrome",
@@ -87,20 +88,19 @@
       "id": "work-area",
       "type": "column",
       "resizable": false,
-      "gap": 4,
       "children": [
         {
           "id": "work",
           "type": "column",
           "background": "surface",
-          "radius": 14,
+          "radius": 16,
           "resizable": false,
           "children": [
             {
               "id": "tabs",
               "type": "block",
               "size": {
-                "px": 39
+                "px": 38
               },
               "window_drag": true,
               "content": {
@@ -113,10 +113,12 @@
               "padding": 6,
               "content": {
                 "tab": "active",
-                "empty": { "mod": "start" },
+                "empty": {
+                  "mod": "start"
+                },
                 "pane": {
                   "gap": 6,
-                  "radius": 10,
+                  "radius": 11,
                   "background": "background",
                   "lone": false,
                   "border": {
@@ -139,18 +141,14 @@
               }
             }
           ]
-        },
-        {
-          "id": "workspace-status",
-          "type": "block",
-          "size": { "px": 24 },
-          "content": { "mod": "workspace-status", "props": { "usage": true, "monitor": true } }
         }
       ]
     },
     {
       "id": "panel",
       "type": "column",
+      "background": "surface",
+      "radius": 16,
       "hidden": true,
       "size": {
         "px": 680

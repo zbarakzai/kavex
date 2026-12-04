@@ -4,8 +4,9 @@
 // a command "worktree" opens the worktree dialog instead.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
-import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec } from "herdr";
+import { v_flex } from "gpui-base";
+import { run, props, closeOverlay, openOverlay, theme, keys, terminals, spaces, panes, exec, window } from "herdr";
+import { look, kx, menuItem, menuSeparator, MONO } from "./look.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s) {
@@ -64,25 +65,43 @@ function items(p, git) {
       return [
         ["New space", "space.new", {}],
         ["Keybinds", "app.help", {}],
-        ["Theme: graphite", "app.theme", { name: "graphite" }],
-        ["Theme: ink", "app.theme", { name: "ink" }],
-        ["Theme: moss", "app.theme", { name: "moss" }],
-        ["Theme: atom one dark", "app.theme", { name: "atom-one-dark" }],
       ];
   }
 }
 
-function menuIcon(command) {
-  const name = command.endsWith(".close") ? "close" : command.endsWith(".rename") ? "rename" : command.endsWith(".new") ? "plus" : command === "worktree" ? "branch" : command === "app.help" ? "terminal" : command === "app.theme" ? "look" : command === "pane.split" ? "split-right" : command === "pane.zoom" ? "zoom" : "terminal";
-  return `mods/workspace-chrome/icons/${name}.svg`;
+const H = (name) => `mods/workspace-chrome/icons/heroicons/${name}.svg`;
+
+// The worktree dialogs' sizes on the Dialogs board; their bodies scroll past them.
+const WORKTREE = { new: { width: 460, height: 220 }, open: { width: 520, height: 360 }, remove: { width: 460, height: 250 } };
+
+// The design's glyph for an item: Heroicons where it has the same one, else the design's own.
+function menuIcon([, command, args]) {
+  if (command.endsWith(".close")) return H("x-mark");
+  if (command.endsWith(".new")) return H("plus");
+  if (command === "worktree") return kx(args.action === "remove" ? "trash" : "branch");
+  if (command === "pane.split") return kx(args.direction === "down" ? "splitd" : "splitr");
+  if (command === "terminal.park") return kx("back");
+  return kx({ "pane.zoom": "zoom", "app.help": "cmd" }[command] ?? (command.endsWith(".rename") ? "pencil" : "term"));
 }
 
-// The key bound to a command, for the hint on the right.
+// The key bound to a command, as people press it: "Ctrl+Shift+E", "⌃⇧E" on a Mac.
 function shortcut(name, args) {
   // `pane.split:right` binds pane.split with { direction: "right" }.
   const value = args && Object.values(args)[0];
   const k = keys().find((b) => b.section === "global" && (b.action === name || b.action === `${name}:${value}`));
-  return k ? k.keys : "";
+  if (!k?.keys.trim()) return "";
+  const mac = window()?.platform === "macos";
+  const names = mac ? { ctrl: "⌃", alt: "⌥", shift: "⇧", cmd: "⌘", fn: "fn" } : { ctrl: "Ctrl", alt: "Alt", shift: "Shift", cmd: "Super", fn: "Fn" };
+  const alias = { secondary: mac ? "cmd" : "ctrl", super: "cmd", win: "cmd" };
+  return k.keys.trim().split(/\s+/).map((stroke) => {
+    const parts = stroke.split("-");
+    let key = parts.pop();
+    if (key === "") { key = "-"; parts.pop(); }
+    const held = new Set(parts.map((m) => alias[m.toLowerCase()] ?? m.toLowerCase()));
+    if (/^[A-Z]$/.test(key)) held.add("shift");
+    const label = key.length === 1 ? key.toUpperCase() : key[0].toUpperCase() + key.slice(1).toLowerCase();
+    return [...Object.keys(names).filter((m) => held.has(m)).map((m) => names[m]), label].join(mac ? "" : "+");
+  }).join(" ");
 }
 
 export default class Menu extends View {
@@ -105,20 +124,32 @@ export default class Menu extends View {
     const it = items(props(), this.git)[i];
     if (!it) return;
     closeOverlay(props()?.overlay);
-    if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
+    if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...WORKTREE[it[2].action], props: it[2] });
     else run(it[1], it[2]);
   }
 
+  // A row as the boards draw it: the kit's menu item with 10 px sides, its icon in the secondary
+  // grey and its key in mono 10.5 (the kit's are muted and 11).
+  row(k, it, i) {
+    const hint = shortcut(it[1], it[2]);
+    return menuItem(k, `mi-${i}`, {
+      label: it[0],
+      glyph: svg(menuIcon(it)).size(16).flex_none().text_color(k.text_secondary),
+      selected: i === this.at,
+      onClick: (_e, cx) => this.choose(i, cx),
+    }).px(10).when(Boolean(hint), (el) => el.child(div().flex_none().font_family(MONO).text_size(10.5).text_color(k.muted).child(hint)));
+  }
+
   render(cx) {
-    const t = theme();
+    const k = look(theme());
     const list = items(props(), this.git);
     return v_flex()
       .id("menu")
       .track_focus(this.handle)
       .w_full()
       .min_h(0)
-      .p(5)
-      .text_size(12.8)
+      .p(6)
+      .text_size(13)
       .on_key_down((e, cx) => {
         if (e.key === "down") this.at = (this.at + 1) % list.length;
         else if (e.key === "up") this.at = (this.at + list.length - 1) % list.length;
@@ -130,22 +161,9 @@ export default class Menu extends View {
       .children(
         list.map((it, i) =>
           v_flex()
-            .when(i > 0 && (it[1].endsWith(".close") || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme")), el => el.child(div().mx(7).my(4).h(1).bg(t.border)))
-            .child(h_flex()
-            .id(`mi-${i}`)
-            .h(31)
-            .px(8)
-            .gap(9)
-            .rounded(7)
-            .items_center()
-            .justify_between()
-            .text_color(t.foreground)
-            .when(i === this.at, (el) => el.bg(t.selected))
-            .hover((s) => s.bg(t.hover))
-            .on_click((_e, cx) => this.choose(i, cx))
-            .child(svg(menuIcon(it[1])).size(16).flex_none().text_color(t.muted))
-            .child(div().flex_1().child(it[0]))
-            .child(div().text_size(11).text_color(t.dim).child(shortcut(it[1], it[2])))),
+            .flex_none()
+            .when(i > 0 && (it[1].endsWith(".close") || it[1] === "app.help"), (el) => el.child(menuSeparator(k)))
+            .child(this.row(k, it, i)),
         ),
       );
   }

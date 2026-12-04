@@ -44,6 +44,7 @@ mock.module("herdr", () => ({
   openOverlay: () => "overlay",
   theme: () => colors,
   keys: () => [],
+  window: () => ({ platform: "linux" }),
   spaces: () => [{ id: "s", active: true, tabs: ["a", "b", "c"].map((id) => ({ id })) }],
   shared: (k: string) => state.shared[k],
   setShared: (k: string, v: any) => { state.shared[k] = v; },
@@ -73,7 +74,16 @@ test("a color on a tab fills that tab and moves nothing", () => {
   expect(state.shared["tab.colors"]).toEqual({ a: "violet" });
   expect(state.shared["tab.groups"]).toEqual({ auth: GROUP });
   expect(state.closed).toEqual([]);
-  expect(ringOf(draw(), "color-violet")).toBe(colors.group_violet);
+  expect(ringOf(draw(), "color-violet")).toBe(colors.foreground);
+  expect(ringOf(draw(), "color-blue")).toBe(`${colors.surface}00`);
+});
+
+test("the swatches are blue, teal and rose, then no color; saved violet shows as rose", () => {
+  const row = all(open({ tabs: ["a"], space: "s" }).draw()).find((e) => e.kids.some((k) => mine(k) && arg(mine(k)!, "id") === "color-blue"))!;
+  const ids = row.kids.map((k) => mine(k) && arg(mine(k)!, "id")).filter((id) => String(id).startsWith("color-"));
+  expect(ids).toEqual(["color-blue", "color-teal", "color-violet", "color-none"]);
+  const fill = (id: string) => arg(all(byId(row, id)!).find((e) => arg(e, "size") === 16)!, "bg");
+  expect([fill("color-blue"), fill("color-teal"), fill("color-violet")]).toEqual([colors.group_blue, colors.group_teal, colors.group_rose]);
 });
 
 test("none takes the color off, and picked tabs change together", () => {
@@ -83,7 +93,7 @@ test("none takes the color off, and picked tabs change together", () => {
   expect(ringOf(draw(), "color-none")).toBe(`${colors.surface}00`);
   click(draw(), "color-none");
   expect(state.shared["tab.colors"]).toEqual({});
-  expect(ringOf(draw(), "color-none")).toBe(colors.muted);
+  expect(ringOf(draw(), "color-none")).toBe(colors.foreground);
 });
 
 test("a new group changes nothing until it's created", () => {
@@ -91,7 +101,7 @@ test("a new group changes nothing until it's created", () => {
   state.input.text = "ship";
   click(draw(), "color-teal");
   expect(state.shared["tab.groups"]).toEqual({ auth: GROUP });
-  expect(ringOf(draw(), "color-teal")).toBe(colors.group_teal);
+  expect(ringOf(draw(), "color-teal")).toBe(colors.foreground);
 
   click(rowNamed(draw(), "Create group"), "tm-0");
   const groups = Object.values(state.shared["tab.groups"]) as any[];
@@ -142,7 +152,7 @@ test("the menu's New group drafts in place, it doesn't move the tab", () => {
 
 test("a new group's tabs stay clear unless a color is picked, and none is shown as chosen", () => {
   const { draw } = open({ tabs: ["a"], make: true, space: "s" });
-  expect(ringOf(draw(), "color-none")).toBe(colors.muted);
+  expect(ringOf(draw(), "color-none")).toBe(colors.foreground);
   state.input.fire("submit");
   const made = (Object.values(state.shared["tab.groups"]) as any[]).find((g) => g.tabs.includes("a"));
   expect(made.fill).toBe(false);
@@ -151,10 +161,10 @@ test("a new group's tabs stay clear unless a color is picked, and none is shown 
 
 test("a group's color applies live, and none clears its tabs but keeps its name's color", () => {
   const { draw } = open({ group: "auth" });
-  expect(ringOf(draw(), "color-none")).toBe(colors.muted);
+  expect(ringOf(draw(), "color-none")).toBe(colors.foreground);
   click(draw(), "color-violet");
   expect(state.shared["tab.groups"].auth).toEqual({ ...GROUP, color: "violet", fill: true });
-  expect(ringOf(draw(), "color-violet")).toBe(colors.group_violet);
+  expect(ringOf(draw(), "color-violet")).toBe(colors.foreground);
   click(draw(), "color-none");
   expect(state.shared["tab.groups"].auth).toEqual({ ...GROUP, color: "violet", fill: false });
   expect(words(draw())).toContain("Group color");
@@ -163,10 +173,10 @@ test("a group's color applies live, and none clears its tabs but keeps its name'
 test("none on a tab in a filled group keeps that tab clear, and shows as chosen", () => {
   state.shared["tab.groups"] = { auth: { ...GROUP, fill: true } };
   const { draw } = open({ tabs: ["b"], space: "s" });
-  expect(ringOf(draw(), "color-blue")).toBe(colors.group_blue);
+  expect(ringOf(draw(), "color-blue")).toBe(colors.foreground);
   click(draw(), "color-none");
   expect(state.shared["tab.colors"]).toEqual({ b: "none" });
-  expect(ringOf(draw(), "color-none")).toBe(colors.muted);
+  expect(ringOf(draw(), "color-none")).toBe(colors.foreground);
 });
 
 test("a popup opened with no button says nothing as it goes", () => {
@@ -177,9 +187,9 @@ test("a popup opened with no button says nothing as it goes", () => {
 test("no color is the crossed-out circle, in both menus", () => {
   for (const asked of [{ tabs: ["a"], space: "s" }, { group: "auth" }, { tabs: ["a"], make: true, space: "s" }]) {
     const mark = all(byId(open(asked).draw(), "color-none")!).find((e) => arg(e, "path"))!;
-    const dot = all(byId(open(asked).draw(), "color-none")!).find((e) => arg(e, "bg"))!;
-    expect(arg(mark, "path")).toBe("mods/workspace-chrome/icons/no-color.svg");
-    expect([arg(dot, "bg"), arg(dot, "size"), arg(dot, "rounded")]).toEqual([colors.background, 14, 7]);
+    const dot = all(byId(open(asked).draw(), "color-none")!).find((e) => arg(e, "size") === 16)!;
+    expect([arg(mark, "path"), arg(mark, "text_color")]).toEqual(["mods/workspace-chrome/icons/no-color.svg", colors.muted]);
+    expect([arg(dot, "bg"), arg(dot, "size"), arg(dot, "rounded")]).toEqual([undefined, 16, 8]);
   }
   expect(existsSync(new URL("../defaults/mods/workspace-chrome/icons/no-color.svg", import.meta.url))).toBe(true);
 });

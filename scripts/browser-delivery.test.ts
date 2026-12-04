@@ -196,11 +196,14 @@ test("a confirmed local agent without inline transport receives one text turn wi
   expect(sends[0].at(-1)).not.toContain(second.screenshot);
 });
 
-test("does not send terminal input when a shell could regain stdin during HC's draft hold", async () => {
+test("an agent Kavex opened in its shell gets the notes while it's the program in front", async () => {
   const { submit, target, live, calls } = setup("claude");
-  live.argv = ["powershell.exe"];
-  await expect(submit(target, notes)).rejects.toThrow(/launched inside a shell.*Copy the draft/);
-  expect(calls.map(([command]) => command)).toEqual(["get"]);
+  live.argv = ["powershell.exe", "-NoExit", "-Command", "& 'claude'"];
+  live.foreground = { pid: 444, name: "claude.exe", argv: ["C:/Users/me/.local/bin/claude.exe"] };
+  await expect(submit(target, notes)).resolves.toEqual({ screenshots: "files" });
+  const sent = calls.filter(([command]) => command === "send");
+  expect(sent).toHaveLength(1);
+  expect(sent[0].slice(0, 5)).toEqual(["send", "--json", "--if", "idle", "t7"]);
 });
 
 test("rejects stale, remote, or shell recipients without sending anything", async () => {

@@ -1,4 +1,4 @@
-import { beforeEach, expect, mock, test } from "bun:test";
+﻿import { beforeEach, expect, mock, test } from "bun:test";
 
 type Click = (event: unknown, context: typeof cx) => void;
 type Page = { url: string; title: string; canBack?: boolean; canForward?: boolean };
@@ -10,6 +10,9 @@ let active: string, released: string[], focused: string[], addressFocus: number;
 let calls: Call[], tasks: Promise<unknown>[], timers: (() => void)[];
 let waiting: Map<string, (event: Event) => void>;
 let request: (call: Call) => Page | Promise<Page>;
+let contextSpace: string, contextTerminal: string;
+let contextAgent: string | null, contextLayout: any, liveTerminals: string[], retainedTerminals: string[];
+let hostProps: Record<string, unknown>;
 
 function element() {
   let id: string;
@@ -37,10 +40,14 @@ class Field {
   set_selected_range() {}
 }
 
-mock.module("gpui-kit", () => ({ View: class {}, div: element, svg: element }));
+// The Browser draws from the window's tokens: give it the Kavex dark theme, flattened as the app does.
+const kavex = await Bun.file(new URL("../defaults/themes/kavex.json", import.meta.url)).json();
+const colors: Record<string, string> = { background: kavex.background, foreground: kavex.foreground, ...kavex.colors,
+  ...Object.fromEntries(kavex.ansi.map((color: string, i: number) => [`ansi${i}`, color])) };
+mock.module("gpui-kit", () => ({ View: class {}, div: element, image: element, svg: element }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: Field, TextareaState: Field, Input: { new: element }, Textarea: { new: element } }));
 mock.module("herdr", () => ({
-  theme: () => ({}), BrowserSurface: { new: (id: string) => { surfaces.push(id); return element(); } },
+  theme: () => colors, BrowserSurface: { new: (id: string) => { surfaces.push(id); return element(); } },
   browserActivate: (id: string) => { active = id; },
   browserRelease: (id: string) => { released.push(id); waiting.delete(id); },
   browserFocus: (id: string) => { focused.push(id); },
@@ -49,8 +56,10 @@ mock.module("herdr", () => ({
     const call = { id, method, params }; calls.push(call); return request(call);
   },
   browserNextEvent: (id: string) => new Promise<Event>(resolve => waiting.set(id, resolve)),
-  agents: () => [], focused: () => ({}), spaces: () => [{ active: true, id: "project" }],
-  window: () => ({ platform: "windows" }), layout: () => null, props: () => ({}), shared: () => null,
+  agents: () => [], terminals: () => liveTerminals.map(address => ({ address })),
+  panes: () => retainedTerminals.map(terminal => ({ terminal })),
+  focused: () => ({ terminal: contextTerminal, agent: contextAgent }), spaces: () => [{ active: true, id: contextSpace }],
+  window: () => ({ platform: "windows" }), layout: () => contextLayout, props: () => hostProps, shared: () => null,
   run: () => {}, hc: () => { throw new Error("unexpected send"); }, notify: () => {},
 }));
 const { default: Browser } = await import("../defaults/mods/browser/main.js");
@@ -63,6 +72,10 @@ const cx = {
 const url = (name: string) => `http://localhost:5173/${name}`;
 
 beforeEach(() => {
+  contextSpace = "project"; contextTerminal = "t1";
+  contextAgent = null; contextLayout = null; liveTerminals = ["t1", "t2", "t3"];
+  retainedTerminals = [];
+  hostProps = {};
   clicks = new Map(); texts = []; surfaces = [];
   active = ""; released = []; focused = []; addressFocus = 0;
   calls = []; tasks = []; timers = []; waiting = new Map();
@@ -78,7 +91,7 @@ beforeEach(() => {
 
 function runTimers() { while (timers.length) timers.shift()!(); }
 function open() { const view = new Browser(); view.init({}, cx); runTimers(); return view; }
-function render(view: any) { clicks.clear(); texts = []; surfaces = []; view.render(); }
+function render(view: any) { clicks.clear(); texts = []; surfaces = []; view.render(cx); }
 function click(view: any, id: string) {
   render(view);
   expect(clicks.has(id)).toBe(true);
@@ -93,6 +106,157 @@ function go(view: any, target: string) {
   runTimers();
   return tasks.at(-1);
 }
+
+function switchContext(view: any, space: string, terminal: string) {
+  contextSpace = space; contextTerminal = terminal;
+  render(view); runTimers(); render(view);
+}
+
+test("focused-agent layouts follow the shown agent but hidden agent blocks do not", async () => {
+  const view = open(), terminal = active;
+  await go(view, url("terminal"));
+  contextAgent = "t2";
+  contextLayout = { type: "stack", active: "terminal", children: [
+    { id: "terminal", type: "block", content: { tab: "focused" } },
+    { id: "agent", type: "block", content: { agent: "focused" } },
+  ] };
+  render(view); runTimers();
+  expect(active).toBe(terminal);
+  contextLayout.active = "agent";
+  render(view); runTimers();
+  expect(active).not.toBe(terminal);
+  expect(view.page.url).toBe("");
+  await go(view, url("agent-two"));
+  contextAgent = "t3";
+  render(view); runTimers();
+  expect(view.page.url).toBe("");
+  contextAgent = "t2";
+  render(view); runTimers();
+  expect(view.page.url).toBe(url("agent-two"));
+});
+
+test("legacy notes are claimed once and closed owners require explicit note recovery", () => {
+  const old = { id: "old", note: "Keep the evidence", delivery: { tab: "old-scope", target: { address: "t1" } } };
+  localStorage.setItem("browser.notes", JSON.stringify({ project: [old] }));
+  const view = open(), owner = view.owner;
+  expect(view.pins()).toHaveLength(1);
+  expect(JSON.parse(localStorage.getItem("browser.notes")!).project[0].delivery.owner).toBe(owner);
+  switchContext(view, "project", "t2");
+  expect(view.pins()).toEqual([]);
+  liveTerminals = ["t2", "t3"];
+  retainedTerminals = ["t1"];
+  expect(view.pins()).toEqual([]);
+  retainedTerminals = [];
+  const recovered = view.pins();
+  expect(recovered).toHaveLength(1);
+  expect(recovered[0]).toMatchObject({ note: old.note, delivery: { owner, target: { address: "t1" } } });
+  expect(view.pinMatches(recovered[0], view.tab, { address: "t1" })).toBe(false);
+});
+
+test("remounting on another owner never reuses its preview and cold start restores only that owner's URL", async () => {
+  const view = open(), first = active;
+  await go(view, url("one"));
+  contextTerminal = "t2";
+  const other = open();
+  expect(active).not.toBe(first);
+  expect(other.page.url).toBe("");
+  await go(other, url("two"));
+  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: { getItem: () => null, setItem() {} } });
+  calls = [];
+  const reopened = open();
+  await tasks.at(-1);
+  expect(reopened.page.url).toBe(url("two"));
+  expect(calls.filter(call => call.method === "navigate").map(call => call.params?.url)).toEqual([url("two")]);
+});
+
+test("a standalone Browser copy keeps its owner when focus moves into its own mod tab on remount", async () => {
+  hostProps = { browserTab: true, pane: "browser-pane" };
+  const view = open();
+  await go(view, url("standalone"));
+  const owner = view.owner, first = active;
+  contextTerminal = "browser-mod-tab";
+  request = () => ({ url: url("standalone"), title: "Retained" });
+  const reopened = open();
+  expect(reopened.owner).toBe(owner);
+  await tasks.at(-1);
+  expect(active).toBe(first);
+  expect(reopened.page.url).toBe(url("standalone"));
+  expect(calls.filter(call => call.method === "navigate")).toHaveLength(1);
+});
+
+test("spaces and agents keep separate live tabs without navigating on return", async () => {
+  const view = open(), first = active;
+  await go(view, url("digital-twin"));
+  click(view, "browser-new-tab");
+  const second = active;
+  await go(view, url("digital-twin-two"));
+  view.addressInput.set_value("unfinished twin address");
+  switchContext(view, "fleet", "t2");
+  expect(view.tabs).toHaveLength(1);
+  expect(view.page.url).toBe("");
+  expect([first, second]).not.toContain(active);
+  await go(view, url("fleet"));
+  const fleet = active;
+  switchContext(view, "fleet", "t3");
+  expect(view.page.url).toBe("");
+  expect(active).not.toBe(fleet);
+  await go(view, url("fleet-agent-two"));
+  calls = [];
+  switchContext(view, "project", "t1");
+  expect(view.tabs.map((tab: any) => tab.id)).toEqual([first, second]);
+  expect(active).toBe(second);
+  expect(view.page.url).toBe(url("digital-twin-two"));
+  expect(view.addressInput.value()).toBe("unfinished twin address");
+  switchContext(view, "fleet", "t2");
+  expect(active).toBe(fleet);
+  expect(view.page.url).toBe(url("fleet"));
+  expect(calls.filter(call => ["navigate", "reload", "state"].includes(call.method))).toEqual([]);
+  expect(released).toEqual([]);
+});
+
+test("late navigation and popups stay with the original context", async () => {
+  const view = open(), owner = active;
+  let finish!: (value: Page) => void;
+  request = () => new Promise<Page>(resolve => { finish = resolve; });
+  const pending = go(view, url("slow"));
+  switchContext(view, "fleet", "t2");
+  const fleet = active;
+  finish({ url: url("slow"), title: "Twin" });
+  await pending;
+  request = () => ({ url: url("child"), title: "Twin child" });
+  waiting.get(owner)!({ event: "popup", data: { token: "child-token", activate: true } });
+  await Promise.resolve(); await tasks.at(-1);
+  expect(active).toBe(fleet);
+  expect(view.tabs).toHaveLength(1);
+  expect(view.page.url).toBe("");
+  switchContext(view, "project", "t1");
+  expect(view.tabs).toHaveLength(2);
+  expect(view.tabs[1].page.title).toBe("Twin child");
+});
+
+test("rapid context changes settle on the latest owner and idle renders do no browser work", async () => {
+  const view = open(), first = view.tab;
+  await go(view, url("one"));
+  switchContext(view, "project", "t2");
+  await go(view, url("two"));
+  const second = view.tab;
+  calls = [];
+  contextTerminal = "t1"; render(view);
+  contextTerminal = "t3"; render(view);
+  contextTerminal = "t2"; render(view);
+  runTimers();
+  expect(view.tab).toBe(second);
+  for (let i = 0; i < 100; i++) {
+    switchContext(view, "project", i % 2 ? "t2" : "t1");
+    expect(view.tab).toBe(i % 2 ? second : first);
+  }
+  expect(calls.filter(call => ["navigate", "reload", "state"].includes(call.method))).toEqual([]);
+  expect(waiting.size).toBe(2);
+  expect(released).toEqual([]);
+  calls = [];
+  for (let i = 0; i < 100; i++) render(view);
+  expect(calls).toEqual([]);
+});
 
 test("the blank tab and persistent New tab control work before Chromium starts", () => {
   const view = open();

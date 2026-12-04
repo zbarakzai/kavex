@@ -1,15 +1,15 @@
 // Workspace spaces: a letter tile per space, worktrees under their checkout, grouped by
-// machine when more than one is known. Agent state lives in the agents list and the branch
-// in the Changes panel, not here. Click to switch, right-click for its menu, drag to reorder.
+// machine when more than one is known. A row only rolls its agents up (the agents list has the
+// rest) and the branch is in the Changes panel. Click to switch, right-click for its menu, drag
+// to reorder.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, machines, panes, run, openOverlay, exec, hc, home, props, theme, settings, shared, setShared, watchFolder, window, layout } from "herdr";
-import { look, sectionLabel, MONO } from "./look.js";
+import { look, sectionLabel, iconButton, spinner } from "./look.js";
 import { railTooltip } from "./tooltip.js";
-import { loader } from "./loader.js";
 import { projectOf, rememberProjects, RECENT_PROJECTS } from "./history.js";
-import { drawRecentSpaces, recentHistory } from "./recent.js";
+import { drawRecentSpaces, recentHistory, RECENT_HEIGHT, RECENT_WIDTH } from "./recent.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -29,9 +29,11 @@ function place(s, ps) {
   const tabs = new Set((s.tabs ?? []).map((c) => c.id));
   return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
-const rowHeight = ({ tree }) => (tree ? 28 : 36);
-const HEADER = 44, RAIL_HEADER = 56, TALLEST = 340;
+// The header's 28 px and the 1 px under it, and the 16 px down to the Agents; on the rail, the
+// 6 px over the letters.
+const HEADER = 45, RAIL_TOP = 6, TALLEST = 340;
 const RECENT_LABEL = "Open recent project";
+const ICON = (name) => `mods/workspace-chrome/icons/${name}.svg`;
 // The scrollbar's lane (gpui-kit's 16 px track) at the list's right edge. The rows always stop
 // short of it, so the bar never covers their right end; the narrow rail keeps the whole width.
 const BAR = 16;
@@ -41,13 +43,13 @@ const base = (path) => path.replace(/\/+$/, "").split("/").pop();
 // for this often, in repos the list shows, while the window is in front.
 const FALLBACK = 60000;
 
-// A space speaks up only when something in it needs you.
-export function glyph(status) {
-  return status === "blocked" || status === "done" ? "●" : "·";
-}
-
-export function tone(t, status) {
-  return t[status] ?? t.unknown;
+// What a space's agents add up to: "blocked" if any needs you, else "working" if any works.
+// `ps`: panes(), read once by the caller. A tab's status is its most urgent agent's, so a pane's
+// own says when a finished one hides a working one beside it.
+function rollup(s, ps) {
+  const tabs = new Set((s.tabs ?? []).map((c) => c.id));
+  const said = [s.status, ...(s.tabs ?? []).map((c) => c.status), ...ps.filter((p) => tabs.has(p.tab)).map((p) => p.status)];
+  return said.includes("blocked") ? "blocked" : said.includes("working") ? "working" : null;
 }
 
 export default class Spaces extends View {
@@ -105,7 +107,7 @@ export default class Spaces extends View {
 
   openRecent() {
     this.remember(spaces(), panes());
-    openOverlay({ mod: "spaces", kind: "popup", width: 330, height: 385, props: { recent: true } });
+    openOverlay({ mod: "spaces", kind: "popup", width: RECENT_WIDTH, height: RECENT_HEIGHT, props: { recent: true } });
   }
 
   // Places whose git could have changed: new ones (a new space, a cd), where a
@@ -226,19 +228,20 @@ export default class Spaces extends View {
   }
 
   fit(rows, collapsed) {
-    const header = collapsed ? RAIL_HEADER : HEADER;
+    const header = collapsed ? RAIL_TOP : HEADER;
     const node = find(layout(), "spaces"), px = Math.min(TALLEST, Math.ceil(rows / settings().zoom) + header);
     if (node && node.size?.px !== px) run("layout.resize", { id: "spaces", px });
   }
 
   menu(w) {
-    // A popup is as tall as its items; height is only the most.
-    openOverlay({ mod: "menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: w.id } } });
+    // The SidebarMenus board's 230 px. A popup is as tall as its items; height is only the most.
+    openOverlay({ mod: "menu", kind: "popup", width: 230, height: 260, props: { tab: "space", target: { id: w.id } } });
   }
 
-  // Spaces in order, each worktree space moved under its main checkout's.
-  ordered() {
-    const sp = spaces(), ps = panes();
+  // Spaces in order, each worktree space moved under its main checkout's. `tree`: where a
+  // worktree sits in its checkout's block ({ first, last }), null for any other space.
+  ordered(ps) {
+    const sp = spaces();
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null })).filter((r) => this.shown.has(r.w.id));
@@ -252,67 +255,91 @@ export default class Spaces extends View {
       if (!r.g || r.g.linked || placed.has(r.g.repo)) continue;
       placed.add(r.g.repo);
       const kids = list.filter((k) => nested(k) && k.g.repo === r.g.repo);
-      kids.forEach((k, n) => out.push({ ...k, tree: n === kids.length - 1 ? "└─" : "├─" }));
+      kids.forEach((k, n) => out.push({ ...k, tree: { first: n === 0, last: n === kids.length - 1 } }));
     }
     return out;
   }
 
   // The rows, under a header per machine once one isn't this computer.
-  grouped(t, collapsed) {
-    const rows = this.ordered();
-    if (collapsed) return rows.filter(({ w }) => !this.folded.has(w.machine ?? null)).map((r) => this.compact(r, t));
-    const draw = (r) => this.row(r, t);
+  grouped(k, collapsed) {
+    const ps = panes();
+    const rows = this.ordered(ps);
+    if (collapsed) return rows.filter(({ w }) => !this.folded.has(w.machine ?? null)).map((r) => this.compact(r, k, rollup(r.w, ps)));
+    const draw = (r) => this.row(r, k, rollup(r.w, ps));
     const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name)])].sort();
     const loading = m => {
-      const layout = machines().find(k => k.name === m)?.layout;
-      return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
+      const layout = machines().find((x) => x.name === m)?.layout;
+      return layout === "loading" || (!layout && this.machines.some((x) => x.name === m && x.state === "connected"))
         || spaces().some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
-    const loadingRow = m => div().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(8).text_size(12).text_color(t.dim).child("Loading…");
+    // Where a row's name starts: its 8 px, the 20 px tile, the 10 px gap.
+    const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().pl(38).items_center()
+      .text_size(12).text_color(k.text_faint).child("Loading…");
     if (!remote.length) return loading(null) && !rows.length ? [loadingRow(null)] : rows.map(draw);
     const machineNames = [null, ...remote];
     return machineNames.flatMap((m) => {
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
-      const machine = this.machines.find(k => k.name === m);
+      const machine = this.machines.find((x) => x.name === m);
       const connected = !m || machine?.state === "connected";
       const folded = this.folded.has(m);
-      const head = h_flex().id(`machine-${m ?? "local"}`).h(26).flex_none().px(8).gap(7).items_center().text_size(11).text_color(t.dim)
-        .cursor_pointer().hover(s => s.bg(t.hover))
+      const head = h_flex().id(`machine-${m ?? "local"}`).h(28).flex_none().pl(8).gap(10).items_center().text_color(k.muted)
+        .cursor_pointer().hover(s => s.text_color(k.foreground))
         .on_click((_e, cx) => {
           folded ? this.folded.delete(m) : this.folded.add(m);
           localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
           cx.notify();
         })
-        .child(svg(`mods/workspace-chrome/icons/${m ? "machine" : "this-computer"}.svg`).size(16).flex_none())
-        .child(div().flex_1().truncate().child(m ?? "This computer"))
-          .when(!connected, el => el.child(div().flex_none().child((machine?.state ?? "asleep").replace(/_/g, " "))))
-          .when(connected, el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(4).rounded(4).hover(s => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", m ? { machine: m } : {}); }).child(svg("mods/workspace-chrome/icons/plus.svg").size(16))))
-          .child(div().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim))
-          .child(svg(`mods/workspace-chrome/icons/chevron-${folded ? "right" : "down"}.svg`).size(12).flex_none());
-      const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().px(8).gap(7).items_center().rounded(7)
-        .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
+        .child(h_flex().size(20).flex_none().items_center().justify_center().child(svg(ICON(m ? "machine" : "this-computer")).size(16)))
+        .child(div().min_w(0).truncate().child(m ?? "This computer"))
+        .when(!connected, el => el.child(div().flex_none().text_size(12).text_color(k.text_faint).child((machine?.state ?? "asleep").replace(/_/g, " "))))
+        .child(div().flex_1())
+        .child(div().size(6).flex_none().rounded(3).bg(connected ? k.done : k.idle))
+        .when(connected, el => el.child(h_flex().id(`machine-add-${m ?? "local"}`).size(26).flex_none().items_center().justify_center().rounded(8)
+          .text_color(k.text_secondary).accessibility_label("New space there").hover(s => s.bg(k.card).text_color(k.foreground))
+          .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", m ? { machine: m } : {}); })
+          .child(svg(ICON("heroicons/plus")).size(16))))
+        .child(h_flex().size(22).flex_none().items_center().justify_center().rounded(7).text_color(k.text_secondary)
+          .child(svg(ICON(`chevron-${folded ? "right" : "down"}`)).size(12).flex_none()));
+      const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().pl(8).pr(12).gap(10).items_center().rounded(9)
+        .text_color(k.muted).cursor_pointer().hover(s => s.bg(k.hover).text_color(k.foreground))
         .on_click(() => run("space.new", m ? { machine: m } : {}))
-        .child(svg("mods/workspace-chrome/icons/plus.svg").size(16)).child("New space there");
+        .child(h_flex().size(20).flex_none().items_center().justify_center().child(svg(ICON("heroicons/plus")).size(16)))
+        .child("New space there");
       return [head, ...(folded ? [] : mine.length ? mine.map(draw) : [loading(m) ? loadingRow(m) : empty])];
     });
   }
 
-  row({ w, i, tree }, t) {
-    const on = w.active, k = look(t);
-    return v_flex()
+  // The space's agents in a word: an amber dot if any needs you, else a spinner if any works.
+  mark(k, status) {
+    if (status === "blocked") return div().size(7).mr(2).flex_none().rounded_full().bg(k.blocked);
+    return status === "working" ? spinner(k, 11) : null;
+  }
+
+  row({ w, i, tree }, k, status) {
+    const on = w.active, mark = this.mark(k, status);
+    // A worktree hangs off its checkout's 1 px rail, a short tick to its row; the rail stops at the last one.
+    const top = tree?.first ? -4 : -1;
+    const line = (el) => tree.last ? el.h(14 - top) : el.bottom(0);
+    const body = h_flex().flex_1().min_w(0).h_full().items_center().rounded(9)
+      .text_color(on ? k.foreground : k.text_secondary)
+      .when(on, (el) => el.bg(k.selected))
+      .when(!on, (el) => el.hover((s) => s.bg(k.hover)))
+      .when(!tree, (el) => el.pl(8).pr(12).gap(10).child(this.avatar(w, k)))
+      .when(Boolean(tree), (el) => el.pl(3).pr(12).gap(8)
+        .child(h_flex().size(20).flex_none().items_center().justify_center().text_color(k.muted).child(svg(ICON("branch")).size(16))))
+      .child(div().flex_1().min_w(0).truncate().child(w.name))
+      .when(Boolean(mark), (el) => el.child(mark));
+    return h_flex()
       .relative()
       .id(`space-${w.id}`)
-      .px(8)
-      .h(rowHeight({ tree }))
+      .h(28)
       .flex_none()
-      .justify_center()
-      .rounded(10)
-      .when(on, (el) => el.bg(t.selected))
-      .when(!on, (el) => el.hover((s) => s.bg(t.hover)))
+      .when(Boolean(tree), (el) => el.pl(29)
+        .child(line(div().absolute().left(17).top(top).w(1).bg(k.rail)))
+        .child(div().absolute().left(17).top(14).w(11).h(1).bg(k.rail)))
       .when(this.pressed === i && this.over !== i, (el) => el.opacity(0.5))
       .when(this.pressed !== null && this.over === i && this.pressed !== i, (el) => el.child(
-        div().absolute().left(0).right(0).h(2).bg(t.accent)
+        div().absolute().left(0).right(0).h(2).rounded(1).bg(k.accent)
           .when(this.pressed < i, line => line.bottom(0))
           .when(this.pressed > i, line => line.top(0)),
       ))
@@ -340,33 +367,29 @@ export default class Spaces extends View {
         cx.notify();
       })
       .on_mouse_down("right", () => this.menu(w))
-      .child(
-        h_flex()
-          .gap(10)
-          .items_center()
-          .when(Boolean(tree), el => el.pl(22).child(svg("mods/workspace-chrome/icons/branch.svg").size(16).text_color(t.dim)))
-          .when(!tree, el => el.child(this.avatar(w, k)))
-          .child(div().flex_1().min_w(0).truncate().text_size(13.5).text_color(t.foreground).child(w.name)),
-      );
+      .child(body);
   }
 
+  // The 20 px letter tile: the pill grey, solid for the shown space.
   avatar(w, k) {
-    return h_flex().size(26).flex_none().rounded(7).bg(w.active ? k.accent : k.tile)
-      .items_center().justify_center().font_family(MONO).text_size(11.5)
-      .text_color(w.active ? k.accent_foreground : k.tile_text)
-      .when(w.active, (el) => el.font_semibold()).child([...w.name][0]?.toUpperCase() ?? "?");
+    return h_flex().size(20).flex_none().items_center().justify_center().rounded(7)
+      .bg(w.active ? k.solid : k.pill).text_color(w.active ? k.solid_foreground : k.text_secondary)
+      .text_size(11).font_semibold().child([...w.name][0]?.toUpperCase() ?? "?");
   }
 
-  compact({ w }, t) {
-    const k = look(t), id = `space-${w.id}`, name = w.machine ? `${w.name} · ${w.machine}` : w.name;
-    const button = h_flex().id(id).size(30).flex_none().items_center().justify_center().rounded(6)
-      .accessibility_label(name).cursor_pointer().border_1().border_color(w.active ? k.chip_active_ring : k.clear)
-      .text_color(w.active ? k.foreground : k.muted)
-      .when(w.active, (el) => el.bg(k.chip_active))
-      .hover((el) => el.bg(k.hover_strong).text_color(k.foreground))
+  // The rail's 30 px letter. Its agents' state is a dot at its corner: amber if any needs you,
+  // the foreground white if any works, ringed in the window's color so it reads off the letter.
+  compact({ w }, k, status) {
+    const id = `space-${w.id}`, name = w.machine ? `${w.name} · ${w.machine}` : w.name;
+    const dot = status === "blocked" ? k.blocked : status === "working" ? k.foreground : null;
+    const button = h_flex().id(id).size(30).flex_none().relative().items_center().justify_center().rounded(10)
+      .accessibility_label(name).cursor_pointer()
+      .bg(w.active ? k.solid : k.pill).text_color(w.active ? k.solid_foreground : k.text_secondary)
+      .when(!w.active, (el) => el.hover((s) => s.bg(k.hover_strong).text_color(k.foreground)))
       .on_click(() => run("space.select", { id: w.id }))
       .on_mouse_down("right", () => this.menu(w))
-      .child(div().font_family(MONO).text_size(12).font_medium().child([...w.name][0]?.toUpperCase() ?? "?"));
+      .child(div().text_size(16.5).font_semibold().child([...w.name][0]?.toUpperCase() ?? "?"))
+      .when(Boolean(dot), (el) => el.child(div().absolute().top(-4).right(-4).size(12).rounded(6).border_2().border_color(k.canvas).bg(dot)));
     return railTooltip(id, name, button, k);
   }
 
@@ -374,13 +397,6 @@ export default class Spaces extends View {
     if (this.recentMenu) return drawRecentSpaces(() => this.projects(spaces(), panes()), this.home);
     const t = theme(), k = look(t);
     const collapsed = narrow();
-    const controlSize = collapsed ? 30 : 26;
-    const control = (id, label, glyph, click) => {
-      const button = div().id(id).size(controlSize).flex_none().flex().items_center()
-        .justify_center().rounded(7).text_color(t.muted).accessibility_label(label).cursor_pointer()
-        .hover((el) => el.bg(t.raised).text_color(t.foreground)).on_click(click).child(svg(glyph).size(16));
-      return collapsed ? railTooltip(id, label, button, k) : button.tooltip(label);
-    };
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
     const sp = spaces();
     const ids = new Set(sp.map(p => p.id));
@@ -393,25 +409,25 @@ export default class Spaces extends View {
       changed = true;
     }
     if (changed) setShared("space.colors", kept);
-    const add = control("space-new", "New space", "mods/workspace-chrome/icons/heroicons/plus.svg", () => run("space.new"));
-    const header = collapsed
-      ? v_flex().h(RAIL_HEADER).flex_none().gap(4).items_center().justify_center()
-        .child(div().id("space-rail-label").font_family(MONO).text_size(9).text_color(k.label).child("SPACES"))
-        .child(add)
-      : h_flex().pt(14).pb(4).pl(10).items_center().justify_between()
-        .child(sectionLabel(k, "SPACES"))
-        .child(h_flex().gap(2)
-          .child(control("space-recent", RECENT_LABEL, "mods/workspace-chrome/icons/heroicons/folder-open.svg", () => this.openRecent()))
-          .child(add));
+    const newSpace = () => run("space.new");
+    // On the rail, "+" ends the letters; beside "Spaces" both buttons say what they do on hover.
+    const rows = collapsed
+      ? [...this.grouped(k, true), railTooltip("space-new", "New space", iconButton(k, "space-new", ICON("heroicons/plus"), { size: 30, label: "New space", onClick: newSpace }), k)]
+      : this.grouped(k, false);
+    const header = h_flex().h(28).flex_none().gap(1).items_center()
+      .child(div().flex_1().min_w(0).px(9).child(sectionLabel(k, "Spaces")))
+      .child(iconButton(k, "space-recent", ICON("heroicons/folder-open"), { size: 26, tooltip: RECENT_LABEL, onClick: () => this.openRecent() }))
+      .child(iconButton(k, "space-new", ICON("heroicons/plus"), { size: 26, tooltip: "New space", onClick: newSpace }));
     return v_flex().size_full().min_h(0).text_size(13)
-      .child(header)
+      .when(collapsed, (el) => el.pt(RAIL_TOP))
+      .when(!collapsed, (el) => el.pb(16).child(header))
       .child(v_flex().id("space-list").flex_1().min_h(0)
         .when(collapsed, (el) => el.overflow_y_scroll())
-        .when(!collapsed, (el) => el.overflow_y_scrollbar().mode("always"))
+        .when(!collapsed, (el) => el.mt(1).overflow_y_scrollbar().mode("always"))
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
-        .child(v_flex().id("space-rows").flex_none().gap(2)
-          .when(collapsed, (el) => el.items_center())
-          .when(!collapsed, (el) => el.pr(BAR))
-          .on_size_change((size) => this.fit(size.height, collapsed)).children(this.grouped(t, collapsed))));
+        .child(v_flex().id("space-rows").flex_none()
+          .when(collapsed, (el) => el.gap(6).items_center())
+          .when(!collapsed, (el) => el.gap(1).pr(BAR))
+          .on_size_change((size) => this.fit(size.height, collapsed)).children(rows)));
   }
 }

@@ -221,10 +221,23 @@ mod tests {
         }
         let waker = Waker::from(std::sync::Arc::new(Unpark(std::thread::current())));
         let mut f = std::pin::pin!(f);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
+            assert!(std::time::Instant::now() < deadline, "timed out waiting for the expected file change");
             match f.as_mut().poll(&mut Context::from_waker(&waker)) {
                 Poll::Ready(v) => return v,
                 Poll::Pending => std::thread::park_timeout(std::time::Duration::from_millis(50)),
+            }
+        }
+    }
+
+    async fn changes_including(path: String, name: &str) -> Vec<String> {
+        loop {
+            let changed = next_change(path.clone()).await.unwrap();
+            // FSEvents can deliver the newly created watch folder before the
+            // writer's file. Require that file, not a particular batch order.
+            if changed.iter().any(|p| Path::new(p).file_name() == Some(std::ffi::OsStr::new(name))) {
+                return changed;
             }
         }
     }
@@ -242,13 +255,13 @@ mod tests {
                 std::fs::write(dir.join("a.md"), "one").unwrap();
             })
         };
-        let first = block_on(next_change(path.clone())).unwrap();
+        let first = block_on(changes_including(path.clone(), "a.md"));
         writer.join().unwrap();
         assert!(first.iter().any(|p| p.ends_with("a.md")), "{first:?}");
         // A change while nobody waits comes back on the next call.
         std::fs::write(dir.join("b.md"), "two").unwrap();
         std::thread::sleep(BATCH * 3);
-        let second = block_on(next_change(path)).unwrap();
+        let second = block_on(changes_including(path, "b.md"));
         assert!(second.iter().any(|p| p.ends_with("b.md")), "{second:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -441,7 +441,7 @@ type Files = std::collections::BTreeMap<String, String>;
 type Installed = std::collections::BTreeMap<String, Files>;
 
 /// FNV-1a: stable across builds, unlike std's hasher.
-fn fingerprint(bytes: &[u8]) -> String {
+pub(crate) fn fingerprint(bytes: &[u8]) -> String {
     let h = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
     format!("{h:016x}")
 }
@@ -1158,10 +1158,6 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                 })
             })
         })
-        .function("themes", |_| {
-            let list: Vec<Value> = crate::settings::themes().into_iter().map(|(name, colors)| json!({ "light": crate::settings::theme_is_light(&name), "name": name, "colors": colors })).collect();
-            Ok(to_host(&Value::Array(list)))
-        })
         .function("playSound", |a| {
             crate::sound::play(a.string(0)?);
             Ok(HostValue::Null)
@@ -1268,6 +1264,9 @@ pub fn init(cx: &mut App) {
     apply_theme(cx);
 }
 
+/// How opaque a text field's selection is over the accent.
+const SELECTION_ALPHA: f32 = 0.3;
+
 /// Maps the theme onto the tokens mods read through `cx.theme().colors`.
 pub fn apply_theme(cx: &mut App) {
     let t = crate::settings::theme();
@@ -1281,10 +1280,12 @@ pub fn apply_theme(cx: &mut App) {
         "accent": g("hover"), "accent_foreground": g("foreground"),
         "destructive": g("blocked"), "destructive_foreground": g("background"),
         "border": g("border"), "input": g("input"), "ring": g("ring"),
-        "selection": g("selection"),
     });
     match serde_json::from_value::<gpui_base::ColorTokens>(palette) {
-        Ok(colors) => {
+        Ok(mut colors) => {
+            // Selected text in a field shows in the accent (Settings can change it), translucent
+            // so the text still reads. Terminals keep the theme's own `selection`.
+            colors.selection = colors.primary.alpha(SELECTION_ALPHA);
             let theme = gpui_base::Theme::global_mut(cx);
             theme.appearance = if crate::settings::get().dark { gpui_base::ThemeAppearance::Dark } else { gpui_base::ThemeAppearance::Light };
             theme.tokens.colors = colors;

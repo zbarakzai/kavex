@@ -41,8 +41,43 @@ export function devToolsLocal(url) {
   } catch { return false }
 }
 
+const bootPreloads = [
+  '<link rel="preload" href="/core/i18n/locales/en-US.json" as="fetch" crossorigin>',
+  ...[
+    '/entrypoints/devtools_app/devtools_app.js',
+    '/entrypoints/inspector_main/inspector_main.js',
+    '/entrypoints/main/main.js',
+    '/core/root/root.js',
+    '/core/common/common.js',
+    '/core/sdk/sdk.js',
+    '/core/host/host.js',
+    '/core/protocol_client/protocol_client.js',
+    '/core/i18n/i18n.js',
+    '/core/platform/platform.js',
+    '/models/bindings/bindings.js',
+    '/models/workspace/workspace.js',
+    '/ui/legacy/legacy.js',
+    '/ui/legacy/components/object_ui/object_ui.js',
+    '/ui/components/code_highlighter/code_highlighter.js',
+    '/ui/components/text_editor/text_editor.js',
+    '/panels/elements/elements.js',
+    '/panels/elements/elements-meta.js',
+    '/panels/console/console.js',
+    '/panels/console/console-meta.js',
+    '/panels/console_counters/console_counters.js',
+    '/third_party/codemirror.next/codemirror.next.js',
+  ].map(href => `<link rel="modulepreload" href="${href}">`),
+].join('\n')
+const staticAllowedCommands = new Set()
+const specialCommands = new Set([
+  'Target.setAutoAttach', 'Target.getTargetInfo', 'Target.detachFromTarget',
+  'Page.navigate', 'Network.loadNetworkResource',
+])
+
 export function devToolsCommand(method, params, targetId, ownsChild) {
-  if (typeof method !== 'string' || !/^[A-Za-z]+\.[A-Za-z]+$/.test(method)) return false
+  if (typeof method !== 'string') return false
+  if (staticAllowedCommands.has(method)) return true
+  if (!/^[A-Za-z]+\.[A-Za-z]+$/.test(method)) return false
   if (method === 'Target.setAutoAttach') return params.flatten === true
   if (method === 'Target.getTargetInfo') return !params.targetId || params.targetId === targetId
   if (method === 'Target.detachFromTarget') return typeof params.sessionId === 'string' && ownsChild(params.sessionId)
@@ -50,7 +85,11 @@ export function devToolsCommand(method, params, targetId, ownsChild) {
   // The frontend can inspect and debug its own document, not control the
   // browser, attach other tabs, change transport or reset app-owned emulation.
   if (unavailable.has(method)) return false
-  return domains.has(method.split('.')[0])
+  const allowed = domains.has(method.split('.')[0])
+  if (allowed && !specialCommands.has(method) && staticAllowedCommands.size < 1024) {
+    staticAllowedCommands.add(method)
+  }
+  return allowed
 }
 
 function pipe(protocol, targetId, socket, eligible, onInspect, onDocument) {
@@ -127,8 +166,10 @@ class DockView extends PageContext {
   #visible = false
   #visibilityEpoch = 0
 
-  constructor(page, protocol, profile, emit, consoleReady, eligible) {
-    super(page, protocol, profile, (event, data) => event === 'frame' && eligible() && emit(event, data))
+  constructor(page, protocol, profile, emit, consoleReady, eligible, scale = 1) {
+    super(page, protocol, profile, (event, data) => event === 'frame' && eligible() && emit(event, data), scale, {
+      progressiveFirstFrame: true,
+    })
     this.#page = page
     this.#eligible = eligible
     this.#consoleReady = consoleReady.then(() => {
@@ -159,6 +200,7 @@ class DockView extends PageContext {
         // Chromium's shortcut and click resolve before the selected tab
         // finishes mounting. Don't let the next queued input race its focus.
         this.#consoleSelected = await this.#page.evaluate(async () => {
+          if (globalThis.__kavexEnsureConsole) return globalThis.__kavexEnsureConsole()
           const { InspectorView, ViewManager } = await import('/ui/legacy/legacy.js')
           const inspector = InspectorView.InspectorView.instance()
           const main = inspector.tabbedPane
@@ -190,15 +232,17 @@ class DockView extends PageContext {
   }
 
   key(params) {
+    const shortcutMod = Array.isArray(params.modifiers) &&
+      params.modifiers.some(mod => String(mod).toLowerCase() !== 'shift')
     return this.#input(() => super.key(params), true, params.kind !== 'up' &&
       (typeof params.key === 'string' && ['escape', 'enter'].includes(params.key.toLowerCase()) ||
-        Boolean(params.modifiers?.length)))
+        shortcutMod))
   }
 
   text(text) { return this.#input(() => super.text(text)) }
 }
 
-export async function openDevTools({ target, profile, executablePath, viewport = { width: 600, height: 700 }, emit, onClose, onInspect = () => {} }) {
+export async function openDevTools({ target, profile, executablePath, viewport = { width: 600, height: 700 }, scale = 1, emit, onClose, onInspect = () => {} }) {
   if (target.isClosed() || !devToolsTarget(target.url())) throw new Error('Open a visible HTTP(S) preview to use Chromium DevTools.')
   const browser = target.context().browser()
   if (!browser) throw new Error('The preview Chromium browser is unavailable.')
@@ -249,11 +293,22 @@ export async function openDevTools({ target, profile, executablePath, viewport =
     target.once('crash', close)
     target.on('request', atRequest)
     target.on('framenavigated', atNavigation)
-    // Register cancellation first. Context creation, the pin check and pack
-    // loading can overlap, and close disposes even a resource still in flight.
+    // Register cancellation first. Context + page creation, the pin check and
+    // pack loading overlap, and close disposes any resource still in flight.
     contextReady = browser.newContext({
       viewport, locale: 'en-US', colorScheme: 'dark',
       serviceWorkers: 'block', acceptDownloads: false,
+    })
+    const pageReady = contextReady.then(async context => {
+      requireTarget()
+      const p = await context.newPage()
+      requireTarget()
+      context.on('page', popup => { if (popup !== p) void popup.close().catch(() => {}) })
+      p.once('crash', close)
+      p.once('close', close)
+      const frontendProtocol = await context.newCDPSession(p)
+      const { frameTree } = await frontendProtocol.send('Page.getFrameTree')
+      return { context, page: p, frontendProtocol, mainFrameId: frameTree.frame.id }
     })
     protocolReady = target.context().newCDPSession(target)
     const targetInfoReady = protocolReady.then(async protocol => {
@@ -266,59 +321,97 @@ export async function openDevTools({ target, profile, executablePath, viewport =
       }
       return targetInfo
     })
-    const [context, protocol, assets, targetInfo] = await Promise.all([
-      contextReady, protocolReady, bundledFrontend(executablePath), targetInfoReady,
+    const [{ context, page: createdPage, frontendProtocol, mainFrameId }, protocol, assets, targetInfo] = await Promise.all([
+      pageReady, protocolReady, bundledFrontend(executablePath), targetInfoReady,
     ])
+    page = createdPage
     requireTarget()
-    await Promise.all([context.route('**/*', async route => {
-      const request = route.request()
-      const url = new URL(request.url())
-      const navigation = request.isNavigationRequest()
-      if (url.origin !== frontendOrigin || request.method() !== 'GET' ||
-          (navigation && (url.href !== entry.href || request.frame() !== page?.mainFrame()))) {
-        await route.abort()
+    const csp = `default-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${pipeUrl}; frame-src 'none'; object-src 'none'; form-action 'none'`
+    const entryAsset = assets('devtools_app.html')
+    const entryHtml = entryAsset ? Buffer.from(entryAsset.body.toString()
+      .replace('ws://127.0.0.1:*', socketOrigin)
+      .replace('frame-src * data:', "frame-src 'none'")
+      // Preload critical Elements and Console modules so Chromium fetches them
+      // in parallel instead of discovering them across an ES module waterfall.
+      .replace('<script type="module"', `${bootPreloads}\n<script type="module"`)) : null
+    const entryHtmlBase64 = entryHtml?.toString('base64')
+    frontendProtocol.on('Fetch.requestPaused', ev => {
+      if (!eligible()) {
+        void frontendProtocol.send('Fetch.failRequest', { requestId: ev.requestId, errorReason: 'Aborted' }).catch(() => {})
         return
       }
-      const asset = assets(url.pathname.slice(1))
-      if (!asset) { await route.fulfill({ status: 404 }); return }
-      let body = asset.body
-      const headers = {}
+      let url
+      try { url = new URL(ev.request.url) } catch {
+        void frontendProtocol.send('Fetch.failRequest', { requestId: ev.requestId, errorReason: 'BlockedByClient' }).catch(() => {})
+        return
+      }
+      const navigation = ev.resourceType === 'Document'
+      if (url.origin !== frontendOrigin || ev.request.method !== 'GET' ||
+          (navigation && (url.href !== entry.href || ev.frameId !== mainFrameId))) {
+        void frontendProtocol.send('Fetch.failRequest', { requestId: ev.requestId, errorReason: 'BlockedByClient' }).catch(() => {})
+        return
+      }
       if (navigation) {
-        // The upstream frontend expects loopback WS. Replace just that source
-        // with our intercepted WSS destination and forbid external subframes.
-        body = Buffer.from(body.toString()
-          .replace('ws://127.0.0.1:*', socketOrigin)
-          .replace('frame-src * data:', "frame-src 'none'")
-          // These loads are on the initial UI/attachment path but otherwise
-          // only discovered after the main module graph has evaluated.
-          .replace('<script type="module"', '<link rel="preload" href="/core/i18n/locales/en-US.json" as="fetch" crossorigin>\n' +
-            '<link rel="modulepreload" href="/entrypoints/inspector_main/inspector_main.js">\n<script type="module"'))
-        headers['content-security-policy'] = `default-src 'self' data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self' ${pipeUrl}; frame-src 'none'; object-src 'none'; form-action 'none'`
+        if (!entryHtmlBase64) {
+          void frontendProtocol.send('Fetch.fulfillRequest', { requestId: ev.requestId, responseCode: 404, responseHeaders: [], body: '' }).catch(() => {})
+          return
+        }
+        void frontendProtocol.send('Fetch.fulfillRequest', {
+          requestId: ev.requestId, responseCode: 200,
+          responseHeaders: [
+            { name: 'content-type', value: entryAsset.contentType },
+            { name: 'content-security-policy', value: csp },
+          ],
+          body: entryHtmlBase64,
+        }).catch(() => {})
+        return
       }
-      await route.fulfill({ ...asset, body, headers })
-    }), context.routeWebSocket('**/*', socket => {
-      if (socket.url() !== pipeUrl || connected || !eligible()) { void socket.close(); return }
-      connected = true
-      // No socket is connected to a server. The Playwright route terminates
-      // the frontend's standard WebSocket inside this private browser context.
-      try {
-        disconnect = pipe(protocol, targetInfo.targetId, socket, eligible, onInspect, onDocument)
-        socket.onClose(() => { void close() })
+      const encoded = assets.encoded ? assets.encoded(url.pathname.slice(1)) : (() => {
+        const asset = assets(url.pathname.slice(1))
+        return asset ? { base64: asset.body.toString('base64'), contentType: asset.contentType } : null
+      })()
+      if (!encoded) {
+        void frontendProtocol.send('Fetch.fulfillRequest', { requestId: ev.requestId, responseCode: 404, responseHeaders: [], body: '' }).catch(() => {})
+        return
       }
-      catch { void close() }
-    })])
-    requireTarget()
-    page = await context.newPage()
-    requireTarget()
-    context.on('page', popup => { if (popup !== page) void popup.close().catch(() => {}) })
-    page.once('crash', close)
-    page.once('close', close)
-    const frontendSession = context.newCDPSession(page)
-    // There is no dependency between creating the screenshot session and
-    // starting the frontend. Await both immediately to handle either failure.
-    const [frontendProtocol] = await Promise.all([
-      frontendSession, page.goto(entry.href, { waitUntil: 'commit', timeout: 12_000 }),
+      void frontendProtocol.send('Fetch.fulfillRequest', {
+        requestId: ev.requestId, responseCode: 200,
+        responseHeaders: [{ name: 'content-type', value: encoded.contentType }],
+        body: encoded.base64,
+      }).catch(() => {})
+    })
+    await Promise.all([
+      frontendProtocol.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }),
+      // Keep the context-wide route as a safety guard for sub-targets/workers.
+      context.route('**/*', async route => {
+        const request = route.request()
+        const url = new URL(request.url())
+        const navigation = request.isNavigationRequest()
+        if (url.origin !== frontendOrigin || request.method() !== 'GET' ||
+            (navigation && (url.href !== entry.href || request.frame() !== page?.mainFrame()))) {
+          await route.abort()
+          return
+        }
+        const asset = assets(url.pathname.slice(1))
+        if (!asset) { await route.fulfill({ status: 404 }); return }
+        const body = navigation && entryHtml ? entryHtml : asset.body
+        const headers = navigation ? { 'content-security-policy': csp } : {}
+        await route.fulfill({ ...asset, body, headers })
+      }),
+      context.routeWebSocket('**/*', socket => {
+        if (socket.url() !== pipeUrl || connected || !eligible()) { void socket.close(); return }
+        connected = true
+        // No socket is connected to a server. The Playwright route terminates
+        // the frontend's standard WebSocket inside this private browser context.
+        try {
+          disconnect = pipe(protocol, targetInfo.targetId, socket, eligible, onInspect, onDocument)
+          socket.onClose(() => { void close() })
+        }
+        catch { void close() }
+      }),
     ])
+    requireTarget()
+    await page.goto(entry.href, { waitUntil: 'commit', timeout: 12_000 })
     // The toolbar can render before target initialization. Require both UI
     // and a real DOM response before handing the surface to the mod.
     // Check each paint in Chromium rather than waiting for Playwright's
@@ -330,9 +423,25 @@ export async function openDevTools({ target, profile, executablePath, viewport =
     const consoleReady = elementsReady.then(() => page.evaluate(async () => {
       // Both registrations share the Console editor. Materialize them before
       // accepting the input that would otherwise hit a loading placeholder.
-      const { ViewManager } = await import('/ui/legacy/legacy.js')
+      const { InspectorView, ViewManager } = await import('/ui/legacy/legacy.js')
       const views = ViewManager.ViewManager.instance()
       await Promise.all(['console', 'console-view'].map(id => views.view(id).widget()))
+      globalThis.__kavexEnsureConsole = async () => {
+        const inspector = InspectorView.InspectorView.instance()
+        const main = inspector.tabbedPane
+        const drawer = inspector.drawerTabbedPane
+        const tabs = main.selectedTabId === 'console' ? main :
+          inspector.drawerVisible() && !inspector.isDrawerMinimized() && drawer.selectedTabId === 'console-view' ? drawer : null
+        if (!tabs) return false
+        const id = tabs.selectedTabId
+        await tabs.tabView(id).materialize()
+        const { view } = await views.view(id).widget()
+        if (!view.isShowing()) return false
+        let focused = document.activeElement
+        while (focused?.shadowRoot?.activeElement) focused = focused.shadowRoot.activeElement
+        if (!focused?.matches('input, textarea, [contenteditable="true"]')) view.focusPrompt()
+        return true
+      }
     }))
     void consoleReady.catch(() => close())
     const timeout = setTimeout(() => onDocument(false), 12_000)
@@ -342,7 +451,7 @@ export async function openDevTools({ target, profile, executablePath, viewport =
       })])
     } finally { clearTimeout(timeout) }
     requireTarget()
-    view = new DockView(page, frontendProtocol, profile, emit, consoleReady, eligible)
+    view = new DockView(page, frontendProtocol, profile, emit, consoleReady, eligible, scale)
     return {
       page, view, close,
       async inspect(enabled) {

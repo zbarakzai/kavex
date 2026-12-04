@@ -1,9 +1,9 @@
 //! Live settings and the resolved layout look, including persisted app zoom.
 //!
-//! A theme is a palette plus optional color overrides: a built-in preset
-//! (graphite, ink, moss, paper) or `themes/<name>.json` (`kavex` ships as one). Chrome colors are
-//! derived from the palette (dark or light by its background), so every
-//! theme is consistent and overrides only need what they change.
+//! Kavex has one theme in two halves, `kavex` (dark) and `kavex-light`, shown
+//! by appearance: each a palette in `themes/<name>.json` plus optional color
+//! overrides. Chrome colors are derived from the palette (dark or light by its
+//! background), so overrides only need what they change.
 
 use crate::vt::Rgb;
 use gpui::{Hsla, Pixels, Rgba, px};
@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Mutex;
 
-/// A terminal palette, as kavex shipped them.
+/// A terminal palette, as a theme file holds it.
 #[derive(Clone)]
 struct Palette {
     background: u32,
@@ -22,87 +22,30 @@ struct Palette {
     selection: u32,
     cursor: Option<u32>,
     ansi: [u32; 16],
-    /// working, blocked, done: the presets pick their own; theme files take
-    /// them from ansi (yellow, red, blue). Idle is grey: it needs nobody.
-    status: Option<[u32; 3]>,
 }
 
-const DARK_STATUS: Option<[u32; 3]> = Some([0xe5c07b, 0xf0705f, 0x76a8ff]);
+/// Kavex's theme: its dark half and its light half, shown by appearance.
+pub const DARK: &str = "kavex";
+pub const LIGHT: &str = "kavex-light";
 
-const GRAPHITE: Palette = Palette {
-    background: 0x17191d,
-    foreground: 0xd2d4d9,
-    selection: 0x394454,
-    cursor: None,
-    status: DARK_STATUS,
-    ansi: [
-        0x45484f, 0xdc8c95, 0xa6bd91, 0xd8be87, 0x96b2d7, 0xb5a2ce, 0x8cbdc3, 0xd2d4d9, 0x818793, 0xf0a5ad, 0xbad5a2, 0xead2a1, 0xb0cbef,
-        0xcbb7e6, 0xa4d5db, 0xf0f0f2,
-    ],
-};
-const INK: Palette = Palette {
-    background: 0x111720,
-    foreground: 0xcdd6e4,
-    selection: 0x344861,
-    cursor: None,
-    status: DARK_STATUS,
-    ansi: [
-        0x414b5a, 0xe58c9a, 0x89c5aa, 0xd9be82, 0x91b6ee, 0xb9a0e2, 0x85c4d0, 0xcdd6e4, 0x7f91a7, 0xf5a5b2, 0xa5dec3, 0xedd39c, 0xaccbfa,
-        0xd0b7f4, 0xa0dce5, 0xf0f5fc,
-    ],
-};
-const MOSS: Palette = Palette {
-    background: 0x151c19,
-    foreground: 0xcdd7ce,
-    selection: 0x354a40,
-    cursor: None,
-    status: DARK_STATUS,
-    ansi: [
-        0x435248, 0xdf978d, 0xa0c4a2, 0xd4bc8b, 0x99b9cd, 0xbba4c8, 0x8bbdb5, 0xcdd7ce, 0x82968a, 0xf1afa3, 0xb8dab9, 0xe9d2a5, 0xb1d0e2,
-        0xd1bddc, 0xa4d6ca, 0xeff5ee,
-    ],
-};
-
-/// Light: white paper, dark ink. Every ANSI color stays readable on white
-/// (bright white is ink, not white: programs write it as "strong" text).
-const PAPER: Palette = Palette {
-    background: 0xffffff,
-    foreground: 0x25272c,
-    selection: 0xcfdcf5,
-    cursor: Some(0x25272c),
-    status: Some([0x9a6700, 0xc93c2c, 0x2f6fe4]),
-    ansi: [
-        0x25272c, 0xc62a2a, 0x1a7f37, 0x8f5d00, 0x1f62d0, 0x7a45c8, 0x0f6f74, 0x5f6068, 0x7b7e87, 0xd1242f, 0x1f883d, 0x9a6700, 0x0969da,
-        0x8250df, 0x1b7c83, 0x111214,
-    ],
-};
-
-pub const PRESETS: &[&str] = &["graphite", "ink", "moss", "paper"];
-
-/// The theme a layout without one shows, by appearance.
-pub const DEFAULT_DARK: &str = "kavex";
-pub const DEFAULT_LIGHT: &str = "paper";
-
-fn preset(name: &str) -> Option<&'static Palette> {
-    match name {
-        "graphite" => Some(&GRAPHITE),
-        "ink" => Some(&INK),
-        "moss" => Some(&MOSS),
-        "paper" => Some(&PAPER),
-        _ => None,
-    }
-}
-
-/// The shipped theme files (defaults/themes), written to `themes/` when missing.
+/// The two halves (defaults/themes), written to `themes/` when missing; a person may edit them there.
 const THEMES: &[(&str, &str)] = &[
-    ("atom-one-dark", include_str!("../defaults/themes/atom-one-dark.json")),
-    ("kavex", include_str!("../defaults/themes/kavex.json")),
+    (DARK, include_str!("../defaults/themes/kavex.json")),
+    (LIGHT, include_str!("../defaults/themes/kavex-light.json")),
 ];
-pub const SHIPPED_THEMES: &[&str] = &["atom-one-dark", "kavex"];
 
-// Names and fingerprints only: old installs can retire unchanged files without
-// keeping the removed palettes or overwriting a person's edited theme.
-const RETIRED_THEMES: &[(&str, &[&str])] = &[("win98", &["e85289ec8aff0bde", "6f4c38ef6e9bc187"])];
+// Fingerprints (mods::fingerprint) of the versions releases wrote: a file still
+// like one of them is replaced by the current one; a person's edited copy stays.
+const RELEASED_THEMES: &[(&str, &[&str])] = &[(DARK, &["0551d02233071695"])];
+
+// Themes Kavex no longer has, by the fingerprints of their shipped versions:
+// an unchanged copy is removed, an edited one stays (unused). zaki.json is the
+// dark half under Zaki's name, in a home copied from Zaki.
+const RETIRED_THEMES: &[(&str, &[&str])] = &[
+    ("win98", &["e85289ec8aff0bde", "6f4c38ef6e9bc187"]),
+    ("atom-one-dark", &["5a98b66a84727c00", "120084e2507575bc"]),
+    ("zaki", &["0551d02233071695"]),
+];
 
 /// `themes/<name>.json`: a palette, plus `colors` overrides like settings.json's.
 #[derive(Deserialize)]
@@ -121,61 +64,43 @@ fn theme_path(name: &str) -> std::path::PathBuf {
     crate::mods::app_dir().join("themes").join(format!("{name}.json"))
 }
 
-// Only these exact shipped versions may be replaced; personal themes stay intact.
-const PREVIOUS_THEMES: &[(&str, &str)] = &[
-    ("atom-one-dark", r##"{
-  "background": "#21252b",
-  "foreground": "#abb2bf",
-  "selection": "#323844",
-  "cursor": "#abb2bf",
-  "ansi": [
-    "#21252b", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#abb2bf",
-    "#767676", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#abb2bf"
-  ]
-}
-"##),
-];
-
-/// Writes the shipped themes into the home folder `home` (it reads no
-/// environment: it runs on a start thread, main.rs).
+/// Writes the theme's halves into the home folder `home`, and removes the
+/// retired themes it still holds unchanged (it reads no environment: it runs
+/// on a start thread, main.rs).
 pub fn install_themes(home: &std::path::Path) {
-    let _ = std::fs::create_dir_all(home.join("themes"));
+    let folder = home.join("themes");
+    let _ = std::fs::create_dir_all(&folder);
     for (name, text) in THEMES {
-        install_theme(&home.join("themes").join(format!("{name}.json")), name, text);
+        let released = RELEASED_THEMES.iter().find(|(n, _)| n == name).map_or(&[][..], |(_, v)| *v);
+        install_theme(&folder.join(format!("{name}.json")), text, released);
     }
     for (name, versions) in RETIRED_THEMES {
-        if let Err(error) = crate::mods::retire_shipped_file(&home.join("themes").join(format!("{name}.json")), versions) {
+        if let Err(error) = crate::mods::retire_shipped_file(&folder.join(format!("{name}.json")), versions) {
             tracing::warn!("cannot retire theme {name}: {error}");
         }
     }
 }
 
-fn resolved_theme(name: &str, fallback: &str, home: &std::path::Path) -> String {
-    let name = crate::zaki_compat::theme(name);
-    if RETIRED_THEMES.iter().any(|(retired, _)| *retired == name) && !home.join("themes").join(format!("{name}.json")).is_file() {
-        fallback.to_owned()
-    } else {
-        name.to_owned()
-    }
-}
-
-fn install_theme(path: &std::path::Path, name: &str, text: &str) {
-    let previous = PREVIOUS_THEMES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s);
-    if !path.exists() || std::fs::read_to_string(path).ok().as_deref().is_some_and(|s| Some(s) == previous) {
+fn install_theme(path: &std::path::Path, text: &str, released: &[&str]) {
+    let stale = std::fs::read_to_string(path).ok().is_some_and(|s| released.contains(&crate::mods::fingerprint(s.replace("\r\n", "\n").as_bytes()).as_str()));
+    if !path.exists() || stale {
         let _ = crate::persist::write_atomic(path, text.as_bytes());
     }
 }
 
-/// A theme by name: a preset, or `themes/<name>.json`.
+/// A half of the theme: its file in themes/, else as shipped (before the file
+/// is there, or after someone deletes it).
 fn palette(name: &str) -> Result<(Palette, BTreeMap<String, String>), String> {
-    if let Some(p) = preset(name) {
-        return Ok((p.clone(), BTreeMap::new()));
+    match std::fs::read_to_string(theme_path(name)) {
+        Ok(text) => parse_theme_file(name, &text),
+        Err(_) => Ok(shipped_palette(name)),
     }
-    // A shipped theme is there before its file is, or after someone deletes it.
-    let shipped = || THEMES.iter().find(|(n, _)| *n == name).map(|(_, text)| text.to_string());
-    let text = std::fs::read_to_string(theme_path(name)).ok().or_else(shipped)
-        .ok_or_else(|| format!("theme {name:?} is not one of {} and there is no themes/{name}.json", PRESETS.join(", ")))?;
-    parse_theme_file(name, &text)
+}
+
+/// A half as shipped; the dark one for any other name.
+fn shipped_palette(name: &str) -> (Palette, BTreeMap<String, String>) {
+    let text = THEMES.iter().find(|(n, _)| *n == name).unwrap_or(&THEMES[0]).1;
+    parse_theme_file(name, text).expect("the shipped themes parse (shipped_theme_files)")
 }
 
 fn parse_theme_file(name: &str, text: &str) -> Result<(Palette, BTreeMap<String, String>), String> {
@@ -200,30 +125,33 @@ fn parse_theme_file(name: &str, text: &str) -> Result<(Palette, BTreeMap<String,
         selection: c("selection", &f.selection)?,
         cursor,
         ansi,
-        status: None,
     };
     Ok((p, f.colors))
 }
 
+// Terminals draw selected text in the theme's `selection`; text fields use the accent (mods.rs).
 #[test]
-fn shipped_theme_upgrades_preserve_personal_edits() {
-    let root = std::env::temp_dir().join(format!("herdr-theme-upgrades-{}", std::process::id()));
-    std::fs::create_dir_all(&root).unwrap();
-    for (name, previous) in PREVIOUS_THEMES {
-        let path = root.join(format!("{name}.json"));
-        let current = THEMES.iter().find(|(n, _)| n == name).unwrap().1;
-        install_theme(&path, name, current);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
-        std::fs::write(&path, previous).unwrap();
-        install_theme(&path, name, current);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), current);
-        let edited = previous.replace("#abb2bf", "#abcdef");
-        std::fs::write(&path, &edited).unwrap();
-        install_theme(&path, name, current);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
-        std::fs::remove_file(&path).unwrap();
+fn the_themes_selection_shows_on_every_surface() {
+    // WCAG relative luminance, and the contrast ratio between two colors.
+    fn luminance(rgb: u32) -> f64 {
+        let channel = |shift: u32| {
+            let c = ((rgb >> shift) & 0xff) as f64 / 255.0;
+            if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
     }
-    std::fs::remove_dir(root).unwrap();
+    let contrast = |a: u32, b: u32| {
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    };
+    for name in [DARK, LIGHT] {
+        let (palette, colors) = shipped_palette(name);
+        let color = |k: &str| u32::from_str_radix(colors[k].trim_start_matches('#'), 16).unwrap();
+        for (surface, under) in [("background", palette.background), ("well", color("well")), ("card", color("card")), ("popover", color("popover"))] {
+            let ratio = contrast(palette.selection, under);
+            assert!(ratio >= 1.4, "{name}: a selection is {ratio:.2}:1 on {surface}, too faint to see");
+        }
+    }
 }
 
 #[test]
@@ -239,59 +167,46 @@ fn shipped_theme_files() {
         assert_eq!(THEMES.iter().find(|(n, _)| *n == name).unwrap().1, text);
         found.insert(name.to_owned());
     }
-    assert_eq!(found, THEMES.iter().map(|(n, _)| n.to_string()).collect());
-    assert_eq!(found, SHIPPED_THEMES.iter().map(|n| n.to_string()).collect());
-}
-
-/// Whether `name` is a theme that can be shown.
-pub fn theme_exists(name: &str) -> bool {
-    palette(name).is_ok()
+    assert_eq!(found, [DARK, LIGHT].map(String::from).into());
+    assert!(!is_light(shipped_palette(DARK).0.background) && is_light(shipped_palette(LIGHT).0.background));
 }
 
 #[test]
-fn retired_theme_selections_fall_back_without_discarding_personal_themes() {
-    let root = std::env::temp_dir().join(format!("kavex-retired-themes-{}", std::process::id()));
-    let folder = root.join("themes");
-    std::fs::create_dir_all(&folder).unwrap();
-    let name = RETIRED_THEMES[0].0;
-    assert_eq!(resolved_theme(name, DEFAULT_DARK, &root), DEFAULT_DARK);
-    assert_eq!(resolved_theme(name, DEFAULT_LIGHT, &root), DEFAULT_LIGHT);
-    assert_eq!(resolved_theme("personal", DEFAULT_DARK, &root), "personal");
-    let path = folder.join(format!("{name}.json"));
-    std::fs::write(&path, "personal theme").unwrap();
-    assert_eq!(resolved_theme(name, DEFAULT_DARK, &root), name);
-    install_themes(&root);
-    assert_eq!(std::fs::read_to_string(&path).unwrap(), "personal theme");
+fn theme_files_upgrade_from_releases_and_keep_personal_edits() {
+    let root = std::env::temp_dir().join(format!("kavex-theme-upgrades-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("kavex.json");
+    let released = "{ \"released\": true }\n";
+    let fingerprint = crate::mods::fingerprint(released.as_bytes());
+    install_theme(&path, "current", &[&fingerprint]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "current");
+    std::fs::write(&path, released.replace('\n', "\r\n")).unwrap();
+    install_theme(&path, "current", &[&fingerprint]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "current");
+    std::fs::write(&path, "edited").unwrap();
+    install_theme(&path, "current", &[&fingerprint]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited");
     std::fs::remove_dir_all(root).unwrap();
 }
 
-/// Whether a theme is light (by its background), for picking its half of a pair.
-pub fn theme_is_light(name: &str) -> bool {
-    palette(name).map(|(p, _)| is_light(p.background)).unwrap_or(false)
+#[test]
+fn installing_themes_keeps_edited_copies_of_retired_ones() {
+    let root = std::env::temp_dir().join(format!("kavex-retired-themes-{}", std::process::id()));
+    let folder = root.join("themes");
+    std::fs::create_dir_all(&folder).unwrap();
+    let old = folder.join("atom-one-dark.json");
+    std::fs::write(&old, "personal theme").unwrap();
+    install_themes(&root);
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), "personal theme");
+    for (name, text) in THEMES {
+        assert_eq!(std::fs::read_to_string(folder.join(format!("{name}.json"))).unwrap(), *text);
+    }
+    std::fs::remove_dir_all(root).unwrap();
 }
 
 fn is_light(c: u32) -> bool {
     let ch = |s: u32| ((c >> s) & 255) as f32 / 255.0;
     0.2126 * ch(16) + 0.7152 * ch(8) + 0.0722 * ch(0) > 0.5
-}
-
-/// Every theme that can be shown, presets first, each with its colors
-/// (the settings screen draws them as swatches).
-pub fn themes() -> Vec<(String, Theme)> {
-    let mut files: Vec<String> = std::fs::read_dir(crate::mods::app_dir().join("themes"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().to_str()?.strip_suffix(".json").map(str::to_owned))
-        .filter(|n| !PRESETS.contains(&n.as_str()))
-        .collect();
-    files.sort();
-    PRESETS
-        .iter()
-        .map(|n| n.to_string())
-        .chain(files)
-        .filter_map(|n| palette(&n).ok().map(|(p, o)| (n, resolve(&p, &o))))
-        .collect()
 }
 
 fn hex(c: u32) -> String {
@@ -315,7 +230,7 @@ fn resolve(p: &Palette, overrides: &BTreeMap<String, String>) -> Theme {
     let bg = p.background;
     let light = is_light(bg);
     let fg = if light { 0x1b1b1e } else { 0xeeeeef };
-    let [working, blocked, done] = p.status.unwrap_or([p.ansi[3], p.ansi[1], p.ansi[4]]);
+    let [working, blocked, done] = [p.ansi[3], p.ansi[1], p.ansi[4]];
     let (popover, raised, hover, selected, border, input, canvas, chrome) = if light {
         let warm = 0xe8e8e2;
         (hex(bg), hex(mix(bg, 0, 0.035)), "#0000000c".into(), "#00000012".into(), "#00000017".into(), "#00000026".into(), mix(bg, warm, 0.2), mix(bg, warm, 0.6))
@@ -358,6 +273,12 @@ fn resolve(p: &Palette, overrides: &BTreeMap<String, String>) -> Theme {
         ("done", hex(done)),
         ("idle", hex(mix(bg, fg, 0.38))),
         ("unknown", hex(mix(bg, fg, 0.38))),
+        // The design's names the frame itself draws with; the kavex themes set their own.
+        ("card", hex(mix(bg, if light { 0 } else { 0xffffff }, if light { 0.035 } else { 0.05 }))),
+        ("pill", hex(mix(bg, if light { 0 } else { 0xffffff }, if light { 0.07 } else { 0.08 }))),
+        ("text_secondary", hex(mix(bg, fg, 0.78))),
+        ("accent_text", hex(p.ansi[4])),
+        ("failed", hex(p.ansi[1])),
     ]
     .into_iter()
     .map(|(k, v)| (k.to_owned(), v))
@@ -403,8 +324,6 @@ pub struct Person {
     /// Light or dark: the system's, or one always.
     #[serde(skip_serializing_if = "Appearance::is_system")]
     pub appearance: Appearance,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub theme: Option<crate::layout::ThemeChoice>,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub colors: BTreeMap<String, String>,
 }
@@ -457,7 +376,6 @@ impl Default for Person {
             minimum_contrast: 1.0,
             option_as_alt: OptionAsAlt::Auto,
             appearance: Appearance::System,
-            theme: None,
             colors: BTreeMap::new(),
         }
     }
@@ -474,11 +392,8 @@ pub struct Settings {
     pub ui_font_size: f32,
     /// How big the whole app is drawn (1 = as designed). The zoom keys change it.
     pub zoom: f32,
-    /// The theme showing: a preset or a file in themes/.
+    /// The theme's half showing: `kavex` (dark) or `kavex-light`.
     pub theme: String,
-    /// The layout's theme for each appearance (the same one twice when it names one).
-    pub theme_light: String,
-    pub theme_dark: String,
     /// Whether the window is dark now (the person's `appearance`, else the system's).
     pub dark: bool,
     /// Any theme color by name (see `theme()` in herdr.d.ts), `#rrggbb` or `#rrggbbaa`.
@@ -517,12 +432,10 @@ impl Default for Settings {
         Settings {
             font_family: DEFAULT_FONT.into(),
             font_size: 13.0,
-            ui_font_family: "Geist".into(),
+            ui_font_family: DEFAULT_UI_FONT.into(),
             ui_font_size: 13.0,
             zoom: 1.0,
-            theme: DEFAULT_DARK.into(),
-            theme_light: DEFAULT_LIGHT.into(),
-            theme_dark: DEFAULT_DARK.into(),
+            theme: DARK.into(),
             dark: true,
             colors: BTreeMap::new(),
             terminal_padding: [10.0, 6.0],
@@ -545,13 +458,6 @@ impl Settings {
             Appearance::Light => false,
             Appearance::Dark => true,
         };
-        let (theme_light, theme_dark) = match look.theme.as_ref().or(person.theme.as_ref()) {
-            Some(c) => {
-                let home = crate::mods::app_dir();
-                (resolved_theme(c.pick(false), DEFAULT_LIGHT, &home), resolved_theme(c.pick(true), DEFAULT_DARK, &home))
-            }
-            None => (DEFAULT_LIGHT.to_owned(), DEFAULT_DARK.to_owned()),
-        };
         Settings {
             // The layout's own, else the person's, else Kavex's.
             font_family: look.font.clone().or(person.font.clone()).unwrap_or(d.font_family),
@@ -559,9 +465,7 @@ impl Settings {
             ui_font_family: look.ui_font.clone().or(person.ui_font.clone()).unwrap_or(d.ui_font_family),
             ui_font_size: d.ui_font_size,
             zoom: person.zoom,
-            theme: if dark { theme_dark.clone() } else { theme_light.clone() },
-            theme_light,
-            theme_dark,
+            theme: (if dark { DARK } else { LIGHT }).into(),
             dark,
             colors,
             terminal_padding: look.terminal_padding.unwrap_or(d.terminal_padding),
@@ -603,7 +507,7 @@ impl Settings {
     /// Problems an agent should hear about before the file is applied.
     pub fn problems(&self) -> Vec<String> {
         let mut out = Vec::new();
-        for name in [&self.theme_light, &self.theme_dark] {
+        for name in [DARK, LIGHT] {
             if let Err(e) = palette(name) {
                 out.push(e);
             }
@@ -630,7 +534,7 @@ pub fn path() -> std::path::PathBuf {
 
 thread_local! {
     static CURRENT: RefCell<(Rc<Settings>, Rc<Theme>)> =
-        RefCell::new((Rc::new(Settings::default()), Rc::new(resolve(&GRAPHITE, &BTreeMap::new()))));
+        RefCell::new((Rc::new(Settings::default()), Rc::new(resolve(&shipped_palette(DARK).0, &BTreeMap::new()))));
 }
 
 const ZOOM_MIN: f32 = 0.5;
@@ -697,7 +601,8 @@ pub fn set(s: Settings) -> bool {
         if *c.borrow().0 == s {
             return false;
         }
-        let (p, mut colors) = palette(&s.theme).unwrap_or_else(|_| (GRAPHITE.clone(), BTreeMap::new()));
+        // A broken theme file shows the half as shipped (problems() names it).
+        let (p, mut colors) = palette(&s.theme).unwrap_or_else(|_| shipped_palette(&s.theme));
         colors.extend(s.colors.clone());
         let theme = resolve(&p, &colors);
         gpui_shell::set_pixel_scale(s.zoom);
@@ -817,6 +722,7 @@ pub const BUNDLED_FONTS: &[&[u8]] = &[
     include_bytes!("../assets/fonts/GeistMono-Variable.ttf"),
     include_bytes!("../assets/fonts/GeistMono-Italic-Variable.ttf"),
     include_bytes!("../assets/fonts/Geist.ttf"),
+    include_bytes!("../assets/fonts/Figtree-Variable.ttf"),
     include_bytes!("../assets/fonts/JetBrainsMono-Variable.ttf"),
     include_bytes!("../assets/fonts/JetBrainsMono-Italic-Variable.ttf"),
     SYMBOLS_FONT_FILE,
@@ -829,7 +735,10 @@ pub const SYMBOLS_FONT_FILE: &[u8] = include_bytes!("../assets/fonts/SymbolsNerd
 pub const SYMBOLS_FONT: &str = "Symbols Nerd Font";
 
 /// Terminals' font unless a layout or settings.json picks another.
-pub const DEFAULT_FONT: &str = "Geist Mono";
+pub const DEFAULT_FONT: &str = "JetBrains Mono";
+
+/// The panels' font unless a layout or settings.json picks another.
+pub const DEFAULT_UI_FONT: &str = "Figtree";
 
 #[cfg(test)]
 mod tests {
@@ -839,21 +748,19 @@ mod tests {
     fn layout_look_wins_and_settings_fill_what_it_leaves_unset() {
         let person = Person {
             font: Some("person".into()), font_size: Some(19.0), ui_font: Some("person-ui".into()),
-            theme: Some(crate::layout::ThemeChoice::One("paper".into())),
             colors: [("accent".into(), "#123456".into())].into(),
             ..Person::default()
         };
         let look = crate::layout::Look {
             font: Some("layout".into()), font_size: Some(14.0), ui_font: Some("layout-ui".into()),
-            theme: Some(crate::layout::ThemeChoice::One("ink".into())),
             colors: Some([("accent".into(), "#abcdef".into()), ("text".into(), "#ffffff".into())].into()),
             ..Default::default()
         };
         let inherited = Settings::compose(&person, &crate::layout::Look::default(), true);
-        assert_eq!((inherited.font_family.as_str(), inherited.font_size, inherited.ui_font_family.as_str(), inherited.theme.as_str()), ("person", 19.0, "person-ui", "paper"));
+        assert_eq!((inherited.font_family.as_str(), inherited.font_size, inherited.ui_font_family.as_str(), inherited.ui_font_family.as_str()), ("person", 19.0, "person-ui", "person-ui"));
         assert_eq!(inherited.colors["accent"], "#123456");
         let own = Settings::compose(&person, &look, true);
-        assert_eq!((own.font_family.as_str(), own.font_size, own.ui_font_family.as_str(), own.theme.as_str()), ("layout", 14.0, "layout-ui", "ink"));
+        assert_eq!((own.font_family.as_str(), own.font_size, own.ui_font_family.as_str(), own.ui_font_family.as_str()), ("layout", 14.0, "layout-ui", "layout-ui"));
         assert_eq!(own.colors["accent"], "#abcdef");
         assert_eq!(own.colors["text"], "#ffffff");
     }
@@ -895,33 +802,44 @@ mod tests {
     }
 
     #[test]
-    fn shipped_looks_and_theme_clicks_have_the_same_precedence() {
-        use crate::layout::{Node, ThemeChoice};
-        let person = Person { font_size: Some(19.0), theme: Some(ThemeChoice::One("moss".into())), ..Person::default() };
+    fn shipped_looks_leave_the_person_their_fonts() {
+        use crate::layout::Node;
+        let person = Person { font_size: Some(19.0), ..Person::default() };
         let main: Node = serde_json::from_str(include_str!("../defaults/layouts/main.json")).unwrap();
-        assert!(main.look.theme.is_none() && main.look.colors.is_none() && main.look.font.is_none() && main.look.font_size.is_none() && main.look.ui_font.is_none());
+        assert!(main.look.colors.is_none() && main.look.font.is_none() && main.look.font_size.is_none() && main.look.ui_font.is_none());
         assert_eq!(Settings::compose(&Person::default(), &main.look, true).font_size, 13.0);
-        assert_eq!(main.look.terminal_padding, Some([18.0, 12.0]));
+        assert_eq!((main.look.terminal_padding, main.look.terminal_opacity), (Some([18.0, 12.0]), Some(0.0)));
         let terminals: Node = serde_json::from_str(include_str!("../defaults/layouts/terminals.json")).unwrap();
         assert_eq!(Settings::compose(&person, &terminals.look, true).font_size, 15.0);
-        let main_settings = Settings::compose(&person, &main.look, true);
-        assert_eq!((main_settings.font_size, main_settings.theme.as_str()), (19.0, "moss"));
-        let mut custom = main.clone();
-        custom.look.theme = Some(ThemeChoice::One("paper".into()));
-        custom.look.font = Some("custom font".into());
-        let custom_settings = Settings::compose(&person, &custom.look, true);
-        assert_eq!(custom_settings.theme, "paper");
-        assert_eq!(custom_settings.font_family, "custom font");
-        let clicks = crate::layout_sync::State { theme: Some(ThemeChoice::One("ink".into())), ..Default::default() };
-        clicks.apply(&mut custom);
-        assert_eq!(Settings::compose(&person, &custom.look, true).theme, "ink");
+        assert_eq!(terminals.look.terminal_opacity, Some(0.0));
+        assert_eq!(Settings::compose(&person, &main.look, true).font_size, 19.0);
+    }
+
+    /// Kavex has one theme: its dark half or its light half, by appearance. A
+    /// `theme` that settings.json or a layout still names is read and ignored.
+    #[test]
+    fn the_theme_follows_the_appearance_and_old_theme_picks_are_ignored() {
+        use crate::layout::Node;
+        let person: Person = serde_json::from_str(r#"{"theme": {"light": "paper", "dark": "graphite"}}"#).unwrap();
+        let layout: Node = serde_json::from_str(r#"{"id": "root", "type": "row", "theme": "atom-one-dark", "children": []}"#).unwrap();
+        for (appearance, system_dark, theme) in [
+            (Appearance::System, true, DARK),
+            (Appearance::System, false, LIGHT),
+            (Appearance::Dark, false, DARK),
+            (Appearance::Light, true, LIGHT),
+        ] {
+            let person = Person { appearance, ..person.clone() };
+            let settings = Settings::compose(&person, &layout.look, system_dark);
+            assert_eq!((settings.theme.as_str(), settings.dark), (theme, theme == DARK));
+        }
+        assert!(serde_json::to_value(&person).unwrap().get("theme").is_none(), "rewriting settings.json drops it");
     }
 
     /// The guide agents read (written to the home folder) explains every
     /// settings.json key.
     #[test]
     fn the_guide_explains_every_setting() {
-        let all = Person { core: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), ui_font: Some(String::new()), telemetry: false, clipboard_write: false, appearance: Appearance::Light, theme: Some(crate::layout::ThemeChoice::One(String::new())), colors: [("text".into(), String::new())].into(), ..Person::default() };
+        let all = Person { core: Some(String::new()), font: Some(String::new()), font_size: Some(1.0), ui_font: Some(String::new()), telemetry: false, clipboard_write: false, appearance: Appearance::Light, colors: [("text".into(), String::new())].into(), ..Person::default() };
         let keys: Vec<String> = serde_json::to_value(&all).unwrap().as_object().unwrap().keys().cloned().collect();
         let guide = include_str!("../defaults/AGENTS.md");
         let section = guide.split("## The person").nth(1).and_then(|s| s.split("\n## ").next()).unwrap_or_default();

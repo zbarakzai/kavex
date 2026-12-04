@@ -1,24 +1,23 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, HoverCard } from "gpui-base";
 import { agents, closeOverlay, focused, openOverlay, props, run, settings, setShared, shared, spaces, terminals, theme, window as appWindow } from "herdr";
+import { kx, look } from "./look.js";
 
-const ROSTER_WIDTH = 400;
+const ROSTER_WIDTH = 420;
 const ROSTER_HEIGHT = 540;
 const SOURCE = "usage-status";
 const MONITOR = "system-monitor-status";
-const MONITOR_WIDTH = 442;
-const MONITOR_HEIGHT = 402;
+// The Popovers board's sizes; the overlay frame draws no border, so nothing is added for one.
+const MONITOR_WIDTH = 440;
+const MONITOR_HEIGHT = 400;
 const AWAKE_SOURCE = "keep-awake";
-const AWAKE_WIDTH = 264;
-const AWAKE_ROW = 44;
-const AWAKE_HEADER = 38;
-const AWAKE_PAD = 8;
+const AWAKE_WIDTH = 290;
+const AWAKE_PAD = 6;
+const AWAKE_HEADER = 32;
+const AWAKE_ROW = 48;
 const AWAKE_INSET = 10;
-const ROW_GAP = 4;
-const DIVIDER_SPACE = 5;
 const STATUS_HEIGHT = 24;
 const STATUS_ICON = 16;
-const CLEAR = "#00000000";
 const AWAKE_MODE = "awake.mode";
 const TITLE = "Keep computer awake";
 const MODES = [
@@ -26,10 +25,7 @@ const MODES = [
   { mode: "auto", label: "Agent", detail: "While local agents work" },
   { mode: "off", label: "Off", detail: "Use system sleep settings" },
 ];
-const AWAKE_HEIGHT = AWAKE_HEADER + DIVIDER_SPACE + MODES.length * AWAKE_ROW
-  + (MODES.length - 1) * ROW_GAP + 2 * (AWAKE_PAD + 1);
-const ICONS = "mods/workspace-chrome/icons";
-const CUP = "mods/workspace-status/coffee.svg";
+const AWAKE_HEIGHT = 2 * AWAKE_PAD + AWAKE_HEADER + MODES.length * AWAKE_ROW;
 
 const selectedMode = () => MODES.find(({ mode }) => mode === shared(AWAKE_MODE)) ?? MODES[2];
 
@@ -39,12 +35,14 @@ function isActive(mode) {
 }
 
 const activityLabel = (active) => active ? "Active" : "Inactive";
-const activityDot = (t, active) => div().size(6).flex_none().rounded_full().bg(active ? (t.added ?? t.accent) : t.dim);
+const activityDot = (k, active) => div().size(6).flex_none().rounded_full().bg(active ? k.added : k.text_faint);
 
-const footerButton = (id, label, t) => h_flex().id(id).h(STATUS_HEIGHT).px(5).gap(5).items_center().flex_none()
-  .rounded(7).border_1().border_color(CLEAR).role("button").accessibility_label(label).cursor_pointer()
-  .focus((el) => el.border_color(t.accent).text_color(t.foreground))
-  .hover((el) => el.bg(t.hover_strong ?? t.hover).text_color(t.foreground));
+// A strip button: icon and word, the hover grey under the pointer, an accent ring under the keyboard.
+const footerButton = (id, label, k) => h_flex().id(id).h(STATUS_HEIGHT).px(5).gap(5).items_center().flex_none()
+  .rounded(7).border_1().border_color(k.clear).role("button").accessibility_label(label).cursor_pointer()
+  .focus((el) => el.border_color(k.accent).text_color(k.foreground))
+  .hover((el) => el.bg(k.hover).text_color(k.foreground));
+const statusIcon = (name) => svg(kx(name)).size(STATUS_ICON).flex_none();
 
 function lidNote() {
   const platform = appWindow()?.platform;
@@ -103,13 +101,14 @@ export default class WorkspaceStatus extends View {
     cx.notify();
   }
 
-  awakeMenu(t) {
+  // The Popovers board's menu: the title and whether it's holding the computer awake now, then
+  // the three modes with the saved one checked.
+  awakeMenu(k) {
     const current = selectedMode();
     const active = isActive(current.mode);
     const highlighted = this.pointedIndex ?? this.menuIndex;
-    const pointerFill = `${t.foreground.slice(0, 7)}24`;
     return v_flex().id("awake-menu").w_full().p(AWAKE_PAD).track_focus(this.menuFocus)
-      .role("list_box").accessibility_label(TITLE)
+      .role("list_box").accessibility_label(TITLE).text_size(13).text_color(k.foreground)
       .on_key_down((e, cx) => {
         const index = this.pointedIndex ?? this.menuIndex;
         if (e.key === "enter" || e.key === "space") this.choose(MODES[index].mode);
@@ -122,42 +121,41 @@ export default class WorkspaceStatus extends View {
         } else return;
         cx.stop_propagation();
       })
-      .child(h_flex().h(AWAKE_HEADER).px(AWAKE_INSET).gap(12).items_center()
-        .child(div().flex_1().min_w(0).truncate().text_size(14).font_medium().text_color(t.foreground).child(TITLE))
-        .child(h_flex().gap(5).flex_none().items_center().text_size(11.5).text_color(t.muted)
-          .child(activityDot(t, active)).child(activityLabel(active))))
-      .child(div().h(1).mb(DIVIDER_SPACE - 1).mx(AWAKE_INSET).flex_none().bg(t.row_ring ?? t.border))
-      .child(v_flex().id("awake-options").gap(ROW_GAP).children(MODES.map(({ mode, label, detail }, index) => {
+      .child(h_flex().h(AWAKE_HEADER).flex_none().px(AWAKE_INSET).pt(6).pb(8).gap(12).items_center()
+        .child(div().flex_1().min_w(0).truncate().font_semibold().child(TITLE))
+        .child(h_flex().gap(6).flex_none().items_center().text_size(12).text_color(k.muted)
+          .child(activityDot(k, active)).child(activityLabel(active))))
+      .child(v_flex().id("awake-options").children(MODES.map(({ mode, label, detail }, index) => {
         const selected = mode === current.mode;
         const pointed = index === this.pointedIndex;
         const focused = index === highlighted && this.navigatedByKey;
-        // The check stays on the saved mode. Only one row gets a highlight as input moves.
-        const fill = pointed ? pointerFill : selected && this.pointedIndex == null && !this.navigatedByKey ? t.selected : null;
-        return h_flex().id(`awake-${mode}`).h(AWAKE_ROW).px(AWAKE_INSET - 1).gap(12).items_center()
-          .rounded(8).border_1().border_color(focused ? t.accent : CLEAR).cursor_pointer()
+        // The check stays on the saved mode. Only one row gets the fill as input moves.
+        const filled = pointed || (selected && this.pointedIndex == null && !this.navigatedByKey);
+        return h_flex().id(`awake-${mode}`).h(AWAKE_ROW).flex_none().px(AWAKE_INSET - 1).gap(10).items_center()
+          .rounded(9).border_1().border_color(focused ? k.accent : k.clear).cursor_pointer()
           .role("list_box_option").aria_selected(selected).accessibility_label(`${label}. ${detail}`)
-          .when(Boolean(fill), (el) => el.bg(fill))
+          .when(filled, (el) => el.bg(k.pill))
           .when(index === highlighted, (el) => el.aria_active_descendant())
           .on_hover((inside, cx) => this.pointAt(index, inside, cx))
           .on_click(() => this.choose(mode))
           .child(v_flex().flex_1().min_w(0).gap(2)
-            .child(div().text_size(13.5).line_height("16px").font_medium().text_color(t.foreground).child(label))
-            .child(div().truncate().text_size(12).line_height("16px").text_color(t.muted).child(detail)))
-          .when(selected, (el) => el.child(svg(`${ICONS}/check.svg`).size(14).flex_none().text_color(t.accent)));
+            .child(div().truncate().line_height("16px").child(label))
+            .child(div().truncate().text_size(12).line_height("16px").text_color(k.muted).child(detail)))
+          .when(selected, (el) => el.child(svg(kx("check")).size(16).flex_none().text_color(k.accent)));
       })));
   }
 
-  awakeButton(t) {
+  awakeButton(k) {
     const { mode, label } = selectedMode();
     const active = isActive(mode);
     const status = `${label} · ${activityLabel(active)}`;
-    const button = footerButton("keep-awake", `${TITLE}, ${status}`, t).tab_index(0)
-      .text_color(active ? t.foreground : t.muted)
+    const button = footerButton("keep-awake", `${TITLE}, ${status}`, k).tab_index(0)
+      .text_color(active ? k.foreground : k.text_secondary)
       .on_mouse_down("left", (e) => { this.awakePress = { at: Date.now(), bounds: e.bounds }; })
       .on_click((_e, cx) => this.openAwake(cx))
-      .child(svg(CUP).size(STATUS_ICON).flex_none())
+      .child(statusIcon("cup"))
       .child("Keep awake")
-      .child(activityDot(t, active));
+      .child(activityDot(k, active));
     const closed = shared("popup.closed");
     if (this.awakeOpenedAt && closed?.from === AWAKE_SOURCE && closed.at >= this.awakeOpenedAt) {
       this.awakeOpenedAt = null;
@@ -166,11 +164,11 @@ export default class WorkspaceStatus extends View {
     if (this.awakeOpenedAt) return button;
     return HoverCard.new("kavex-chrome-tooltip-keep-awake").anchor("bottom_center").open_delay(300).close_delay(0)
       .trigger(button)
-      .content(v_flex().role("tooltip").w(236).mb(6).px(10).py(7).gap(3).rounded(6).bg(t.canvas)
-        .border_1().border_color(t.input)
-        .child(div().text_size(12).font_medium().text_color(t.foreground).child(TITLE))
-        .child(div().text_size(11.5).text_color(t.muted).child(status))
-        .child(div().text_size(11.5).line_height("15px").text_color(t.muted).child(lidNote())));
+      .content(v_flex().role("tooltip").w(260).mb(6).px(12).py(10).gap(4).rounded(12).bg(k.raised).shadow_md()
+        .text_size(12).text_color(k.muted)
+        .child(div().text_size(13).font_semibold().text_color(k.foreground).child(TITLE))
+        .child(div().text_color(k.text_secondary).child(status))
+        .child(div().line_height("17px").child(lidNote())));
   }
 
   open(machine) {
@@ -179,10 +177,11 @@ export default class WorkspaceStatus extends View {
     if (press && closed?.from === SOURCE && closed.at >= press.at - 100) return;
     const bounds = press?.bounds, zoom = settings().zoom || 1;
     const entries = Object.values(shared("usage")?.entries ?? {});
-    // Leave room for the roster above the button, up to the popup's height cap.
+    // Leave room for the roster above the button, up to the popup's height cap: 14 px around,
+    // the 34 px title row, the 36 px buttons, and per provider a card with a line of chips per three.
     const rowsHeight = entries.filter((row) => row.machine === machine).reduce((height, row) =>
-      height + 53 + 23 * Math.ceil(row.limits.length / 3), 0);
-    const height = Math.min(ROSTER_HEIGHT, 92 + (rowsHeight || 46));
+      height + 70 + 22 * Math.ceil(row.limits.length / 3), 0);
+    const height = Math.min(ROSTER_HEIGHT, 114 + (rowsHeight || 50));
     openOverlay({
       mod: "usage",
       kind: "popup",
@@ -226,8 +225,8 @@ export default class WorkspaceStatus extends View {
     openOverlay({ mod: "agents", kind: "dialog", width: 520, props: { notes: "browse", source: status.source } });
   }
 
-  notesButton(t, status) {
-    return footerButton("terminal-notes-status", "Session notes", t)
+  notesButton(k, status) {
+    return footerButton("terminal-notes-status", "Session notes", k)
       .tooltip(`${status.count} saved ${status.count === 1 ? "note" : "notes"}`)
       .when(Boolean(this.notesFocus), (el) => el.track_focus(this.notesFocus).tab_stop(true))
       .on_key_down((event, cx) => {
@@ -236,34 +235,36 @@ export default class WorkspaceStatus extends View {
         this.openNotes(status);
       })
       .on_click(() => this.openNotes(status))
-      .child(svg(`${ICONS}/heroicons/pencil-square.svg`).size(STATUS_ICON).flex_none())
+      .child(statusIcon("note"))
       .child("Notes");
   }
 
-  legacy(t, space) {
+  // The old status bar, for a personal layout that still mounts this mod with no props.
+  legacy(k, space) {
     const list = agents(), needs = list.filter((agent) => agent.status === "blocked").length;
     const label = (icon, text) => h_flex().gap(6).items_center()
       .child(svg(`mods/workspace-chrome/icons/${icon}.svg`).size(16)).child(text);
-    return h_flex().size_full().px(14).gap(16).items_center().bg(t.chrome).border_t(1).border_color(t.border).text_size(11.8).text_color(t.muted)
+    return h_flex().size_full().px(14).gap(16).items_center().bg(k.panel).border_t(1).border_color(k.border).text_size(12).text_color(k.muted)
       .child(label("machine", space?.machine ?? "This computer"))
       .when(Boolean(space?.branch), (el) => el.child(label("branch", space.branch)))
-      .child(h_flex().gap(6).items_center().child(div().size(6).rounded(3).bg(t.dim)).child(`${list.length} agents`)
-        .when(needs > 0, (el) => el.child(div().text_color(t.blocked).child(`· ${needs} needs you`))))
+      .child(h_flex().gap(6).items_center().child(div().size(6).rounded(3).bg(k.text_faint)).child(`${list.length} agents`)
+        .when(needs > 0, (el) => el.child(div().text_color(k.blocked).child(`· ${needs} needs you`))))
       .child(div().flex_1())
-      .child(div().id("palette").text_color(t.dim).on_click(() => run("app.palette"))
+      .child(div().id("palette").text_color(k.text_faint).on_click(() => run("app.palette"))
         .child(`${appWindow()?.platform === "macos" ? "⌘" : "Ctrl"} Shift P  commands`));
   }
 
   render() {
-    const t = theme(), config = props();
-    if (config?.awakeMenu) return this.awakeMenu(t);
+    const k = look(theme()), config = props();
+    if (config?.awakeMenu) return this.awakeMenu(k);
     const space = spaces().find((space) => space.active);
-    if (!config?.usage && !config?.monitor) return this.legacy(t, space);
+    if (!config?.usage && !config?.monitor) return this.legacy(k, space);
     const notes = config.monitor ? this.sessionNotes() : null;
 
-    return h_flex().size_full().px(9).gap(2).items_center().justify_end().text_size(11.8).text_color(t.muted)
-      .when(Boolean(notes), (el) => el.child(this.notesButton(t, notes)))
-      .when(config.monitor, (el) => el.child(footerButton(MONITOR, "System monitor", t).tooltip("System monitor")
+    // A personal layout can still mount this as a strip; the sidebar footer opens the same popovers.
+    return h_flex().size_full().px(9).gap(2).items_center().justify_end().text_size(12).text_color(k.text_secondary)
+      .when(Boolean(notes), (el) => el.child(this.notesButton(k, notes)))
+      .when(config.monitor, (el) => el.child(footerButton(MONITOR, "System monitor", k).tooltip("System monitor")
         .when(Boolean(this.monitorFocus), (el) => el.track_focus(this.monitorFocus).tab_stop(true))
         .on_key_down((event, cx) => {
           if (event.key !== "enter" && event.key !== "space") return;
@@ -272,13 +273,13 @@ export default class WorkspaceStatus extends View {
         })
         .on_mouse_down("left", (e) => { this.monitorPressed = { at: Date.now(), bounds: e.bounds }; })
         .on_click(() => this.openMonitor())
-        .child(svg(`${ICONS}/heroicons/cpu-chip.svg`).size(STATUS_ICON).flex_none())
+        .child(statusIcon("cpu"))
         .child("System")))
-      .when(config.usage && shared("usage.enabled") !== false, (el) => el.child(footerButton(SOURCE, "Usage limits", t)
+      .when(config.usage && shared("usage.enabled") !== false, (el) => el.child(footerButton(SOURCE, "Usage limits", k)
         .on_mouse_down("left", (e) => { this.pressed = { at: Date.now(), bounds: e.bounds }; })
         .on_click(() => this.open(space?.machine ?? null))
-        .child(svg(`${ICONS}/heroicons/chart-pie.svg`).size(STATUS_ICON).flex_none())
+        .child(statusIcon("pie"))
         .child("Usage")))
-      .when(config.usage, (el) => el.child(this.awakeButton(t)));
+      .when(config.usage, (el) => el.child(this.awakeButton(k)));
   }
 }

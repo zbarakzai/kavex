@@ -81,7 +81,7 @@ fn fixture(populated: bool, props: Value, update: Value) -> BTreeMap<String, Val
         ("layouts".into(), json!(crate::window::shipped_layouts())),
         ("theme".into(), serde_json::to_value(&*crate::settings::theme()).unwrap()),
         ("settings".into(), serde_json::to_value(crate::settings::Settings::default()).unwrap()),
-        ("themes".into(), json!([{"name":"graphite", "colors": &*crate::settings::theme()}])),  ("fonts".into(), json!(["Monospace", "Sans"])),
+        ("fonts".into(), json!(["Monospace", "Sans"])),
         ("updates".into(), update),
         ("telemetry".into(), json!({"enabled":true,"setting":true,"sends":true,"off_because":null,"endpoint":"https://invalid.example", "draft":{},"queued":[],"last_sent":null})),
         ("window".into(), json!({"platform":"linux","titlebar":"none","buttons":true,"maximized":false,"fullscreen":false,"active":true})),
@@ -407,15 +407,15 @@ fn tabs_leave_room_for_macos_traffic_lights(cx: &mut TestAppContext) {
     for (platform, titlebar, fullscreen, width, lights, zoom, expected) in [
         ("macos", "none", false, 44, true, 1.0, 38),
         ("macos", "none", false, 44, true, 0.5, 120),
-        ("macos", "none", false, 44, true, 2.0, 6),
+        ("macos", "none", false, 44, true, 2.0, 10),
         ("macos", "none", false, 60, true, 1.0, 22),
-        ("macos", "none", false, 76, true, 1.0, 6),
-        ("macos", "none", false, 268, true, 1.0, 6),
-        ("macos", "none", true, 44, true, 1.0, 6),
-        ("macos", "system", false, 44, true, 1.0, 6),
-        ("macos", "none", false, 44, false, 1.0, 6),
-        ("linux", "none", false, 44, true, 1.0, 6),
-        ("windows", "none", false, 44, true, 1.0, 6),
+        ("macos", "none", false, 76, true, 1.0, 10),
+        ("macos", "none", false, 268, true, 1.0, 10),
+        ("macos", "none", true, 44, true, 1.0, 10),
+        ("macos", "system", false, 44, true, 1.0, 10),
+        ("macos", "none", false, 44, false, 1.0, 10),
+        ("linux", "none", false, 44, true, 1.0, 10),
+        ("windows", "none", false, 44, true, 1.0, 10),
     ] {
         let mut values = fixture(true, props(), updates("current", "current"));
         values.insert("window".into(), json!({"platform":platform,"titlebar":titlebar,"fullscreen":fullscreen,"buttons":false}));

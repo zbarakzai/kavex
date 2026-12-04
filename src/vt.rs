@@ -58,7 +58,7 @@ pub struct Theme {
     pub bg: Rgb,
     pub cursor: Rgb,
     pub selection_bg: Rgb,
-    /// What an agent's gray bars are drawn in, if the theme has it.
+    /// What an agent's input and the person's messages to it are drawn on, if the theme has it.
     pub agent_bar: Option<Rgb>,
     pub palette16: [Rgb; 16],
     pub minimum_contrast: f32,
@@ -73,15 +73,65 @@ pub fn theme() -> Theme {
     for (i, c) in palette16.iter_mut().enumerate() {
         *c = get(&format!("ansi{i}"));
     }
-    Theme { fg: get("terminal_foreground"), bg: get("background"), cursor: get("cursor"), selection_bg: get("selection"), agent_bar: t.get("hover").map(|c| rgb(c)), palette16, minimum_contrast: crate::settings::get().minimum_contrast }
+    Theme { fg: get("terminal_foreground"), bg: get("background"), cursor: get("cursor"), selection_bg: get("selection"), agent_bar: t.get("card").or_else(|| t.get("hover")).map(|c| rgb(c)), palette16, minimum_contrast: crate::settings::get().minimum_contrast }
 }
 
 /// A bar an agent paints behind the person's words and its input: a plain gray near the terminal's
 /// background. Agents work it out for themselves and most have no setting for it, and it's as
-/// loud as the selection on a dark theme. Colored bars, such as diffs, aren't this.
+/// loud as the selection on a dark theme. One that can't learn the terminal's colors works it out
+/// for a black one (Codex on Windows paints #2b2b2b on the light theme too). Colored bars, such as
+/// diffs, aren't this.
 fn is_agent_bar(bg: Rgb, terminal: Rgb) -> bool {
     let (r, g, b) = (i16::from(bg.0), i16::from(bg.1), i16::from(bg.2));
-    r.max(g).max(b) - r.min(g).min(b) <= 12 && (16..=64).contains(&(r - i16::from(terminal.0)).abs())
+    let near = |base: i16| (16..=64).contains(&(r - base).abs());
+    r.max(g).max(b) - r.min(g).min(b) <= 12 && (near(i16::from(terminal.0)) || near(0))
+}
+
+/// The columns a row's rule covers, when a rule (`─`) across most of the row is all it holds.
+fn rule(row: &[Cell]) -> Option<(usize, usize)> {
+    let from = row.iter().position(|c| !c.text.trim().is_empty())?;
+    let to = row.iter().rposition(|c| !c.text.trim().is_empty())? + 1;
+    let ruled = row[from..to].iter().all(|c| c.text == "─" && c.bg.is_none());
+    (ruled && to - from >= 8 && 2 * (to - from) >= row.len()).then_some((from, to))
+}
+
+/// Agents that put their input between two rules (Claude Code, Antigravity) get the bar the
+/// others paint: the lowest two rules on screen go, and what's between them is drawn on `color`.
+/// `kept`: last frame's rows as read and as drawn, so a row that didn't change stays the same `Rc`.
+/// Returns this frame's, for the next.
+fn bar_between_rules(rows: &mut [Rc<Vec<Cell>>], color: Rgb, kept: &[(Rc<Vec<Cell>>, Rc<Vec<Cell>>)]) -> Vec<(Rc<Vec<Cell>>, Rc<Vec<Cell>>)> {
+    let rules: Vec<(usize, (usize, usize))> = rows.iter().enumerate().filter_map(|(y, row)| rule(row).map(|r| (y, r))).collect();
+    let [.., (top, (from, to)), (bottom, (from_below, to_below))] = rules[..] else {
+        return Vec::new();
+    };
+    if bottom - top < 2 || from.abs_diff(from_below) > 1 || to.abs_diff(to_below) > 1 {
+        return Vec::new();
+    }
+    let (from, to) = (from.min(from_below), to.max(to_below));
+    let mut drawn = Vec::with_capacity(bottom - top + 1);
+    for (y, row) in rows.iter_mut().enumerate().take(bottom + 1).skip(top) {
+        let read = row.clone();
+        let made = match kept.iter().find(|(was, _)| Rc::ptr_eq(was, &read)) {
+            Some((_, made)) => made.clone(),
+            None => {
+                let mut cells = (*read).clone();
+                let end = to.min(cells.len());
+                for c in &mut cells[from.min(end)..end] {
+                    if y == top || y == bottom {
+                        c.text.clear();
+                    }
+                    // A cell with its own color (the cursor, the selection) keeps it, inside the bar.
+                    if c.bg.is_none() {
+                        (c.bg, c.bar) = (Some(color), true);
+                    }
+                }
+                Rc::new(cells)
+            }
+        };
+        *row = made.clone();
+        drawn.push((read, made));
+    }
+    drawn
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -491,6 +541,8 @@ pub struct Vt {
     /// one that isn't dirty is the same row and isn't read again.
     seen: HashMap<[u64; 2], (Rc<Vec<Cell>>, Option<(u16, u16)>)>,
     agent: bool,
+    /// The rows an agent's ruled input took last frame, as read and as drawn (`bar_between_rules`).
+    ruled: Vec<(Rc<Vec<Cell>>, Rc<Vec<Cell>>)>,
     /// The width and colors they were read with: a change reads every row.
     seen_with: (u16, u64),
     placements_cache: RefCell<Option<Vec<Placement>>>,
@@ -638,6 +690,7 @@ impl Vt {
                 seen: HashMap::new(),
                 agent: false,
                 seen_with: (0, 0),
+                ruled: Vec::new(),
                 placements_cache: RefCell::new(None),
                 win32: Default::default(),
             };
@@ -1243,6 +1296,10 @@ impl Vt {
                 rows.push(row);
             }
             (self.seen, self.seen_with) = (seen, with);
+            self.ruled = match self.theme.agent_bar.filter(|_| self.agent) {
+                Some(color) => bar_between_rules(&mut rows, color, &self.ruled),
+                None => Vec::new(),
+            };
 
             let mut cur = GhosttyRenderStateCursor { size: std::mem::size_of::<GhosttyRenderStateCursor>(), ..Default::default() };
             ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_CURSOR, &mut cur as *mut _ as *mut c_void);
@@ -1649,6 +1706,43 @@ mod tests {
         assert_eq!(bar_of(true, b"\x1b[48;2;34;80;40m"), Some(Rgb(34, 80, 40)), "a diff's color stays");
         assert_eq!(bar_of(true, b"\x1b[48;2;255;255;255m"), Some(Rgb(255, 255, 255)), "far from a bar");
         assert_ne!(bar_of(true, b"\x1b[7m"), soft, "a block cursor stays");
+
+        let light = Rgb(0xf1, 0xf0, 0xec);
+        assert!(is_agent_bar(Rgb(0xd9, 0xd8, 0xd4), light), "a bar worked out for the light theme");
+        assert!(is_agent_bar(Rgb(0x2b, 0x2b, 0x2b), light), "one worked out for a black terminal");
+        assert!(!is_agent_bar(Rgb(0x90, 0x90, 0x90), light), "a gray far from both");
+    }
+
+    #[test]
+    fn an_agents_input_between_two_rules_is_drawn_as_its_bar() {
+        let rule = "─".repeat(20);
+        let text = |row: &[Cell]| row.iter().map(|c| c.text.as_str()).collect::<String>().trim_end().to_owned();
+        let open = |agent: bool, screen: &str| {
+            let mut vt = Vt::new(20, 6);
+            vt.set_agent(agent);
+            vt.write(screen.as_bytes());
+            vt
+        };
+        let soft = theme().agent_bar;
+        let input = format!("hello\r\n\x1b[90m{rule}\x1b[0m\r\n> hi\r\n\x1b[90m{rule}\x1b[0m\r\nfooter");
+
+        let mut vt = open(true, &input);
+        let frame = vt.frame();
+        let rows: Vec<String> = frame.rows.iter().map(|r| text(r)).collect();
+        assert_eq!(rows[..5], ["hello", "", "> hi", "", "footer"], "the rules go, the words stay");
+        for y in 1..=3 {
+            assert!(frame.rows[y].iter().all(|c| c.bar && c.bg == soft), "row {y} is the bar");
+        }
+        assert!(!frame.rows[0].iter().chain(frame.rows[4].iter()).any(|c| c.bar), "around it isn't");
+        let again = vt.frame();
+        assert!(Rc::ptr_eq(&frame.rows[2], &again.rows[2]), "an unchanged row stays the same row");
+
+        assert_eq!(text(&open(false, &input).frame().rows[1]), rule, "a shell keeps its rules");
+        assert_eq!(text(&open(true, &format!("{rule}\r\n> hi")).frame().rows[0]), rule, "a rule alone stays");
+        let short = "─".repeat(6);
+        assert_eq!(text(&open(true, &format!("{short}\r\n> hi\r\n{short}")).frame().rows[0]), short, "short rules stay");
+        let rows = open(true, &format!("{rule}\r\nold\r\n{rule}\r\nnew\r\n{rule}")).frame().rows;
+        assert!(!rows[1].iter().any(|c| c.bar) && rows[3].iter().all(|c| c.bar), "only the lowest two rules");
     }
 
     #[test]

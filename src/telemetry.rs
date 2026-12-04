@@ -42,7 +42,6 @@ pub struct Observation {
     pub layout: String,
     /// Mods on screen (frame mods left out).
     pub mods: Vec<String>,
-    pub theme: String,
     /// The welcome's outcome (shared `frame.welcomed`).
     pub welcome: Option<String>,
 }
@@ -199,7 +198,6 @@ struct Day {
     layouts: BTreeSet<String>,
     mods: BTreeSet<String>,
     commands: BTreeSet<String>,
-    theme_custom: bool,
     core: Option<String>,
     welcome: Option<String>,
     events: BTreeMap<String, u32>,
@@ -224,7 +222,6 @@ impl Day {
         if let Some(w) = o.welcome.filter(|w| w == "finished" || w == "skipped") {
             self.welcome = Some(w);
         }
-        self.theme_custom |= !crate::settings::PRESETS.contains(&o.theme.as_str()) && !crate::settings::SHIPPED_THEMES.contains(&o.theme.as_str());
     }
 
     /// The report for this day: exactly what gets sent.
@@ -259,7 +256,7 @@ impl Day {
             "layouts": self.layouts,
             "mods": { "builtin": builtin, "builtin_edited": edited, "custom": custom },
             "commands": self.commands,
-            "custom": { "keys": keys_custom(), "theme": self.theme_custom },
+            "custom": { "keys": keys_custom() },
             "welcome": self.welcome.as_deref().unwrap_or("none"),
             "events": self.events,
         })
@@ -722,13 +719,12 @@ mod tests {
             agents: vec![Some("claude-code".into()), Some("/home/me/secret-tool".into()), None],
             layout: "my-private-layout".into(),
             mods: vec!["agents".into(), "my-secret-mod".into(), "frame-settings".into()],
-            theme: "my-theme".into(),
             ..Observation::default()
         };
         day.observe(o, &["main", "terminals"]);
         day.core = Some("hc /home/me/build".into());
         let text = day.report("0123456789abcdef0123456789abcdef").to_string();
-        for leak in ["secret", "private", "/home", "my-theme", "frame-"] {
+        for leak in ["secret", "private", "/home", "frame-"] {
             assert!(!text.contains(leak), "{leak} leaked: {text}");
         }
         assert!(text.contains("\"claude\""), "known agents are named: {text}");

@@ -171,6 +171,13 @@
       ]
     },
     {
+      "name": "Figtree font",
+      "source": "https://github.com/erikdkennedy/figtree",
+      "files": [
+        "assets/fonts/OFL-Figtree.txt"
+      ]
+    },
+    {
       "name": "JetBrains Mono fonts",
       "source": "https://github.com/JetBrains/JetBrainsMono",
       "files": [

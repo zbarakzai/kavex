@@ -15,6 +15,13 @@ From a shell, `browser.open` takes an explicit localhost HTTP(S) URL.
 
 ## Browse and recover
 
+The docked Browser belongs to the selected space and agent (or terminal). Each
+keeps its own tabs, selected page and open/closed panel state. Switching back
+restores its live pages without reloading; a context where Browser has not been
+opened keeps the panel hidden. Split terminals and focused-agent layouts follow
+the selected terminal or shown agent. Browser tabs opened by a page stay with
+that page's owner, even if you switch away before they open.
+
 Use the **+** beside the globe tabs to open a blank page with the address field
 focused. Edit the address directly and press **Enter** to navigate. Click a tab
 to switch to its page. Each Browser tab keeps its own address, Back and Forward
@@ -26,8 +33,15 @@ Closing a Browser tab closes its page. If it was selected, the next tab to the
 right is selected, or the one to the left if there is no right neighbor. Closing
 the last tab leaves a fresh blank tab. The expand control widens the docked
 panel and restores its previous width on the next click. The panel button hides
-Browser without closing its live pages. Kavex remembers the selected tab's
-address across app restarts, but not the tab set or history.
+Browser without closing its live pages. Kavex remembers each context's selected
+address across app restarts, but not the tab set or history. Hidden pages stop
+preview capture while retaining their DOM; their scripts can still run. Contexts
+share Kavex's browser profile, including cookies. This is tab ownership, not a
+separate login profile for every agent.
+
+An upgrade assigns the previously shared browser to the first selected context.
+Existing annotation evidence is retained. Notes from a closed terminal can be
+recovered in the same space, but require explicit reassignment before sending.
 
 Reload retries the same address, including after a server restart. **Device
 preview** opens an emulation toolbar. **Responsive** starts at 412 × 915 CSS px.
@@ -57,11 +71,11 @@ returning focus to the agent.
 
 Choose **Design mode** in the browsing toolbar. It becomes a picker icon in
 a narrow panel. When notes are queued, the same slot shows the counted **Send**
-button. You can still enter Design mode from **Browser options** or Ctrl+Shift+D
-(Cmd+Shift+D on macOS). A single blue bar replaces the tabs and address controls.
+button. Ctrl+Shift+D (Cmd+Shift+D on macOS) also enters Design mode. A single blue bar replaces the tabs and address controls.
 Click an element to open **Describe the change** beside it. Plain click replaces the
-pick while the comment is empty. Once you've typed, plain click toggles the
-element in the same comment. Shift-click always toggles. Alt-click (Option-click
+pick while the comment is empty. Once you've typed, a plain click on another
+element saves the comment as a numbered pin and starts a new one there.
+Shift-click toggles an element in the open comment. Alt-click (Option-click
 on macOS) with the editor open adds new elements and leaves existing chips
 alone. New chips appear at the caret, with the words on either side
 preserved. Select a chip and press Backspace or Delete to remove it. Drag on the
@@ -72,11 +86,11 @@ agent. **Shift+Enter** adds a line. A new tab uses the active eligible agent
 until you choose or bind a recipient. The send arrow names its destination in
 the tooltip. Use annotation settings to choose a different agent for this tab.
 A page-opened tab inherits its opener's bound recipient, but not its notes.
-Use **Note options** to copy or queue the draft without sending. If no eligible
+Turn on **Batch** to queue the draft without sending, and press Esc to discard it. If no eligible
 recipient is available, start a local agent in the same space or select another
 one. A failed send keeps your comment and page evidence for a retry.
 
-Turn on **Batch edits** in the note footer or settings to make **Enter** and
+Turn on **Batch** in the comment to make **Enter** and
 **+** add a numbered pin to the current page instead. Kavex remembers the
 setting. A comment with several chips is still one note. Click a pin to reopen
 the comment with its chips in order, or click the chevron beside the counted
@@ -87,6 +101,13 @@ eligible queued notes for the current tab and recipient. Changing recipients
 doesn't move queued notes. Explicitly assign them before sending to a different
 agent. You can queue up to ten notes per space and still send directly when
 the queue is full.
+
+Notes, the Send count and page markers belong only to the Browser tab the notes
+were made in. When you close a tab, its notes move to the tab that takes its
+place, keeping their numbers; after restarting Kavex they move to the reopened
+tab. A moved note keeps its recipient but must be assigned before it's sent:
+**Send** opens the queue with the **Assign** button. A closed agent's notes stay
+under **Browser options → Saved notes**.
 
 Kavex takes one screenshot when you send or queue an element note. If the note
 has multiple chips, the image covers their combined visible bounds on the page

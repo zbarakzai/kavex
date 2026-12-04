@@ -1,38 +1,35 @@
-// What an agent row shows at its width. The name always keeps a few letters; the rest
-// gives way, least useful first. Widths are px measured off the drawn row, with a little slack.
-const CHAR = 7, DIGIT = 7, MONO = 6, BADGE_LETTER = 6.4;
-const PAD = 16, LOGO = 22, NAME_MIN = 40, INDEX_GAP = 4, SPINNER = 13, SPINNER_GAP = 6, DOT = 10, PIN = 20;
-const WIDE = 9, TIGHT = 6;
+// What an agent row shows at its width. The ring, the name and the status always stay: the
+// context % goes first, then the time, and only then does the name shorten. Widths are px
+// measured off the drawn row, with a little slack.
+const CHAR = 7, SMALL = 6.2, MONO = 6.6, TIME = 6.5, WORD = 6.4, PIN_LETTER = 5.8;
+const PAD = 11, GAP = 8, RING = 26, NUMBER_GAP = 4, COUNT = 22, COUNT_DIGIT = 6.5;
+// The quiet dot's hit area; an open one and a loud pill around their words; the pin pill's icon.
+const DOT = 14, OPEN = 26, LOUD = 27, PIN = 36;
 
-// Most to least worth keeping is right to left: each list drops from its start.
-const ORDER = {
-  working: ["gap", "spinner", "time", "percent", "word"],
-  // Idle is the least news: a dot says it.
-  idle: ["gap", "word", "time", "percent"],
-  other: ["gap", "time", "percent", "word"],
-};
+// Least worth keeping first.
+const ORDER = ["percent", "time"];
 
-const badgeWidth = (label) => 12 + label.length * BADGE_LETTER;
-
-// row: { name, tab, status, label (its badge's word), percent (text or null), time (text or null),
-// hot (percent at 90+), hovered (the pin takes the time's place), extra (machine, fold) }.
+// row: { name, number (or null), machine (or null), kids (how many), percent (text or null),
+// time (text or null), loud (the "Needs you"/"Failed" word, or null), open (the word an opened
+// quiet dot shows, or null), hovered (the pin takes the time's and the status' place), pin (its word) }.
 export function fitRow(width, row) {
-  const show = { gap: true, spinner: row.status === "working", time: Boolean(row.time) || row.hovered, percent: row.percent != null, word: true };
+  const show = { percent: row.percent != null, time: row.time != null && !row.hovered };
+  const status = row.hovered ? PIN + (row.pin ?? "Pin").length * PIN_LETTER
+    : row.loud ? LOUD + row.loud.length * WORD
+    : row.open ? OPEN + row.open.length * WORD : DOT;
   const need = () => {
-    const parts = [LOGO, Math.min(row.name.length * CHAR, NAME_MIN) + INDEX_GAP + CHAR + String(row.tab).length * DIGIT];
-    if (row.extra) parts.push(row.extra);
+    const parts = [RING, row.name.length * CHAR + (row.number != null ? NUMBER_GAP + String(row.number).length * CHAR : 0)];
+    if (row.machine) parts.push(row.machine.length * SMALL);
+    // The count pill leans 2 px into the gap before it.
+    if (row.kids) parts.push(COUNT + String(row.kids).length * COUNT_DIGIT - 2);
     if (show.percent) parts.push(String(row.percent).length * MONO);
-    if (show.time) parts.push(row.hovered ? PIN : String(row.time).length * MONO);
-    parts.push(show.word ? badgeWidth(row.label) + (show.spinner ? SPINNER + SPINNER_GAP : 0) : DOT);
-    return PAD + parts.reduce((a, b) => a + b, 0) + (parts.length - 1) * (show.gap ? WIDE : TIGHT);
+    if (show.time) parts.push(String(row.time).length * TIME);
+    parts.push(status);
+    return PAD + parts.reduce((a, b) => a + b, 0) + (parts.length - 1) * GAP;
   };
-  let steps = ORDER[row.status] ?? ORDER.other;
-  if (row.hot) steps = [...steps.filter((s) => s !== "percent"), "percent"];
-  // The pin is how a row gets pinned: hovered, it stays.
-  if (row.hovered) steps = steps.filter((s) => s !== "time");
-  for (const step of steps) {
+  for (const step of ORDER) {
     if (need() <= width) break;
     show[step] = false;
   }
-  return { gap: show.gap ? WIDE : TIGHT, spinner: show.spinner && show.word, time: show.time, percent: show.percent, word: show.word };
+  return { percent: show.percent, time: show.time };
 }

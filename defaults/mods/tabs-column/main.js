@@ -4,7 +4,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { spaces, panes, terminals, theme, run, openOverlay, closeOverlay, shared, setShared, settings, nextCommand, window } from "herdr";
-import { look, badge, duration, groupHue, tabHue, tile, MONO } from "./look.js";
+import { look, duration, groupHue, tabHue, agentLogo, iconButton, MONO } from "./look.js";
 import { loader } from "./loader.js";
 import { COLUMN, clicked, columnHome, columnRuns, columnSlots, columnStops, failed, groupOf, groupStop, landed, moves, nearestY, reopening, sectionHeight, shownIn, shows, slotKey, stoppedGroup } from "./groups.js";
 
@@ -17,7 +17,8 @@ const FOCUS_POLL = 300; // ms between asks whether the keyboard is still here
 const START = 4; // px of travel before a press is a drag
 const FAR = 90; // px off the column where a drag lets go of its target and heads home
 const EDGE = 16; // px from the list's ends that mean its first and last place
-const HEADER = 56, INSET = 8; // the column's header; the list's side padding
+const HEADER = 44, INSET = 8; // the column's header; the list's side padding
+const DOTTED = new Set(["blocked", "done", "failed"]);
 
 const activeSpace = () => spaces().find((p) => p.active);
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -33,7 +34,19 @@ function contextOf(c, ps, contexts) {
 }
 
 // Only opacity can ease, so each background is a sheet of its own and one shows at a time.
-const sheet = (id, color, on) => div().id(id).absolute().inset_0().rounded(10).bg(color).opacity(on ? 1 : 0).transition("opacity", EASE);
+const sheet = (id, color, on) => div().id(id).absolute().inset_0().rounded(9).bg(color).opacity(on ? 1 : 0).transition("opacity", EASE);
+
+// As the tab bar shows a tab: the agent's round logo (a terminal glyph for anything else), and
+// its status on it: a spinner round it while it works, else a dot at its corner for needs you,
+// done or failed.
+function glyph(program, k, status) {
+  const logo = Boolean(program?.agent && program.icon), box = logo ? 20 : 16;
+  const dot = DOTTED.has(status) ? k.status[status].dot : null;
+  return div().relative().size(box).flex_none().flex().items_center().justify_center()
+    .child(logo ? agentLogo(program, 20, k) : svg("mods/workspace-chrome/icons/terminal.svg").size(16).flex_none().text_color(k.muted))
+    .when(status === "working", (el) => el.child(div().absolute().left(-3).top(-3).child(loader(k.agent_ring_arc_working, box + 6))))
+    .when(Boolean(dot), (el) => el.child(div().absolute().right(-3).bottom(-3).size(8).rounded(4).bg(dot)));
+}
 
 export default class TabsColumn extends View {
   init(_props, cx) {
@@ -220,7 +233,7 @@ export default class TabsColumn extends View {
   }
 
   menu(p) {
-    openOverlay({ mod: "tab-menu", kind: "popup", width: 236, height: 440, props: p });
+    openOverlay({ mod: "tab-menu", kind: "popup", width: 270, height: 440, props: p });
   }
 
   // A header button's menu hangs under it, its right edge on the button's. A click doesn't say
@@ -234,7 +247,7 @@ export default class TabsColumn extends View {
   group(tabs) {
     const groups = shared("tab.groups") ?? {}, own = tabs.length === 1 ? groupOf(groups, tabs[0]) : null;
     const asked = groups[own]?.tabs.length === 1 ? { group: own } : { tabs, make: true, space: activeSpace()?.id };
-    openOverlay({ mod: "tab-menu", kind: "popup", at: this.under(236), width: 236, height: 440, props: { ...asked, from: "column-group" } });
+    openOverlay({ mod: "tab-menu", kind: "popup", at: this.under(270), width: 270, height: 440, props: { ...asked, from: "column-group" } });
   }
 
   // `carried`: "row" when it's what's being dragged, "group" inside a dragged group.
@@ -247,9 +260,10 @@ export default class TabsColumn extends View {
     // A color is a sheet under the others, which deepen it instead of covering it.
     const hue = tabHue(k, v.colors[c.id], v.groups[groupOf(v.groups, c.id)]);
     const shade = hue ? { pressed: hue.tint, hover: hue.tint, active: hue.row, lit: hue.ring } : { pressed: k.row_pressed, hover: k.hover, active: k.row_selected_strong, lit: k.row_active_hover };
-    const edge = carried === "row" ? k.row_ring : carried ? null : picked ? k.foreground : state === "active_hover" ? hue?.ring ?? k.row_ring : state === "active" ? hue?.ring ?? k.chip_active_ring : null;
-    return h_flex().id(`column-${c.id}`).relative().h(inGroup ? COLUMN.inRow : COLUMN.row).flex_none().pl(inGroup ? 27 : 10).pr(10).gap(9).items_center().rounded(10)
-      .when(carried === "row", (el) => el.bg(k.row_dragging).shadow_2xl())
+    // Picked with others: the accent's outline, as in the tab bar. A colored tab's ring is its color's.
+    const edge = carried ? null : picked ? k.accent : state === "active_hover" || state === "active" ? hue?.ring ?? null : null;
+    return h_flex().id(`column-${c.id}`).relative().h(inGroup ? COLUMN.inRow : COLUMN.row).flex_none().pl(inGroup ? 27 : 10).pr(10).gap(10).items_center().rounded(9)
+      .when(carried === "row", (el) => el.bg(k.pill).shadow_md())
       .child(sheet(`column-paint-${c.id}`, hue?.row ?? k.hover, Boolean(hue)))
       .on_hover((on, cx) => this.hovered(c.id, on, cx))
       .on_mouse_down("left", (e, cx) => {
@@ -263,31 +277,29 @@ export default class TabsColumn extends View {
         .child(sheet(`column-hover-${c.id}`, shade.hover, state === "hover"))
         .child(sheet(`column-active-${c.id}`, shade.active, state === "active"))
         .child(sheet(`column-active-hover-${c.id}`, shade.lit, state === "active_hover")))
-      .child(tile(program, inGroup ? 20 : 22, k))
-      .child(div().flex_1().min_w(0).truncate().text_size(13).font_weight(c.active ? 500 : 400).text_color(state === "default" && !carried ? k.row_name : k.foreground).child(name))
-      .when(context !== null, (el) => el.child(div().flex_none().font_family(MONO).text_size(10).text_color(context >= 90 ? k.status.blocked.dot : k.label).child(typeof context === "number" ? `${context}%` : context)))
+      .child(glyph(program, k, status))
+      .child(div().flex_1().min_w(0).truncate().text_size(13).font_weight(c.active ? 500 : 400).text_color(state === "default" && !carried ? k.text_secondary : k.foreground).child(name))
+      .when(context !== null, (el) => el.child(div().flex_none().font_family(MONO).text_size(10).text_color(context >= 80 ? k.status.blocked.fg : k.label).child(typeof context === "number" ? `${context}%` : context)))
       .when(Boolean(since), (el) => el.child(div().flex_none().font_family(MONO).text_size(10).text_color(k.label).child(duration(v.now - since))))
-      .when(status === "working", (el) => el.child(loader(k.accent)))
-      .when(Boolean(status), (el) => el.child(badge(k, status)))
-      .when(Boolean(edge), (el) => el.child(ring(edge, 1, 10)))
-      .when(this.cursor === c.id, (el) => el.child(ring(k.accent, 2, 10)));
+      .when(Boolean(edge), (el) => el.child(ring(edge, 1, 9)))
+      .when(this.cursor === c.id, (el) => el.child(ring(k.foreground, 2, 9)));
   }
 
   head(id, tabs, v) {
     const { k, groups } = v, g = groups[id], hue = groupHue(k, g.color);
     const needs = tabs.some((c) => failed(c, v.ps, v.words) === "blocked"), done = tabs.filter((c) => c.status === "done").length;
     return h_flex().id(`column-fold-${id}`).relative().h(COLUMN.head).flex_none().pl(8).pr(10).gap(8).items_center().rounded(9)
-      .text_color(k.label).hover((s) => s.bg(k.selected).text_color(k.tile_text))
+      .text_color(k.muted).hover((s) => s.bg(k.hover).text_color(k.foreground))
       .on_mouse_down("left", (e, cx) => this.pressed(e, { group: id }, slotKey.before(id), cx))
       .on_mouse_up("left", (_e, cx) => this.up(cx, () => setShared("tab.groups", { ...groups, [id]: { ...g, folded: !g.folded } })))
       .on_mouse_down("right", () => this.menu({ group: id }))
       .child(svg(`mods/workspace-chrome/icons/chevron-${g.folded ? "right" : "down"}.svg`).size(12).flex_none())
-      .child(div().min_w(0).truncate().text_size(13.5).font_semibold().text_color(hue.text).child(g.name || "Group"))
+      .child(div().min_w(0).truncate().text_size(13).font_semibold().text_color(hue.text).child(g.name || "Group"))
       .child(div().flex_none().font_family(MONO).text_size(11).child(String(tabs.length)))
       .child(div().flex_1())
-      .when(needs, (el) => el.child(div().size(7).flex_none().rounded(999).bg(k.status.blocked.dot)))
+      .when(needs, (el) => el.child(div().size(6).flex_none().rounded(3).bg(k.status.blocked.dot)))
       .child(div().flex_none().font_family(MONO).text_size(10.5).child(`${done}/${tabs.length}`))
-      .when(this.cursor === groupStop(id), (el) => el.child(ring(k.accent, 2, 9)));
+      .when(this.cursor === groupStop(id), (el) => el.child(ring(k.foreground, 2, 9)));
   }
 
   // A row under a group's name. It stays mounted when folded, at no height, so a fold slides shut
@@ -312,13 +324,12 @@ export default class TabsColumn extends View {
     const carried = v.list.filter((c) => d.moving.tabs?.includes(c.id)), { sections } = columnRuns(v.list, v.groups);
     const inGroup = (c) => sections.some((x) => x.tabs.includes(c));
     const group = d.moving.group, tabs = group ? v.list.filter((c) => v.groups[group].tabs.includes(c.id)) : [];
-    return v_flex().id(`ghost-${d.n}`).absolute().left(INSET).right(INSET).top(y - this.rootY).gap(COLUMN.rowGap).rounded(10)
+    return v_flex().id(`ghost-${d.n}`).absolute().left(INSET).right(INSET).top(y - this.rootY).gap(COLUMN.rowGap).rounded(9)
       .opacity(d.landing && d.slot.fold ? 0 : d.far ? 0.5 : 1)
       .spring("top", d.landing ? SETTLE : HELD).transition("opacity", 140)
-      .when(Boolean(group), (el) => el.bg(k.row_dragging).shadow_2xl()
+      .when(Boolean(group), (el) => el.bg(k.pill).shadow_md()
         .child(this.head(group, tabs, v))
-        .children(shownIn(v.groups[group] ?? {}, tabs).map((c) => this.row(c, v, true, "group")))
-        .child(ring(k.row_ring, 1, 10)))
+        .children(shownIn(v.groups[group] ?? {}, tabs).map((c) => this.row(c, v, true, "group"))))
       .when(Boolean(d.moving.tabs), (el) => el.children(carried.map((c) => this.row(c, v, inGroup(c), "row"))));
   }
 
@@ -330,8 +341,10 @@ export default class TabsColumn extends View {
     const v = { k, groups, colors: shared("tab.colors") ?? {}, contexts: shared("agents.contexts") ?? {}, space, list, picks, ps: panes(), words: new Map(terminals().map((x) => [x.address, x.status])), now: Date.now() };
     const { loose, sections } = columnRuns(list, groups), going = d?.moving.tabs ?? [];
     const stay = loose.filter((c) => !going.includes(c.id)), shown = sections.filter((c) => c.group !== d?.moving.group);
-    const tool = (id, icon, action, on = false) => h_flex().id(id).size(32).flex_none().items_center().justify_center().rounded(9).text_color(on ? k.foreground : k.muted).hover((s) => s.bg(k.hover_strong).text_color(k.foreground)).on_mouse_down("left", (e) => { this.toolAt = e.bounds; this.toolDown = Date.now(); }).on_click(() => { if (!reopening(shared("popup.closed"), id, this.toolDown)) action(); }).child(svg(icon).size(16));
-    return v_flex().id("tabs-column").relative().size_full().min_h(0).rounded(14).overflow_hidden().bg(k.surface).text_color(k.foreground).text_size(13)
+    // The panel header's 28 px icon buttons. A press notes where it is, for the menu to hang under.
+    const tool = (id, icon, label, action, on = false) => iconButton(k, id, icon, { size: 28, active: on, label, onClick: () => { if (!reopening(shared("popup.closed"), id, this.toolDown)) action(); } })
+      .on_mouse_down("left", (e) => { this.toolAt = e.bounds; this.toolDown = Date.now(); });
+    return v_flex().id("tabs-column").relative().size_full().min_h(0).rounded(16).overflow_hidden().bg(k.surface).text_color(k.foreground).text_size(13)
       .on_size_change((size) => { this.rootH = size.height / settings().zoom; })
       // Only while a press or a drag is on (pressed() draws once to put it on): plain moves need
       // nothing from here, and at a mouse's rate each would be a call in.
@@ -341,12 +354,12 @@ export default class TabsColumn extends View {
       // Holds the keyboard without being a thing to click: a click here must leave it with the terminal.
       .child(div().id("column-keys").absolute().size(0).track_focus(this.keys).on_key_down((e, cx) => this.key(e, v, cx)))
       .child(h_flex().h(HEADER).flex_none().pl(18).pr(10).gap(8).items_center()
-        .child(div().flex_none().text_size(15).font_medium().child("Tabs"))
-        .child(div().flex_none().font_family(MONO).text_size(11).text_color(k.label).child(String(list.length)))
+        .child(div().flex_none().text_size(14).font_semibold().child("Tabs"))
+        .child(div().flex_none().font_family(MONO).text_size(11).text_color(k.muted).child(String(list.length)))
         .child(div().flex_1())
         .child(h_flex().flex_none().gap(2).items_center()
-          .child(tool("column-group", "mods/workspace-chrome/icons/heroicons/square-3-stack-3d.svg", () => active && this.group(picks), picks.length > 1))
-          .child(tool("column-new", "mods/workspace-chrome/icons/heroicons/plus.svg", () => openOverlay({ mod: "new-menu", kind: "popup", at: this.under(250), width: 250, height: 512, props: { from: "column-new" } })))))
+          .child(tool("column-group", "mods/workspace-chrome/icons/heroicons/square-3-stack-3d.svg", "Group tabs", () => active && this.group(picks), picks.length > 1))
+          .child(tool("column-new", "mods/workspace-chrome/icons/heroicons/plus.svg", "New tab", () => openOverlay({ mod: "new-menu", kind: "popup", at: this.under(280), width: 280, height: 512, props: { from: "column-new" } })))))
       .child(v_flex().id("column-list").flex_1().min_h(0).gap(COLUMN.gap).px(INSET).pb(12).overflow_y_scrollbar()
         .when(stay.length > 0 || Boolean(d?.moving.tabs), (el) => el.child(v_flex().flex_none().gap(COLUMN.rowGap)
           // With no loose tabs there's no section yet: nothing shifts until a row heads here.

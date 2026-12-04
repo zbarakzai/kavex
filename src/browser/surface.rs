@@ -2,11 +2,52 @@ use super::{DEVTOOLS_SUFFIX, Frame, MAX_CSS_HEIGHT, MAX_CSS_WIDTH, Rect, Session
 use gpui::{prelude::*, *};
 use serde_json::{Value, json};
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
+    collections::HashMap,
     ops::Range,
     rc::Rc,
     sync::{Arc, atomic::Ordering::Relaxed},
 };
+
+#[derive(Default)]
+struct LabelCache {
+    color: Option<Hsla>,
+    hover: Option<(String, ShapedLine)>,
+    pins: HashMap<u64, ShapedLine>,
+}
+
+impl LabelCache {
+    fn sync_color(&mut self, color: Hsla) {
+        if self.color != Some(color) {
+            self.color = Some(color);
+            self.hover = None;
+            self.pins.clear();
+        }
+    }
+
+    fn hover_line(&mut self, text: &str, color: Hsla, window: &Window) -> &ShapedLine {
+        self.sync_color(color);
+        let matches = self
+            .hover
+            .as_ref()
+            .is_some_and(|(cached, _)| cached == text);
+        if !matches {
+            let line = label_line(text.to_owned(), px(11.), color, window);
+            self.hover = Some((text.to_owned(), line));
+        }
+        &self.hover.as_ref().unwrap().1
+    }
+
+    fn pin_line(&mut self, number: u64, color: Hsla, window: &Window) -> &ShapedLine {
+        self.sync_color(color);
+        if self.pins.len() >= 128 && !self.pins.contains_key(&number) {
+            self.pins.clear();
+        }
+        self.pins
+            .entry(number)
+            .or_insert_with(|| label_line(number.to_string(), px(11.), color, window))
+    }
+}
 
 pub(super) struct Surface {
     session: Arc<Session>,
@@ -15,6 +56,9 @@ pub(super) struct Surface {
     focus: FocusHandle,
     marked: String,
     target: Rc<Cell<Option<(Bounds<Pixels>, Bounds<Pixels>, Viewport)>>>,
+    labels: Rc<RefCell<LabelCache>>,
+    cached_ink: Option<(Rc<crate::settings::Theme>, Ink)>,
+    last_move: Option<(u32, u32, Option<MouseButton>, Modifiers, (u32, u32))>,
     device_size: Option<(u32, u32)>,
     drag: Option<(Point<f32>, Point<f32>)>,
     inspect_press: Option<Point<f32>>,
@@ -23,6 +67,39 @@ pub(super) struct Surface {
     in_page: bool,
     browsing: bool,
     was_inspecting: bool,
+}
+
+/// The overlay's colours, read from the theme's inspect tokens on every render so light and dark
+/// both follow it. Themes without those tokens stand in as the mods' look.js does: the accent for
+/// outlines and labels, ansi4 for regions.
+#[derive(Clone, Copy)]
+struct Ink {
+    hover: Hsla,
+    selected: Hsla,
+    fill: Hsla,
+    label: Hsla,
+    label_text: Hsla,
+    region: Hsla,
+    stage: Hsla,
+    frame: Hsla,
+}
+
+impl Ink {
+    fn from_theme(theme: &crate::settings::Theme) -> Self {
+        let get = |name: &str| theme.get(name).and_then(|value| crate::settings::parse_hex(value));
+        let accent = get("accent").unwrap_or_else(|| rgb(0x8f7bff).into());
+        let token = |name: &str, fallback: Hsla| get(name).unwrap_or(fallback);
+        Self {
+            hover: token("inspect_hover_outline", accent),
+            selected: token("inspect_selected_outline", accent),
+            fill: token("inspect_fill", accent.opacity(0.16)),
+            label: token("inspect_label_bg", accent),
+            label_text: token("inspect_label_text", get("accent_foreground").unwrap_or_else(white)),
+            region: token("inspect_region", get("ansi4").unwrap_or(accent)),
+            stage: get("well").or_else(|| get("canvas")).unwrap_or_else(black),
+            frame: get("hover_strong").or_else(|| get("border")).unwrap_or(accent),
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -309,6 +386,9 @@ impl Highlight {
         page: Bounds<Pixels>,
         viewport: Viewport,
     ) -> Option<Badge> {
+        if self.pins.is_empty() && self.selected.is_empty() {
+            return None;
+        }
         self.badges(page, viewport)
             .into_iter()
             .find(|(_, _, bounds)| bounds.contains(&position))
@@ -352,6 +432,9 @@ impl Surface {
             focus: cx.focus_handle(),
             marked: String::new(),
             target: Default::default(),
+            labels: Default::default(),
+            cached_ink: None,
+            last_move: None,
             device_size: None,
             drag: None,
             inspect_press: None,
@@ -472,6 +555,18 @@ impl Surface {
         true
     }
 
+    fn ink(&mut self) -> Ink {
+        let theme = crate::settings::theme();
+        if let Some((cached, ink)) = &self.cached_ink
+            && Rc::ptr_eq(cached, &theme)
+        {
+            return *ink;
+        }
+        let ink = Ink::from_theme(&theme);
+        self.cached_ink = Some((theme, ink));
+        ink
+    }
+
     fn pointer(
         &mut self,
         kind: &str,
@@ -493,6 +588,21 @@ impl Surface {
             }
         }
         let point = surface_point(position, bounds, viewport);
+        if kind == "move" {
+            let key = (
+                point.x.to_bits(),
+                point.y.to_bits(),
+                button,
+                state,
+                (viewport.width, viewport.height),
+            );
+            if self.last_move == Some(key) {
+                return;
+            }
+            self.last_move = Some(key);
+        } else {
+            self.last_move = None;
+        }
         let mut params = json!({
             "kind":kind,"x":point.x,"y":point.y,"modifiers":modifiers(state),"count":click_count,
             "viewport":{"width":viewport.width,"height":viewport.height},
@@ -515,6 +625,7 @@ impl Surface {
     }
 
     fn leave_page(&mut self) {
+        self.last_move = None;
         if std::mem::take(&mut self.in_page) {
             if !self.dock {
                 self.session.highlight.lock().unwrap().hover = None;
@@ -632,7 +743,10 @@ impl Render for Surface {
         let entity = cx.entity();
         let selecting_region = !dock && self.session.region.load(Relaxed);
         let inspecting = !dock && self.session.inspecting();
+        let ink = self.ink();
+        let labels = self.labels.clone();
         if inspecting && !self.was_inspecting && !selecting_region {
+            self.last_move = None;
             self.pointer(
                 "move",
                 window.mouse_position(),
@@ -671,7 +785,7 @@ impl Render for Surface {
             .id(SharedString::from(key))
             .size_full()
             .overflow_hidden()
-            .bg(rgb(0x14161a))
+            .bg(ink.stage)
             .track_focus(&self.focus)
             .key_context("Browser")
             .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
@@ -971,11 +1085,19 @@ impl Render for Surface {
                     if clip.is_empty() {
                         return;
                     }
+                    if device_size.is_some() {
+                        // The emulated device sits in a 1 px frame on the stage.
+                        let ring = Bounds::new(
+                            fit.origin - point(px(1.), px(1.)),
+                            size(fit.size.width + px(2.), fit.size.height + px(2.)),
+                        );
+                        window.paint_quad(quad(ring, px(0.), rgba(0), px(1.), ink.frame, BorderStyle::Solid));
+                    }
                     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
                         if let Some(frame) = &frame {
                             let _ = window.paint_image(
                                 clip,
-                                fit,
+                                crisp(fit, frame.image.size(0), window.scale_factor()),
                                 Corners::default(),
                                 frame.image.clone(),
                                 0,
@@ -983,7 +1105,7 @@ impl Render for Surface {
                             );
                             if rulers {
                                 let guides = paint_session.ruler_guides.lock().unwrap();
-                                paint_rulers(fit, clip, viewport, frame.visual_scale, &guides, window, cx);
+                                paint_rulers(fit, clip, viewport, frame.visual_scale, &guides, ink.region, window, cx);
                             }
                         }
                         if let Some(rect) = region {
@@ -992,9 +1114,9 @@ impl Render for Surface {
                                 window.paint_quad(quad(
                                     highlight,
                                     px(0.),
-                                    rgba(0x2587ff25),
-                                    px(2.),
-                                    rgb(0x2587ff),
+                                    ink.region.opacity(0.16),
+                                    px(1.5),
+                                    ink.region,
                                     BorderStyle::Solid,
                                 ));
                             }
@@ -1005,7 +1127,7 @@ impl Render for Surface {
                                 .iter()
                                 .filter(|target| matches_viewport(target.viewport, viewport))
                             {
-                                paint_highlight(target, true, fit, viewport, window);
+                                paint_highlight(target, true, fit, viewport, ink, window);
                             }
                             if let Some(hover) = highlight
                                 .hover
@@ -1018,12 +1140,16 @@ impl Render for Surface {
                                     .iter()
                                     .any(|target| target.same_element(hover));
                                 if !already_outlined {
-                                    paint_highlight(hover, false, fit, viewport, window);
+                                    paint_highlight(hover, false, fit, viewport, ink, window);
                                 }
-                                paint_hover_label(hover, fit, viewport, window, cx);
+                                paint_hover_label(hover, fit, viewport, ink, &mut labels.borrow_mut(), window, cx);
                             }
-                            for (_, number, badge) in highlight.badges(fit, viewport) {
-                                paint_pin(number, badge, window, cx);
+                            let badges = highlight.badges(fit, viewport);
+                            if !badges.is_empty() {
+                                let mut cache = labels.borrow_mut();
+                                for (_, number, badge) in badges {
+                                    paint_pin(number, badge, ink, &mut cache, window, cx);
+                                }
                             }
                         }
                         if focused && !inspecting && !selecting_region {
@@ -1039,6 +1165,21 @@ impl Render for Surface {
             .size_full(),
         )
     }
+}
+
+/// Where to draw a page frame inside `fit`. A frame made for this display is drawn at its own
+/// pixel size on whole device pixels: `fit` follows the panel, so it's often a fraction of a
+/// pixel off the frame (a 1.5x display halves pixels), and resampling by even that much reads as
+/// blurry text. Frames of another density (the quick CSS-resolution preview, a frame from before
+/// a resize, a zoomed device) are stretched over `fit`, as before.
+fn crisp(fit: Bounds<Pixels>, image: Size<DevicePixels>, scale: f32) -> Bounds<Pixels> {
+    let natural = size(px(image.width.0 as f32 / scale), px(image.height.0 as f32 / scale));
+    let near = |a: Pixels, b: Pixels| (f32::from(a) - f32::from(b)).abs() <= 1.;
+    if scale <= 0. || !near(natural.width, fit.size.width) || !near(natural.height, fit.size.height) {
+        return fit;
+    }
+    let snap = |at: Pixels| px((f32::from(at) * scale).round() / scale);
+    Bounds::new(point(snap(fit.origin.x), snap(fit.origin.y)), natural)
 }
 
 fn contained(bounds: Bounds<Pixels>, width: f32, height: f32) -> Bounds<Pixels> {
@@ -1096,8 +1237,9 @@ fn surface_point(position: Point<Pixels>, page: Bounds<Pixels>, viewport: Viewpo
     )
 }
 
+// A tick every 10 CSS px; every 100th is labelled.
 fn ruler_ticks(limit: u32, length: Pixels) -> impl Iterator<Item = (u32, Pixels, bool)> {
-    (5..limit).step_by(5).map(move |css| (css, length * (css as f32 / limit as f32), css % 100 == 0))
+    (10..limit).step_by(10).map(move |css| (css, length * (css as f32 / limit as f32), css % 100 == 0))
 }
 
 fn ruler_point(
@@ -1156,20 +1298,29 @@ fn left_ruler_label(css: u32, tick: Pixels, zoom: f32) -> (Bounds<Pixels>, Strin
     (bounds, svg)
 }
 
+// The rulers are paper laid on the page itself, so they keep the board's light paper and grey ink
+// under every app theme.
+const RULER_PAPER: u32 = 0xffffffe6;
+const RULER_TICK: u32 = 0x9ca3afff;
+const RULER_LABEL: u32 = 0x4b5563ff;
+
+#[allow(clippy::too_many_arguments)]
 fn paint_rulers(
     page: Bounds<Pixels>,
     clip: Bounds<Pixels>,
     viewport: Viewport,
     visual_scale: f32,
     guides: &RulerGuides,
+    guide_color: Hsla,
     window: &mut Window,
     cx: &mut App,
 ) {
     let zoom = f32::from(page.size.width) / viewport.width as f32 * visual_scale;
     let band = px(12. * zoom);
     let origin = page.origin;
-    let ink = rgba(0x343b46d9);
-    let paper = rgba(0xffffffe6);
+    let ink = rgba(RULER_TICK);
+    let text = rgba(RULER_LABEL);
+    let paper = rgba(RULER_PAPER);
     paint_filled(Bounds::new(origin, size(clip.size.width, band)), paper, window);
     let left_strip = Bounds::new(
         origin + point(px(0.), band),
@@ -1182,14 +1333,14 @@ fn paint_rulers(
     ] {
         let limit = (f32::from(visible) / zoom).ceil() as u32;
         for (css, at, major) in ruler_ticks(limit, px(limit as f32 * zoom)) {
-            let tick = px((if major { 10. } else if css % 50 == 0 { 7. } else { 4. }) * zoom);
+            let tick = px((if major { 10. } else { 5. }) * zoom);
             let stroke = px(zoom.clamp(0.5, 1.));
             let (offset, tick_size) = if horizontal { (point(at, px(0.)), size(stroke, tick)) }
                 else { (point(px(0.), at), size(tick, stroke)) };
             paint_filled(Bounds::new(origin + offset, tick_size), ink, window);
             if major && horizontal {
                 let font_size = px((8. * zoom).max(3.));
-                let label = colored_label_line(css.to_string(), font_size, ink.into(), window);
+                let label = colored_label_line(css.to_string(), font_size, text.into(), window);
                 let inset = point(at + px(2. * zoom), px(2. * zoom));
                 let _ = label.paint(origin + inset, font_size, TextAlign::Left, None, window, cx);
             } else if major {
@@ -1201,7 +1352,7 @@ fn paint_rulers(
                         format!("browser/left-ruler/{css}").into(),
                         Some(svg.as_bytes()),
                         TransformationMatrix::unit(),
-                        ink.into(),
+                        text.into(),
                         cx,
                     );
                 });
@@ -1212,15 +1363,14 @@ fn paint_rulers(
             if at >= visible {
                 continue;
             }
-            let color = rgb(0x1873b7);
             let (offset, length) = if horizontal {
                 (point(at, band), size(px(1.), clip.size.height))
             } else {
                 (point(band, at), size(clip.size.width, px(1.)))
             };
-            paint_filled(Bounds::new(origin + offset, length), color.into(), window);
+            paint_filled(Bounds::new(origin + offset, length), guide_color.into(), window);
             let font_size = px((9. * zoom).clamp(7., 14.));
-            let label = colored_label_line(format!("{css:.0} px"), font_size, color.into(), window);
+            let label = colored_label_line(format!("{css:.0} px"), font_size, guide_color, window);
             let _ = label.paint(origin + offset + point(px(2.), px(2.)), font_size, TextAlign::Left, None, window, cx);
         }
     }
@@ -1235,19 +1385,22 @@ fn project(rect: Rect, bounds: Bounds<Pixels>, viewport: Viewport) -> Bounds<Pix
     )
 }
 
+const LABEL_HEIGHT: f32 = 19.;
+
+// The element's name sits above its right edge, or below it near the top of the page.
 fn label_bounds(
     target: Bounds<Pixels>,
     page: Bounds<Pixels>,
     text_width: Pixels,
 ) -> Bounds<Pixels> {
-    let height = px(17.);
-    let width = (text_width + px(10.)).min(page.size.width);
-    let x = target.left().min(page.right() - width).max(page.left());
-    let above = target.top() - height - px(3.);
+    let height = px(LABEL_HEIGHT);
+    let width = (text_width + px(16.)).min(page.size.width);
+    let x = (target.right() - width).min(page.right() - width).max(page.left());
+    let above = target.top() - height - px(4.);
     let y = if above >= page.top() {
         above
     } else {
-        target.bottom() + px(3.)
+        target.bottom() + px(4.)
     };
     Bounds::new(
         point(x, y.min(page.bottom() - height).max(page.top())),
@@ -1255,13 +1408,12 @@ fn label_bounds(
     )
 }
 
-const ANNOTATION_BLUE: u32 = 0x3894d5;
-
 fn paint_highlight(
     target: &Target,
     selected: bool,
     page: Bounds<Pixels>,
     viewport: Viewport,
+    ink: Ink,
     window: &mut Window,
 ) {
     let outline = project(target.rect, page, viewport);
@@ -1273,21 +1425,25 @@ fn paint_highlight(
     window.paint_quad(quad(
         outline,
         px(0.),
-        rgba(0),
+        ink.fill,
         px(if selected { 2. } else { 1. }),
-        rgb(ANNOTATION_BLUE),
+        if selected { ink.selected } else { ink.hover },
         BorderStyle::Solid,
     ));
 }
 
-fn label_line(text: String, font_size: Pixels, window: &Window) -> ShapedLine {
-    colored_label_line(text, font_size, rgb(0xffffff).into(), window)
+fn label_line(text: String, font_size: Pixels, color: Hsla, window: &Window) -> ShapedLine {
+    weighted_label_line(text, font_size, color, FontWeight::MEDIUM, window)
 }
 
 fn colored_label_line(text: String, font_size: Pixels, color: Hsla, window: &Window) -> ShapedLine {
+    weighted_label_line(text, font_size, color, FontWeight::NORMAL, window)
+}
+
+fn weighted_label_line(text: String, font_size: Pixels, color: Hsla, weight: FontWeight, window: &Window) -> ShapedLine {
     let run = TextRun {
         len: text.len(),
-        font: font("Geist Mono"),
+        font: Font { weight, ..font("JetBrains Mono") },
         color,
         background_color: None,
         underline: None,
@@ -1302,30 +1458,32 @@ fn paint_hover_label(
     target: &Target,
     page: Bounds<Pixels>,
     viewport: Viewport,
+    ink: Ink,
+    cache: &mut LabelCache,
     window: &mut Window,
     cx: &mut App,
 ) {
     let visible = project(target.rect, page, viewport).intersect(&page);
     if visible.is_empty()
         || target.label.is_empty()
-        || page.size.height < px(17.)
+        || page.size.height < px(LABEL_HEIGHT)
         || page.size.width < px(24.)
     {
         return;
     }
-    let line = label_line(target.label.clone(), px(10.), window);
+    let line = cache.hover_line(&target.label, ink.label_text, window);
     let badge = label_bounds(visible, page, line.width);
     window.paint_quad(quad(
         badge,
-        px(3.),
-        rgb(0x226ca3),
+        px(6.),
+        ink.label,
         px(0.),
-        rgb(0x226ca3),
+        ink.label,
         BorderStyle::Solid,
     ));
     let inset = Bounds::new(
-        badge.origin + point(px(5.), px(0.)),
-        size(badge.size.width - px(10.), badge.size.height),
+        badge.origin + point(px(8.), px(0.)),
+        size(badge.size.width - px(16.), badge.size.height),
     );
     window.with_content_mask(Some(ContentMask { bounds: inset }), |window| {
         let _ = line.paint(
@@ -1339,16 +1497,24 @@ fn paint_hover_label(
     });
 }
 
-fn paint_pin(number: u64, bounds: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
+// Queued notes' numbers: the label's colours in a ringed circle.
+fn paint_pin(
+    number: u64,
+    bounds: Bounds<Pixels>,
+    ink: Ink,
+    cache: &mut LabelCache,
+    window: &mut Window,
+    cx: &mut App,
+) {
     window.paint_quad(quad(
         bounds,
         px(11.5),
-        rgb(ANNOTATION_BLUE),
+        ink.label,
         px(2.),
-        rgb(0xffffff),
+        ink.label_text,
         BorderStyle::Solid,
     ));
-    let line = label_line(number.to_string(), px(11.), window);
+    let line = cache.pin_line(number, ink.label_text, window);
     let origin = bounds.origin + point((bounds.size.width - line.width) / 2., px(0.));
     let _ = line.paint(
         origin,
@@ -1461,6 +1627,23 @@ mod tests {
     };
     use gpui::{Bounds, Keystroke, point, px, size};
     use serde_json::json;
+
+    #[test]
+    fn a_frame_made_for_the_display_is_drawn_pixel_for_pixel() {
+        use gpui::{DevicePixels, Pixels};
+        // An 861 x 866 CSS page in a panel 860.67 x 865.66 px across, on a 1.5x display.
+        let fit = Bounds::new(point(px(828.), px(134.834)), size(px(860.667), px(865.665)));
+        let drawn = super::crisp(fit, size(DevicePixels(1292), DevicePixels(1299)), 1.5);
+        let device = |at: Pixels| f32::from(at) * 1.5;
+        for edge in [drawn.origin.x, drawn.origin.y] {
+            assert!((device(edge) - device(edge).round()).abs() < 1e-3, "{edge:?} is between device pixels");
+        }
+        assert!((device(drawn.size.width) - 1292.).abs() < 1e-3 && (device(drawn.size.height) - 1299.).abs() < 1e-3);
+        assert!((drawn.origin.y - fit.origin.y).abs() < px(0.5));
+
+        // The quick preview is CSS-resolution (1x): it still fills the page.
+        assert_eq!(super::crisp(fit, size(DevicePixels(861), DevicePixels(866)), 1.5), fit);
+    }
 
     #[test]
     fn devtools_shortcuts_match_native_guest_keys() {
@@ -1582,12 +1765,17 @@ mod tests {
         let target = Bounds::new(point(px(100.), px(22.)), size(px(8.), px(16.)));
         assert_eq!(
             label_bounds(target, page, px(28.)).origin,
-            point(px(72.), px(41.))
+            point(px(64.), px(42.))
         );
         let target = Bounds::new(point(px(28.), px(80.)), size(px(40.), px(30.)));
         assert_eq!(
             label_bounds(target, page, px(28.)).origin,
-            point(px(28.), px(60.))
+            point(px(24.), px(57.))
+        );
+        let target = Bounds::new(point(px(12.), px(80.)), size(px(20.), px(30.)));
+        assert_eq!(
+            label_bounds(target, page, px(28.)).origin,
+            point(px(10.), px(57.))
         );
     }
 

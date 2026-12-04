@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { beforeEach, expect, mock, test } from "bun:test";
 
 type Agent = { key: string; name: string; run: string[]; installed: boolean };
@@ -33,10 +34,12 @@ function element() {
   return node;
 }
 
+// The menu draws with the kavex theme's tokens.
+const colors = JSON.parse(readFileSync(new URL("../defaults/themes/kavex.json", import.meta.url), "utf8")).colors;
 mock.module("gpui-kit", () => ({ View: class {}, div: element, svg: element, image: element }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element }));
 mock.module("herdr", () => ({
-  theme: () => ({}), spaces: () => [{ id: "s", active: true, machine }], panes: () => [],
+  theme: () => colors, spaces: () => [{ id: "s", active: true, machine }], panes: () => [],
   machines: () => [{ name: machine, layout: online ? "ready" : "unavailable" }],
   knownAgents: ({ on }: { on: string | null }) => new Promise<Agent[]>((resolve) => lookups.push({ on, resolve })),
   run: (command: string, args: unknown) => launches.push({ command, args }),

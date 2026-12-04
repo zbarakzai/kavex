@@ -445,3 +445,65 @@ export default class extends View {
     visual.run_until_parked();
     assert!(events.borrow().iter().any(|event| event == "click"), "{:?}", events.borrow());
 }
+
+#[gpui::test]
+fn ctrl_a_in_a_mod_text_field_selects_all_of_it_with_kavex_keys_installed(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let keys = crate::keys::parse(include_str!("../../defaults/keys.json")).unwrap();
+    cx.update(|cx| crate::keys::install(keys, cx));
+    let fixture = Fixture::new(r#"
+import { View, div } from "gpui-kit";
+import { Input, InputState } from "gpui-base";
+import { note } from "fixture";
+export default class extends View {
+  init() {
+    this.address = InputState.new({ value: "https://www.google.com/" });
+    this.address.on("change", () => note(this.address.value()));
+    this.address.focus();
+  }
+  render() { return div().size_full().child(Input.new(this.address).w_full().h(28)); }
+}"#);
+    let values = Rc::new(RefCell::new(Vec::new()));
+    let calls = values.clone();
+    gpui_shell::policy::set_default(Policy::new().with_host_module(
+        HostModule::new("fixture").function("note", move |a| {
+            calls.borrow_mut().push(a.string(0)?.to_string());
+            Ok(HostValue::Null)
+        })
+    ).unwrap());
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let window = cx.add_window(|window, cx| Mounted(runtime.try_load(&fixture.0, window, cx).unwrap()));
+    let mut visual = VisualTestContext::from_window(*window.deref(), cx);
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    visual.run_until_parked();
+    visual.simulate_keystrokes(if cfg!(target_os = "macos") { "cmd-a" } else { "ctrl-a" });
+    visual.simulate_input("x");
+    visual.update(|window, cx| window.draw(cx).clear(cx));
+    visual.run_until_parked();
+    assert_eq!(values.borrow().last().map(String::as_str), Some("x"), "typed after select-all: {:?}", values.borrow());
+}
+
+#[gpui::test]
+fn a_text_fields_selection_is_the_accent_and_shows_on_the_field(cx: &mut TestAppContext) {
+    use crate::settings::{Appearance, Person, Settings};
+    cx.update(|cx| {
+        gpui_shell::init(cx);
+        for (appearance, dark) in [(Appearance::Light, false), (Appearance::Dark, true)] {
+            let person = Person { appearance, ..Person::default() };
+            crate::settings::set(Settings::compose(&person, &crate::layout::Look::default(), dark));
+            super::apply_theme(cx);
+            let theme = crate::settings::theme();
+            let color = |key: &str| -> gpui::Hsla { gpui::Rgba::try_from(theme[key].as_str()).unwrap().into() };
+            let (accent, well) = (color("accent"), color("well"));
+            let selection = gpui_base::Theme::global(cx).tokens.colors.selection;
+            assert_eq!((selection.h, selection.s, selection.l), (accent.h, accent.s, accent.l), "the accent's hue ({appearance:?})");
+            assert!(selection.a > 0.2 && selection.a < 0.6, "translucent, so the text still reads: {selection:?}");
+            // Laid over the address field, it must differ plainly from the field itself.
+            let (over, under) = (gpui::Rgba::from(selection), gpui::Rgba::from(well));
+            let mix = |a: f32, b: f32| a * over.a + b * (1. - over.a);
+            let shown = [mix(over.r, under.r), mix(over.g, under.g), mix(over.b, under.b)];
+            let apart = shown.iter().zip([under.r, under.g, under.b]).map(|(a, b)| (a - b).abs()).fold(0., f32::max);
+            assert!(apart > 0.1, "{appearance:?}: a selection {shown:?} on the field {under:?} can't be seen");
+        }
+    });
+}

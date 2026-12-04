@@ -1,10 +1,21 @@
-import { View, div, svg, image } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { h_flex, HoverCard } from "gpui-base";
-import { spaces, panes, terminals, machines, knownAgents, run, openOverlay, closeOverlay, theme, window, shared, setShared, layout, settings, nextCommand, home as homeFolder } from "herdr";
+import { spaces, panes, terminals, focused, machines, knownAgents, run, openOverlay, closeOverlay, theme, window, shared, setShared, layout, settings, nextCommand, home as homeFolder } from "herdr";
 import { GAP, HUES, INNER, away, clicked, columnOrder, failed, gathered, groupOf, home, labeled, landed, moves, nearest, nextColor, pruned, reopening, runs, shows, slotKey, slots } from "./groups.js";
-import { look, groupHue, tabHue, spaced, MONO } from "./look.js";
+import { look, groupHue, tabHue, agentLogo, iconButton, soft, MONO } from "./look.js";
 import { loader } from "./loader.js";
 import { windowButtons } from "./window-buttons.js";
+
+// Keep browser ownership aligned with the native visible agent block, including
+// layouts whose shown agent has no pane in the selected model tab.
+const showsAgent = node => {
+  if (!node || node.hidden) return false;
+  if (node.content?.agent) return true;
+  const children = node.children ?? [];
+  return node.type === "stack"
+    ? showsAgent(children.find(child => child.id === node.active && !child.hidden) ?? children.find(child => !child.hidden))
+    : children.some(showsAgent);
+};
 
 // The first node with each of these ids, from one walk of the layout (a walk per id cost as much again).
 function find(root, ids) {
@@ -21,22 +32,23 @@ function find(root, ids) {
 const tabState = () => ({ groups: shared("tab.groups") ?? {}, colors: shared("tab.colors") ?? {} });
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 const machineOf = (id) => (id.includes("/") ? id.split("/")[0] : null);
-const TOP = 5, CHIP = 34; // the bar's top padding, which levels it with the window buttons, and a chip's height
+// The bar's top padding, a chip's height, and the bar's sides: the 38 px block is 8 over a 30 px
+// chip, and the panes' own padding below makes the 6 under it.
+const TOP = 8, CHIP = 30, SIDE = 10;
 const TOOL_BUTTON = 28;
 const PANELS = [
   ["files", "Files", "heroicons/folder"],
   ["changes", "Changes", "git-branch-outline"],
   ["browser", "Browser", "heroicons/globe-alt"],
 ];
+// The statuses a tab marks with a dot at its icon's corner; working spins round the icon instead.
+const DOTTED = new Set(["blocked", "done", "failed"]);
 
 function toolbarTooltip(id, label, button, k) {
-  // Align the right edges so a label in the corner can extend inward while its arrow stays centered.
+  // Right edges aligned, so a label in the corner extends inward.
   return HoverCard.new(`kavex-chrome-tooltip-${id}`).anchor("top_right").open_delay(300).close_delay(0).trigger(button)
-    .content(div().role("tooltip").mt(4).flex().flex_col().items_end()
-      .child(svg("mods/workspace-chrome/icons/tooltip-up.svg").w(10).h(5).mr((TOOL_BUTTON - 10) / 2)
-        .flex_none().text_color(k.input))
-      .child(div().px(8).py(4).rounded(6).bg(k.canvas).border_1().border_color(k.input)
-        .text_color(k.foreground).text_size(12).whitespace_nowrap().child(label)));
+    .content(div().role("tooltip").mt(6).px(10).py(6).rounded(9).bg(k.pill).shadow_sm()
+      .text_color(k.foreground).text_size(12).whitespace_nowrap().child(label));
 }
 // How a dragged tab moves. Native springs: `response` in ms, 1 `damping` has no overshoot.
 const SLIDE = { response: 150, damping: 1 }; // room opening and shutting: slower, and rooms pile up on a quick back and forth
@@ -57,6 +69,7 @@ export default class Tabs extends View {
     this.away = new Set(); // the tabs a fold put away at the last look
     this.hold = 0; // until our own moves land, a split group isn't one to mend
     this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
+    this.browserPanels = JSON.parse(localStorage.getItem("browser.panels") ?? "{}");
     cx.spawn(async (cx) => {
       for (;;) {
         this.command(await nextCommand(), cx);
@@ -139,7 +152,7 @@ export default class Tabs extends View {
   }
 
   menu(p, kind = "popup") {
-    openOverlay({ mod: "tab-menu", kind, width: 236, height: 440, props: p });
+    openOverlay({ mod: "tab-menu", kind, width: 270, height: 440, props: p });
   }
 
   group(tabs, kind) {
@@ -267,11 +280,12 @@ export default class Tabs extends View {
     const rest = TOP;
     const left = this.rootX + this.padding, right = left + this.stripW;
     const x = d.landing ? d.slot.x + d.stripX : Math.max(left, Math.min(d.x - d.grab, right - d.size));
-    return h_flex().id(`ghost-${d.n}`).absolute().left(x - this.rootX).top(d.lifted && !d.landing ? rest - 2 : rest).gap(GAP).rounded(11).shadow_md()
+    return h_flex().id(`ghost-${d.n}`).absolute().left(x - this.rootX).top(d.lifted && !d.landing ? rest - 2 : rest).gap(GAP).rounded(CHIP / 2).shadow_md()
       .opacity(d.landing && d.slot.fold ? 0 : d.far ? 0.5 : 1)
       .spring("left", d.landing ? SETTLE : HELD).spring("top", SETTLE).transition("opacity", 140)
-      .when(Boolean(d.moving.group), (el) => el.child(this.tray(runs(space.tabs, s.groups).find((r) => r.group === d.moving.group), v)))
-      .when(Boolean(d.moving.tabs), (el) => el.children(space.tabs.filter((c) => d.moving.tabs.includes(c.id)).map((c) => this.pill(c, v, false, k.raised))));
+      // A tray's tint is see-through: lifted, it needs the bar's fill under it.
+      .when(Boolean(d.moving.group), (el) => el.bg(k.surface).child(this.tray(runs(space.tabs, s.groups).find((r) => r.group === d.moving.group), v)))
+      .when(Boolean(d.moving.tabs), (el) => el.children(space.tabs.filter((c) => d.moving.tabs.includes(c.id)).map((c) => this.pill(c, v, false, k.pill))));
   }
 
   click(c, e, v) {
@@ -281,25 +295,33 @@ export default class Tabs extends View {
     if (!picks) run("tab.select", { id: c.id });
   }
 
-  glyph(program, k, on) {
-    if (program?.agent && program.icon) return program.tint ? svg(program.icon).size(14).flex_none().text_color(k.muted) : image(program.icon).size(14).flex_none();
-    return svg("mods/workspace-chrome/icons/terminal.svg").size(16).flex_none().text_color(on ? k.accent : k.label);
+  // The agent's round logo (a terminal glyph for anything else), and its status on it: a spinner
+  // round it while it works, else a dot at its corner for needs you, done or failed.
+  glyph(program, k, status) {
+    const logo = Boolean(program?.agent && program.icon), box = logo ? 20 : 16;
+    const dot = DOTTED.has(status) ? k.status[status].dot : null;
+    return div().relative().size(box).flex_none().flex().items_center().justify_center()
+      .child(logo ? agentLogo(program, 20, k) : svg("mods/workspace-chrome/icons/terminal.svg").size(16).flex_none().text_color(k.muted))
+      .when(status === "working", (el) => el.child(div().absolute().left(-3).top(-3).child(loader(k.agent_ring_arc_working, box + 6))))
+      .when(Boolean(dot), (el) => el.child(div().absolute().right(-3).bottom(-3).size(8).rounded(4).bg(dot)));
   }
 
+  // A 30 px pill: no fill at rest, the pill grey when it's the shown tab; a color tints it 14%, 26%
+  // when shown. Picked with others, an accent outline.
   pill(c, v, tray, lifted) {
     const { k, space } = v;
     const { program, cwd, name } = shows(c, v.ps);
     const picked = v.picked.length > 1 && v.picked.includes(c.id);
     const stop = (_e, cx) => cx.stop_propagation(), shown = c.active || lifted;
-    const status = failed(c, v.ps, v.words), dot = k.status[status]?.dot, hue = tabHue(k, v.s.colors[c.id]);
-    return this.measured(h_flex().id(`tab-${c.id}`), c.id).relative().h(tray ? 28 : CHIP).flex_none().items_center().rounded(tray ? 9 : 11).text_size(13.5)
-      .when(c.active, (el) => el.pl(11).pr(6).gap(7)).when(!c.active, (el) => el.px(tray ? 8 : 10).gap(6))
+    const status = failed(c, v.ps, v.words), hue = tabHue(k, v.s.colors[c.id]);
+    return this.measured(h_flex().id(`tab-${c.id}`), c.id).relative().h(CHIP).min_w(34).flex_none().items_center().rounded(CHIP / 2).text_size(13).gap(7)
+      .pl(9).pr(c.active ? 8 : 12)
       .when(/^\d+$/.test(name), (el) => el.font_family(MONO).text_size(12))
-      .border(1).border_color(picked ? k.foreground : shown ? hue?.ring ?? k.chip_active_ring : k.clear)
-      .when(Boolean(shown), (el) => el.bg(lifted ?? hue?.row ?? k.chip_active))
-      .when(!shown && Boolean(hue), (el) => el.bg(hue.row))
-      .text_color(shown ? k.foreground : k.muted)
-      .when(!shown, (el) => el.hover((s) => s.bg(hue?.ring ?? k.hover)))
+      .border(1).border_color(picked ? k.accent : k.clear)
+      .when(Boolean(shown), (el) => el.bg(lifted ?? hue?.row ?? k.pill))
+      .when(!shown && Boolean(hue), (el) => el.bg(hue.tint))
+      .text_color(shown ? k.foreground : k.text_secondary)
+      .when(!shown, (el) => el.hover((s) => s.bg(hue?.row ?? k.card).text_color(k.foreground)))
       .on_mouse_down("left", (e, cx) => {
         cx.stop_propagation();
         this.pressed(e, { tabs: picked ? v.picked : [c.id] }, c.id, cx);
@@ -310,48 +332,51 @@ export default class Tabs extends View {
         cx.stop_propagation();
         this.menu({ tabs: picked ? v.picked : [c.id], space: space.id, machine: space.machine, cwd });
       })
-      .child(this.glyph(program, k, c.active))
+      .child(this.glyph(program, k, status))
       .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
-      .when(Boolean(dot), (el) => el.child(status === "working" ? loader(k.accent, 2) : div().size(6).rounded(3).flex_none().bg(dot)))
-      .when(c.active, (el) => el.child(h_flex().id(`close-${c.id}`).size(20).flex_none().items_center().justify_center().rounded(6).text_color(k.label).hover((s) => s.bg(k.hover_strong).text_color(k.foreground))
+      .when(c.active, (el) => el.child(h_flex().id(`close-${c.id}`).size(20).flex_none().items_center().justify_center().rounded(10).text_color(k.muted).hover((s) => s.bg(k.hover_strong).text_color(k.foreground))
         .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/workspace-chrome/icons/heroicons/x-mark.svg").size(16))));
   }
 
+  // A group's name in its color; folded, the count of its tabs and an amber dot if one needs you.
   tag(id, g, hue, tabs, v) {
     const { k, s } = v;
     const joining = this.drag?.slot.fold && this.drag.slot.group === id;
     const needs = tabs.some((c) => failed(c, v.ps, v.words) === "blocked");
-    return this.measured(h_flex().id(`tag-${id}`), `tag:${id}`).h(28).pl(9).pr(8).gap(6).flex_none().items_center().rounded(9).text_size(13).font_semibold()
-      .border(1).border_color(joining ? k.foreground : k.clear).text_color(hue.text)
+    return this.measured(h_flex().id(`tag-${id}`), `tag:${id}`).h(CHIP).pl(9).pr(g.folded ? 9 : 8).gap(6).flex_none().items_center().rounded(CHIP / 2).text_size(13).font_semibold()
+      .border(1).border_color(joining ? k.accent : k.clear).text_color(hue.text)
       .hover((el) => el.opacity(0.88))
       .on_mouse_down("left", (e, cx) => { cx.stop_propagation(); this.pressed(e, { group: id }, slotKey.before(id), cx); })
       .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.menu({ group: id }); })
       .on_mouse_up("left", (_e, cx) => this.up(cx, () => this.fold(id, s.groups)))
       .child(div().max_w(150).truncate().child(g.name || String(tabs.length)))
-      .when(Boolean(g.folded), (el) => el.child(div().font_family(MONO).text_size(11).font_normal().text_color(k.text_faint).child(String(tabs.length)))
-        .when(needs, (el) => el.child(div().size(7).rounded(4).flex_none().bg(k.accent))));
+      .when(Boolean(g.folded), (el) => el.child(div().font_family(MONO).text_size(11).font_normal().opacity(0.8).child(String(tabs.length)))
+        .when(needs, (el) => el.child(div().size(6).rounded(3).flex_none().bg(k.status.blocked.dot))));
   }
 
+  // An open group: its name then its tabs, on a 10% wash of its color. The 3 px each side is the
+  // `EDGE` the drag's places count with (groups.js).
   tray({ group: id, tabs }, v) {
     const { k, s } = v;
     const g = s.groups[id], hue = groupHue(k, g.color);
     const hidden = tabs.filter((c) => this.away.has(c.id));
     const out = tabs.filter((c) => !this.away.has(c.id) && !this.drag?.moving.tabs?.includes(c.id)), inside = slotKey.inside(id);
-    return this.measured(h_flex().id(`group-${id}`), `tray:${id}`).h(CHIP).p(2).gap(INNER).flex_none().items_center().rounded(13)
-      .bg(hue.tint).border(1).border_color(hue.ring)
+    return this.measured(h_flex().id(`group-${id}`), `tray:${id}`).h(CHIP).px(3).gap(INNER).flex_none().items_center().rounded(CHIP / 2)
+      .bg(soft(hue.text, "1a"))
       .child(this.roomed(this.tag(id, g, hue, tabs, v), null, !out.length && !hidden.length ? inside : null))
       .children(out.map((c) => this.roomed(this.pill(c, v, true), c.id, c === out.at(-1) ? inside : null)));
   }
 
+  // With the Tabs column showing the tabs, the bar keeps only the shown one, with its folder.
   current(shown, v) {
     const { k } = v, c = shown.find((x) => x.active);
     if (!c) return div().flex_1();
     const { program, cwd, name } = shows(c, v.ps), home = homeFolder();
-    const path = cwd ? (cwd.startsWith(home) ? `~${cwd.slice(home.length)}` : cwd).toUpperCase() : "";
-    return h_flex().flex_1().min_w(0).items_center().child(h_flex().id("tab-current").h(CHIP).pl(11).pr(12).gap(7).min_w(0).items_center().rounded(11).overflow_hidden()
-      .bg(k.chip_active).border_1().border_color(k.chip_active_ring).text_size(13.5).text_color(k.foreground)
-      .child(this.glyph(program, k, true)).child(div().flex_none().child(name))
-      .when(Boolean(path), (el) => el.child(spaced(path.slice(-46), 10.5, 0.06).text_color(k.label))));
+    const path = cwd ? (cwd.startsWith(home) ? `~${cwd.slice(home.length)}` : cwd) : "";
+    return h_flex().flex_1().min_w(0).items_center().child(h_flex().id("tab-current").h(CHIP).pl(9).pr(12).gap(7).min_w(0).items_center().rounded(CHIP / 2).overflow_hidden()
+      .bg(k.pill).text_size(13).text_color(k.foreground)
+      .child(this.glyph(program, k, null)).child(div().flex_none().child(name))
+      .when(Boolean(path), (el) => el.child(div().min_w(0).truncate().font_family(MONO).text_size(11).text_color(k.muted).child(path))));
   }
 
   syncColumn(column, panel, right) {
@@ -362,16 +387,25 @@ export default class Tabs extends View {
     run(want ? "layout.show" : "layout.hide", { id: "tabs-column" });
   }
 
-  // The side panel is remembered per space: switching shows that space's choice
-  // (closed if it never had one), and opening or closing it records it.
-  syncPanel(space, panel, body, enabled) {
+  // Files and Changes follow the space. Browser visibility follows its selected
+  // terminal too, including splits and agents displayed in a focused-agent pane.
+  syncPanel(space, panel, body, enabled, root) {
     if (!space || !panel) return;
+    const f = focused();
+    const owner = JSON.stringify([space.id, (showsAgent(root) && f?.agent) || f?.shown || f?.terminal || f?.tab || null]);
     const now = panel.hidden ? null : body?.active ?? null;
-    if (space.id !== this.space) {
-      const first = this.space === undefined;
-      this.space = space.id; this.pending = null;
+    if (owner !== this.panelOwner) {
+      const first = this.panelOwner === undefined;
+      this.panelOwner = owner; this.space = space.id; this.pending = null;
       if (!(first && !(space.id in this.panels))) {
-        const stored = this.panels[space.id] ?? null, want = enabled.includes(stored) ? stored : null;
+        // Adopt an upgraded layout only for the first owner, never for every agent.
+        if (first && this.panels[space.id] === "browser" && !Object.keys(this.browserPanels).length) {
+          this.browserPanels[owner] = true;
+          localStorage.setItem("browser.panels", JSON.stringify(this.browserPanels));
+        }
+        const stored = this.browserPanels[owner] ? "browser"
+          : this.panels[space.id] === "browser" ? null : this.panels[space.id] ?? null;
+        const want = enabled.includes(stored) ? stored : null;
         if (want !== now) {
           this.pending = { want, until: Date.now() + 1000 };
           if (want) { run("layout.select", { stack: "panel-body", child: want }); run("layout.show", { id: "panel" }); }
@@ -384,6 +418,11 @@ export default class Tabs extends View {
     if (this.pending) {
       if (this.pending.want !== now && Date.now() < this.pending.until) return;
       this.pending = null;
+    }
+    const browsing = now === "browser";
+    if (this.browserPanels[owner] !== browsing) {
+      this.browserPanels[owner] = browsing;
+      localStorage.setItem("browser.panels", JSON.stringify(this.browserPanels));
     }
     if (this.panels[space.id] === now) return;
     this.panels[space.id] = now;
@@ -420,8 +459,8 @@ export default class Tabs extends View {
     const stop = (_e, cx) => cx.stop_propagation();
     // Old saved rails and a dragged-narrow sidebar can be smaller than the window buttons.
     const lightsPadding = w?.platform === "macos" && w.titlebar === "none" && !w.fullscreen && root?.traffic_lights
-      ? Math.max(6, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
-      : 6;
+      ? Math.max(SIDE, (root.traffic_lights[0] + 64) / settings().zoom - (sidebar?.hidden ? 0 : sidebar?.size?.px ?? 0))
+      : SIDE;
     this.padding = lightsPadding;
     const available = PANELS.filter(([id]) => panel && body?.children?.some((child) => child.id === id && !child.hidden));
     const chosen = shared("workspace.panels");
@@ -429,46 +468,46 @@ export default class Tabs extends View {
     // discoverable on upgrades, without rewriting a person's saved choices.
     const panels = chosen ? available.filter(([id]) => id === "browser" || chosen.includes(id)) : available;
     const enabled = panels.map(([id]) => id);
-    this.syncPanel(space, panel, body, enabled);
+    this.syncPanel(space, panel, body, enabled, root);
     this.syncColumn(column, panel, right);
     const open = panel && !panel.hidden;
     // A panel turned off (Settings) doesn't stay open, or come back by its key.
     if (open && body && !enabled.includes(body.active)) run(...(enabled.length ? ["layout.select", { stack: "panel-body", child: enabled[0] }] : ["layout.hide", { id: "panel" }]));
     const panelButtons = panels.map(([id, label, icon]) => {
       const active = open && body.active === id;
-      const button = h_flex().id(`panel-toggle-${id}`).size(TOOL_BUTTON).flex_none().items_center().justify_center().rounded(8).cursor_pointer().accessibility_label(label)
-        .text_color(active ? k.foreground : k.muted).when(active, (el) => el.bg(k.card_border))
-        .when(!active, (el) => el.hover((s) => s.bg(k.hover_strong).text_color(k.foreground)))
-        .on_mouse_down("left", stop)
-        .on_click(() => {
+      const button = iconButton(k, `panel-toggle-${id}`, `mods/workspace-chrome/icons/${icon}.svg`, {
+        size: TOOL_BUTTON, active, label,
+        onClick: () => {
           if (active) return run("layout.hide", { id: "panel" });
           if (body.active !== id) run("layout.select", { stack: "panel-body", child: id });
           if (!open) run("layout.show", { id: "panel" });
-        }).child(svg(`mods/workspace-chrome/icons/${icon}.svg`).size(16));
+        },
+      }).on_mouse_down("left", stop);
       return toolbarTooltip(`panel-${id}`, label, button, k);
     });
-    const newTab = () => toolbarTooltip("tab-new", "New tab", h_flex().id("tab-new").size(TOOL_BUTTON).flex_none()
-      .items_center().justify_center().rounded(8).cursor_pointer().accessibility_label("New tab")
-      .text_color(k.muted).hover(s => s.bg(k.hover_strong).text_color(k.foreground))
-      .on_mouse_down("left", (e, cx) => this.armed(e, cx))
-      .on_click(this.unlessShut("tab-new", () => openOverlay({ mod: "new-menu", kind: "popup", width: 250, height: 512, props: { from: "tab-new" } })))
-      .child(svg("mods/workspace-chrome/icons/heroicons/plus.svg").size(16)), k);
-    const strip = h_flex().id("tab-scroll").flex_1().min_w(0).h_full().items_center().gap(GAP).overflow_x_scroll()
+    // "+" follows the last tab, as the next one would.
+    const newTab = () => toolbarTooltip("tab-new", "New tab", iconButton(k, "tab-new", "mods/workspace-chrome/icons/heroicons/plus.svg", {
+      size: TOOL_BUTTON, label: "New tab",
+      onClick: this.unlessShut("tab-new", () => openOverlay({ mod: "new-menu", kind: "popup", width: 280, height: 512, props: { from: "tab-new" } })),
+    }).on_mouse_down("left", (e, cx) => this.armed(e, cx)), k);
+    // As wide as its tabs, so "+" sits after them; it scrolls once they outgrow the bar.
+    const strip = h_flex().id("tab-scroll").min_w(0).h_full().items_center().gap(GAP).overflow_x_scroll()
       .on_size_change((size) => { this.stripW = size.width / settings().zoom; })
       .children(bar.map((r, i) => this.roomed(r.group ? this.tray(r, v) : this.pill(r.tab, v), r.group ? slotKey.before(r.group) : r.tab.id, i === bar.length - 1 ? "end" : null)));
-    return h_flex().id("tabs").relative().size_full().min_w(0).pl(lightsPadding).pr(6).pt(TOP).gap(GAP).items_center()
+    return h_flex().id("tabs").relative().size_full().min_w(0).pl(lightsPadding).pr(SIDE).pt(TOP).gap(2).items_center()
       // Plain moves need nothing from here, and at a mouse's rate each would be a call in.
       .when(Boolean(this.press || d), (el) => el.on_mouse_move((e, cx) => this.moved(e, v, cx)))
       .on_mouse_up("left", (_e, cx) => this.up(cx))
       .on_hover((on) => { if (!on) this.press = null; })
       .child(right ? this.current(shown, v) : strip)
-      .when(!right && v.picked.length > 1, el => el.child(h_flex().id("group-picked").h(CHIP).px(10).flex_none().items_center().rounded(11)
-        .border(1).border_color(k.foreground).text_size(13.5).text_color(k.foreground).hover(s => s.bg(k.hover))
-        .on_mouse_down("left", (e, cx) => this.armed(e, cx)).on_click(this.unlessShut("group-picked", () => this.group(v.picked))).child(`Group ${v.picked.length} tabs`)))
-      .when(!right || panelButtons.length > 0, (el) => el.child(h_flex().id("tab-actions").flex_none().items_center().gap(2)
-        .when(!right, (row) => row.child(newTab()))
-        .children(panelButtons)))
-      .when(Boolean(w?.buttons), (el) => el.child(windowButtons(k)))
+      .when(!right, (el) => el.child(newTab()).child(div().flex_1().min_w(0)))
+      .when(!right && v.picked.length > 1, el => el.child(h_flex().id("group-picked").h(26).ml(8).mr(6).px(12).gap(6).flex_none().items_center().rounded(13)
+        .bg(k.accent_text_soft).text_size(13).font_semibold().text_color(k.accent_text).cursor_pointer().hover(s => s.opacity(0.88))
+        .on_mouse_down("left", (e, cx) => this.armed(e, cx)).on_click(this.unlessShut("group-picked", () => this.group(v.picked)))
+        .child(svg("mods/workspace-chrome/icons/heroicons/square-3-stack-3d.svg").size(16).flex_none())
+        .child(`Group ${v.picked.length} tabs`)))
+      .when(panelButtons.length > 0, (el) => el.child(h_flex().id("tab-actions").flex_none().items_center().gap(2).children(panelButtons)))
+      .when(Boolean(w?.buttons), (el) => el.child(windowButtons(k).ml(6)))
       .when(Boolean(d), el => el.child(this.ghost(v)));
   }
 }

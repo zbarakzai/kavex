@@ -155,19 +155,19 @@ impl Setup {
     }
 }
 
+/// The design's buttons: a 30 px pill; the primary is solid, the other the pill grey.
 fn button(id: &'static str, label: &'static str, primary: bool) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(38.0))
-        .px(px(18.0))
+        .h(px(30.0))
+        .px(px(14.0))
         .flex()
         .items_center()
-        .rounded(px(9.0))
+        .rounded(px(15.0))
         .cursor_pointer()
-        .text_size(px(14.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .when(primary, |d| d.bg(c("accent")).text_color(c("accent_foreground")).hover(|s| s.opacity(0.9)))
-        .when(!primary, |d| d.border_1().border_color(c("border")).text_color(c("foreground")).hover(|s| s.bg(c("raised"))))
+        .text_size(px(13.0))
+        .when(primary, |d| d.bg(c("solid")).text_color(c("solid_foreground")).font_weight(FontWeight::SEMIBOLD).hover(|s| s.opacity(0.88)))
+        .when(!primary, |d| d.bg(c("pill")).text_color(c("foreground")).hover(|s| s.opacity(0.88)))
         .child(label)
 }
 
@@ -190,36 +190,29 @@ impl Render for Setup {
                 .gap(px(10.0))
                 .child(button("update", "Update herdr-core", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.update(w, cx))))),
         };
+        // The window is the card: icon, title and what's going on at the top, the buttons at the
+        // bottom with one status line under them (the busy step, the error, else the manual way).
         div()
             .size_full()
             .flex()
-            .items_center()
-            .justify_center()
-            .bg(c("background"))
+            .flex_col()
+            .gap(px(14.0))
+            .pt(px(44.0))
+            .px(px(44.0))
+            .pb(px(28.0))
+            .bg(c("popover"))
             .text_color(c("foreground"))
+            .text_size(px(13.0))
             .font_family(settings::get().ui_font_family.clone())
-            .child(
-                div()
-                    .w(px(520.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(18.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(14.0))
-                            .child(img(self.icon.clone()).w(px(48.0)).h(px(48.0)))
-                            .child(div().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(title)),
-                    )
-                    .child(div().text_size(px(14.0)).line_height(px(21.0)).text_color(c("muted")).child(body))
-                    .child(actions)
-                    .child(div().text_size(px(12.5)).line_height(px(19.0)).text_color(c("dim")).child(foot))
-                    .child(match &self.state {
-                        State::Ready => div(),
-                        State::Busy(what) => div().text_size(px(13.0)).text_color(c("accent")).child(*what),
-                        State::Failed(e) => div().text_size(px(13.0)).text_color(c("blocked")).child(e.clone()),
-                    }),
-            )
+            .child(img(self.icon.clone()).w(px(48.0)).h(px(48.0)).rounded(px(16.0)))
+            .child(div().text_size(px(19.0)).font_weight(FontWeight::SEMIBOLD).child(title))
+            .child(div().text_size(px(13.5)).line_height(px(21.6)).text_color(c("text_secondary")).child(body))
+            .child(div().flex_1())
+            .child(actions.items_center().gap(px(8.0)))
+            .child(match &self.state {
+                State::Ready => div().min_h(px(16.0)).text_size(px(12.0)).text_color(c("muted")).child(foot),
+                State::Busy(what) => div().min_h(px(16.0)).text_size(px(12.0)).text_color(c("muted")).child(*what),
+                State::Failed(e) => div().min_h(px(16.0)).text_size(px(12.0)).text_color(c("failed")).child(e.clone()),
+            })
     }
 }
