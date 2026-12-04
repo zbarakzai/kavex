@@ -30,6 +30,8 @@ const chipWidth = label => Math.min(120, Math.max(24, 14 + [...label].length * 6
 // The prompt is at most 380 px wide. Its text wraps beside the options, Batch and send controls
 // (174 px with the frame), about 6.6 px a character, and grows to four rows before it scrolls.
 const NOTE_WIDTH = 380, NOTE_CONTROLS = 174, NOTE_CHAR = 6.6, NOTE_ROWS = 4;
+// The comment's line, and the buttons beside it: one line sits on their center line.
+const NOTE_LINE = 20, NOTE_BUTTON = 28;
 // Helper failures arrive as page errors. They get the setup row, not "Couldn't open this page".
 const helperError = error => /^(?:cannot start )?browser (?:helper|needs|dependencies)/i.test(error ?? "");
 const NOTE_CONTEXT = "KavexBrowserNote";
@@ -1814,16 +1816,18 @@ export default class Browser extends View {
       .font_family(MONO).text_size(11).child(div().min_w(0).truncate().child(text));
     return v_flex().size_full().flex_none().gap(4).pl(9).pr(7).py(7)
       .child(h_flex().min_w(0).gap(8).items_end()
-        .when(draft.pin.kind === "region", row => row.child(chip("Region").flex_none().self_start().mt(4)))
+        // Centered on the first line: the field is bottom-aligned with the buttons.
+        .when(draft.pin.kind === "region", row => row.child(chip("Region").flex_none().self_start()
+          .mt(Math.max(0, NOTE_BUTTON - layout.field) + (NOTE_LINE - 18) / 2)))
         .child(v_flex().relative().flex_1().min_w(0).h(layout.field).key_context(NOTE_CONTEXT)
           .on_action(SEND_NOTE, (_e, cx) => { cx.stop_propagation(); apply(cx); })
           .child(Textarea.new(draft.input).accessibility_label("Describe the change").w_full().h(layout.field).px(2)
-            .bg(k.popover).text_color(k.foreground).text_size(13)
+            .bg(k.popover).text_color(k.foreground).text_size(13).line_height(`${NOTE_LINE}px`)
             .token(({ token, selected, line_height }) => h_flex().w(chipWidth(token.label) + 4).h(line_height).pr(4).items_center()
               .child(chip(token.label).w(chipWidth(token.label)).when(selected, el => el.bg(soft(k.accent, "4d")))))
             .on_token_click(({ range }) => { draft.input.set_selected_range(range); draft.input.focus(); }))
-          .when(Boolean(layout.placeholderLeft), el => el.child(div().absolute().left(layout.placeholderLeft).right(0).top(3)
-            .truncate().text_size(13).text_color(k.muted).child("Describe the change"))))
+          .when(Boolean(layout.placeholderLeft), el => el.child(div().absolute().left(layout.placeholderLeft).right(0).top(0)
+            .truncate().text_size(13).line_height(`${NOTE_LINE}px`).text_color(k.muted).child("Describe the change"))))
         .child(iconControl(k, "browser-note-options", "Note options", hero("ellipsis-horizontal"),
           cx => this.annotationMenu("composer", cx), { active: context.menu === "composer" }))
         .child(this.batchToggle(k, draft))
@@ -1852,13 +1856,14 @@ export default class Browser extends View {
       : !hasEvidence ? "Select an element" : this.batchEdits && full ? "Queue full"
       : !this.batchEdits && !canSend ? (target ? "Assign this note before sending" : "No local recipient") : "";
     const notice = context.feedback?.error || context.feedback?.text?.includes("newer edit") ? context.feedback : null;
-    const field = 25 + 16 * (Math.min(NOTE_ROWS, this.noteRows(content)) - 1);
+    // Lines start at the field's top; the space under the last one centers it on the buttons.
+    const field = NOTE_BUTTON - (NOTE_BUTTON - NOTE_LINE) / 2 + NOTE_LINE * (Math.min(NOTE_ROWS, this.noteRows(content)) - 1);
     // "Describe the change" follows a single chip. With no chip in it the field is empty and draws
     // its own placeholder (a region's chip is outside the field), so this label would double it.
     const placeholderLeft = hasText || content.tokens.length !== 1 ? 0
       : chipWidth(content.tokens[0].token.label) + 9;
     const lines = Number(Boolean(status)) + Number(Boolean(notice));
-    return { target, ready, status, notice, field, placeholderLeft, height: 16 + Math.max(28, field) + 22 * lines };
+    return { target, ready, status, notice, field, placeholderLeft, height: 16 + Math.max(NOTE_BUTTON, field) + 22 * lines };
   }
 
   // Rows the prompt's text fills once it wraps at the card's width, chips included.

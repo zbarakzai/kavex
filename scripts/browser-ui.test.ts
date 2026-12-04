@@ -2077,3 +2077,19 @@ test("an empty comment shows one placeholder: the field's own, or the label afte
   expect(view.noteInput.tokens()).toEqual([]);
   expect(render(view).has("Describe the change")).toBe(false);
 });
+
+test("a one-line comment sits on the buttons' center line and each wrapped line adds a whole line", () => {
+  const view = open();
+  view.previewSize = { width: 600, height: 400 };
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  draftNote(view, "");
+  const layout = () => view.composeLayout(view.draft, view.noteContext());
+  // The buttons are 28px and bottom-aligned with the field; a line is 20px.
+  const one = layout();
+  const row = Math.max(28, one.field);
+  expect(row - one.field + 20 / 2).toBe(row - 28 / 2);
+  view.noteInput.writeText("A comment long enough to wrap onto a second line of the comment field for sure.");
+  const grown = layout().field - one.field;
+  expect(grown).toBeGreaterThan(0);
+  expect(grown % 20).toBe(0);
+});
