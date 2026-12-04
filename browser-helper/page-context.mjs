@@ -453,9 +453,9 @@ export class PageContext {
   // pointer passing over the page waits a moment for the sharp capture instead.
   #queuedActiveInputs = 0
   #lastActiveInputAt = 0
-  // A press queued ahead of the moves that follow it, so they count as a drag before it runs.
-  #pressQueued = false
-  // Where that press went down, and whether the pointer has since moved far enough to drag.
+  // Where the queued press went down, until its release is queued (Chromium may still hold the
+  // button until it runs that release), and whether the pointer has since moved far enough to
+  // drag. Moves queued before the press runs count; nothing outlasts the release.
   #pressAt = null
   #dragging = false
   #emulatedIdleCount = 0
@@ -522,18 +522,16 @@ export class PageContext {
   queueInput(method, params) {
     const pointer = method === 'pointer' || method === 'devtoolsPointer'
     const kind = pointer ? params?.kind : undefined
-    const pressed = this.#pressQueued || this.#pageButtons.size > 0 || this.#touching
     if (kind === 'down') {
-      this.#pressQueued = true
       this.#pressAt = { x: params.x, y: params.y }
       this.#dragging = false
-    } else if (kind === 'up' || kind === 'click') {
-      this.#pressQueued = false
+    } else if (kind === 'up' || kind === 'click' || kind === 'leave') {
+      // A press released outside the page sends no release; leaving the page ends it instead.
       this.#pressAt = null
       this.#dragging = false
-    } else if (kind === 'move' && pressed && !this.#dragging) {
+    } else if (kind === 'move' && this.#pressAt && !this.#dragging) {
       const from = this.#pressAt
-      this.#dragging = !from || !(Math.hypot(params.x - from.x, params.y - from.y) <= dragSlop)
+      this.#dragging = !(Math.hypot(params.x - from.x, params.y - from.y) <= dragSlop)
     }
     const sharp = pointer && kind !== 'wheel' && !(kind === 'move' && this.#dragging)
     ++this.#queuedInputs

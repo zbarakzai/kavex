@@ -687,14 +687,43 @@ test('a pointer passing over the page or clicking it keeps a dense display sharp
   await wait(250)
   assert.deepEqual(frames.map(frame => [frame.width, frame.height]).filter(([width]) => width !== 720), [])
 
+  // Chromium holds the button until it runs a queued release. A move queued in that moment is a
+  // hover again, and so is every move after it.
+  const click = view.queueInput('pointer', { kind: 'down', x: 50, y: 90 })
+  await view.pointer({ kind: 'down', x: 50, y: 90 })
+  click()
+  const lift = view.queueInput('pointer', { kind: 'up', x: 50, y: 90 })
+  const away = view.queueInput('pointer', { kind: 'move', x: 200, y: 200 })
+  await view.pointer({ kind: 'up', x: 50, y: 90 })
+  lift()
+  away()
+  const hover = view.queueInput('pointer', { kind: 'move', x: 220, y: 210 })
+  cast.emit(1, 15, undefined, 5)
+  await eventually(() => displayClips.length === 5)
+  hover()
+  await wait(250)
+  assert.deepEqual(frames.map(frame => [frame.width, frame.height]).filter(([width]) => width !== 720), [])
+
   // A drag keeps changing the page while it lasts: it gets the quick frames, even before its
   // press has run.
   const press = view.queueInput('pointer', { kind: 'down', x: 50, y: 90 })
   const drag = view.queueInput('pointer', { kind: 'move', x: 80, y: 90 })
-  cast.emit(1, 15, undefined, 5)
+  cast.emit(1, 16, undefined, 6)
   await eventually(() => frames.some(frame => frame.width === 480))
   press()
   drag()
+  await wait(250)
+
+  // A drag released outside the page never sends its release: leaving the page ends it, so the
+  // hover that follows is sharp again.
+  view.queueInput('pointer', { kind: 'leave' })()
+  const back = view.queueInput('pointer', { kind: 'move', x: 60, y: 90 })
+  const seen = frames.length, clips = displayClips.length
+  cast.emit(1, 17, undefined, 7)
+  await eventually(() => displayClips.length > clips)
+  back()
+  await wait(250)
+  assert.deepEqual(frames.slice(seen).map(frame => frame.width).filter(width => width !== 720), [])
 })
 
 test('redundant mouse moves at the same coordinates are skipped before clicks and wheels', async t => {
