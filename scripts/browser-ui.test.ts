@@ -179,6 +179,8 @@ mock.module("herdr", () => ({
   spaces: () => [{ active: true, id: activeSpace }],
   focused: () => ({ terminal: focusedAddress }),
   agents: () => entries,
+  terminals: () => entries,
+  panes: () => entries.map(entry => ({ terminal: entry.address })),
   window: () => ({ platform: "windows" }),
   layout: () => ({ id: "root", children: [hostPanel] }),
   props: () => panelProps,
@@ -241,6 +243,19 @@ function click(view: any, id: string) {
 }
 function openMenu(view: any, menu: "settings" | "queue" | "composer" | "browser") {
   if (view.noteContext().menu === menu) return;
+  if (menu === "queue") {
+    render(view);
+    if (!clickHandlers.has("browser-annotation-queue")) {
+      if (view.page.inspecting) {
+        openMenu(view, "settings");
+        click(view, "browser-annotation-open-queue");
+      } else {
+        openMenu(view, "browser");
+        click(view, "browser-saved-notes");
+      }
+      return;
+    }
+  }
   click(view, menu === "browser" ? "browser-overflow" : menu === "settings" ? "browser-annotation-settings"
     : menu === "queue" ? "browser-annotation-queue" : "browser-note-options");
 }
@@ -486,6 +501,7 @@ test("normal Send split opens the queue independently and keeps routing bound to
   expect(renderedIds.has("browser-send-split")).toBe(false);
   withCallContext(cx => sendFirst({}, cx));
   expect(sends).toEqual([]);
+  focusedAddress = "t2";
   click(view, "browser-tab-" + first.id);
   click(view, "browser-send");
   await tasks.at(-1);
@@ -1434,6 +1450,35 @@ test("saved legacy notes keep evidence and require explicit assignment before se
   expect(view.pins()).toEqual([]);
 });
 
+test("a blank tab never displays another tab's Send count, including after its source closes", async () => {
+  const view = open(), source = view.tab;
+  view.receive({ event: "state", data: state }, cx);
+  pick(view); await tasks.at(-1);
+  pick(view); await tasks.at(-1);
+  render(view);
+  expect(renderedIds.has("browser-send-count")).toBe(true);
+  const blank = view.addTab(cx);
+  render(view);
+  expect(renderedIds.has("browser-send-split")).toBe(false);
+  view.selectTab(source, cx);
+  render(view);
+  expect(renderedIds.has("browser-send-count")).toBe(true);
+  view.selectTab(blank, cx);
+  view.closeTab(source, cx);
+  render(view);
+  expect(renderedIds.has("browser-send-split")).toBe(false);
+  expect(view.storedPins(activeSpace)).toHaveLength(2);
+  openMenu(view, "browser");
+  expect(render(view).has("Saved notes")).toBe(true);
+  click(view, "browser-saved-notes");
+  expect(render(view).has("2 queued")).toBe(true);
+  expect(sends).toEqual([]);
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  expect(view.paintedPins(blank, activeSpace)).toEqual([]);
+  render(view);
+  expect(renderedIds.has("browser-send-count")).toBe(false);
+});
+
 test("a closed tab's failed in-flight queue cannot be assigned until its send settles", async () => {
   const view = open(), a = view.tab;
   pick(view);
@@ -1442,8 +1487,8 @@ test("a closed tab's failed in-flight queue cannot be assigned until its send se
   sendCode = 1;
   click(view, "browser-send");
   const delivery = tasks.at(-1);
-  focusedAddress = "t1";
   view.addTab(cx);
+  view.chooseRecipient(cx, view.tab, activeSpace, "t1");
   view.closeTab(a, cx);
   expect(view.pins()).toHaveLength(0);
   finish();
@@ -1468,11 +1513,10 @@ test("a restarted preview can recover saved evidence without claiming its old ta
   first.receive({ event: "state", data: state }, cx);
   pick(first);
   await tasks.at(-1);
-  sessionStorage.setItem("browser.tabs", "null");
-  focusedAddress = "t1";
+  sessionStorage.setItem("browser.tabs:" + first.owner, "null");
   const view = open();
   expect(view.tab.id).toBe(first.tab.id);
-  expect(view.recipient().address).toBe("t1");
+  expect(view.recipient().address).toBe("t2");
   expect(view.pins()).toHaveLength(1);
   render(view);
   expect(clickHandlers.has("browser-send")).toBe(false);
@@ -1480,6 +1524,7 @@ test("a restarted preview can recover saved evidence without claiming its old ta
   click(view, "browser-review");
   click(view, "browser-copy-draft");
   expect(copies[0]).toContain(crop().path);
+  expect(renderedIds.has("browser-send-split")).toBe(false);
   expect(sends).toEqual([]);
 });
 
@@ -1669,15 +1714,18 @@ test("queued notes keep an explicit count and send together only with the batch 
   expect(render(view).has("2 notes sent to t2.")).toBe(true);
 });
 
-test("a reopened queue sends to the displayed agent even if focus shifts before the click", async () => {
+test("a reopened queue stays with its owner and a stale send cannot cross contexts", async () => {
   const first = open();
   pick(first);
-  focusedAddress = "t1";
   const view = open();
   expect(render(view).has("1")).toBe(true);
   expect(renderedLabels.get("browser-send")).toBe("Send queued notes to t2");
   const send = clickHandlers.get("browser-send")!;
+  focusedAddress = "t1";
   withCallContext((cx) => send({}, cx));
+  expect(sends).toEqual([]);
+  focusedAddress = "t2";
+  click(view, "browser-send");
   await tasks.at(-1);
   expect(sends[0].slice(0, 2)).toEqual(["send", "t2"]);
 });
@@ -1982,5 +2030,27 @@ test("a plain click on another element after typing saves the comment as a pin a
   expect(annotations.length).toBe(sent + 1);
   expect(annotations.at(-1)?.selected.map((item: any) => item.selector)).toEqual(["#title", "#action"]);
   expect(view.pins()).toHaveLength(1);
+  expect(sends).toEqual([]);
+});
+
+test("switching agents during next-comment capture saves the old note without opening its successor", async () => {
+  const view = open();
+  view.previewSize = { width: 600, height: 400 };
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  draftNote(view, "Keep this with the original agent.");
+  const original = view.tab;
+  let finish!: (image: GroupImage) => void;
+  groupCapture = () => new Promise(resolve => { finish = resolve; });
+  pickTitle(view);
+  const filing = tasks.at(-1);
+  // Focus can change before the deferred Browser context switch has rendered.
+  focusedAddress = "t1";
+  finish(crop("previous-owner"));
+  await filing;
+  expect(view.draft).toBeNull();
+  expect(view.storedPins(activeSpace)).toEqual([expect.objectContaining({
+    note: "Keep this with the original agent.", groupScreenshot: null,
+    delivery: expect.objectContaining({ owner: original.owner, tab: original.noteScope }),
+  })]);
   expect(sends).toEqual([]);
 });

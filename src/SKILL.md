@@ -151,7 +151,11 @@ Kavex loads it on this computer. Start the server first. Use **+ New tab** insid
 Browser to open a blank address field. Click a tab to switch pages. Back and
 Forward work within each tab. Closing a tab closes its page, and closing the
 last tab leaves a fresh blank tab. Hiding the panel keeps the live tabs. Kavex
-remembers the selected address after restarting, but not the tabs or history.
+remembers each context's selected address after restarting, but not the tabs or history.
+The docked Browser's tabs and visibility belong to the selected space and
+agent/terminal. Switching back restores its live pages without reloading; an
+unopened context keeps Browser hidden. A page's popups stay with its owner.
+Contexts share Kavex's browser profile and cookies.
 
 The docked Browser can expand and restore its width, or hide without closing
 its pages. Edit the address and press Enter. **Browser options** contains
@@ -183,6 +187,9 @@ button and its dropdown in browsing or Design Mode to inspect, assign, or send
 queued notes. The dropdown opens the queue without sending. Changing the
 recipient doesn't move queued notes. Annotation settings provide recipient
 selection and browser recovery.
+Send counts and page markers belong only to the selected Browser tab. Find
+notes from closed or restarted tabs under **Browser options → Saved notes**;
+explicitly assign them before sending from another tab.
 Each filed element note has at most one PNG crop, covering the combined visible
 bounds of its chips. Batch Send uses saved images, without retaking them. The
 note batch stays in a single turn. Loaded local Codex app-server sessions can

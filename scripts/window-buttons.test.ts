@@ -31,7 +31,7 @@ const shipped = readFileSync(new URL("../defaults/layouts/main.json", import.met
 const colors = JSON.parse(readFileSync(new URL("../defaults/themes/kavex.json", import.meta.url), "utf8")).colors;
 const WINDOWS = { platform: "windows", titlebar: "none", buttons: true, maximized: false, fullscreen: false, active: true };
 
-let state: { window: any; layout: any; shared: Record<string, any>; ran: [string, unknown][] };
+let state: { window: any; layout: any; shared: Record<string, any>; ran: [string, unknown][]; focus: string; agent?: string };
 const icon = (path: string) => { const s = make(); s.el.calls.push(["path", [path]]); return s; };
 mock.module("gpui-kit", () => ({ View: class {}, div: make, image: make, svg: icon }));
 mock.module("gpui-base", () => ({ h_flex: make, v_flex: make, HoverCard: { new: (id: string) => make().id(id) } }));
@@ -40,6 +40,7 @@ mock.module("herdr", () => ({
   knownAgents: async () => [],
   panes: () => [{ tab: "a", pane: "p", terminal: "t", focused: true, program: { name: "a" } }],
   terminals: () => [],
+  focused: () => ({ terminal: state.focus, agent: state.agent }),
   machines: () => [{ name: null, layout: "ready" }],
   theme: () => colors,
   layout: () => state.layout,
@@ -77,8 +78,63 @@ function show(ids: { panel?: boolean; column?: boolean; width?: number; active?:
 }
 
 beforeEach(() => {
-  state = { window: WINDOWS, layout: null, shared: {}, ran: [] };
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: () => null, setItem() {},
+  } });
+  state = { window: WINDOWS, layout: null, shared: {}, ran: [], focus: "t" };
   show({});
+});
+
+test("legacy open Browser is adopted only once across remounts", () => {
+  const storage = new Map<string, string>();
+  Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+    getItem: (key: string) => storage.get(key) ?? null,
+    setItem: (key: string, value: string) => storage.set(key, value),
+  } });
+  localStorage.setItem("panels", JSON.stringify({ s: "browser" }));
+  show({ panel: true, active: "browser" });
+  draw(Tabs);
+  expect(JSON.parse(localStorage.getItem("browser.panels")!)).toEqual({ '["s","t"]': true });
+  state.focus = "other";
+  state.ran = [];
+  draw(Tabs);
+  expect(state.ran).toContainEqual(["layout.hide", { id: "panel" }]);
+});
+
+test("focused-agent panel visibility follows agents without changing the model terminal", () => {
+  show({ panel: true, active: "browser" });
+  state.layout.children.push({ id: "agent-view", type: "block", content: { agent: "focused" } });
+  state.agent = "first";
+  const view = new Tabs(); view.init({}, cx); view.render(cx);
+  state.agent = "second";
+  state.ran = [];
+  view.render(cx);
+  expect(state.ran).toContainEqual(["layout.hide", { id: "panel" }]);
+  expect(state.focus).toBe("t");
+});
+
+test("Browser visibility belongs to each selected agent and switching back restores it", () => {
+  const view = new Tabs(); view.init({}, cx);
+  show({ panel: true, active: "browser" });
+  view.render(cx);
+  state.ran = [];
+  state.focus = "other";
+  view.render(cx);
+  expect(state.ran).toContainEqual(["layout.hide", { id: "panel" }]);
+  show({ panel: false, active: "browser" });
+  view.render(cx);
+  state.ran = [];
+  state.focus = "t";
+  view.render(cx);
+  expect(state.ran).toContainEqual(["layout.show", { id: "panel" }]);
+  show({ panel: true, active: "browser" });
+  view.render(cx);
+  show({ panel: false, active: "browser" });
+  view.render(cx);
+  state.focus = "other"; view.render(cx);
+  state.ran = [];
+  state.focus = "t"; view.render(cx);
+  expect(state.ran).not.toContainEqual(["layout.show", { id: "panel" }]);
 });
 
 const STATES = { "nothing on the right": {}, "the side panel open": { panel: true }, "the Tabs column open": { column: true }, "both, mid-switch": { panel: true, column: true } };

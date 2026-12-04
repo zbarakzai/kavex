@@ -342,8 +342,13 @@ Use **+ New tab** inside Browser to start with a blank address field, and click
 a tab to switch. Each has its own page and Back and Forward history. Links can
 open new Browser tabs. Closing a tab closes its page and closing the last leaves
 a fresh blank tab. Hiding the panel keeps the live tabs. Kavex remembers the
-selected address after restart, but not the tab set or history. Reload retries
+selected address for each context after restart, but not the tab set or history. Reload retries
 a lost server at the same URL.
+The docked Browser's tabs and visibility belong to the selected space and
+agent/terminal. Switching back restores its live pages without reloading; an
+unopened context keeps Browser hidden. A page's popups stay with its owner.
+Contexts share Kavex's browser profile and cookies. Queued notes remain with
+their owner; recovering a closed terminal's notes requires explicit reassignment.
 In browsing mode, the top row has page tabs, **+** and panel controls. Edit the
 address in the second row and press Enter. **Device preview** adds a row with
 device presets and rotation. Choose **Responsive** to edit the CSS dimensions
@@ -383,6 +388,9 @@ button and its dropdown in browsing or Design Mode to inspect, assign, or send
 queued notes. The dropdown opens the queue without sending. Changing the
 recipient doesn't move queued notes. Annotation settings provide recipient
 selection and browser recovery.
+Send counts and page markers belong only to the selected Browser tab. Find
+notes from closed or restarted tabs under **Browser options → Saved notes**;
+explicitly assign them before sending from another tab.
 Feedback reaches one bound agent in one turn, with ordered comments and DOM
 evidence. Each element note gets one crop of its selected elements when filed,
 if available. Batch Send uses the saved image. A verified, loaded local Codex
