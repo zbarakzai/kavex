@@ -151,7 +151,11 @@ Kavex loads it on this computer. Start the server first. Use **+ New tab** insid
 Browser to open a blank address field. Click a tab to switch pages. Back and
 Forward work within each tab. Closing a tab closes its page, and closing the
 last tab leaves a fresh blank tab. Hiding the panel keeps the live tabs. Kavex
-remembers the selected address after restarting, but not the tabs or history.
+remembers each context's selected address after restarting, but not the tabs or history.
+The docked Browser's tabs and visibility belong to the selected space and
+agent/terminal. Switching back restores its live pages without reloading; an
+unopened context keeps Browser hidden. A page's popups stay with its owner.
+Contexts share Kavex's browser profile and cookies.
 
 The docked Browser can expand and restore its width, or hide without closing
 its pages. Edit the address and press Enter. **Browser options** contains

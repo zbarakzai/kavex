@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
-import { BrowserSurface, browserActivate, browserRelease, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, focused, spaces, window, layout, props, shared, run, theme, notify } from "herdr";
+import { BrowserSurface, browserActivate, browserRelease, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, terminals, panes, focused, spaces, window, layout, props, shared, run, theme, notify } from "herdr";
 import { addressFor, cleanText, eligibleRecipients, errorHint, evidenceRect, filingScreenshot, makePin, makeRegionPin, MAX_PINS, noteMessage, withFilingScreenshot } from "./state.js";
 import { noteAnchor } from "./note-anchor.js";
 import { insertChip, readComment, removeChip, seedComment } from "./note-runs.js";
@@ -48,6 +48,21 @@ const sameTheme = (a, b) => {
 const sameAnchor = (a, b) => a === b || Boolean(a && b && a.left === b.left && a.width === b.width
   && a.offset === b.offset && a.height === b.height && a.below === b.below);
 const space = () => spaces().find((item) => item.active)?.id ?? "";
+// Match native visible_blocks: hidden nodes and inactive stack children do not
+// change the owner. focused().agent can differ from the model's terminal.
+const showsAgent = node => {
+  if (!node || node.hidden) return false;
+  if (node.content?.agent) return true;
+  const children = node.children ?? [];
+  return node.type === "stack"
+    ? showsAgent(children.find(child => child.id === node.active && !child.hidden) ?? children.find(child => !child.hidden))
+    : children.some(showsAgent);
+};
+const selectedTerminal = () => {
+  const f = focused();
+  return (showsAgent(layout()) && f?.agent) || f?.shown || f?.terminal || f?.tab || null;
+};
+const ownerKey = id => JSON.stringify([id, selectedTerminal()]);
 const agentName = (agent) => cleanText(agent?.tab_name || agent?.program?.name || agent?.address, 44) || "agent";
 const targetFor = (agent) => ({ address: agent.address, program: { name: agentName(agent) }, tab_name: agent.tab_name });
 const pinLabel = (pin) => pin.kind === "region" ? "Screenshot region" : pin.selector || pin.tag;
@@ -190,10 +205,16 @@ export default class Browser extends View {
     this.browserMenuFocus = cx.focus_handle();
     this.deviceMenuFocus = cx.focus_handle();
     this.deviceTriggerFocus = Object.fromEntries(["preset", "scale", "dpr"].map(key => [key, cx.focus_handle()]));
-    const saved = readTabs();
-    this.nextTabId = saved?.next ?? 0;
-    this.tabs = saved?.tabs.map((tab) => makeTab(tab.id, tab.lastAddress, tab)) ?? [makeTab("preview", savedValue(ADDRESS))];
-    this.tab = this.tabs.find((tab) => tab.id === saved?.active) ?? this.tabs[0];
+    this.contexts = new Map();
+    this.nextTabId = Number(sessionStorage.getItem("browser.next-tab")) || readTabs()?.next || 0;
+    const host = props(), pinned = host?.pane || host?.browserTab || host?.overlay;
+    // A standalone copy can initialize before its new mod tab's focus is
+    // published. Its per-copy store pins the original owner across remounts.
+    this.owner = (pinned && savedValue("browser.host-owner")) || ownerKey(space());
+    if (pinned) saveValue("browser.host-owner", this.owner);
+    const context = this.loadContext(this.owner, space());
+    this.tabs = context.tabs;
+    this.tab = context.tab;
     this.deviceInputs = Object.fromEntries(["width", "height"].map(axis => {
       const input = InputState.new({ value: String(this.tab.device[axis]) });
       input.on("focus", (_e, cx) => this.closeDeviceMenu(cx));
@@ -202,6 +223,7 @@ export default class Browser extends View {
       return [axis, input];
     }));
     this.queue = readQueue();
+    this.claimLegacyPins(space());
     this.pendingPins = new Set();
     this.batchEdits = savedValue(BATCH_MODE) === "true";
     const dockWidth = Number(savedValue(DEVTOOLS_WIDTH));
@@ -239,6 +261,15 @@ export default class Browser extends View {
     return this._frame ? this._frame.id : space();
   }
 
+  selectedOwner(id = space()) {
+    const host = props();
+    return host?.pane || host?.browserTab || host?.overlay ? this.owner : ownerKey(id);
+  }
+
+  ownsSelection(tab) {
+    return tab === this.tab && tab.owner === this.selectedOwner();
+  }
+
   themeLook() {
     const raw = theme();
     if (!sameTheme(this._rawTheme, raw)) {
@@ -257,11 +288,69 @@ export default class Browser extends View {
   get noteInput() { return this.draft?.input; }
   get sending() { return Boolean(noteBusy(this.noteContext())); }
 
-  saveTabs() {
-    const tabs = this.tabs.map(({ id, lastAddress, address, displayedAddress, editingAddress, started, page, noteScope, noteContexts, device, devicePreview }) =>
+  loadContext(key, spaceId) {
+    if (this.contexts.has(key)) return this.contexts.get(key);
+    let saved;
+    try { saved = JSON.parse(sessionStorage.getItem("browser.tabs:" + key) || "null"); } catch {}
+    // Claim the old shared browser once. A new owner must never inherit it.
+    const legacyOwner = savedValue("browser.legacy-owner");
+    const legacy = !legacyOwner || legacyOwner === key;
+    if (!legacyOwner) saveValue("browser.legacy-owner", key);
+    if (!saved && legacy) saved = readTabs();
+    const last = savedValue(ADDRESS + ":" + key) || (legacy ? savedValue(ADDRESS) : "");
+    let previewOwner = sessionStorage.getItem("browser.preview-owner");
+    if (!previewOwner) {
+      previewOwner = readTabs()?.tabs?.length ? legacyOwner || key : key;
+      sessionStorage.setItem("browser.preview-owner", previewOwner);
+    }
+    const tabs = saved?.tabs?.length ? saved.tabs.map(tab => makeTab(tab.id, tab.lastAddress, tab))
+      : [makeTab(previewOwner === key ? "preview" : this.newTabId(), last)];
+    const context = { key, space: spaceId, tabs, tab: tabs.find(tab => tab.id === saved?.active) ?? tabs[0] };
+    for (const tab of tabs) { tab.owner = key; tab.ownerSpace = spaceId; }
+    this.contexts.set(key, context);
+    return context;
+  }
+
+  newTabId() {
+    const id = `tab-${++this.nextTabId}`;
+    sessionStorage.setItem("browser.next-tab", String(this.nextTabId));
+    return id;
+  }
+
+  switchContext(key, spaceId, cx) {
+    if (key === this.owner) return;
+    this.tab.filingRevision++;
+    this.cancelRegion();
+    this.contexts.get(this.owner).tab = this.tab;
+    this.saveTabs();
+    const context = this.loadContext(key, spaceId);
+    this.owner = key;
+    this.tabs = context.tabs;
+    this.tab = context.tab;
+    this.claimLegacyPins(spaceId);
+    this.designAnchor = this.captureError = this.deviceMenu = this.deviceDrag = this.dockDrag = null;
+    this.addressInput.set_value(this.tab.address);
+    this.refreshDeviceInputs();
+    browserActivate(this.tab.id);
+    for (const tab of this.tabs) this.watch(tab, cx);
+    this.restoreDevice(this.tab, cx);
+    this.restoreDesignAnchor(this.tab);
+    this.tab.annotations = undefined;
+    this.syncAnnotations(cx, this.tab);
+    if (!this.tab.started && this.tab.lastAddress) this.go(cx, this.tab.lastAddress, false);
+    this.saveTabs();
+    cx.notify();
+  }
+
+  saveTabs(owner = this.owner) {
+    const context = this.contexts.get(owner);
+    if (!context) return;
+    if (owner === this.owner) context.tab = this.tab;
+    const tabs = context.tabs.map(({ id, lastAddress, address, displayedAddress, editingAddress, started, page, noteScope, noteContexts, device, devicePreview }) =>
       ({ id, lastAddress, address, displayedAddress, editingAddress, started, page, noteScope, device, devicePreview,
         noteTargets: Object.fromEntries([...noteContexts].filter(([, context]) => context.target).map(([id, context]) => [id, context.target])) }));
-    try { sessionStorage.setItem("browser.tabs", JSON.stringify({ next: this.nextTabId, active: this.tab.id, tabs })); } catch {}
+    try { sessionStorage.setItem("browser.tabs:" + owner, JSON.stringify({ active: context.tab.id, tabs })); } catch {}
+    saveValue(ADDRESS + ":" + owner, context.tab.lastAddress);
   }
 
   start(cx) {
@@ -278,6 +367,8 @@ export default class Browser extends View {
   }
 
   watch(tab, cx) {
+    if (tab.watching) return;
+    tab.watching = true;
     cx.spawn(async (cx) => {
       try {
         while (!tab.closed) {
@@ -294,18 +385,20 @@ export default class Browser extends View {
   }
 
   addTab(cx, activate = true, opener) {
-    const tab = makeTab(`tab-${++this.nextTabId}`);
-    const id = space();
+    const owner = opener?.owner ?? this.owner, context = this.contexts.get(owner);
+    const tab = makeTab(this.newTabId());
+    tab.owner = owner; tab.ownerSpace = context.space;
+    const id = context.space;
     if (opener) this.noteContext(tab, id).target = this.noteContext(opener, id).target;
-    this.tabs.push(tab);
+    context.tabs.push(tab);
     this.watch(tab, cx);
-    if (activate) this.selectTab(tab, cx);
-    else this.saveTabs();
+    if (activate && owner === this.owner) this.selectTab(tab, cx);
+    else this.saveTabs(owner);
     return tab;
   }
 
   selectTab(tab, cx) {
-    if (tab.closed || tab === this.tab) return;
+    if (tab.closed || tab.owner !== this.owner || tab === this.tab) return;
     this.tab.filingRevision++;
     this.cancelRegion();
     this.designAnchor = null;
@@ -319,7 +412,6 @@ export default class Browser extends View {
     this.restoreDesignAnchor(tab);
     this.syncAnnotations(cx, tab);
     this.addressInput.set_value(tab.address);
-    saveValue(ADDRESS, tab.lastAddress);
     this.saveTabs();
     if (!tab.started) this.focusAddress();
     else cx.timer.after(0, () => { if (this.tab === tab) this.focusPreview(); });
@@ -348,6 +440,8 @@ export default class Browser extends View {
   readOpen(cx) {
     const open = shared("browser.open");
     if (open?.serial == null || String(open.serial) === this.openSerial) return false;
+    const id = space();
+    this.switchContext(this.selectedOwner(id), id, cx);
     this.openSerial = String(open.serial);
     // The window's request is transient. Consume it once even if the mod view
     // is recreated as the same panel is moved or the layout changes.
@@ -420,7 +514,6 @@ export default class Browser extends View {
   navigateTab(tab, url, cx, localStartup = false) {
     tab.lastAddress = url;
     tab.addressError = null;
-    if (tab === this.tab) saveValue(ADDRESS, url);
     this.displayAddress(url, tab);
     this.command("navigate", cx, localStartup ? { url, localStartup: true } : { url }, tab);
   }
@@ -434,11 +527,10 @@ export default class Browser extends View {
     tab.page = { ...EMPTY, ...details };
     if (/^https?:\/\//i.test(details.url)) {
       tab.lastAddress = details.url;
-      if (tab === this.tab) saveValue(ADDRESS, details.url);
     }
     if (!tab.editingAddress) this.displayAddress(details.url === "about:blank" ? "" : details.url, tab);
     if (this.designAnchor?.tab === tab && (!details.inspecting || details.loading || details.error || details.url !== this.designAnchor.url)) this.designAnchor = null;
-    this.saveTabs();
+    this.saveTabs(tab.owner);
   }
 
   receive(event, cx, tab = this.tab) {
@@ -520,7 +612,7 @@ export default class Browser extends View {
         this.syncAnnotations(cx);
       } else return;
     } else return;
-    cx.notify();
+    if (tab === this.tab) cx.notify();
   }
 
   command(method, cx, params, tab = this.tab) {
@@ -541,8 +633,8 @@ export default class Browser extends View {
       tab.page.inspecting = params.enabled;
       if (!params.enabled && tab === this.tab) { this.designAnchor = null; this.cancelRegion(); }
     }
-    this.saveTabs();
-    cx.notify();
+    this.saveTabs(tab.owner);
+    if (tab === this.tab) cx.notify();
     cx.spawn(async (cx) => {
       try {
         const next = await browserRequest(tab.id, method, params);
@@ -560,8 +652,8 @@ export default class Browser extends View {
         if (method === "inspect") tab.page.inspecting = !params.enabled;
         tab.page = { ...tab.page, error: prettyError(error), loading: false };
       }
-      this.saveTabs();
-      cx.notify();
+      this.saveTabs(tab.owner);
+      if (tab === this.tab) cx.notify();
     });
   }
 
@@ -668,21 +760,41 @@ export default class Browser extends View {
 
   storedPins(id) { return this.queue.get(id) ?? []; }
 
+  claimLegacyPins(id) {
+    const pins = this.storedPins(id);
+    if (pins.some(pin => !pin.delivery?.owner)) {
+      this.writePins(id, pins.map(pin => pin.delivery?.owner ? pin
+        : { ...pin, delivery: { ...pin.delivery, owner: this.owner } }));
+    }
+  }
+
   pins(id = this.currentSpace(), tab = this.tab) {
+    let liveOwners;
+    const visible = pin => {
+      if (pin.delivery?.owner && pin.delivery.owner !== tab.owner) {
+        if (this.pendingPins.has(pin)) return false;
+        // Closing a terminal must not strand its notes. They remain recoverable
+        // in the same space, with explicit reassignment before they can be sent.
+        liveOwners ??= new Set([...terminals().map(item => item.address), ...panes().map(item => item.terminal),
+          ...spaces().flatMap(item => (item.tabs ?? []).map(tab => tab.id))]);
+        try { return !liveOwners.has(JSON.parse(pin.delivery.owner)[1]); } catch { return false; }
+      }
+      return pin.delivery?.tab === tab.noteScope
+        || (!this.pendingPins.has(pin) && !this.tabs.some(item => item.noteScope === pin.delivery?.tab));
+    };
     if (this._frame && id === this._frame.id && tab === this._frame.tab) {
       if (!this._frame.pins) {
-        this._frame.pins = this.storedPins(id).filter((pin) => pin.delivery?.tab === tab.noteScope
-          || (!this.pendingPins.has(pin) && !this.tabs.some((item) => item.noteScope === pin.delivery?.tab)));
+        this._frame.pins = this.storedPins(id).filter(visible);
       }
       return this._frame.pins;
     }
     // A saved note with no live owner can be recovered, never sent by default.
-    return this.storedPins(id).filter((pin) => pin.delivery?.tab === tab.noteScope
-      || (!this.pendingPins.has(pin) && !this.tabs.some((item) => item.noteScope === pin.delivery?.tab)));
+    return this.storedPins(id).filter(visible);
   }
 
   pinMatches(pin, tab, target) {
-    return Boolean(target && pin.delivery?.tab === tab.noteScope && pin.delivery.target?.address === target.address);
+    return Boolean(target && pin.delivery?.owner === tab.owner && pin.delivery.tab === tab.noteScope
+      && pin.delivery.target?.address === target.address);
   }
 
   nextPinId() { return Date.now().toString(36) + "-" + (++this.pinId); }
@@ -717,7 +829,7 @@ export default class Browser extends View {
       try {
         let screenshot;
         try { screenshot = await browserRequest(tab.id, "screenshot", { rect }); } catch {}
-        if (capture !== this.capture || tab !== this.tab || space() !== capture.space) return;
+        if (capture !== this.capture || !this.ownsSelection(tab) || space() !== capture.space) return;
         const pin = makeRegionPin(rect, screenshot, capture.url, capture.pin);
         if (!pin) return;
         this.editNote(pin, capture.space, false);
@@ -810,7 +922,7 @@ export default class Browser extends View {
       return { note: filed(filingScreenshot(draft.pin)) };
     }
     const { filingRevision } = tab, { url } = note;
-    const current = () => this.tab === tab && !tab.closed && space() === id && tab.filingRevision === filingRevision
+    const current = () => this.ownsSelection(tab) && !tab.closed && space() === id && tab.filingRevision === filingRevision
       && tab.page.url === url && tab.page.inspecting && !tab.page.loading && !tab.page.error;
     if (!/^https?:\/\//i.test(url) || !current() || selected.some(ref => !ref.selector)) return { note: filed(null) };
     // A transport retry of the same filed selection keeps its attachment and dispatch fingerprint.
@@ -855,7 +967,7 @@ export default class Browser extends View {
     if (!editing) {
       const target = this.recipient();
       if (target && !context.target) context.target = targetFor(target);
-      note.delivery = { tab: tab.noteScope, target: context.target ?? null };
+      note.delivery = { owner: tab.owner, tab: tab.noteScope, target: context.target ?? null };
     }
     const commit = (filed, cx) => {
       const saved = this.storedPins(id);
@@ -871,7 +983,7 @@ export default class Browser extends View {
         draft.pin = filed;
         draft.editing = true;
         context.feedback = { text: "Note queued. Your newer edit is still a draft." };
-      } else if (tab === this.tab && space() === id) this.cancelNote(cx);
+      } else if (this.ownsSelection(tab) && space() === id) this.cancelNote(cx);
       else {
         draft.input.release?.();
         context.draft = null;
@@ -890,7 +1002,7 @@ export default class Browser extends View {
       } finally {
         context.filing = false;
         if (tab.closed) context.draft?.input.release?.();
-        if (tab === this.tab && space() === id) this.syncAnnotations(cx);
+        if (this.ownsSelection(tab) && space() === id) this.syncAnnotations(cx);
         cx.notify();
       }
     });
@@ -908,7 +1020,7 @@ export default class Browser extends View {
   }
 
   submitNote(cx, tab, id, target, draft) {
-    if (tab !== this.tab || id !== space() || draft !== this.draft || !readComment(draft.input.content(), draft.evidence).note) return;
+    if (!this.ownsSelection(tab) || id !== space() || draft !== this.draft || !readComment(draft.input.content(), draft.evidence).note) return;
     if (this.batchEdits) this.savePin(cx);
     else this.sendDraft(cx, tab, id, target, draft);
   }
@@ -950,16 +1062,14 @@ export default class Browser extends View {
   recipients(id = this.currentSpace()) {
     if (this._frame && id === this._frame.id) {
       if (!this._frame.recipients) {
-        const f = focused();
         const list = agents();
-        const selected = f?.shown || f?.terminal || list.find((agent) => agent.focused)?.address;
+        const selected = selectedTerminal() || list.find((agent) => agent.focused)?.address;
         this._frame.recipients = eligibleRecipients(list, id, selected);
       }
       return this._frame.recipients;
     }
-    const f = focused();
     const list = agents();
-    const selected = f?.shown || f?.terminal || list.find((agent) => agent.focused)?.address;
+    const selected = selectedTerminal() || list.find((agent) => agent.focused)?.address;
     return eligibleRecipients(list, id, selected);
   }
 
@@ -969,7 +1079,7 @@ export default class Browser extends View {
   }
 
   chooseRecipient(cx, tab, id, address) {
-    if (tab !== this.tab || space() !== id || this.sending) return;
+    if (!this.ownsSelection(tab) || space() !== id || this.sending) return;
     const context = this.noteContext(tab, id);
     const agent = this.recipients().find((item) => item.address === address);
     if (agent) {
@@ -982,9 +1092,9 @@ export default class Browser extends View {
   }
 
   assignQueued(cx, tab, id, target, notes) {
-    if (tab !== this.tab || space() !== id || this.sending || !target || !notes.length
+    if (!this.ownsSelection(tab) || space() !== id || this.sending || !target || !notes.length
       || this.recipient()?.address !== target.address || !notes.every((pin) => this.pins().includes(pin))) return;
-    const delivery = { tab: tab.noteScope, target: targetFor(target) };
+    const delivery = { owner: tab.owner, tab: tab.noteScope, target: targetFor(target) };
     this.writePins(id, this.storedPins(id).map((pin) => notes.includes(pin) ? { ...pin, delivery } : pin));
     this.saveTabs();
     this.syncAnnotations(cx);
@@ -992,14 +1102,14 @@ export default class Browser extends View {
   }
 
   sendDraft(cx, tab, id, target, draft) {
-    if (tab !== this.tab || space() !== id || this.draft !== draft || this.noteContext(tab, id).picker) return;
+    if (!this.ownsSelection(tab) || space() !== id || this.draft !== draft || this.noteContext(tab, id).picker) return;
     const content = draft.input.content(), note = this.draftPin(content);
     if (!note.note || (note.kind === "element" && !note.elements.length)) return;
     this.send(cx, tab, id, target, [note], draft.editing ? [draft.pin] : [], { draft, snapshot: JSON.stringify(content) });
   }
 
   send(cx, tab, id, target, notes, queued, compose) {
-    if (tab !== this.tab || space() !== id || !target || !notes.length) return;
+    if (!this.ownsSelection(tab) || space() !== id || !target || !notes.length) return;
     const context = this.noteContext(tab, id);
     if (noteBusy(context) || context.picker) return;
     const picked = context.target;
@@ -1035,14 +1145,14 @@ export default class Browser extends View {
         let newerEdit = false;
         if (compose && context.draft === compose.draft) {
           newerEdit = JSON.stringify(compose.draft.input.content()) !== compose.snapshot;
-          if (!newerEdit && tab === this.tab && space() === id && this.designAnchor?.pin === compose.draft.pin.id) {
+          if (!newerEdit && this.ownsSelection(tab) && space() === id && this.designAnchor?.pin === compose.draft.pin.id) {
             this.clearDesignPick(cx);
           }
           if (newerEdit) context.draft.editing = false;
           else {
             context.draft.input.release?.();
             context.draft = null;
-            if (tab === this.tab && space() === id) this.focusPreview();
+            if (this.ownsSelection(tab) && space() === id) this.focusPreview();
           }
         }
         context.reviewing = false;
@@ -1055,7 +1165,7 @@ export default class Browser extends View {
         for (const pin of queued) this.pendingPins.delete(pin);
         context.sending = false;
         if (tab.closed) context.draft?.input.release?.();
-        if (tab === this.tab && space() === id) this.syncAnnotations(cx);
+        if (this.ownsSelection(tab) && space() === id) this.syncAnnotations(cx);
         cx.notify();
       }
     });
@@ -1796,7 +1906,7 @@ export default class Browser extends View {
         .child(div().flex_1().min_w(0).truncate().font_medium().child(name + (tabName && tabName !== agentName(target) ? ` · ${tabName}` : "")))
         .when(open || all.length > Number(Boolean(target)), (row) => row.child(textButton(k, "browser-recipient", open ? "Close recipients"
           : target ? "Change recipient" : "Choose recipient", (cx) => {
-            if (tab !== this.tab || space() !== id || noteBusy(context)) return;
+            if (!this.ownsSelection(tab) || space() !== id || noteBusy(context)) return;
             context.picker = !open;
             cx.notify();
           }, { kind: "ghost", disabled: this.sending }))))
@@ -1829,7 +1939,7 @@ export default class Browser extends View {
     const recovery = batch.filter((pin) => !eligible.includes(pin));
     const { draft, picker, reviewing, sending } = context;
     const sendDisabled = !target || noteBusy(context) || picker;
-    const current = () => this.tab === tab && space() === id;
+    const current = () => this.ownsSelection(tab) && space() === id;
     const [recipient, recipientHeight] = this.recipientRow(k, tab, id, all, target);
     const full = pins.length >= MAX_PINS, listHeight = Math.min(PIN_MAX, pins.length * (PIN_ROW + 1));
     const [review, reviewHeight] = reviewing && batch.length && !draft ? this.review(k, batch, current) : [null, 0];
@@ -1950,8 +2060,21 @@ export default class Browser extends View {
       .child(div().text_color(k.text_secondary).child("Start your server, then enter its address above."));
   }
 
-  render() {
+  render(cx) {
     const id = space();
+    const owner = this.selectedOwner(id);
+    if (owner !== this.owner) {
+      if (this.switching !== owner) {
+        this.switching = owner;
+        cx.timer.after(0, cx => {
+          this.switching = null;
+          const id = space();
+          this.switchContext(this.selectedOwner(id), id, cx);
+        });
+      }
+      // Never paint another context's page while the selection change lands.
+      return div().size_full();
+    }
     this._frame = { id, tab: this.tab, recipients: null, pins: null };
     try {
       const k = this.themeLook(), context = this.noteContext(this.tab, id), design = this.page.inspecting;

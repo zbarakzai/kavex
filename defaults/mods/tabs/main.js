@@ -1,10 +1,21 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, HoverCard } from "gpui-base";
-import { spaces, panes, terminals, machines, knownAgents, run, openOverlay, closeOverlay, theme, window, shared, setShared, layout, settings, nextCommand, home as homeFolder } from "herdr";
+import { spaces, panes, terminals, focused, machines, knownAgents, run, openOverlay, closeOverlay, theme, window, shared, setShared, layout, settings, nextCommand, home as homeFolder } from "herdr";
 import { GAP, HUES, INNER, away, clicked, columnOrder, failed, gathered, groupOf, home, labeled, landed, moves, nearest, nextColor, pruned, reopening, runs, shows, slotKey, slots } from "./groups.js";
 import { look, groupHue, tabHue, agentLogo, iconButton, soft, MONO } from "./look.js";
 import { loader } from "./loader.js";
 import { windowButtons } from "./window-buttons.js";
+
+// Keep browser ownership aligned with the native visible agent block, including
+// layouts whose shown agent has no pane in the selected model tab.
+const showsAgent = node => {
+  if (!node || node.hidden) return false;
+  if (node.content?.agent) return true;
+  const children = node.children ?? [];
+  return node.type === "stack"
+    ? showsAgent(children.find(child => child.id === node.active && !child.hidden) ?? children.find(child => !child.hidden))
+    : children.some(showsAgent);
+};
 
 // The first node with each of these ids, from one walk of the layout (a walk per id cost as much again).
 function find(root, ids) {
@@ -58,6 +69,7 @@ export default class Tabs extends View {
     this.away = new Set(); // the tabs a fold put away at the last look
     this.hold = 0; // until our own moves land, a split group isn't one to mend
     this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
+    this.browserPanels = JSON.parse(localStorage.getItem("browser.panels") ?? "{}");
     cx.spawn(async (cx) => {
       for (;;) {
         this.command(await nextCommand(), cx);
@@ -375,16 +387,25 @@ export default class Tabs extends View {
     run(want ? "layout.show" : "layout.hide", { id: "tabs-column" });
   }
 
-  // The side panel is remembered per space: switching shows that space's choice
-  // (closed if it never had one), and opening or closing it records it.
-  syncPanel(space, panel, body, enabled) {
+  // Files and Changes follow the space. Browser visibility follows its selected
+  // terminal too, including splits and agents displayed in a focused-agent pane.
+  syncPanel(space, panel, body, enabled, root) {
     if (!space || !panel) return;
+    const f = focused();
+    const owner = JSON.stringify([space.id, (showsAgent(root) && f?.agent) || f?.shown || f?.terminal || f?.tab || null]);
     const now = panel.hidden ? null : body?.active ?? null;
-    if (space.id !== this.space) {
-      const first = this.space === undefined;
-      this.space = space.id; this.pending = null;
+    if (owner !== this.panelOwner) {
+      const first = this.panelOwner === undefined;
+      this.panelOwner = owner; this.space = space.id; this.pending = null;
       if (!(first && !(space.id in this.panels))) {
-        const stored = this.panels[space.id] ?? null, want = enabled.includes(stored) ? stored : null;
+        // Adopt an upgraded layout only for the first owner, never for every agent.
+        if (first && this.panels[space.id] === "browser" && !Object.keys(this.browserPanels).length) {
+          this.browserPanels[owner] = true;
+          localStorage.setItem("browser.panels", JSON.stringify(this.browserPanels));
+        }
+        const stored = this.browserPanels[owner] ? "browser"
+          : this.panels[space.id] === "browser" ? null : this.panels[space.id] ?? null;
+        const want = enabled.includes(stored) ? stored : null;
         if (want !== now) {
           this.pending = { want, until: Date.now() + 1000 };
           if (want) { run("layout.select", { stack: "panel-body", child: want }); run("layout.show", { id: "panel" }); }
@@ -397,6 +418,11 @@ export default class Tabs extends View {
     if (this.pending) {
       if (this.pending.want !== now && Date.now() < this.pending.until) return;
       this.pending = null;
+    }
+    const browsing = now === "browser";
+    if (this.browserPanels[owner] !== browsing) {
+      this.browserPanels[owner] = browsing;
+      localStorage.setItem("browser.panels", JSON.stringify(this.browserPanels));
     }
     if (this.panels[space.id] === now) return;
     this.panels[space.id] = now;
@@ -442,7 +468,7 @@ export default class Tabs extends View {
     // discoverable on upgrades, without rewriting a person's saved choices.
     const panels = chosen ? available.filter(([id]) => id === "browser" || chosen.includes(id)) : available;
     const enabled = panels.map(([id]) => id);
-    this.syncPanel(space, panel, body, enabled);
+    this.syncPanel(space, panel, body, enabled, root);
     this.syncColumn(column, panel, right);
     const open = panel && !panel.hidden;
     // A panel turned off (Settings) doesn't stay open, or come back by its key.

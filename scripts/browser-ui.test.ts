@@ -179,6 +179,8 @@ mock.module("herdr", () => ({
   spaces: () => [{ active: true, id: activeSpace }],
   focused: () => ({ terminal: focusedAddress }),
   agents: () => entries,
+  terminals: () => entries,
+  panes: () => entries.map(entry => ({ terminal: entry.address })),
   window: () => ({ platform: "windows" }),
   layout: () => ({ id: "root", children: [hostPanel] }),
   props: () => panelProps,
@@ -482,6 +484,7 @@ test("normal Send split opens the queue independently and keeps routing bound to
   expect(renderedIds.has("browser-send-split")).toBe(false);
   withCallContext(cx => sendFirst({}, cx));
   expect(sends).toEqual([]);
+  focusedAddress = "t2";
   click(view, "browser-tab-" + first.id);
   click(view, "browser-send");
   await tasks.at(-1);
@@ -1432,8 +1435,8 @@ test("a closed tab's failed in-flight queue cannot be assigned until its send se
   sendCode = 1;
   click(view, "browser-send");
   const delivery = tasks.at(-1);
-  focusedAddress = "t1";
   view.addTab(cx);
+  view.chooseRecipient(cx, view.tab, activeSpace, "t1");
   view.closeTab(a, cx);
   expect(view.pins()).toHaveLength(0);
   finish();
@@ -1458,11 +1461,10 @@ test("a restarted preview can recover saved evidence without claiming its old ta
   first.receive({ event: "state", data: state }, cx);
   pick(first);
   await tasks.at(-1);
-  sessionStorage.setItem("browser.tabs", "null");
-  focusedAddress = "t1";
+  sessionStorage.setItem("browser.tabs:" + first.owner, "null");
   const view = open();
   expect(view.tab.id).toBe(first.tab.id);
-  expect(view.recipient().address).toBe("t1");
+  expect(view.recipient().address).toBe("t2");
   expect(view.pins()).toHaveLength(1);
   render(view);
   expect(clickHandlers.has("browser-send")).toBe(false);
@@ -1659,15 +1661,18 @@ test("queued notes keep an explicit count and send together only with the batch 
   expect(render(view).has("2 notes sent to t2.")).toBe(true);
 });
 
-test("a reopened queue sends to the displayed agent even if focus shifts before the click", async () => {
+test("a reopened queue stays with its owner and a stale send cannot cross contexts", async () => {
   const first = open();
   pick(first);
-  focusedAddress = "t1";
   const view = open();
   expect(render(view).has("1")).toBe(true);
   expect(renderedLabels.get("browser-send")).toBe("Send queued notes to t2");
   const send = clickHandlers.get("browser-send")!;
+  focusedAddress = "t1";
   withCallContext((cx) => send({}, cx));
+  expect(sends).toEqual([]);
+  focusedAddress = "t2";
+  click(view, "browser-send");
   await tasks.at(-1);
   expect(sends[0].slice(0, 2)).toEqual(["send", "t2"]);
 });

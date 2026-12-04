@@ -342,8 +342,13 @@ Use **+ New tab** inside Browser to start with a blank address field, and click
 a tab to switch. Each has its own page and Back and Forward history. Links can
 open new Browser tabs. Closing a tab closes its page and closing the last leaves
 a fresh blank tab. Hiding the panel keeps the live tabs. Kavex remembers the
-selected address after restart, but not the tab set or history. Reload retries
+selected address for each context after restart, but not the tab set or history. Reload retries
 a lost server at the same URL.
+The docked Browser's tabs and visibility belong to the selected space and
+agent/terminal. Switching back restores its live pages without reloading; an
+unopened context keeps Browser hidden. A page's popups stay with its owner.
+Contexts share Kavex's browser profile and cookies. Queued notes remain with
+their owner; recovering a closed terminal's notes requires explicit reassignment.
 In browsing mode, the top row has page tabs, **+** and panel controls. Edit the
 address in the second row and press Enter. **Device preview** adds a row with
 device presets and rotation. Choose **Responsive** to edit the CSS dimensions

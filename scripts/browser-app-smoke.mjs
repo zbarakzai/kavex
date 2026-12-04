@@ -28,7 +28,9 @@ const fixture = `<!doctype html>
              width: ${buttonRect.width}px; height: ${buttonRect.height}px; border: 0; background: ${css(buttonColor)};
              color: black; font: 14px sans-serif; }
   </style>
-  <button id="smoke-button">${label}</button>`
+  <button id="smoke-button">${label}</button>
+  <p style="position:absolute;top:100px" id="instance"></p>
+  <script>document.querySelector('#instance').textContent = 'Instance ' + crypto.randomUUID()</script>`
 
 function pixelsNear(image, color, minimum) {
   let matches = 0
@@ -155,6 +157,7 @@ async function smoke(kavex, hc) {
       'the fixture colors must not already be in the window')
 
     console.log(`Opening ${url} in Kavex`)
+    const firstOwner = await json('do', 'space.new', JSON.stringify({ name: 'Browser ownership', folder: root }))
     assert.equal((await json('do', 'browser.open', '--url', url)).slot, 'browser')
     const preview = await until('a visible Browser preview with the fixture title', async () => {
       const listed = await json('browser', 'list')
@@ -198,6 +201,48 @@ async function smoke(kavex, hc) {
     assert.deepEqual([png.width, png.height], [width, height])
     assert(pixelsNear(png, buttonColor, width * height / 2), 'pick PNG does not show the fixture button')
     console.log(`Picked ${selector} and verified its ${width}x${height} PNG`)
+
+    await browser('inspect', { enabled: false })
+    const firstDocument = (await browser('snapshot')).text
+    assert.match(firstDocument, /Instance [a-f0-9-]+/)
+    const emptyOwner = () => until('an unopened owner hides Browser', async () => {
+      assert.deepEqual(await json('browser', 'list'), [])
+    })
+    const activeSession = () => until('the owner has one loaded Browser', async () => {
+      const rows = await json('browser', 'list')
+      assert.equal(rows.length, 1)
+      assert.equal(rows[0].state.url, url)
+      assert.equal(rows[0].state.loading, false)
+      return rows[0].session
+    })
+    const other = await json('do', 'tab.new', JSON.stringify({ name: 'Second owner', folder: root }))
+    await emptyOwner()
+    await json('do', 'browser.open', '--url', url)
+    const secondPreview = await activeSession()
+    assert.notEqual(secondPreview, preview)
+    assert.notEqual((await json('browser', 'snapshot', JSON.stringify({ session: secondPreview }))).text, firstDocument)
+    await json('do', 'space.new', JSON.stringify({ name: 'Other space', folder: root }))
+    await emptyOwner()
+    await json('do', 'browser.open', '--url', url)
+    const thirdPreview = await activeSession()
+    assert(![preview, secondPreview].includes(thirdPreview))
+    const loads = hits
+    await json('do', 'space.select', JSON.stringify({ id: firstOwner.space }))
+    for (let i = 0; i < 3; i++) {
+      await json('do', 'tab.select', JSON.stringify({ id: firstOwner.tab }))
+      assert.equal(await activeSession(), preview)
+      assert.equal((await browser('snapshot')).text, firstDocument)
+      await json('do', 'tab.select', JSON.stringify({ id: other.tab }))
+      assert.equal(await activeSession(), secondPreview)
+    }
+    assert.equal(hits, loads, 'switching owners reloaded a live document')
+    await json('do', 'layout.hide', JSON.stringify({ id: 'panel' }))
+    await emptyOwner()
+    await json('do', 'tab.select', JSON.stringify({ id: firstOwner.tab }))
+    assert.equal(await activeSession(), preview)
+    await json('do', 'tab.select', JSON.stringify({ id: other.tab }))
+    await emptyOwner()
+    console.log('Browser ownership: distinct sessions, retained documents, no switch reloads, local visibility')
   } catch (error) {
     failure = error
   } finally {

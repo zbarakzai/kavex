@@ -37,6 +37,7 @@ mock.module("herdr", () => ({
   machines: () => [],
   panes: () => [],
   terminals: () => [],
+  focused: () => null,
   theme: () => colors,
   layout: () => null,
   window: () => ({ platform: "windows", active: false }),

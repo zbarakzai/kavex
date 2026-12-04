@@ -15,6 +15,13 @@ From a shell, `browser.open` takes an explicit localhost HTTP(S) URL.
 
 ## Browse and recover
 
+The docked Browser belongs to the selected space and agent (or terminal). Each
+keeps its own tabs, selected page and open/closed panel state. Switching back
+restores its live pages without reloading; a context where Browser has not been
+opened keeps the panel hidden. Split terminals and focused-agent layouts follow
+the selected terminal or shown agent. Browser tabs opened by a page stay with
+that page's owner, even if you switch away before they open.
+
 Use the **+** beside the globe tabs to open a blank page with the address field
 focused. Edit the address directly and press **Enter** to navigate. Click a tab
 to switch to its page. Each Browser tab keeps its own address, Back and Forward
@@ -26,8 +33,15 @@ Closing a Browser tab closes its page. If it was selected, the next tab to the
 right is selected, or the one to the left if there is no right neighbor. Closing
 the last tab leaves a fresh blank tab. The expand control widens the docked
 panel and restores its previous width on the next click. The panel button hides
-Browser without closing its live pages. Kavex remembers the selected tab's
-address across app restarts, but not the tab set or history.
+Browser without closing its live pages. Kavex remembers each context's selected
+address across app restarts, but not the tab set or history. Hidden pages stop
+preview capture while retaining their DOM; their scripts can still run. Contexts
+share Kavex's browser profile, including cookies. This is tab ownership, not a
+separate login profile for every agent.
+
+An upgrade assigns the previously shared browser to the first selected context.
+Existing annotation evidence is retained. Notes from a closed terminal can be
+recovered in the same space, but require explicit reassignment before sending.
 
 Reload retries the same address, including after a server restart. **Device
 preview** opens an emulation toolbar. **Responsive** starts at 412 × 915 CSS px.
