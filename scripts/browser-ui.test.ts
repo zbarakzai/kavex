@@ -243,6 +243,19 @@ function click(view: any, id: string) {
 }
 function openMenu(view: any, menu: "settings" | "queue" | "composer" | "browser") {
   if (view.noteContext().menu === menu) return;
+  if (menu === "queue") {
+    render(view);
+    if (!clickHandlers.has("browser-annotation-queue")) {
+      if (view.page.inspecting) {
+        openMenu(view, "settings");
+        click(view, "browser-annotation-open-queue");
+      } else {
+        openMenu(view, "browser");
+        click(view, "browser-saved-notes");
+      }
+      return;
+    }
+  }
   click(view, menu === "browser" ? "browser-overflow" : menu === "settings" ? "browser-annotation-settings"
     : menu === "queue" ? "browser-annotation-queue" : "browser-note-options");
 }
@@ -1427,6 +1440,35 @@ test("saved legacy notes keep evidence and require explicit assignment before se
   expect(view.pins()).toEqual([]);
 });
 
+test("a blank tab never displays another tab's Send count, including after its source closes", async () => {
+  const view = open(), source = view.tab;
+  view.receive({ event: "state", data: state }, cx);
+  pick(view); await tasks.at(-1);
+  pick(view); await tasks.at(-1);
+  render(view);
+  expect(renderedIds.has("browser-send-count")).toBe(true);
+  const blank = view.addTab(cx);
+  render(view);
+  expect(renderedIds.has("browser-send-split")).toBe(false);
+  view.selectTab(source, cx);
+  render(view);
+  expect(renderedIds.has("browser-send-count")).toBe(true);
+  view.selectTab(blank, cx);
+  view.closeTab(source, cx);
+  render(view);
+  expect(renderedIds.has("browser-send-split")).toBe(false);
+  expect(view.storedPins(activeSpace)).toHaveLength(2);
+  openMenu(view, "browser");
+  expect(render(view).has("Saved notes")).toBe(true);
+  click(view, "browser-saved-notes");
+  expect(render(view).has("2 queued")).toBe(true);
+  expect(sends).toEqual([]);
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  expect(view.paintedPins(blank, activeSpace)).toEqual([]);
+  render(view);
+  expect(renderedIds.has("browser-send-count")).toBe(false);
+});
+
 test("a closed tab's failed in-flight queue cannot be assigned until its send settles", async () => {
   const view = open(), a = view.tab;
   pick(view);
@@ -1472,6 +1514,7 @@ test("a restarted preview can recover saved evidence without claiming its old ta
   click(view, "browser-review");
   click(view, "browser-copy-draft");
   expect(copies[0]).toContain(crop().path);
+  expect(renderedIds.has("browser-send-split")).toBe(false);
   expect(sends).toEqual([]);
 });
 

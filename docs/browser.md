@@ -101,6 +101,11 @@ doesn't move queued notes. Explicitly assign them before sending to a different
 agent. You can queue up to ten notes per space and still send directly when
 the queue is full.
 
+The Send count and page markers belong only to the selected Browser tab.
+After closing a tab or restarting Kavex, its saved notes remain under
+**Browser options → Saved notes**. They do not add a Send badge to another tab;
+explicitly assign them before sending from that tab.
+
 Kavex takes one screenshot when you send or queue an element note. If the note
 has multiple chips, the image covers their combined visible bounds on the page
 at that moment. The note keeps all its chips and text even if the image isn't

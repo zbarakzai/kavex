@@ -724,7 +724,7 @@ export default class Browser extends View {
   }
 
   paintedPins(tab, id) {
-    const notes = this.pins(id, tab).filter(pin => pin.url === tab.page.url);
+    const notes = this.pins(id, tab).filter(pin => this.pinBelongs(pin, tab) && pin.url === tab.page.url);
     const used = new Set(notes.map(pin => pin.number).filter(Number.isSafeInteger));
     let fallback = 0;
     return notes.map(pin => {
@@ -792,9 +792,12 @@ export default class Browser extends View {
     return this.storedPins(id).filter(visible);
   }
 
+  pinBelongs(pin, tab) {
+    return pin.delivery?.owner === tab.owner && pin.delivery?.tab === tab.noteScope;
+  }
+
   pinMatches(pin, tab, target) {
-    return Boolean(target && pin.delivery?.owner === tab.owner && pin.delivery.tab === tab.noteScope
-      && pin.delivery.target?.address === target.address);
+    return Boolean(target && this.pinBelongs(pin, tab) && pin.delivery.target?.address === target.address);
   }
 
   nextPinId() { return Date.now().toString(36) + "-" + (++this.pinId); }
@@ -1669,7 +1672,9 @@ export default class Browser extends View {
   // shows it, on the pill fill with faint text while there is nothing to send.
   sendSplit(k, design) {
     const tab = this.tab, id = this.currentSpace(), context = this.noteContext(tab, id);
-    const pending = this.batch(id, tab);
+    // Recoverable notes from closed/restarted tabs belong in Saved notes, not
+    // in this page's Send badge. A disabled Send still looks like a live queue.
+    const pending = this.batch(id, tab).filter(pin => this.pinBelongs(pin, tab));
     if (!pending.length && !design) return null;
     const target = this.recipient(this.recipients(id), id, tab);
     const eligible = pending.filter(pin => this.pinMatches(pin, tab, target));
@@ -1850,6 +1855,9 @@ export default class Browser extends View {
     if (mode === "queue") parts.push(this.notes(k));
     // Design mode has its own button in the address row.
     if (mode === "browser") {
+      if (pending.some(pin => !this.pinBelongs(pin, tab))) {
+        row("browser-saved-notes", "Saved notes", cx => this.annotationMenu("queue", cx));
+      }
       if (this.narrowChrome) {
         row("browser-device", deviceLabel(tab), cx => this.toggleDevice(cx), { disabled: !this.started });
         row("browser-devtools", devtoolsLabel(tab), cx => this.toggleDevtools(cx), { disabled: this.devtoolsDisabled });

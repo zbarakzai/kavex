@@ -92,3 +92,24 @@ sets and history retain the previous within-process lifetime.
 Windows proof files are under
 `.scratch/browser-workflow-qa/runs/kbw-be68d7b9b1/`; the repeatable mod regressions
 and macOS smoke coverage are committed with this implementation.
+
+### Follow-up: annotation counts on unrelated tabs
+
+Saved notes from a closed/restarted tab were intentionally recoverable, but the
+Send badge and same-URL page markers also counted them as current-tab notes.
+The old test only checked that Send had no click handler, missing the visible
+disabled button. Regressions now assert the actual button/count is absent and
+that another tab at the same URL receives no markers. Recovery remains under
+Browser options → Saved notes, with explicit reassignment before sending.
+
+Native Windows run `kbw-fa4dd4ad2f` verified the source's Send count, a blank tab
+without Send, restoring the source, closing it without leaking Send to the blank
+tab, discovering Saved notes, and retaining both notes. Six screenshot checks
+passed in the light theme; the owned app/core cleaned up without errors.
+This render test used a saved-note fixture and test-only mod commands in the
+actual native app. It did not inject OS input or send to an agent.
+
+The requested Computer Use click-through remains unverified: both computer
+tools reported `native pipe is unavailable`, including after reset/retry. The
+native render regression is evidence of the fix, not a substitute for that
+remaining interaction test.
