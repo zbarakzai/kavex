@@ -515,7 +515,14 @@ export default class Browser extends View {
           this.editNote(pin, id, false);
           this.setDesignAnchor(this.noteContext(tab, id).draft, selection);
         } else if (current.pin.kind === "element" && current.pin.url === pin.url) {
-          this.pickIntoComment(selection, pin, current);
+          const { elements, note } = readComment(current.input.content(), current.evidence);
+          const plain = !(selection.modifiers?.alt ?? selection.alt) && !(selection.modifiers?.shift ?? selection.shift ?? selection.additive);
+          if (!plain || !note || !elements.length) this.pickIntoComment(selection, pin, current);
+          // Once a comment has text, a plain click elsewhere starts the next comment; this one
+          // is saved as its own numbered pin. Shift and Alt still gather elements into it.
+          else if (!elements.some(item => sameElement(item, pin))) return this.nextComment(cx, tab, id, current, pin, selection);
+          // The page moved its highlight to the click alone: show the whole comment again.
+          else tab.annotations = undefined;
         } else if (!this.designAnchor) this.clearDesignPick(cx, tab);
         this.syncAnnotations(cx);
       } else return;
@@ -789,6 +796,24 @@ export default class Browser extends View {
       previous.input.release?.();
     }
     this.openPin(id, cx);
+  }
+
+  nextComment(cx, tab, id, current, pin, selection) {
+    const context = this.noteContext(tab, id);
+    if (!current.editing && this.storedPins(id).length >= MAX_PINS) {
+      context.feedback = { error: true, text: `The queue holds ${MAX_PINS} notes. Send or remove one to start another.` };
+      // The page moved its highlight to the click: show this comment's again.
+      tab.annotations = undefined;
+      this.syncAnnotations(cx, tab);
+      cx.notify();
+      return;
+    }
+    this.savePin(cx, cx => {
+      this.editNote(pin, id, false);
+      this.setDesignAnchor(context.draft, selection);
+      this.syncAnnotations(cx);
+      cx.notify();
+    });
   }
 
   openPin(id, cx) {

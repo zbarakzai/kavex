@@ -280,6 +280,10 @@ function liveDraft(view: any, note?: string) {
 function pickTitle(view: any) {
   view.receive({ event: "selection", data: { kind: "pick", id: "live-title", element: { selector: "#title", tag: "h1", text: "Title", rect: { x: 55, y: 18, width: 190, height: 32 } }, screenshot: { path: "C:/scratch/title.png" } } }, cx);
 }
+// Alt-click adds an element to the open comment; a plain click after typing starts the next one.
+function addTitle(view: any) {
+  view.receive({ event: "selection", data: { kind: "pick", id: "live-title", modifiers: { alt: true }, element: { selector: "#title", tag: "h1", text: "Title", rect: { x: 55, y: 18, width: 190, height: 32 } }, screenshot: { path: "C:/scratch/title.png" } } }, cx);
+}
 function pick(view: any) {
   draftNote(view);
   openMenu(view, "composer");
@@ -868,7 +872,7 @@ test("direct filing takes one fresh crop after resize and debounces duplicate En
 test("batch filing stores one union for two chips; reopen and header Send reuse it", async () => {
   const view = open();
   liveDraft(view, "Line up both elements.");
-  pickTitle(view);
+  addTitle(view);
   view.toggleBatch(cx);
   noteKey(view, "enter");
   await tasks.at(-1);
@@ -901,7 +905,7 @@ test("batch filing stores one union for two chips; reopen and header Send reuse 
 test("failed group capture still sends both elements and never falls back to pick previews", async () => {
   const view = open();
   liveDraft(view);
-  pickTitle(view);
+  addTitle(view);
   groupCapture = async () => { throw new Error("The selected elements are no longer visible."); };
   noteKey(view, "enter");
   await tasks.at(-1);
@@ -936,7 +940,7 @@ test("a late crop from a tab switched away from cannot dispatch its direct draft
 test("a same-URL reload drops a late queued crop but saves the note and both chips", async () => {
   const view = open();
   liveDraft(view);
-  pickTitle(view);
+  addTitle(view);
   let finish!: (image: GroupImage) => void;
   groupCapture = () => new Promise(resolve => { finish = resolve; });
   view.toggleBatch(cx);
@@ -963,7 +967,7 @@ test("changing chips on a saved note replaces its image, and batch sends one cro
   await tasks.at(-1);
   const id = view.pins()[0].id;
   view.receive({ event: "annotation-open", data: { id } }, cx);
-  pickTitle(view);
+  addTitle(view);
   noteKey(view, "enter");
   await tasks.at(-1);
   expect(view.pins()).toEqual([expect.objectContaining({ id, number: 1, groupScreenshot: crop("filed-2") })]);
@@ -1001,7 +1005,7 @@ test("design mode replaces browsing chrome with a compact one-line editor", () =
   expect(parseFloat(String(renderedSizing.get("browser-anchored-editor")?.h)) / 100 * 400).toBeLessThan(54);
 });
 
-test("page picks keep the same editor, replace an empty draft, and distinguish Shift and Alt", () => {
+test("page picks keep the same editor, replace an empty draft, and distinguish Shift and Alt", async () => {
   const view = open();
   draftNote(view, "");
   const input = view.noteInput;
@@ -1018,11 +1022,14 @@ test("page picks keep the same editor, replace an empty draft, and distinguish S
   pick("#other", { shift: true });
   expect(keys()).toEqual(["#replacement"]);
   input.replace("change the color");
-  pick("#other");
-  expect(keys()).toEqual(["#replacement", "#other"]);
-  pick("#other");
+  pick("#replacement");
   expect(keys()).toEqual(["#replacement"]);
-  expect(view.draftPin().note).toBe("change the color");
+  // Once there's text, a plain click elsewhere starts the next comment and saves this one.
+  pick("#other");
+  await tasks.at(-1);
+  expect(view.pins()).toEqual([expect.objectContaining({ selector: "#replacement", note: "change the color" })]);
+  expect(keys()).toEqual(["#other"]);
+  expect(view.draftPin().note).toBe("");
 });
 
 test("a caret pick inserts an atomic chip in the comment and sends the ordered runs once", async () => {
@@ -1031,7 +1038,7 @@ test("a caret pick inserts an atomic chip in the comment and sends the ordered r
   const input = view.noteInput;
   const caret = input.value().indexOf(" later");
   input.set_selected_range({ start: caret, end: caret });
-  view.receive({ event: "selection", data: { id: "node-main", kind: "pick",
+  view.receive({ event: "selection", data: { id: "node-main", kind: "pick", modifiers: { alt: true },
     element: { selector: "main", tag: "main", text: "Kavex Browser preview" },
   } }, cx);
   const note = view.draftPin();
@@ -1057,7 +1064,7 @@ test("picking with highlighted comment text inserts a chip without replacing the
   const input = view.noteInput;
   const start = input.value().indexOf("these");
   input.set_selected_range({ start, end: start + "these".length });
-  view.receive({ event: "selection", data: { kind: "pick", element: { selector: "main", tag: "main" } } }, cx);
+  view.receive({ event: "selection", data: { kind: "pick", modifiers: { alt: true }, element: { selector: "main", tag: "main" } } }, cx);
   const note = view.draftPin();
   expect(note.commentRich.slice(1)).toEqual([
     { type: "text", text: "Keep 🚀 " }, { type: "element", elementId: note.elements[1].id },
@@ -1071,7 +1078,7 @@ test("a saved mixed comment reopens with the chips in place and can remove one w
   const view = open();
   view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
   draftNote(view, "Use the same color as ");
-  view.receive({ event: "selection", data: { kind: "pick", element: { selector: "main", tag: "main" } } }, cx);
+  view.receive({ event: "selection", data: { kind: "pick", modifiers: { alt: true }, element: { selector: "main", tag: "main" } } }, cx);
   const saved = view.draftPin();
   const repeated = saved.elements[1];
   view.toggleBatch(cx);
@@ -1149,11 +1156,14 @@ test("a Batch edits click over a heading files only the paragraph and its crop",
   expect(screenshotPaths(submitted[0])).toEqual([crop("paragraph").path]);
   view.receive({ event: "selection", data: paragraph }, cx);
   view.noteInput.writeText("Align these elements");
-  // A click outside the floating card still reaches the page and adds a chip.
+  // A click outside the floating card still reaches the page: it saves this comment and starts
+  // the heading's own.
   render(view);
   expect(bubble("browser-page-frame", "on_mouse_down:left", () => {})).toBe(false);
   bubble("browser-page-frame", "on_mouse_up:left", () => view.receive({ event: "selection", data: heading }, cx));
-  expect(view.draft.elements.map((pin: { tag: string }) => pin.tag)).toEqual(["p", "h2"]);
+  await tasks.at(-1);
+  expect(view.pins()).toEqual([expect.objectContaining({ note: "Align these elements" })]);
+  expect(view.draft.elements.map((pin: { tag: string }) => pin.tag)).toEqual(["h2"]);
 });
 
 test("clicking Batch edits restores editor focus without moving the caret or selection", async () => {
@@ -1935,5 +1945,42 @@ test("clicking another pin while one is open keeps the open one's edit and opens
   expect(text()).toBe("First, revised.");
   expect(view.pins().find((pin: any) => pin.id === second.id)).toMatchObject({ note: "Second queued comment." });
   expect(annotations.at(-1)?.selected).toEqual([expect.objectContaining({ selector: "#action" })]);
+  expect(sends).toEqual([]);
+});
+
+test("a plain click on another element after typing saves the comment as a pin and starts a new one", async () => {
+  const view = open();
+  view.previewSize = { width: 600, height: 400 };
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  const text = () => view.noteInput.value().replaceAll("￼", "");
+  draftNote(view, "First comment.");
+  pickTitle(view);
+  await tasks.at(-1);
+  expect(view.pins()).toEqual([expect.objectContaining({ selector: "#action", note: "First comment.", number: 1 })]);
+  expect(view.draft?.editing).toBe(false);
+  expect(view.draft?.elements.map((item: any) => item.selector)).toEqual(["#title"]);
+  expect(text()).toBe("");
+  expect(annotations.at(-1)?.selected).toEqual([expect.objectContaining({ selector: "#title" })]);
+  expect(annotations.at(-1)?.pins).toEqual([expect.objectContaining({ number: 1 })]);
+
+  // The new comment is its own: clearing it leaves the first as it was.
+  view.noteInput.writeText("Second comment.");
+  view.noteInput.writeText("");
+  expect(view.pins()).toEqual([expect.objectContaining({ note: "First comment." })]);
+
+  // A plain click on the element already in the comment changes nothing; Shift-click still adds.
+  view.noteInput.writeText("Second comment.");
+  pickTitle(view);
+  expect(view.draft?.elements.map((item: any) => item.selector)).toEqual(["#title"]);
+  view.receive({ event: "selection", data: { kind: "pick", id: "live-action", modifiers: { shift: true }, element: { selector: "#action", tag: "button", text: "Primary action", rect: { x: 12, y: 20, width: 95, height: 28 } } } }, cx);
+  expect(view.draft?.elements.map((item: any) => item.selector)).toEqual(["#title", "#action"]);
+  // The page highlights only what was clicked; a plain click on an element in the comment puts
+  // the whole comment back.
+  const sent = annotations.length;
+  pickTitle(view);
+  await tasks.at(-1);
+  expect(annotations.length).toBe(sent + 1);
+  expect(annotations.at(-1)?.selected.map((item: any) => item.selector)).toEqual(["#title", "#action"]);
+  expect(view.pins()).toHaveLength(1);
   expect(sends).toEqual([]);
 });

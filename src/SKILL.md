@@ -169,9 +169,10 @@ In narrow panels, Device preview and DevTools move into Browser options.
 
 The **Design** button at the end of the address row turns on **Design mode**:
 an accent frame round the page and a design bar. Click an element to write a comment
-beside it, or drag to capture a region. Plain click replaces an empty pick or
-toggles an element in a typed comment. Shift-click always toggles and Alt/Option
-adds without removing in an open comment. The chip goes at the caret. Click a
+beside it, or drag to capture a region. Plain click replaces an empty pick; in a
+typed comment it saves the comment as a numbered pin and starts a new one on the
+clicked element. Shift-click toggles an element in the open comment and Alt/Option
+adds without removing. The chip goes at the caret. Click a
 chip and press Backspace or Delete to remove it. Hold Space to use the page.
 Escape closes the active menu or draft before leaving Design Mode.
 

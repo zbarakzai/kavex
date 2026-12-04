@@ -367,8 +367,10 @@ turns on **Design mode**; once notes are queued, the counted **Send** button app
 beside it. Design mode frames the page in the accent colour and adds a design bar
 under the address row, which stays visible. Click an element to
 write a comment beside it, or drag to capture a region. Plain click replaces
-the pick in an empty comment and toggles it once you've typed. Shift-click
-always toggles. Alt/Option-click in an open comment adds without removing.
+the pick in an empty comment. Once you've typed, a plain click on another
+element saves the comment as a numbered pin and starts a new one there.
+Shift-click toggles an element in the open comment; Alt/Option-click adds
+without removing.
 New chips appear at the caret. Click a chip and press Backspace or Delete to
 remove it. Hold Space to use the page. Escape closes the active menu or draft
 before leaving Design Mode.
