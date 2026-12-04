@@ -57,8 +57,7 @@ returning focus to the agent.
 
 Choose **Design mode** in the browsing toolbar. It becomes a picker icon in
 a narrow panel. When notes are queued, the same slot shows the counted **Send**
-button. You can still enter Design mode from **Browser options** or Ctrl+Shift+D
-(Cmd+Shift+D on macOS). A single blue bar replaces the tabs and address controls.
+button. Ctrl+Shift+D (Cmd+Shift+D on macOS) also enters Design mode. A single blue bar replaces the tabs and address controls.
 Click an element to open **Describe the change** beside it. Plain click replaces the
 pick while the comment is empty. Once you've typed, plain click toggles the
 element in the same comment. Shift-click always toggles. Alt-click (Option-click
@@ -76,7 +75,7 @@ Use **Note options** to copy or queue the draft without sending. If no eligible
 recipient is available, start a local agent in the same space or select another
 one. A failed send keeps your comment and page evidence for a retry.
 
-Turn on **Batch edits** in the note footer or settings to make **Enter** and
+Turn on **Batch** in the comment to make **Enter** and
 **+** add a numbered pin to the current page instead. Kavex remembers the
 setting. A comment with several chips is still one note. Click a pin to reopen
 the comment with its chips in order, or click the chevron beside the counted

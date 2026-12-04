@@ -98,7 +98,6 @@ mock.module("herdr", () => ({
   spaces: () => shownSpaces,
   window: () => ({ platform: "linux" }),
   theme: () => colors,
-  themes: () => [],
   fonts: () => [],
   updates: () => ({ app: {}, core: {} }),
   telemetry: () => null,

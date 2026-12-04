@@ -382,9 +382,10 @@ test("the normal toolbar swaps its accessible Design mode action for counted Sen
   expect(renderedText.has("1")).toBe(true);
   expect(renderedSizing.get("browser-send-split")).toMatchObject({ h: 28, bg: colors.solid });
   expect(renderedIds.has(inspect)).toBe(true);
+  // Design mode is the address row's button, not a Browser options row as well.
   openMenu(view, "browser");
   render(view);
-  expect(renderedLabels.get("browser-inspect")).toBe("Design mode");
+  expect(renderedIds.has("browser-inspect")).toBe(false);
   openMenuClose(view);
   withCallContext(cx => view.key({ key: "d", modifiers: { control: true, shift: true } }, cx));
   await tasks.at(-1);
@@ -407,6 +408,33 @@ test("browsing uses the design's outline icons and mutes the URL without changin
   render(view);
   expect(renderedSizing.get("web-address-field")?.text_color).toBe(colors.foreground);
   expect(view.addressInput.value()).toBe(state.url);
+});
+
+test("Browser options opens at the top right with the page tools only; Batch stays on the comment", () => {
+  const view = open();
+  view.tab.started = true;
+  view.receive({ event: "state", data: state }, cx);
+  openMenu(view, "browser");
+  render(view);
+  // The card is placed and its rows scroll inside it: a scrollbar wraps the element it's on and
+  // keeps only its size, so on the card it dropped the card under the page, at the bottom left.
+  expect(renderedSizing.get("browser-annotation-menu")).toMatchObject({ absolute: true, w: 300, flex_none: true });
+  expect(renderedSizing.get("browser-annotation-menu")?.overflow_y_scrollbar).toBeUndefined();
+  expect(renderedSizing.get("browser-annotation-menu-rows")).toMatchObject({ size_full: true, overflow_y_scrollbar: true });
+  expect(["browser-console", "browser-network", "browser-restart"].every((id) => renderedIds.has(id))).toBe(true);
+  for (const gone of ["browser-inspect", "browser-batch-edits", "browser-recipient"]) expect(renderedIds.has(gone)).toBe(false);
+  expect(renderedText.has("No local agent available")).toBe(false);
+  openMenuClose(view);
+  // Design mode's menu keeps the recipient for its notes, and Batch is on the comment itself.
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  openMenu(view, "settings");
+  render(view);
+  expect(renderedIds.has("browser-region")).toBe(true);
+  expect(renderedIds.has("browser-batch-edits")).toBe(false);
+  openMenuClose(view);
+  draftNote(view);
+  render(view);
+  expect(renderedIds.has("browser-batch-edits")).toBe(true);
 });
 
 test("keyboard opens Browser options and toggles Device preview at both widths", () => {
@@ -1712,8 +1740,7 @@ test("a native drag makes a queued region screenshot without sending", async () 
   const view = open();
   view.receive({ event: "state", data: state }, cx);
   state.inspecting = true;
-  openMenu(view, "browser");
-  click(view, "browser-inspect");
+  click(view, "browser-design-mode");
   await tasks.at(-1);
   expect(calls.at(-1)).toEqual({ method: "inspect", params: { enabled: true } });
   openMenu(view, "settings");
@@ -1832,4 +1859,46 @@ test("diagnostic buttons load, refresh and close logs, and restart the preview",
   click(view, "browser-restart");
   await tasks.at(-1);
   expect(calls.map((call) => call.method)).toEqual(["navigate", "console", "network", "network", "restart"]);
+});
+
+test("typing in an annotation draft skips redundant annotation syncs until chips change", async () => {
+  const view = open();
+  await startInspecting(view);
+  const element = { selector: "#cta", tag: "button", text: "Save", rect: { x: 40, y: 80, width: 120, height: 36 } };
+  view.receive({ event: "selection", data: { kind: "pick", id: "sel-a", url: state.url, viewport: { width: 600, height: 500 }, element } }, cx);
+  render(view);
+  const afterPick = annotations.length;
+  for (const ch of "Make this wider") {
+    view.noteInput.replace(ch);
+  }
+  expect(annotations.length).toBe(afterPick);
+  // Deleting the element chip updates annotations and clears the anchor.
+  view.noteInput.set_selected_range({ start: 0, end: 1 });
+  view.noteInput.replace("");
+  expect(annotations.length).toBe(afterPick + 1);
+  expect(annotations.at(-1)?.selected).toEqual([]);
+  expect(view.designAnchor).toBeNull();
+});
+
+test("offscreen anchor updates avoid redundant re-renders while still restoring when back in view", async () => {
+  const view = open();
+  await startInspecting(view);
+  view.previewSize = { width: 600, height: 500 };
+  const element = { selector: "#cta", tag: "button", text: "Save", rect: { x: 40, y: 80, width: 120, height: 36 } };
+  view.receive({ event: "selection", data: { kind: "pick", id: "sel-b", url: state.url, viewport: { width: 600, height: 500 }, element } }, cx);
+  render(view);
+  let notifies = 0;
+  const spyCx = { ...cx, notify: () => { notifies++; } };
+  // Scroll offscreen once -> triggers 1 notify (switches from anchored to docked).
+  view.receive({ event: "selection", data: { kind: "anchor", id: "sel-b", viewport: { width: 600, height: 500 }, element: { ...element, rect: { ...element.rect, y: -120 } } } }, spyCx);
+  expect(notifies).toBe(1);
+  // Further offscreen updates produce the same null anchor -> no redundant notify.
+  view.receive({ event: "selection", data: { kind: "anchor", id: "sel-b", viewport: { width: 600, height: 500 }, element: { ...element, rect: { ...element.rect, y: -240 } } } }, spyCx);
+  view.receive({ event: "selection", data: { kind: "anchor", id: "sel-b", viewport: { width: 600, height: 500 }, element: { ...element, rect: { ...element.rect, y: -360 } } } }, spyCx);
+  expect(notifies).toBe(1);
+  // Moving back onscreen triggers notify and re-anchors the editor.
+  view.receive({ event: "selection", data: { kind: "anchor", id: "sel-b", viewport: { width: 600, height: 500 }, element } }, spyCx);
+  expect(notifies).toBe(2);
+  render(view);
+  expect(renderedIds.has("browser-anchored-editor")).toBe(true);
 });

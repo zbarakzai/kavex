@@ -5,6 +5,7 @@
   "traffic_lights": [16, 18],
   "font_size": 15,
   "terminal_padding": [16, 8],
+  "terminal_opacity": 0,
   "background": "canvas",
   "padding": [6, 8],
   "gap": 2,

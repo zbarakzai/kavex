@@ -488,14 +488,6 @@ The escape hatch: set the shown layout and keys aside, back to the default scree
 
 No arguments.
 
-## `app.theme`
-
-Use a theme (a preset or themes/<name>.json).
-
-| Argument | Required |
-|---|---|
-| `name` | yes |
-
 ## `app.zoom_in`
 
 Make everything bigger.

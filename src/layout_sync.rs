@@ -1,6 +1,6 @@
 //! Layout clicks live apart from the layout file in layouts/.state/.
 
-use crate::layout::{Align, Background, Content, Edge, Kind, Line, Node, PaneFrame, Size, ThemeChoice};
+use crate::layout::{Align, Background, Content, Edge, Kind, Line, Node, PaneFrame, Size};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -13,8 +13,6 @@ pub struct State {
     pub nodes: BTreeMap<String, NodeState>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub floats: BTreeMap<String, FloatState>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub theme: Option<ThemeChoice>,
     /// The layout file as it was when these clicks were saved: a field the
     /// file changed since (an edit while the app was closed, an update)
     /// drops its click on load.
@@ -114,7 +112,7 @@ fn set_active(n: &mut Node, to: Option<String>) {
 
 impl State {
     pub fn is_empty(&self) -> bool {
-        self.nodes.is_empty() && self.floats.is_empty() && self.theme.is_none()
+        self.nodes.is_empty() && self.floats.is_empty()
     }
 
     /// Drops the clicks on fields `file` changed since they were saved.
@@ -163,9 +161,6 @@ impl State {
                 }
             }
         }
-        if now.look.theme != file.look.theme {
-            s.theme = now.look.theme.clone();
-        }
         s
     }
 
@@ -205,9 +200,6 @@ impl State {
             if let Some(h) = fs.hidden {
                 f.hidden = h;
             }
-        }
-        if let Some(t) = &self.theme {
-            root.look.theme = Some(t.clone());
         }
     }
 
@@ -251,9 +243,6 @@ impl State {
             }
         }
         self.floats.retain(|_, fs| !fs.is_empty());
-        if old.look.theme != new.look.theme {
-            self.theme = None;
-        }
     }
 }
 
@@ -282,7 +271,6 @@ pub fn without_clicks(file: &Node, now: &Node) -> Node {
             }
         }
     }
-    out.look.theme = file.look.theme.clone();
     out
 }
 

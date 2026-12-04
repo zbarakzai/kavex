@@ -91,21 +91,6 @@ fn is_dark(a: gpui::WindowAppearance) -> bool {
     matches!(a, gpui::WindowAppearance::Dark | gpui::WindowAppearance::VibrantDark)
 }
 
-/// A layout's theme after picking `name`: it takes the half of its own
-/// lightness; the other half stays (a single theme of the other lightness
-/// becomes that half).
-fn with_theme(was: Option<crate::layout::ThemeChoice>, name: String) -> crate::layout::ThemeChoice {
-    use crate::layout::ThemeChoice::{One, Pair};
-    let light = settings::theme_is_light(&name);
-    let (l, d) = match was {
-        Some(Pair { light, dark }) => (light, dark),
-        Some(One(x)) if settings::theme_is_light(&x) == light => return One(name),
-        Some(One(x)) => (x.clone(), x),
-        None => (settings::DEFAULT_LIGHT.into(), settings::DEFAULT_DARK.into()),
-    };
-    if light { Pair { light: name, dark: d } } else { Pair { light: l, dark: name } }
-}
-
 fn mtime(p: &std::path::Path) -> Option<SystemTime> {
     std::fs::metadata(p).ok()?.modified().ok()
 }
@@ -488,7 +473,6 @@ pub struct AppWindow {
     /// (layout_sync.rs).
     file_chrome: Node,
     written_state: String,
-    picked_theme: Option<crate::layout::ThemeChoice>,
     /// Whether the shown layout's file read and parsed (or is simply
     /// missing): a broken one is never written over.
     layout_file_ok: bool,
@@ -533,7 +517,7 @@ pub struct AppWindow {
     focused_pane: Option<String>,
     synced_model_pane: Option<String>,
     window_active: bool,
-    /// The system's appearance; a layout with a light and a dark theme follows it.
+    /// The system's appearance: the theme shows its light or its dark half by it.
     system_dark: bool,
     /// The OS tells us when files change (`files.rs`); else the disk is polled.
     file_events: Option<async_channel::Receiver<crate::files::Changed>>,
@@ -591,7 +575,6 @@ impl AppWindow {
             written_layout: String::new(),
             file_chrome: default_layout("main"),
             written_state: String::new(),
-            picked_theme: None,
             layout_file_ok: true,
             written_view: String::new(),
             view_file: crate::persist::Later::new(file("view.json")),
@@ -866,7 +849,6 @@ impl AppWindow {
             terminals: m.spaces.iter().flat_map(|p| &p.tabs).map(|c| model::addresses(&c.root).len()).sum(),
             layout: self.layout_name.clone(),
             mods: self.visible().1.into_iter().map(|(_, i)| i.name).collect(),
-            theme: settings::get().theme.clone(),
             welcome: mods::shared("frame.welcomed").and_then(|v| v.as_str().map(str::to_owned)),
         });
     }
@@ -1047,7 +1029,6 @@ impl AppWindow {
             // was closed or another layout showed, an update) give way.
             state.forget_since_saved(&chrome);
         }
-        self.picked_theme = state.theme.clone();
         state.apply(&mut chrome);
         self.chrome = chrome;
         self.written_state.clear();
@@ -1123,13 +1104,11 @@ impl AppWindow {
                     s
                 } else {
                     let mut s = layout_sync::State::between(&self.file_chrome, &self.chrome);
-                    s.theme = self.picked_theme.clone();
                     s.forget_edited(&self.file_chrome, &n);
                     s
                 };
                 self.file_chrome = n.clone();
                 self.chrome = n;
-                self.picked_theme = state.theme.clone();
                 state.apply(&mut self.chrome);
                 self.write_state(&state);
                 let _ = std::fs::remove_file(file("layout.error"));
@@ -1166,8 +1145,7 @@ impl AppWindow {
             return;
         }
         self.note_pane_folders();
-        let mut state = layout_sync::State::between(&self.file_chrome, &self.chrome);
-        state.theme = self.picked_theme.clone();
+        let state = layout_sync::State::between(&self.file_chrome, &self.chrome);
         if self.layout_file_ok {
             self.write_state(&state);
         }
@@ -3404,13 +3382,9 @@ impl AppWindow {
                 if layout_sync::without_clicks(&self.chrome, &n) != self.chrome {
                     return self.fail("Only supported click/look fields can change on Kavex's own layouts: clone one for other changes");
                 }
-                let mut state = layout_sync::State::between(&self.file_chrome, &n);
-                if n.look.theme == self.chrome.look.theme {
-                    state.theme = self.picked_theme.clone();
-                }
+                let state = layout_sync::State::between(&self.file_chrome, &n);
                 self.chrome = self.file_chrome.clone();
                 state.apply(&mut self.chrome);
-                self.picked_theme = state.theme;
                 self.apply_look(window, cx);
             }
             // A deliberate edit: the file becomes this tree, clicks start over.
@@ -3425,7 +3399,6 @@ impl AppWindow {
                     self.layout_file_ok = true;
                     self.file_chrome = n.clone();
                     self.chrome = n;
-                    self.picked_theme = None;
                     self.write_state(&layout_sync::State::default());
                     self.apply_look(window, cx);
                 }
@@ -3594,22 +3567,6 @@ impl AppWindow {
                 return;
             }
             "app.reset" => self.reset(window, cx),
-            "app.theme" => {
-                let name = Self::arg(a, "name").unwrap_or_default().to_owned();
-                if !settings::theme_exists(&name) {
-                    return self.fail(format!("no theme {name:?}"));
-                }
-                // A layout is a look: the theme goes on the shown layout's root,
-                // as its light or its dark half (the other half stays).
-                let current = crate::layout::ThemeChoice::Pair {
-                    light: settings::get().theme_light.clone(),
-                    dark: settings::get().theme_dark.clone(),
-                };
-                self.chrome.look.theme = Some(with_theme(Some(current), name));
-                self.picked_theme = self.chrome.look.theme.clone();
-                self.save();
-                self.apply_look(window, cx);
-            }
             "app.zoom_in" | "app.zoom_out" | "app.zoom_reset" => {
                 let zoom = settings::next_zoom(match name {
                     "app.zoom_in" => 1,

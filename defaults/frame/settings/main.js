@@ -3,7 +3,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { hc, run, theme, themes, fonts, updates, telemetry, settings, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, window } from "herdr";
+import { hc, run, theme, fonts, updates, telemetry, settings, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, window } from "herdr";
 import { look, kx, MONO } from "./look.js";
 import { button, card, doing, note, pageTitle, result, row, section, segmented, stepper, toggle } from "./parts.js";
 import SessionRecovery from "./recovery.js";
@@ -32,12 +32,12 @@ const PANELS = [
   ["changes", "Changes panel", "Review your work beside your terminals."],
 ];
 
-// The design's four accents. The first is the kavex themes' own (#6a55e6 in kavex-light), so
-// picking it takes the person's colors away rather than writing violet over the light theme's.
+// The design's four accents. The first is the theme's own (#6a55e6 in its light half), so
+// picking it takes the person's colors away rather than writing violet over the light half's.
 const ACCENTS = [["#8f7bff", "Violet"], ["#b18cff", "Lilac"], ["#6f8cff", "Blue"], ["#5ee6ff", "Cyan"]];
 // The theme colors that follow the accent in settings.json "colors": these take it as it is...
 const ACCENT_SOLID = ["accent", "accent_text", "row_ring", "chip_active_ring", "inspect_hover_outline", "inspect_selected_outline", "inspect_label_bg"];
-// ...and these as a 16% wash, as the kavex theme has them.
+// ...and these as a 16% wash, as the theme has them.
 const ACCENT_WASH = ["accent_text_soft", "inspect_fill"];
 
 // What the app uses when settings.json names no font (settings.rs).
@@ -169,17 +169,16 @@ export default class Settings extends View {
     cx.notify();
   }
 
-  // A layout or theme to pick: the pill fill and an accent check when it's the one in use.
-  // Layouts get the wide card, themes the narrow one.
-  choice(t, id, on, wide, picture, label, onClick) {
-    return v_flex().id(id).w(wide ? 172 : 121).flex_none().gap(wide ? 10 : 8).pt(wide ? 10 : 6).px(wide ? 10 : 6).pb(wide ? 11 : 8).rounded(14)
+  // A layout to pick: the pill fill and an accent check when it's the one in use.
+  choice(t, id, on, picture, label, onClick) {
+    return v_flex().id(id).w(172).flex_none().gap(10).pt(10).px(10).pb(11).rounded(14)
       .bg(on ? t.pill : t.card)
       .cursor_pointer()
       .when(!on, (el) => el.hover((s) => s.bg(t.pill)))
       .on_click(onClick)
       .child(picture)
       .child(h_flex().px(4).gap(6).items_center()
-        .child(div().flex_1().min_w(0).truncate().text_size(wide ? 13 : 12).text_color(t.foreground).child(label))
+        .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(label))
         .when(on, (el) => el.child(svg(kx("check")).size(16).flex_none().text_color(t.accent))));
   }
 
@@ -204,7 +203,7 @@ export default class Settings extends View {
     const names = [...layouts()].sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
     if (names.join("\n") !== this.previewsOf) this.loadPreviews(names, cx);
     return h_flex().w_full().flex_wrap().gap(8).children(names.map((name) =>
-      this.choice(t, `st-l-${name}`, name === current, true, this.layoutPicture(t, name), LOOKS[name] ?? name, (_e, cx) => {
+      this.choice(t, `st-l-${name}`, name === current, this.layoutPicture(t, name), LOOKS[name] ?? name, (_e, cx) => {
         run("layout.switch", { name });
         cx.notify();
       })));
@@ -247,13 +246,13 @@ export default class Settings extends View {
     }
   }
 
-  // The accent the person picked, or the themes' own.
+  // The accent the person picked, or the theme's own.
   accent() {
     return (this.person.colors?.accent ?? ACCENTS[0][0]).toLowerCase();
   }
 
   // Writes the accent and every color drawn from it into settings.json "colors", which go over
-  // the theme in light and dark alike; the themes' own accent takes them away again.
+  // the theme in light and dark alike; the theme's own accent takes them away again.
   setAccent(hex, cx) {
     this.change((p) => {
       const colors = { ...(p.colors ?? {}) };
@@ -279,28 +278,6 @@ export default class Settings extends View {
         .when(!on, (el) => el.cursor_pointer().hover((s) => s.opacity(0.85)).on_click((_e, cx) => this.setAccent(hex, cx)))
         .child(div().size(22).flex_none().rounded(11).bg(hex));
     }));
-  }
-
-  // A theme in small: its background, a line of its text, and four of its colors.
-  themePicture(t, c) {
-    const dot = (color) => div().size(7).flex_none().rounded(4).bg(color);
-    return v_flex().w_full().h(54).px(12).gap(8).justify_center().rounded(9).bg(c.background).border_1().border_color(t.card_border)
-      .child(div().w(40).h(4).rounded(2).bg(c.terminal_foreground ?? c.foreground))
-      .child(h_flex().gap(4).children([c.ansi4, c.ansi5, c.ansi2, c.ansi3].map(dot)));
-  }
-
-  themePicker(t, light) {
-    const s = settings();
-    const current = light ? s.theme_light : s.theme_dark;
-    return h_flex().w_full().flex_wrap().gap(8).children(
-      // A theme named like a layout is that layout's own.
-      themes()
-        .filter((x) => Boolean(x.light) === light && (x.name === shared("layout") || !layouts().includes(x.name)))
-        .map(({ name, colors }) => this.choice(t, `st-t-${name}`, name === current, false, this.themePicture(t, colors), name.replace(/-/g, " "), (_e, cx) => {
-          run("app.theme", { name });
-          cx.notify();
-        })),
-    );
   }
 
   // The font in use, written in itself; a click opens the list.
@@ -374,11 +351,8 @@ export default class Settings extends View {
         ...PANELS.map(([id, title, about]) => row(t, title, about, toggle(t, `st-panel-${id}`, this.panels().includes(id), () => this.togglePanel(id)))),
         row(t, "Usage limits", "Show account usage in the footer and refresh while Kavex is active.", toggle(t, "st-usage", this.usageOn(), () => this.toggleUsage()))))))
       .child(section(t, "Theme",
-        card(t, row(t, "Appearance", "Light or dark, or as your system is now.", this.appearancePicker(t))),
-        note(t, "Each layout keeps its own light and dark theme.")))
+        card(t, row(t, "Appearance", "Light or dark, or as your system is now.", this.appearancePicker(t)))))
       .child(section(t, "Accent", card(t, row(t, "Accent colour", "Focus rings, toggles, selected marks and links.", this.accentPicker()))))
-      .child(section(t, "Dark", this.themePicker(t, false)))
-      .child(section(t, "Light", this.themePicker(t, true)))
       .child(section(t, "Size and fonts", card(t,
         row(t, "Zoom", "Everything: terminals, panels, text.", h_flex().gap(8).items_center()
           .child(stepper(t, "st-zoom", `${Math.round(s.zoom * 100)}%`, () => run("app.zoom_out"), () => run("app.zoom_in")))

@@ -441,7 +441,7 @@ type Files = std::collections::BTreeMap<String, String>;
 type Installed = std::collections::BTreeMap<String, Files>;
 
 /// FNV-1a: stable across builds, unlike std's hasher.
-fn fingerprint(bytes: &[u8]) -> String {
+pub(crate) fn fingerprint(bytes: &[u8]) -> String {
     let h = bytes.iter().fold(0xcbf29ce484222325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100000001b3));
     format!("{h:016x}")
 }
@@ -1157,10 +1157,6 @@ fn module(inst: Instance, copy: u64) -> HostModule {
                     Err(why) => HostValue::Str(why),
                 })
             })
-        })
-        .function("themes", |_| {
-            let list: Vec<Value> = crate::settings::themes().into_iter().map(|(name, colors)| json!({ "light": crate::settings::theme_is_light(&name), "name": name, "colors": colors })).collect();
-            Ok(to_host(&Value::Array(list)))
         })
         .function("playSound", |a| {
             crate::sound::play(a.string(0)?);

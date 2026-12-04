@@ -34,11 +34,10 @@ mock.module("herdr", () => ({
   hc: async () => ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
   run: () => {},
   theme: () => colors,
-  themes: () => [{ name: "kavex", light: false, colors: { ...colors, terminal_foreground: "#fff" } }, { name: "paper", light: true, colors: { ...colors, terminal_foreground: "#000" } }],
   fonts: () => ["Geist"],
   updates: () => ({ app: { version: "0.4.0", updates: true }, core: { version: "0.1.15" }, checks: true }),
   telemetry: () => null,
-  settings: () => ({ zoom: 1, font_family: "Geist Mono", font_size: 13, ui_font_family: "Geist", theme_dark: "kavex", theme_light: "paper" }),
+  settings: () => ({ zoom: 1, font_family: "Geist Mono", font_size: 13, ui_font_family: "Geist", theme: "kavex" }),
   layouts: () => ["main"],
   shared: (k: string) => state.shared[k],
   setShared: (k: string, v: any) => { state.shared[k] = v; },
@@ -129,6 +128,14 @@ test("a switch's knob slides, and an on switch is the accent", () => {
   const root = open("alerts").draw(), track = byId(root, "st-sounds")!, knobEl = byId(root, "st-sounds-knob")!;
   expect(arg(track, "bg")).toBe(colors.accent);
   expect([arg(knobEl, "left"), arg(knobEl, "transition")]).toEqual([18, "left"]);
+});
+
+test("Kavex has one theme: Look offers its appearance, and no other theme to pick", () => {
+  const root = open().draw();
+  expect(words(root)).toContain("Appearance");
+  expect(["st-ap-system", "st-ap-light", "st-ap-dark"].every((id) => byId(root, id))).toBe(true);
+  expect(all(root).some((e) => String(arg(e, "id") ?? "").startsWith("st-t-"))).toBe(false);
+  expect(words(root)).not.toContain("Each layout keeps its own light and dark theme.");
 });
 
 test("the fonts default to JetBrains Mono and Figtree", () => {

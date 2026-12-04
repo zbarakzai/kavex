@@ -75,7 +75,7 @@ first frame or during GPU recovery it reports an error instead of a PNG.
 
 | File | What it decides | Applied |
 |---|---|---|
-| `layouts/<name>.json` | the window and its whole look: blocks, theme, fonts, backgrounds, pane frames; one file per layout (`main`, `terminals`, any you add) | live |
+| `layouts/<name>.json` | the window and its whole look: blocks, colors, fonts, backgrounds, pane frames; one file per layout (`main`, `terminals`, any you add) | live |
 | `keys.json` | what every key does | live |
 | `settings.json` | the person: zoom, sounds, fonts for every layout | live |
 | `mods/<name>/` | panels: small JavaScript programs | live (hot reload) |
@@ -358,9 +358,9 @@ while the inspector loads. You can still use the page. Drag the divider to
 resize it. Switching tabs hides the inspector without closing it. On Windows
 use F12 or Ctrl+Shift+I to toggle DevTools. This is a manual Browser control and
 does not extend agent access.
-**Browser options** contains **Design mode**, **Console** and **Network** snapshots, and
-**Restart preview**, plus Device preview and DevTools in narrow panels. The
-Network snapshot shows metadata, not bodies or headers.
+**Browser options** (the ••• at the top right) opens under it with **Console** and
+**Network** snapshots and **Restart preview**, plus Device preview and DevTools in
+narrow panels. The Network snapshot shows metadata, not bodies or headers.
 
 The **Design** button at the end of the address row (a target icon in narrow panels)
 turns on **Design mode**; once notes are queued, the counted **Send** button appears
@@ -582,11 +582,10 @@ a GitHub link or a folder:
   path, commit, tree, folder, enabled.
 
 **Kavex's own layouts and mods are read-only.** They are replaced whole
-on every start. Use settings.json for look (fonts, sizes, theme, colors,
-sounds), where the layout leaves them unset. Kavex (main) has no look of
-its own, so your settings decide it; Terminals sets only its text size (15).
-The theme picker overrides any layout. To change a shipped layout's
-look beyond that, or its structure/code, clone it and edit the clone:
+on every start. Use settings.json for look (fonts, sizes, colors,
+sounds), where the layout leaves them unset. Kavex (main) sets no fonts or
+colors of its own, so your settings decide them; Terminals sets only its text size (15).
+To change a shipped layout's look beyond that, or its structure/code, clone it and edit the clone:
 
 ```sh
 kavex do layout.clone '{"name":"main","as":"my-layout"}'
@@ -610,7 +609,7 @@ their unchanged bundled theme and preview files. Edited personal files are
 preserved. If the selected layout is no longer available, Kavex opens the
 Kavex (`main`) layout instead.
 
-Clicks (sizes, shown/hidden, stack child, floating spots, theme picks,
+Clicks (sizes, shown/hidden, stack child, floating spots,
 background, text size, pane header height and border/focus look) live
 in `layouts/.state/` and survive restarts. Don't edit those files.
 A deliberate layout-file edit beats a click on that field.
@@ -664,8 +663,8 @@ Properties any node can have:
   restore icon when maximized, rather than font glyphs.
 - Root only: `"preview": "layouts/<name>.svg"` (or png): the picture the
   settings screen shows for this layout. Draw one when you make a layout;
-  without it the person sees a plain frame. New layouts and `themes/*.json`
-  show up in settings by themselves.
+  without it the person sees a plain frame. New layouts show up in settings
+  by themselves.
 - Root only: `"terminal_menu": "my-menu"` chooses the mod for terminal
   right-clicks (including Shift+right-click). Omit it for the shipped `menu`;
   an unknown mod logs a warning and falls back to `menu`. Clone a shipped
@@ -697,34 +696,34 @@ export default class MyMenu extends View {
 
 ### The look: on the layout, cascading
 
-A layout's own look wins; settings.json fills what it leaves unset.
-The theme picker overrides both. These go
+A layout's own look wins; settings.json fills what it leaves unset. These go
 on any node, and the nearest node up the tree wins, so the root sets the
 layout's look and a block can differ:
 
 ```json
-{ "id": "root", "type": "row", "theme": "graphite", "colors": { "accent": "#a7b4c6" },
+{ "id": "root", "type": "row", "colors": { "accent": "#a7b4c6" },
   "font": "JetBrains Mono", "font_size": 15, "ui_font": "Figtree",
   "terminal_padding": [10, 6], "terminal_opacity": 1, ... }
 ```
 
-- `theme`: `kavex` and `kavex-light` (shipped files, the default dark and light themes),
-  `graphite`, `ink`, `moss` (dark), `paper` (light), or the name of a file in `themes/`; or one for each appearance:
-  `"theme": { "light": "paper", "dark": "graphite" }` follows the system's
-  light or dark mode (or the person's `appearance`). `app.theme {name}`
-  sets the half of the name's lightness. A layout without a theme shows
-  settings.json's theme, else kavex or kavex-light. `colors` overrides any theme color by name (see
+- Kavex has one theme, in two halves: `kavex` (dark) and `kavex-light`. The
+  person's `appearance` (else the system's light or dark mode) picks the half;
+  there is no other theme to choose, and a `theme` that an older layout or
+  settings.json still names is ignored. `colors` overrides any theme color by name (see
   `theme()` below), for terminals and panels alike: overrides apply in
-  both appearances, so name theme colors (`chrome`, `canvas`) rather than
+  both halves, so name theme colors (`chrome`, `canvas`) rather than
   writing hex when a layout should work light and dark.
-- `themes/<name>.json`: `{ "background", "foreground", "selection",
-  "cursor"?, "ansi": [16 colors], "colors"?: {...} }`, all `#rrggbb`; panel
-  colors are derived from these, `colors` overrides them and can add names of its own
-  (a layout's colors should stick to the names every theme has: one missing paints
-  magenta). Kavex ships `kavex`, `kavex-light` and `atom-one-dark`. The original unedited Atom One Dark theme file
-  is upgraded to readable terminal colors; edited theme files are kept.
-  A theme named like a layout is
-  that layout's own: Settings offers it only there.
+- In an agent's terminal, its input and the person's messages are drawn on
+  `card` as one rounded bar, whichever way the agent draws them: a gray fill
+  (Codex) or a rule above and below (Claude Code, Antigravity). Override
+  `card` to change the bar.
+- `themes/kavex.json` and `themes/kavex-light.json` hold the halves:
+  `{ "background", "foreground", "selection", "cursor"?, "ansi": [16 colors], "colors"?: {...} }`,
+  all `#rrggbb`; panel colors are derived from these and `colors` overrides
+  them (a layout's colors should stick to names the theme has: one missing
+  paints magenta). An edited half is kept; an unchanged one is updated with
+  Kavex. Other files in `themes/` are not used (unchanged copies of themes
+  Kavex no longer has are removed).
 - `font` / `font_size`: the terminals' (px at zoom 1); `ui_font`: the mods'
   (their text sizes are their own, in px, and follow zoom). Optional: without
   them a layout uses settings.json's, else Kavex's (JetBrains Mono 13, Figtree).
@@ -735,9 +734,9 @@ layout's look and a block can differ:
   folder (or the home's `fonts/`) load at start and on the next look change,
   so a layout and its mod folder travel together.
 - `terminal_opacity` (0..1): below 1, the background behind a terminal
-  (a pane frame's, the layout's gradient) shows through its text.
-- Switching layouts switches the look. The theme menu changes the shown
-  layout's root `theme`.
+  (a pane frame's, the layout's gradient) shows through its text. Both shipped
+  layouts set 0: a tab's only pane sits on the work area, split panes on their frame's fill.
+- Switching layouts switches the look.
 - Today only the root's look applies; a block's own look is coming.
 
 ### Pane frames
@@ -1000,7 +999,7 @@ The main ones:
   `mod.open {name:"session-recovery"}` shortcut redirects there.
   `app.check_updates`, `app.update_core` (a newer herdr-core of this generation, terminals kept;
   never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; never sends until the person clicks Send), `app.reset`,
-  `app.theme {name}`, `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
+  `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
   `app.update` (restart into a downloaded update).
   Add machine lists all named ssh-config hosts in a scrollable list. Setup
   prompts open above the picker; close the setup terminal to return to the
@@ -1046,16 +1045,14 @@ What's about the user, never a look:
   cargo). Read at start.
 - `font`, `font_size`, `ui_font`: used where the layout doesn't set its
   own. Kavex (main) leaves these unset. Bigger panels: `zoom`.
-- `theme`: a theme name or `{light, dark}`; used where the layout sets none.
-  The theme picker overrides any layout and stays on that layout.
 - `colors`: theme color overrides (`{"accent":"#ff8800"}`), with the same
   precedence as fonts. **Settings → Look → Accent colour** (`#8f7bff`, `#b18cff`, `#6f8cff`,
   `#5ee6ff`) writes the chosen hex to `accent`, `accent_text`, `row_ring`, `chip_active_ring`,
   `inspect_hover_outline`, `inspect_selected_outline` and `inspect_label_bg`, and the hex at 16%
-  (`…29`) to `accent_text_soft` and `inspect_fill`; the first one removes those keys, so each
+  (`…29`) to `accent_text_soft` and `inspect_fill`; the first one removes those keys, so the
   theme's own accent shows. They apply in light and dark, and a layout's own `colors` still win.
-- `appearance`: `"light"` or `"dark"` always; absent, the system's. A layout
-  with a light and a dark theme shows the matching one.
+- `appearance`: `"light"` or `"dark"` always; absent, the system's. It picks
+  the theme's half: `kavex` (dark) or `kavex-light`.
 - Updates: an installed app downloads them by itself and offers Restart and
   What changed. If the app crashes or is killed with a verified newer update
   waiting, the next launch installs it before opening a window. The first
@@ -1338,10 +1335,10 @@ All of it is in `herdr.d.ts`. In short:
   (sidebars, bars), surface, popover, raised, hover, selected, border,
   input (a stronger border), foreground, muted, dim, accent,
   accent_foreground, solid and solid_foreground (a primary button),
-  selection, working, blocked, done, idle, unknown, ansi0..15; light and
-  dark themes name the same ones; the `kavex` theme adds the window design's own names,
+  selection, working, blocked, done, idle, unknown, ansi0..15; both halves
+  of the theme name the same ones, plus the window design's own names,
   such as `panel`, `card`, `pill`, `tile`, `status_needs_bg`, `group_blue_tint`:
-  each shipped mod's `look.js` shows them and what stands in under other themes), `settings()` (with `dark`: the
+  each shipped mod's `look.js` shows them and what stands in when one is missing), `settings()` (with `dark`: the
   appearance now), `keys()`, `commands()` (every app
   command, its arguments and what it does), `layouts()` (the layout names).
   `focused().agent` is the agent an agent block shows.

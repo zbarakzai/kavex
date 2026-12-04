@@ -154,9 +154,6 @@ impl Padding {
 /// Unset root fields fall back to settings.json.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Look {
-    /// A preset or a file in themes/, or one for light and one for dark.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub theme: Option<ThemeChoice>,
     /// Any theme color by name, `#rrggbb` or `#rrggbbaa`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colors: Option<std::collections::BTreeMap<String, String>>,
@@ -174,30 +171,6 @@ pub struct Look {
     /// 0..1: below 1, what's behind a terminal shows through its background.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_opacity: Option<f32>,
-}
-
-/// A layout's theme: one name, or a pair the system's appearance (or the
-/// person's `appearance`) picks from.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ThemeChoice {
-    One(String),
-    Pair { light: String, dark: String },
-}
-
-impl ThemeChoice {
-    pub fn pick(&self, dark: bool) -> &str {
-        match self {
-            ThemeChoice::One(n) => n,
-            ThemeChoice::Pair { light, dark: d } => {
-                if dark {
-                    d
-                } else {
-                    light
-                }
-            }
-        }
-    }
 }
 
 /// How a focused node (one containing the focused block) looks instead.
@@ -758,13 +731,13 @@ mod tests {
 
     #[test]
     fn nodes_carry_looks_backgrounds_padding_and_shadows() {
-        let json = r##"{ "id": "root", "type": "column", "theme": "ink", "font": "Berkeley Mono", "font_size": 13,
+        let json = r##"{ "id": "root", "type": "column", "font": "Berkeley Mono", "font_size": 13,
           "terminal_opacity": 0.85, "padding": [16, 12], "shadow": "lg",
           "background": { "gradient": ["#123a6e", "#2a6db3"], "angle": 160 },
           "children": [ { "id": "a", "type": "block", "content": { "mod": "x" }, "background": "surface", "padding": 8 },
                         { "id": "b", "type": "block", "content": { "mod": "y" }, "background": { "image": "bg/sky.jpg" } } ] }"##;
         let n: Node = serde_json::from_str(json).unwrap();
-        assert_eq!((n.look.theme.as_ref().map(|t| t.pick(true)), n.look.font_size, n.look.terminal_opacity), (Some("ink"), Some(13.0), Some(0.85)));
+        assert_eq!((n.look.font.as_deref(), n.look.font_size, n.look.terminal_opacity), (Some("Berkeley Mono"), Some(13.0), Some(0.85)));
         assert_eq!(n.padding.map(Padding::axes), Some((16.0, 12.0)));
         assert!(matches!(n.background, Some(Background::Gradient { angle, .. }) if angle == 160.0));
         assert_eq!(n.find("a").unwrap().background, Some(Background::Color("surface".into())));

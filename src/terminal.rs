@@ -64,8 +64,8 @@ struct Grid {
     scale: f32,
     /// The cell in device pixels the local screen was sized with.
     vt_cell: (u32, u32),
-    /// The cell in device pixels the core was last told.
-    told_cell: Option<(u32, u32)>,
+    /// The display facts (colors, cell in device pixels) the core was last told.
+    told: Option<serde_json::Value>,
     /// Top-left of the cell grid in window coordinates, from the last paint.
     origin: Point<Pixels>,
     buttons_down: Vec<MouseButton>,
@@ -191,7 +191,7 @@ impl TerminalView {
                 cell: size(px(9.0), px(18.0)),
                 scale: 1.0,
                 vt_cell: (9, 18),
-                told_cell: None,
+                told: None,
                 origin: Point::default(),
                 buttons_down: Vec::new(),
                 images: HashMap::new(),
@@ -243,7 +243,7 @@ impl TerminalView {
             g.vt = Vt::new(cols, rows);
             g.vt.resize(cols, rows, cell.0, cell.1);
             g.vt_cell = cell;
-            g.told_cell = Some(cell);
+            g.told = Some(display_facts(cell));
             g.core = core.clone();
             g.channel = None;
             (cols, rows, cell)
@@ -1082,6 +1082,9 @@ const BAR_RADIUS: f32 = 8.0;
 /// Above and below a bar's text. Agents pad their bars with whole rows or none, so a bar is
 /// drawn around its text and comes out the same height from every agent.
 const BAR_PADDING: f32 = 5.0;
+/// Beside a bar's text, out into the pane's margin (as far as it goes), so an agent's prompt mark
+/// sits inside the bar rather than on its edge.
+const BAR_BLEED: f32 = 12.0;
 
 /// An agent's bar as one shape: columns `from..to` around the text in rows `top..bottom`.
 #[derive(Debug, PartialEq)]
@@ -1095,14 +1098,16 @@ struct Bar {
 
 /// The agents' bars on screen. Each row's bar runs from its first bar cell to its last, so a cursor
 /// or selection inside doesn't split it, and rows that touch are one bar with one set of corners.
-fn agent_bars(rows: &[Rc<Vec<vt::Cell>>]) -> Vec<Bar> {
+/// `cursor`: the row the terminal's cursor shows on. It holds the input even with nothing typed
+/// there yet (a new line), so the bar takes it in.
+fn agent_bars(rows: &[Rc<Vec<vt::Cell>>], cursor: Option<usize>) -> Vec<Bar> {
     let mut bars: Vec<(Bar, Option<(usize, usize)>)> = Vec::new();
     for (y, row) in rows.iter().enumerate() {
         let (Some(from), Some(last)) = (row.iter().position(|c| c.bar), row.iter().rposition(|c| c.bar)) else {
             continue;
         };
         let (to, color) = (last + 1, row[from].bg.unwrap_or_default());
-        let filled = row[from..to].iter().any(|c| !c.bar || !c.text.trim().is_empty());
+        let filled = row[from..to].iter().any(|c| !c.bar || !c.text.trim().is_empty()) || cursor == Some(y);
         match bars.last_mut() {
             Some((bar, text)) if bar.bottom == y && bar.color == color && from < bar.to && bar.from < to => {
                 bar.from = bar.from.min(from);
@@ -1293,10 +1298,10 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
         painted.clear();
     }
     painted.truncate(frame.rows.len());
-    for bar in agent_bars(&frame.rows) {
-        let padding = px(BAR_PADDING);
-        let top = at(bar.from, bar.top) - point(px(0.0), padding);
-        let b = Bounds::new(top, size(cell.width * (bar.to - bar.from) as f32, cell.height * (bar.bottom - bar.top) as f32 + padding * 2.0));
+    for bar in agent_bars(&frame.rows, frame.cursor.as_ref().map(|c| usize::from(c.y))) {
+        let (padding, bleed) = (px(BAR_PADDING), px(BAR_BLEED.min(pad_x)));
+        let top = at(bar.from, bar.top) - point(bleed, padding);
+        let b = Bounds::new(top, size(cell.width * (bar.to - bar.from) as f32 + bleed * 2.0, cell.height * (bar.bottom - bar.top) as f32 + padding * 2.0));
         window.paint_quad(fill(snap_box(b), hsla(bar.color)).corner_radii(px(BAR_RADIUS)));
     }
     for (y, row) in frame.rows.iter().enumerate() {
@@ -1566,12 +1571,14 @@ impl Render for TerminalView {
                         g.cell = cell;
                         g.scale = window.scale_factor();
                         let dev = device_cell(cell, g.scale);
-                        // Before the size, so a program woken by it asks for the new cell.
+                        // Before the size, so a program woken by it asks for the new cell. A new
+                        // appearance is news too: agents ask for the colors to draw their input.
+                        let facts = display_facts(dev);
                         if let Some(chan) = g.channel
-                            && g.told_cell != Some(dev)
+                            && g.told.as_ref() != Some(&facts)
                         {
-                            g.core.facts(chan, &display_facts(dev));
-                            g.told_cell = Some(dev);
+                            g.core.facts(chan, &facts);
+                            g.told = Some(facts);
                         }
                         let (px_, py_) = pad();
                         let cols = ((f32::from(bounds.size.width) - 2.0 * px_) / f32::from(cell.width)).floor().max(2.0) as u16;
@@ -1694,13 +1701,16 @@ mod tests {
             ..Default::default()
         }).collect::<Vec<_>>());
         let shape = |from, to, top, bottom| Bar { from, to, top, bottom, color };
-        assert_eq!(agent_bars(&[row("    "), row(" xx ")]), [shape(1, 3, 1, 2)], "one row");
-        assert_eq!(agent_bars(&[row("####"), row("xx##"), row("####")]), [shape(0, 4, 1, 2)], "padded with blank rows");
-        assert_eq!(agent_bars(&[row("####"), row("#c##"), row("####")]), [shape(0, 4, 1, 2)], "a cursor alone counts as text");
-        assert_eq!(agent_bars(&[row("xx  "), row("xxxx")]), [shape(0, 4, 0, 2)], "a message of two rows");
-        assert_eq!(agent_bars(&[row("xxxx"), row("    "), row("xxxx")]), [shape(0, 4, 0, 1), shape(0, 4, 2, 3)], "a gap makes two");
-        assert_eq!(agent_bars(&[row("####"), row("####")]), [shape(0, 4, 0, 2)], "nothing in it stays whole");
-        assert!(agent_bars(&[row("    ")]).is_empty());
+        assert_eq!(agent_bars(&[row("    "), row(" xx ")], None), [shape(1, 3, 1, 2)], "one row");
+        assert_eq!(agent_bars(&[row("####"), row("xx##"), row("####")], None), [shape(0, 4, 1, 2)], "padded with blank rows");
+        assert_eq!(agent_bars(&[row("####"), row("#c##"), row("####")], None), [shape(0, 4, 1, 2)], "a cursor alone counts as text");
+        assert_eq!(agent_bars(&[row("xx  "), row("xxxx")], None), [shape(0, 4, 0, 2)], "a message of two rows");
+        assert_eq!(agent_bars(&[row("xxxx"), row("    "), row("xxxx")], None), [shape(0, 4, 0, 1), shape(0, 4, 2, 3)], "a gap makes two");
+        assert_eq!(agent_bars(&[row("####"), row("####")], None), [shape(0, 4, 0, 2)], "nothing in it stays whole");
+        assert!(agent_bars(&[row("    ")], None).is_empty());
+        let typing = [row("####"), row("xx##"), row("####"), row("####")];
+        assert_eq!(agent_bars(&typing, Some(2)), [shape(0, 4, 1, 3)], "a new line with only the terminal's cursor on it");
+        assert_eq!(agent_bars(&typing, Some(5)), [shape(0, 4, 1, 2)], "the cursor elsewhere");
     }
 
     #[test]

@@ -1641,9 +1641,10 @@ export default class Browser extends View {
     return rows;
   }
 
-  // The menus over the page: Browser options, the queue (Send ▾), note options and annotation
-  // settings, each with the recipient. A menu needs a definite height to scroll, so each part
-  // brings its height along.
+  // The menus over the page: Browser options (the page tools with no button of their own), the
+  // queue (Send ▾), note options and annotation settings; the note menus name the recipient. Batch
+  // is on the comment itself. A menu needs a definite height to scroll, so each part brings its
+  // height along.
   inspectorMenu(k, context) {
     const tab = this.tab, id = space(), draft = this.draft, pending = this.pins();
     const target = this.recipient(), all = this.recipients(), mode = context.menu;
@@ -1651,9 +1652,8 @@ export default class Browser extends View {
     const parts = [];
     const row = (rowId, label, action, opts) => parts.push([menuRow(k, rowId, label, action, opts), MENU_ROW]);
     if (mode === "queue") parts.push(this.notes(k));
+    // Design mode has its own button in the address row.
     if (mode === "browser") {
-      row("browser-inspect", "Design mode", cx => this.toggleDesign(cx),
-        { disabled: !this.page.url || this.page.url === "about:blank" || this.page.loading || Boolean(this.page.error) });
       if (this.narrowChrome) {
         row("browser-device", deviceLabel(tab), cx => this.toggleDevice(cx), { disabled: !this.started });
         row("browser-devtools", devtoolsLabel(tab), cx => this.toggleDevtools(cx), { disabled: this.devtoolsDisabled });
@@ -1679,20 +1679,21 @@ export default class Browser extends View {
       row("browser-design-reload", "Reload preview", cx => { this.annotationMenu("settings", cx); this.retry(cx); });
       row("browser-design-restart", "Restart preview", cx => { this.annotationMenu("settings", cx); this.command("restart", cx); });
     }
-    if (mode !== "queue") {
-      parts.push([menuSeparator(k), MENU_SEPARATOR], this.recipientRow(k, tab, id, all, target));
-      if (!draft) parts.push([h_flex().h(MENU_ROW).px(5).flex_none().items_center().child(this.batchToggle(k)), MENU_ROW]);
-    }
+    if (mode === "composer" || mode === "settings") parts.push([menuSeparator(k), MENU_SEPARATOR], this.recipientRow(k, tab, id, all, target));
     const feedback = this.captureError ? { error: true, text: this.captureError } : context.feedback;
     if (feedback?.text) parts.push([feedbackLine(k, feedback, context.sending), FEEDBACK]);
     // Padding and the 1 px border that shows keyboard focus on Browser options.
     const height = 14 + parts.reduce((sum, [, h]) => sum + h, 0) + MENU_GAP * (parts.length - 1);
+    // The card is placed at the top right; the rows scroll inside it. A scrollbar wraps the element
+    // it's on and keeps only its size, so on the card it would drop the card's place and leave it
+    // in the flow, under the page.
     return pageOverlay(v_flex().id("browser-annotation-menu")).absolute().top(6).right(8).w(300).max_w("96%")
       .h(Math.min(Math.max(1, (this.bodyHeight || this.previewSize?.height || 410) - 12), height))
-      .p(6).flex_none().gap(MENU_GAP).rounded(14).bg(k.popover).border_1().border_color(k.popover).shadow_md().overflow_y_scrollbar()
+      .flex_none().rounded(14).bg(k.popover).border_1().border_color(k.popover).shadow_md().overflow_hidden()
       .when(mode === "browser", el => el.accessibility_label("Browser options").track_focus(this.browserMenuFocus).tab_index(0)
         .focus(style => style.border_color(k.accent)))
-      .children(parts.map(([el]) => el));
+      .child(v_flex().id("browser-annotation-menu-rows").size_full().p(6).gap(MENU_GAP).overflow_y_scrollbar()
+        .children(parts.map(([el]) => el)));
   }
 
   // "To {agent}", the way to change it, and the list of local agents to choose from.

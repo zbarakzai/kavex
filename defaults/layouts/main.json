@@ -13,6 +13,7 @@
     18,
     12
   ],
+  "terminal_opacity": 0,
   "children": [
     {
       "id": "sidebar",

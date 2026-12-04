@@ -65,12 +65,6 @@ function items(p, git) {
       return [
         ["New space", "space.new", {}],
         ["Keybinds", "app.help", {}],
-        ["Theme: kavex", "app.theme", { name: "kavex" }],
-        ["Theme: kavex light", "app.theme", { name: "kavex-light" }],
-        ["Theme: graphite", "app.theme", { name: "graphite" }],
-        ["Theme: ink", "app.theme", { name: "ink" }],
-        ["Theme: moss", "app.theme", { name: "moss" }],
-        ["Theme: atom one dark", "app.theme", { name: "atom-one-dark" }],
       ];
   }
 }
@@ -87,7 +81,7 @@ function menuIcon([, command, args]) {
   if (command === "worktree") return kx(args.action === "remove" ? "trash" : "branch");
   if (command === "pane.split") return kx(args.direction === "down" ? "splitd" : "splitr");
   if (command === "terminal.park") return kx("back");
-  return kx({ "pane.zoom": "zoom", "app.help": "cmd", "app.theme": "look" }[command] ?? (command.endsWith(".rename") ? "pencil" : "term"));
+  return kx({ "pane.zoom": "zoom", "app.help": "cmd" }[command] ?? (command.endsWith(".rename") ? "pencil" : "term"));
 }
 
 // The key bound to a command, as people press it: "Ctrl+Shift+E", "⌃⇧E" on a Mac.
@@ -168,7 +162,7 @@ export default class Menu extends View {
         list.map((it, i) =>
           v_flex()
             .flex_none()
-            .when(i > 0 && (it[1].endsWith(".close") || it[1] === "app.help" || (it[1] === "app.theme" && list[i - 1][1] !== "app.theme")), (el) => el.child(menuSeparator(k)))
+            .when(i > 0 && (it[1].endsWith(".close") || it[1] === "app.help"), (el) => el.child(menuSeparator(k)))
             .child(this.row(k, it, i)),
         ),
       );

@@ -155,7 +155,7 @@ remembers the selected address after restarting, but not the tabs or history.
 
 The docked Browser can expand and restore its width, or hide without closing
 its pages. Edit the address and press Enter. **Browser options** contains
-**Design mode**, **Console** and **Network** snapshots, and **Restart preview**.
+**Console** and **Network** snapshots and **Restart preview**.
 **Device preview** adds device presets, rotation, and Fit or fixed zoom.
 Choose **Responsive** to edit dimensions or drag a preview edge or corner.
 **X-ray** outlines elements and **Rulers** show CSS pixels. In wide panels,
