@@ -3,11 +3,11 @@
 // a similar name. Every figure comes from the provider's own pricing page, and the list is
 // checked at each release (see the release steps in AGENTS.md).
 //
-// Claude: platform.claude.com/docs/en/about-claude/pricing, read 2026-12-01.
+// Claude: platform.claude.com/docs/en/about-claude/pricing, read 2026-12-04.
 // `fast` is fast mode: the page gives its input and output, and its caching multipliers apply on
 // top of those. `over` is the price of a message whose prompt is over `tokens`, cache included.
 //
-// OpenAI: developers.openai.com/api/docs/pricing, read 2026-12-01.
+// OpenAI: developers.openai.com/api/docs/pricing, read 2026-12-04.
 // Standard and Fast tiers, short and long context; long is a response over 272K input tokens.
 // `read` is cached input. Cache writes aren't listed: the page prices 30-minute and 12-hour ones
 // and Codex writes one figure, so a session with any reads "no price". The page's "-" is no price
@@ -33,7 +33,7 @@ export const PRICES = {
   "claude-mythos-5": claude(10, 12.5, 20, 1, 50),
   "claude-opus-5-5": { ...claude(4, 5, 8, 0.2, 20), fast: claude(8, 10, 16, 0.4, 40) },
   "claude-opus-5": { ...claude(5, 6.25, 10, 0.5, 25), fast: claude(10, 12.5, 20, 1, 50) },
-  "claude-opus-4-8": { ...claude(5, 6.25, 10, 0.5, 25), fast: claude(10, 12.5, 20, 1, 50) },
+  "claude-opus-4-8": claude(5, 6.25, 10, 0.5, 25),
   "claude-opus-4-7": claude(5, 6.25, 10, 0.5, 25),
   "claude-opus-4-6": claude(5, 6.25, 10, 0.5, 25),
   "claude-opus-4-5-20251101": claude(5, 6.25, 10, 0.5, 25),
