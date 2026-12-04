@@ -29,7 +29,7 @@ const findNode = (node, id) => node?.id === id ? node : (node?.children ?? []).r
 const chipWidth = label => Math.min(120, Math.max(24, 14 + [...label].length * 6.6));
 // The prompt is at most 380 px wide. Its text wraps beside the options, Batch and send controls
 // (174 px with the frame), about 6.6 px a character, and grows to four rows before it scrolls.
-const NOTE_WIDTH = 380, NOTE_CONTROLS = 174, NOTE_CHAR = 6.6, NOTE_ROWS = 4;
+const NOTE_WIDTH = 380, NOTE_CONTROLS = 138, NOTE_CHAR = 6.6, NOTE_ROWS = 4;
 // The comment's line, and the buttons beside it: one line sits on their center line.
 const NOTE_LINE = 20, NOTE_BUTTON = 28;
 // Helper failures arrive as page errors. They get the setup row, not "Couldn't open this page".
@@ -1792,7 +1792,8 @@ export default class Browser extends View {
   batchToggle(k, draft) {
     const on = this.batchEdits;
     return activateButton(h_flex().id("browser-batch-edits").role("button").accessibility_label(on ? "Batch edits on" : "Batch edits off")
-      .h(26).pl(8).pr(10).gap(5).flex_none().items_center().rounded(13).text_size(12)
+      // 26px, bottom-aligned with the 28px send button: lift it onto the same center line.
+      .h(26).mb((NOTE_BUTTON - 26) / 2).pl(8).pr(10).gap(5).flex_none().items_center().rounded(13).text_size(12)
       .bg(on ? k.accent_text_soft : k.pill).text_color(on ? k.accent_text : k.muted)
       .when(on, el => el.font_semibold())
       .cursor_pointer().hover(style => style.text_color(on ? k.accent_text : k.foreground))
@@ -1828,8 +1829,6 @@ export default class Browser extends View {
             .on_token_click(({ range }) => { draft.input.set_selected_range(range); draft.input.focus(); }))
           .when(Boolean(layout.placeholderLeft), el => el.child(div().absolute().left(layout.placeholderLeft).right(0).top(0)
             .truncate().text_size(13).line_height(`${NOTE_LINE}px`).text_color(k.muted).child("Describe the change"))))
-        .child(iconControl(k, "browser-note-options", "Note options", hero("ellipsis-horizontal"),
-          cx => this.annotationMenu("composer", cx), { active: context.menu === "composer" }))
         .child(this.batchToggle(k, draft))
         .child(h_flex().id(this.batchEdits ? "browser-note-add" : "browser-send-note").role("button").accessibility_label(label).tooltip(label)
           .size(28).flex_none().items_center().justify_center().rounded_full()
@@ -1895,15 +1894,14 @@ export default class Browser extends View {
   }
 
   // The menus over the page: Browser options (the page tools with no button of their own), the
-  // queue (Send ▾), note options and annotation settings; the note menus name the recipient. Batch
-  // is on the comment itself. A menu needs a definite height to scroll, so each part brings its
+  // queue (Send ▾) and annotation settings, which names the recipient. The comment itself has only
+  // Batch and its send or + button: Esc discards it, and Batch queues it. A menu needs a definite height to scroll, so each part brings its
   // height along.
   inspectorMenu(k, context) {
     const tab = this.tab, id = this.currentSpace(), draft = this.draft, pending = this.pins(id, tab);
     const mode = context.menu;
-    const all = (mode === "composer" || mode === "settings") ? this.recipients(id) : null;
+    const all = mode === "settings" ? this.recipients(id) : null;
     const target = all ? this.recipient(all, id, tab) : null;
-    const current = () => tab === this.tab && id === space() && this.draft === draft;
     const parts = [];
     const row = (rowId, label, action, opts) => parts.push([menuRow(k, rowId, label, action, opts), MENU_ROW]);
     if (mode === "queue") parts.push(this.notes(k));
@@ -1920,13 +1918,6 @@ export default class Browser extends View {
       row("browser-network", "Network", cx => { this.dismissChromeMenu(cx); this.diagnose("network", cx); }, { disabled: !this.started });
       row("browser-restart", "Restart preview", cx => { this.dismissChromeMenu(cx); this.command("restart", cx); }, { disabled: !this.started });
     }
-    if (mode === "composer" && draft) {
-      row("browser-copy-note", "Copy draft", cx => { if (current()) this.copyDraft(cx, [this.draftPin()]); });
-      row("browser-note-queue-menu", draft.editing ? "Save note" : "Queue note", cx => { if (current()) this.savePin(cx); },
-        { disabled: noteBusy(context) || (draft.pin.kind === "element" && !draft.elements.length)
-          || (!draft.editing && this.storedPins(id).length >= MAX_PINS) });
-      row("browser-note-discard", "Discard draft", cx => { if (current()) this.cancelNote(cx); }, { disabled: noteBusy(context) });
-    }
     if (mode === "settings") {
       row("browser-annotation-open-queue", "Show pending annotations", cx => this.annotationMenu("queue", cx), { disabled: !pending.length });
       row("browser-region", this.region ? "Cancel region" : "Capture region", cx => {
@@ -1937,7 +1928,7 @@ export default class Browser extends View {
       row("browser-design-reload", "Reload preview", cx => { this.annotationMenu("settings", cx); this.retry(cx); });
       row("browser-design-restart", "Restart preview", cx => { this.annotationMenu("settings", cx); this.command("restart", cx); });
     }
-    if (mode === "composer" || mode === "settings") parts.push([menuSeparator(k), MENU_SEPARATOR], this.recipientRow(k, tab, id, all, target));
+    if (mode === "settings") parts.push([menuSeparator(k), MENU_SEPARATOR], this.recipientRow(k, tab, id, all, target));
     const feedback = this.captureError ? { error: true, text: this.captureError } : context.feedback;
     if (feedback?.text) parts.push([feedbackLine(k, feedback, context.sending), FEEDBACK]);
     // Padding and the 1 px border that shows keyboard focus on Browser options.

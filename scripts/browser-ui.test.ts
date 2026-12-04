@@ -242,7 +242,7 @@ function click(view: any, id: string) {
   withCallContext((cx) => handler!({}, cx), { ...cx, notify: () => { notifications++; } });
   return notifications;
 }
-function openMenu(view: any, menu: "settings" | "queue" | "composer" | "browser") {
+function openMenu(view: any, menu: "settings" | "queue" | "browser") {
   if (view.noteContext().menu === menu) return;
   if (menu === "queue") {
     render(view);
@@ -258,10 +258,17 @@ function openMenu(view: any, menu: "settings" | "queue" | "composer" | "browser"
     }
   }
   click(view, menu === "browser" ? "browser-overflow" : menu === "settings" ? "browser-annotation-settings"
-    : menu === "queue" ? "browser-annotation-queue" : "browser-note-options");
+    : "browser-annotation-queue");
+}
+// Queue the open comment as a person does: Batch on, then Enter. Batch is left as it was.
+function queueDraft(view: any) {
+  const batch = view.batchEdits;
+  if (!batch) view.toggleBatch(cx);
+  noteKey(view, "enter");
+  if (!batch) view.toggleBatch(cx);
 }
 function choose(view: any, address: string) {
-  openMenu(view, view.page.inspecting ? view.draft ? "composer" : "settings" : "browser");
+  openMenu(view, view.page.inspecting ? "settings" : "browser");
   click(view, "browser-recipient");
   click(view, "browser-recipient-" + address);
   openMenuClose(view);
@@ -302,8 +309,7 @@ function addTitle(view: any) {
 }
 function pick(view: any) {
   draftNote(view);
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
 }
 beforeEach(() => {
   calls = []; commands = []; sends = []; tasks = []; bridgeError = null; sendCode = 0; stopped = false;
@@ -521,8 +527,7 @@ test("normal browsing can reopen and save a queued note without sending it", () 
   expect(renderedIds.has("browser-note-dock")).toBe(true);
   expect(renderedIds.has("browser-toolbar")).toBe(true);
   view.noteInput.writeText("Revised from the browsing queue.");
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
   expect(view.pins()).toEqual([expect.objectContaining({ id, note: "Revised from the browsing queue." })]);
   expect(sends).toEqual([]);
 });
@@ -1011,8 +1016,9 @@ test("design mode replaces browsing chrome with a compact one-line editor", () =
   // The hint is drawn in runs, its key words bold.
   expect([...render(view)].join("")).toContain("Hold Space to use page · Esc to cancel");
   expect(renderedText.has("Describe the change")).toBe(true);
-  // The prompt holds Batch; the tab strip and address row stay above the design frame.
+  // The prompt holds Batch and its send button, and no options menu of its own.
   expect(renderedIds.has("browser-batch-edits")).toBe(true);
+  expect(renderedIds.has("browser-note-options")).toBe(false);
   expect(renderedIds.has("browser-tabs")).toBe(true);
   expect(renderedIds.has("browser-design-frame")).toBe(true);
   expect(renderedText.has("main > section > p")).toBe(false);
@@ -1228,13 +1234,13 @@ test("batch preference persists and Enter and + create numbered pins for this pa
   expect(open().batchEdits).toBe(true);
 });
 
-test("clicking Queue note uses a live event context after render returns", async () => {
+test("clicking + with Batch on queues the note using a live event context after render returns", async () => {
   const view = open();
   view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
   view.receive({ event: "selection", data: { kind: "pick", element: { selector: "#action", tag: "button" } } }, cx);
   view.noteInput.writeText("Use less padding.");
-  openMenu(view, "composer");
-  expect(click(view, "browser-note-queue-menu")).toBeGreaterThan(0);
+  view.toggleBatch(cx);
+  expect(click(view, "browser-note-add")).toBeGreaterThan(0);
   await tasks.at(-1);
   expect(view.pins()).toEqual([expect.objectContaining({ selector: "#action", note: "Use less padding." })]);
   expect(view.draft).toBeNull();
@@ -1316,7 +1322,7 @@ test("compact Design Mode resolves a named local recipient without interposing a
   render(view);
   expect(renderedLabels.get("browser-send-note")).toBe("Send note to Review");
   expect(renderedText.has("To Node")).toBe(false);
-  openMenu(view, "composer");
+  openMenu(view, "settings");
   click(view, "browser-recipient");
   expect(clickHandlers.has("browser-recipient-remote/t3")).toBe(false);
   click(view, "browser-recipient-t1");
@@ -1410,7 +1416,7 @@ test("Enter sends an eligible draft, Shift+Enter writes a line, and failure is r
   expect(sends).toEqual([]);
   expect(view.noteInput.value().replaceAll("\uFFFC", "")).toBe("First line.\n");
   view.noteInput.replace("Second line.");
-  openMenu(view, "composer");
+  openMenu(view, "settings");
   click(view, "browser-recipient");
   noteKey(view, "enter");
   expect(sends).toEqual([]);
@@ -1542,8 +1548,7 @@ test("recipient and queue rows have non-shrinking height inside a bounded viewpo
   expect(renderedSizing.get("browser-recipient-list")?.h).toBe(144);
   click(view, "browser-recipient-t1");
   draftNote(view);
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
   render(view);
   openMenu(view, "queue");
   render(view);
@@ -1637,18 +1642,13 @@ test("text entered while the previous version is sending stays in a draft", asyn
   expect([...render(view)].join(" ")).toContain("Your newer edit is still a draft.");
 });
 
-test("an unavailable recipient leaves copy and queue usable without submitting", () => {
+test("an unavailable recipient leaves queueing usable without submitting", () => {
   const view = open();
   entries = [{ address: "remote/t1", space: "project", program: { name: "Remote" }, tab_name: "Remote" }];
   draftNote(view);
   expect([...render(view)].join(" ")).toContain("No local recipient");
   expect(clickHandlers.has("browser-send-note")).toBe(false);
-  openMenu(view, "composer");
-  click(view, "browser-copy-note");
-  expect(copies[0]).toContain("Use less padding.");
-  expect(copies[0]).toContain("C:/scratch/action.png");
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
   expect(view.pins()).toHaveLength(1);
   expect(sends).toEqual([]);
   entries.push({ address: "t3", space: "project", tab_name: "Builder", program: { name: "Builder" } });
@@ -1701,8 +1701,7 @@ test("queued notes keep an explicit count and send together only with the batch 
   draftNote(view, "First change.");
   view.noteInput.listeners.get("submit")!({ secondary: true }, cx);
   draftNote(view, "Second change.");
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
   expect(render(view).has("2")).toBe(true);
   expect(renderedLabels.get("browser-send")).toBe("Send queued notes to t2");
   expect(sends).toEqual([]);
@@ -1810,8 +1809,7 @@ test("a native drag makes a queued region screenshot without sending", async () 
   await tasks.at(-1);
   expect(calls.at(-1)).toEqual({ method: "screenshot", params: { rect } });
   view.noteInput.writeText("Crop this region.");
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
   expect(view.pins()[0]).toMatchObject({kind: "region", rect, screenshot: "C:/scratch/region.png", note: "Crop this region."});
   expect(sends).toEqual([]);
 });
@@ -1840,8 +1838,7 @@ test("an edited queued region can be sent directly without consuming another que
   view.receive({ event: "region", data: { rect } }, cx);
   await tasks.at(-1);
   view.noteInput.writeText("Unedited crop.");
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
   pick(view);
   await tasks.at(-1);
   openMenu(view, "queue");
@@ -1866,14 +1863,13 @@ test("edit, copy an individual draft without submitting, then send just that not
   openMenu(view, "queue");
   click(view, "browser-edit-" + id);
   view.noteInput.writeText("Discard this edit.");
-  openMenu(view, "composer");
-  click(view, "browser-note-discard");
+  // Esc discards the open comment.
+  view.key({ key: "escape", modifiers: {} }, cx);
   expect(view.pins()[0].note).toBe("Use less padding.");
   openMenu(view, "queue");
   click(view, "browser-edit-" + id);
   view.noteInput.writeText("Change only this one.");
-  openMenu(view, "composer");
-  click(view, "browser-note-queue-menu");
+  queueDraft(view);
   openMenu(view, "queue");
   click(view, "browser-select-" + id);
   click(view, "browser-note-all");

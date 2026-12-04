@@ -85,7 +85,7 @@ agent. **Shift+Enter** adds a line. A new tab uses the active eligible agent
 until you choose or bind a recipient. The send arrow names its destination in
 the tooltip. Use annotation settings to choose a different agent for this tab.
 A page-opened tab inherits its opener's bound recipient, but not its notes.
-Use **Note options** to copy or queue the draft without sending. If no eligible
+Turn on **Batch** to queue the draft without sending, and press Esc to discard it. If no eligible
 recipient is available, start a local agent in the same space or select another
 one. A failed send keeps your comment and page evidence for a retry.
 
