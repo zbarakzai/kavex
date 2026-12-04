@@ -150,3 +150,44 @@ operator checklist are in `.scratch/browser-workflow-qa/runs/kbw-ec7f1486f7/`.
 After integrating the current rendering fix, 171 focused tests passed using
 the separate Bun invocations required by the suites' independent `herdr`
 mocks: Browser UI/state, ownership/helper, delivery, tab menus and tab columns.
+
+### Consolidated PR #50 verification
+
+Merge `4a004978` retains both PR #50's latest local tip (`4f405922`) and
+PR #51's tip (`29ec921`) as parents. Its single conflict keeps the owner check
+and the continuation that opens the next annotation. All 2,215 tracked paths
+outside the 11-file browser increment match the latest PR #50 tree exactly.
+Both original published tips and the latest local PR #50 tip have remote
+backup branches dated `20261204`. Separate standards and behavior reviews
+reported no findings.
+
+On Windows, 202 focused Bun tests and all 51 browser-helper tests passed.
+The added capture/owner-switch regression fails with the old tab-equality
+guard and passes with the combined owner check. The macOS smoke test now
+waits for the expected session identity during owner changes; document
+identity and no-reload assertions remain in place. macOS execution is a
+separate CI gate.
+
+Native run `kbw-8b0c8f985c` used a fresh `kavex-pr50-qa.exe` built from
+`4a004978`, SHA-256
+`d9958e137e3c568e18f252068e45060829bfe5f8872769be19faeeec460e2a1d`.
+The embedded and installed Browser/Tabs JavaScript matched the combined
+source. Operator-directed pointer clicks, typing and 31 retained screenshots
+on a private Windows desktop verified:
+
+- Clicking another element after typing saves the first comment and opens a
+  separate editor; clicking another saved pin preserves the current edit.
+- A blank tab has no Send badge. Atlas retains Send 2; Grove retains its own
+  unfinished draft. Returning to each page preserves its DOM instance.
+- Agents and spaces restore their own browser state. An unopened agent hides
+  Browser and opens a fresh blank tab; another space has its own blank tab.
+- Closing Atlas and reopening its URL inherits no count or Design markers.
+  Saved notes retains both comments and PNG evidence; explicit reassignment
+  restores Send 2 on the replacement tab.
+- Closing Review's Browser leaves Studio's open, and Review stays closed on
+  return.
+
+No Send action was performed; both dummy recorders received zero bytes.
+Successful delivery to a live coding agent and reference-build latency parity
+are not claimed. The owned app/core job emptied with no cleanup errors.
+Proof is under `.scratch/browser-workflow-qa/runs/kbw-8b0c8f985c/`.
