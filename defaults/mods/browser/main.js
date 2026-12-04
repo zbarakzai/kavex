@@ -1853,9 +1853,10 @@ export default class Browser extends View {
       : !this.batchEdits && !canSend ? (target ? "Assign this note before sending" : "No local recipient") : "";
     const notice = context.feedback?.error || context.feedback?.text?.includes("newer edit") ? context.feedback : null;
     const field = 25 + 16 * (Math.min(NOTE_ROWS, this.noteRows(content)) - 1);
-    // "Describe the change" follows a single chip, or starts the line when there is none.
-    const placeholderLeft = hasText || content.tokens.length > 1 ? 0
-      : content.tokens.length ? chipWidth(content.tokens[0].token.label) + 9 : 3;
+    // "Describe the change" follows a single chip. With no chip in it the field is empty and draws
+    // its own placeholder (a region's chip is outside the field), so this label would double it.
+    const placeholderLeft = hasText || content.tokens.length !== 1 ? 0
+      : chipWidth(content.tokens[0].token.label) + 9;
     const lines = Number(Boolean(status)) + Number(Boolean(notice));
     return { target, ready, status, notice, field, placeholderLeft, height: 16 + Math.max(28, field) + 22 * lines };
   }

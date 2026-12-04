@@ -96,9 +96,10 @@ function element(initialId?: string) {
 }
 class Field {
   v: string;
+  placeholder: string;
   listeners = new Map<string, Function>();
-  constructor(options: {value?: string}) { this.v = options.value ?? ""; }
-  static new(options: {value?: string}) { return new Field(options); }
+  constructor(options: {value?: string; placeholder?: string}) { this.v = options.value ?? ""; this.placeholder = options.placeholder ?? ""; }
+  static new(options: {value?: string; placeholder?: string}) { return new Field(options); }
   on(event: string, fn: Function) { this.listeners.set(event, fn); }
   value() { return this.v; }
   set_value(v: string) { this.v = v; }
@@ -111,7 +112,7 @@ class InlineField extends Field {
   focused = false;
   spans: Span[] = [];
   selection = { start: 0, end: 0 };
-  static new(options: {value?: string}) { return new InlineField(options); }
+  static new(options: {value?: string; placeholder?: string}) { return new InlineField(options); }
   focus() { this.focused = true; }
   content() { return { text: this.v, tokens: this.tokens() }; }
   tokens() { return this.spans.map(span => ({ ...span, range: { ...span.range } })); }
@@ -2053,4 +2054,26 @@ test("switching agents during next-comment capture saves the old note without op
     delivery: expect.objectContaining({ owner: original.owner, tab: original.noteScope }),
   })]);
   expect(sends).toEqual([]);
+});
+
+test("an empty comment shows one placeholder: the field's own, or the label after a single chip", async () => {
+  const view = open();
+  view.previewSize = { width: 600, height: 400 };
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  view.receive({ event: "region", data: { implicit: true, rect: { x: 20, y: 30, width: 120, height: 100 } } }, cx);
+  await tasks.at(-1);
+  expect(view.draft.pin).toMatchObject({ kind: "region" });
+  // The Region chip sits outside the field, so the empty field draws its own placeholder.
+  expect(view.noteInput.placeholder).toBe("Describe the change");
+  expect(render(view).has("Describe the change")).toBe(false);
+  view.cancelNote(cx);
+
+  // A chip fills the field, so the placeholder is drawn after it.
+  draftNote(view, "");
+  expect(render(view).has("Describe the change")).toBe(true);
+  // With the chip deleted the field is empty again and draws its own.
+  view.noteInput.set_selected_range({ start: 0, end: view.noteInput.value().length });
+  view.noteInput.replace("");
+  expect(view.noteInput.tokens()).toEqual([]);
+  expect(render(view).has("Describe the change")).toBe(false);
 });
