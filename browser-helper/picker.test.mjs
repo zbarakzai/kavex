@@ -652,7 +652,7 @@ test('dense display streams progressive CSS frames during interaction and refine
   assert.deepEqual([frames[2].width, frames[2].height], [720, 450])
 })
 
-test('a pointer passing over the page keeps a dense display sharp', async t => {
+test('a pointer passing over the page or clicking it keeps a dense display sharp', async t => {
   const { view, frames, screencast, displayClips } = await fixture(t)
   const cast = screencast()
   await view.resize(480, 300, 1.5)
@@ -670,10 +670,23 @@ test('a pointer passing over the page keeps a dense display sharp', async t => {
   await wait(250)
   assert.deepEqual(frames.map(frame => [frame.width, frame.height]).filter(([width]) => width !== 720), [])
 
-  // A drag is active input, even before its press has run.
+  // Nor is a click, tapped or held, left or right.
+  const down = view.queueInput('pointer', { kind: 'down', x: 50, y: 90, button: 'right' })
+  cast.emit(1, 13, undefined, 3)
+  await eventually(() => displayClips.length === 3)
+  down()
+  const up = view.queueInput('pointer', { kind: 'up', x: 50, y: 90, button: 'right' })
+  cast.emit(1, 14, undefined, 4)
+  await eventually(() => displayClips.length === 4)
+  up()
+  await wait(250)
+  assert.deepEqual(frames.map(frame => [frame.width, frame.height]).filter(([width]) => width !== 720), [])
+
+  // A drag keeps changing the page while it lasts: it gets the quick frames, even before its
+  // press has run.
   const press = view.queueInput('pointer', { kind: 'down', x: 50, y: 90 })
   const drag = view.queueInput('pointer', { kind: 'move', x: 80, y: 90 })
-  cast.emit(1, 13, undefined, 3)
+  cast.emit(1, 15, undefined, 5)
   await eventually(() => frames.some(frame => frame.width === 480))
   press()
   drag()

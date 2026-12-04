@@ -446,9 +446,9 @@ export class PageContext {
   #streamFallbackEpoch
   #queuedInputs = 0
   #lastInputAt = 0
-  // Input that changes the page while it lasts (scrolling, typing, dragging), as against a pointer
-  // passing over it: only this streams CSS-resolution previews on a dense display, which read as
-  // blurry text if a hover brings them.
+  // Input that keeps changing the page while it lasts (scrolling, typing, dragging): only this
+  // streams CSS-resolution previews on a dense display. They read as blurry text, so a click or a
+  // pointer passing over the page waits a moment for the sharp capture instead.
   #queuedActiveInputs = 0
   #lastActiveInputAt = 0
   // A press queued ahead of the moves that follow it, so they count as a drag before it runs.
@@ -513,28 +513,30 @@ export class PageContext {
   console() { return [...this.#console] }
   network() { return [...this.#network] }
 
-  // `method` and `params`: the request, to tell a pointer passing over the page from active input.
+  // `method` and `params`: the request, to tell active input from a click or a pointer passing over.
   queueInput(method, params) {
-    const kind = method === 'pointer' ? params?.kind : undefined
+    const pointer = method === 'pointer' || method === 'devtoolsPointer'
+    const kind = pointer ? params?.kind : undefined
+    const pressed = this.#pressQueued || this.#pageButtons.size > 0 || this.#touching
     if (kind === 'down') this.#pressQueued = true
     else if (kind === 'up' || kind === 'click') this.#pressQueued = false
-    const hover = (kind === 'move' || kind === 'leave') && !this.#pressQueued && !this.#pageButtons.size && !this.#touching
+    const sharp = pointer && kind !== 'wheel' && !(kind === 'move' && pressed)
     ++this.#queuedInputs
     this.#lastInputAt = performance.now()
-    if (!hover) {
+    if (!sharp) {
       ++this.#queuedActiveInputs
       this.#lastActiveInputAt = performance.now()
     }
     return () => {
       --this.#queuedInputs
       this.#lastInputAt = performance.now()
-      if (!hover) {
+      if (!sharp) {
         --this.#queuedActiveInputs
         this.#lastActiveInputAt = performance.now()
       }
       if (this.#queuedInputs <= 1 && this.#stream?.dirty) {
         if (this.#stream.dense && this.#stream.hasSharp && this.#queuedInputs === 0) {
-          if (hover) this.#scheduleFrame(0)
+          if (sharp) this.#scheduleFrame(0)
           else this.#scheduleDenseRefine(this.#stream)
         } else if (this.#queuedInputs === 1) {
           clearTimeout(this.#timer)
