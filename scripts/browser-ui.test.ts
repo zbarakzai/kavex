@@ -1902,3 +1902,38 @@ test("offscreen anchor updates avoid redundant re-renders while still restoring 
   render(view);
   expect(renderedIds.has("browser-anchored-editor")).toBe(true);
 });
+
+test("clicking another pin while one is open keeps the open one's edit and opens the other", async () => {
+  const view = open();
+  view.previewSize = { width: 600, height: 400 };
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  draftNote(view, "First queued comment.");
+  click(view, "browser-batch-edits");
+  noteKey(view, "enter");
+  await tasks.at(-1);
+  pickTitle(view);
+  view.noteInput.writeText("Second queued comment.");
+  noteKey(view, "enter");
+  await tasks.at(-1);
+  const [first, second] = view.pins();
+  const text = () => view.noteInput.value().replaceAll("￼", "");
+
+  view.receive({ event: "annotation-open", data: { id: first.id } }, cx);
+  expect(text()).toBe("First queued comment.");
+  view.noteInput.writeText("First, revised.");
+  view.receive({ event: "annotation-open", data: { id: second.id } }, cx);
+  await tasks.at(-1);
+  expect(view.draft?.pin.id).toBe(second.id);
+  expect(text()).toBe("Second queued comment.");
+  expect(view.pins().find((pin: any) => pin.id === first.id)).toMatchObject({ note: "First, revised." });
+  expect(annotations.at(-1)?.selected).toEqual([expect.objectContaining({ selector: "#title" })]);
+
+  // Back to the first, unchanged: the second stays as it was.
+  view.receive({ event: "annotation-open", data: { id: first.id } }, cx);
+  await tasks.at(-1);
+  expect(view.draft?.pin.id).toBe(first.id);
+  expect(text()).toBe("First, revised.");
+  expect(view.pins().find((pin: any) => pin.id === second.id)).toMatchObject({ note: "Second queued comment." });
+  expect(annotations.at(-1)?.selected).toEqual([expect.objectContaining({ selector: "#action" })]);
+  expect(sends).toEqual([]);
+});

@@ -775,9 +775,25 @@ export default class Browser extends View {
     if (!target || (fromPage && target.url !== this.page.url) || this.region || this.capture || this.sending) return;
     const previous = this.draft;
     if (previous) {
-      if (!fromPage || previous.editing || readComment(previous.input.content(), previous.evidence).note) return;
+      if (!fromPage || previous.pin === target) return;
+      if (previous.editing) {
+        // Another pin while one is open: keep the open one's edit, then show this one. An edit
+        // that couldn't be saved (no text, or no element left) leaves the saved note as it was.
+        const { note, elements } = this.draftPin();
+        if (note && (previous.pin.kind !== "element" || elements.length)
+          && this.storedPins(previous.space).includes(previous.pin)) {
+          this.savePin(cx, cx => this.openPin(id, cx));
+          return;
+        }
+      } else if (readComment(previous.input.content(), previous.evidence).note) return;
       previous.input.release?.();
     }
+    this.openPin(id, cx);
+  }
+
+  openPin(id, cx) {
+    const target = this.pins().find(pin => pin.id === id);
+    if (!target) return;
     this.editNote(target, space(), true);
     if (target.url === this.page.url) {
       const element = evidenceFor(target)[0] ?? target;
@@ -845,7 +861,8 @@ export default class Browser extends View {
     });
   }
 
-  savePin(cx) {
+  // `then`: what to show once the note is saved, instead of closing it (another pin).
+  savePin(cx, then) {
     if (this.draft?.space !== space() || this.sending) return;
     const tab = this.tab, draft = this.draft, context = this.noteContext();
     const { pin, space: id, editing } = draft, pins = this.storedPins(id);
@@ -871,8 +888,14 @@ export default class Browser extends View {
         draft.pin = filed;
         draft.editing = true;
         context.feedback = { text: "Note queued. Your newer edit is still a draft." };
-      } else if (tab === this.tab && space() === id) this.cancelNote(cx);
-      else {
+      } else if (tab === this.tab && space() === id) {
+        if (!then) return this.cancelNote(cx);
+        // Not cancelNote: its page clear could land after the next pin's highlight.
+        draft.input.release?.();
+        context.draft = null;
+        context.menu = null;
+        then(cx);
+      } else {
         draft.input.release?.();
         context.draft = null;
         context.menu = null;
