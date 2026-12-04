@@ -109,7 +109,44 @@ passed in the light theme; the owned app/core cleaned up without errors.
 This render test used a saved-note fixture and test-only mod commands in the
 actual native app. It did not inject OS input or send to an agent.
 
-The requested Computer Use click-through remains unverified: both computer
-tools reported `native pipe is unavailable`, including after reset/retry. The
-native render regression is evidence of the fix, not a substitute for that
-remaining interaction test.
+### Fresh-build native interaction test
+
+Windows run `kbw-ec7f1486f7` exercised the actual UI through operator-directed
+screenshots, pointer clicks and keyboard input on a private Windows desktop.
+The generic Computer Use connectors remained unavailable (`native pipe is
+unavailable`); the isolated native-window harness supplied input instead.
+This run used no seeded notes or test-only Browser commands. The app, home,
+core and recipient terminals were disposable; existing user sessions were not
+restarted or changed.
+
+The executable was built from `70e299b` as `kavex-browser-qa.exe`, with SHA-256
+`1d26d6bf41f4b1df327f1d135bbc46b1fbb3487b371da8492e9b0e945c8a11c0`.
+Every Browser and Tabs JavaScript source was checked against both the binary's
+embedded bytes and the files installed in the private app home.
+
+Observed in 32 retained screenshots:
+
+- Two annotations created through the page picker and comment editor showed
+  Send 2 on Atlas. A new blank tab had no Send button.
+- An unfinished Grove comment survived switching to Atlas and back. Queuing it
+  showed Send 1 on Grove while Atlas retained Send 2.
+- Agent and space switches restored their own tabs and panel visibility.
+  Unopened owners hid Browser and opened a fresh blank tab. Returning to the
+  original pages preserved their displayed DOM instance IDs.
+- Closing Atlas left Grove's count at one. Reopening the same Atlas URL in a
+  new tab inherited neither its old Send count nor its Design-mode markers.
+- Saved notes retained both closed-tab comments and their PNG evidence.
+  Explicit assignment restored Send 2 on the replacement tab.
+- Closing Review's Browser did not close Studio's. Switching back left Review's
+  Browser closed.
+
+An explicit Send attempt correctly rejected the dummy PTY recorder because it
+was not a verified coding agent. All three notes remained, and both recorders
+received zero bytes. **Successful delivery to a real coding agent was not
+verified by this run.** No latency benchmark or macOS manual test is claimed.
+Cleanup confirmed the owned job empty with no errors. Screenshots and the
+operator checklist are in `.scratch/browser-workflow-qa/runs/kbw-ec7f1486f7/`.
+
+After integrating the current rendering fix, 171 focused tests passed using
+the separate Bun invocations required by the suites' independent `herdr`
+mocks: Browser UI/state, ownership/helper, delivery, tab menus and tab columns.
