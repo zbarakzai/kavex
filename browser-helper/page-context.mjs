@@ -20,6 +20,8 @@ const denseVerificationInterval = 1200
 const denseInputFrameInterval = 180
 const denseInteractiveWindow = 160
 const denseSettleInterval = 90
+// How far, in CSS px, a held pointer moves before it's a drag rather than a click (as in Kavex).
+const dragSlop = 5
 const maxAnnotations = 64
 const styleFields = [
   'display', 'position', 'color', 'background-color', 'font-family', 'font-size',
@@ -453,6 +455,9 @@ export class PageContext {
   #lastActiveInputAt = 0
   // A press queued ahead of the moves that follow it, so they count as a drag before it runs.
   #pressQueued = false
+  // Where that press went down, and whether the pointer has since moved far enough to drag.
+  #pressAt = null
+  #dragging = false
   #emulatedIdleCount = 0
   #progressiveFirstFrame = false
 
@@ -518,9 +523,19 @@ export class PageContext {
     const pointer = method === 'pointer' || method === 'devtoolsPointer'
     const kind = pointer ? params?.kind : undefined
     const pressed = this.#pressQueued || this.#pageButtons.size > 0 || this.#touching
-    if (kind === 'down') this.#pressQueued = true
-    else if (kind === 'up' || kind === 'click') this.#pressQueued = false
-    const sharp = pointer && kind !== 'wheel' && !(kind === 'move' && pressed)
+    if (kind === 'down') {
+      this.#pressQueued = true
+      this.#pressAt = { x: params.x, y: params.y }
+      this.#dragging = false
+    } else if (kind === 'up' || kind === 'click') {
+      this.#pressQueued = false
+      this.#pressAt = null
+      this.#dragging = false
+    } else if (kind === 'move' && pressed && !this.#dragging) {
+      const from = this.#pressAt
+      this.#dragging = !from || !(Math.hypot(params.x - from.x, params.y - from.y) <= dragSlop)
+    }
+    const sharp = pointer && kind !== 'wheel' && !(kind === 'move' && this.#dragging)
     ++this.#queuedInputs
     this.#lastInputAt = performance.now()
     if (!sharp) {
