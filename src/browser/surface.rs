@@ -1097,7 +1097,7 @@ impl Render for Surface {
                         if let Some(frame) = &frame {
                             let _ = window.paint_image(
                                 clip,
-                                fit,
+                                crisp(fit, frame.image.size(0), window.scale_factor()),
                                 Corners::default(),
                                 frame.image.clone(),
                                 0,
@@ -1165,6 +1165,21 @@ impl Render for Surface {
             .size_full(),
         )
     }
+}
+
+/// Where to draw a page frame inside `fit`. A frame made for this display is drawn at its own
+/// pixel size on whole device pixels: `fit` follows the panel, so it's often a fraction of a
+/// pixel off the frame (a 1.5x display halves pixels), and resampling by even that much reads as
+/// blurry text. Frames of another density (the quick CSS-resolution preview, a frame from before
+/// a resize, a zoomed device) are stretched over `fit`, as before.
+fn crisp(fit: Bounds<Pixels>, image: Size<DevicePixels>, scale: f32) -> Bounds<Pixels> {
+    let natural = size(px(image.width.0 as f32 / scale), px(image.height.0 as f32 / scale));
+    let near = |a: Pixels, b: Pixels| (f32::from(a) - f32::from(b)).abs() <= 1.;
+    if scale <= 0. || !near(natural.width, fit.size.width) || !near(natural.height, fit.size.height) {
+        return fit;
+    }
+    let snap = |at: Pixels| px((f32::from(at) * scale).round() / scale);
+    Bounds::new(point(snap(fit.origin.x), snap(fit.origin.y)), natural)
 }
 
 fn contained(bounds: Bounds<Pixels>, width: f32, height: f32) -> Bounds<Pixels> {
@@ -1612,6 +1627,23 @@ mod tests {
     };
     use gpui::{Bounds, Keystroke, point, px, size};
     use serde_json::json;
+
+    #[test]
+    fn a_frame_made_for_the_display_is_drawn_pixel_for_pixel() {
+        use gpui::{DevicePixels, Pixels};
+        // An 861 x 866 CSS page in a panel 860.67 x 865.66 px across, on a 1.5x display.
+        let fit = Bounds::new(point(px(828.), px(134.834)), size(px(860.667), px(865.665)));
+        let drawn = super::crisp(fit, size(DevicePixels(1292), DevicePixels(1299)), 1.5);
+        let device = |at: Pixels| f32::from(at) * 1.5;
+        for edge in [drawn.origin.x, drawn.origin.y] {
+            assert!((device(edge) - device(edge).round()).abs() < 1e-3, "{edge:?} is between device pixels");
+        }
+        assert!((device(drawn.size.width) - 1292.).abs() < 1e-3 && (device(drawn.size.height) - 1299.).abs() < 1e-3);
+        assert!((drawn.origin.y - fit.origin.y).abs() < px(0.5));
+
+        // The quick preview is CSS-resolution (1x): it still fills the page.
+        assert_eq!(super::crisp(fit, size(DevicePixels(861), DevicePixels(866)), 1.5), fit);
+    }
 
     #[test]
     fn devtools_shortcuts_match_native_guest_keys() {
