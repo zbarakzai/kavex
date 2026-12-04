@@ -1264,6 +1264,9 @@ pub fn init(cx: &mut App) {
     apply_theme(cx);
 }
 
+/// How opaque a text field's selection is over the accent.
+const SELECTION_ALPHA: f32 = 0.3;
+
 /// Maps the theme onto the tokens mods read through `cx.theme().colors`.
 pub fn apply_theme(cx: &mut App) {
     let t = crate::settings::theme();
@@ -1277,10 +1280,12 @@ pub fn apply_theme(cx: &mut App) {
         "accent": g("hover"), "accent_foreground": g("foreground"),
         "destructive": g("blocked"), "destructive_foreground": g("background"),
         "border": g("border"), "input": g("input"), "ring": g("ring"),
-        "selection": g("selection"),
     });
     match serde_json::from_value::<gpui_base::ColorTokens>(palette) {
-        Ok(colors) => {
+        Ok(mut colors) => {
+            // Selected text in a field shows in the accent (Settings can change it), translucent
+            // so the text still reads. Terminals keep the theme's own `selection`.
+            colors.selection = colors.primary.alpha(SELECTION_ALPHA);
             let theme = gpui_base::Theme::global_mut(cx);
             theme.appearance = if crate::settings::get().dark { gpui_base::ThemeAppearance::Dark } else { gpui_base::ThemeAppearance::Light };
             theme.tokens.colors = colors;

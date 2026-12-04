@@ -140,12 +140,10 @@ impl InputEditorStyle {
         let or = |value: Hsla, fallback: Hsla| if unset(value) { fallback } else { value };
 
         let foreground = or(self.foreground, colors.foreground);
-        let mut selection = self.selection;
-        if unset(selection) {
-            selection = colors.accent;
-            // A selection must not hide the glyphs it selects.
-            selection.a = 0.4;
-        }
+        // The palette's own selection colour, chosen to show on its surfaces and translucent so
+        // the glyphs it selects still read. `accent` is a hover tint in some palettes: a selection
+        // drawn from it can't be seen.
+        let selection = or(self.selection, colors.selection);
 
         Self {
             foreground,
@@ -218,9 +216,11 @@ mod tests {
     }
 
     #[test]
-    fn a_selection_stays_translucent_enough_to_read_through() {
-        let resolved = InputEditorStyle::default().resolved(&dark());
-        assert_eq!(resolved.selection.a, 0.4);
+    fn an_unprojected_selection_is_the_palettes_selection_colour() {
+        let mut tokens = dark();
+        tokens.colors.selection = gpui::hsla(0.7, 0.8, 0.6, 0.3);
+        let resolved = InputEditorStyle::default().resolved(&tokens);
+        assert_eq!(resolved.selection, tokens.colors.selection);
     }
 
     #[test]

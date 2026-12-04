@@ -129,8 +129,9 @@ fn parse_theme_file(name: &str, text: &str) -> Result<(Palette, BTreeMap<String,
     Ok((p, f.colors))
 }
 
+// Terminals draw selected text in the theme's `selection`; text fields use the accent (mods.rs).
 #[test]
-fn a_text_selection_shows_on_every_surface_a_field_sits_on() {
+fn the_themes_selection_shows_on_every_surface() {
     // WCAG relative luminance, and the contrast ratio between two colors.
     fn luminance(rgb: u32) -> f64 {
         let channel = |shift: u32| {

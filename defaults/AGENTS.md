@@ -732,7 +732,8 @@ layout's look and a block can differ:
   `card` to change the bar.
 - `themes/kavex.json` and `themes/kavex-light.json` hold the halves:
   `{ "background", "foreground", "selection", "cursor"?, "ansi": [16 colors], "colors"?: {...} }`,
-  all `#rrggbb`; panel colors are derived from these and `colors` overrides
+  all `#rrggbb`; `selection` is selected text in terminals (text fields show
+  theirs in `accent`). Panel colors are derived from these and `colors` overrides
   them (a layout's colors should stick to names the theme has: one missing
   paints magenta). An edited half is kept; an unchanged one is updated with
   Kavex. Other files in `themes/` are not used (unchanged copies of themes
