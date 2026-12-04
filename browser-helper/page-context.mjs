@@ -446,6 +446,13 @@ export class PageContext {
   #streamFallbackEpoch
   #queuedInputs = 0
   #lastInputAt = 0
+  // Input that changes the page while it lasts (scrolling, typing, dragging), as against a pointer
+  // passing over it: only this streams CSS-resolution previews on a dense display, which read as
+  // blurry text if a hover brings them.
+  #queuedActiveInputs = 0
+  #lastActiveInputAt = 0
+  // A press queued ahead of the moves that follow it, so they count as a drag before it runs.
+  #pressQueued = false
   #emulatedIdleCount = 0
   #progressiveFirstFrame = false
 
@@ -506,15 +513,29 @@ export class PageContext {
   console() { return [...this.#console] }
   network() { return [...this.#network] }
 
-  queueInput() {
+  // `method` and `params`: the request, to tell a pointer passing over the page from active input.
+  queueInput(method, params) {
+    const kind = method === 'pointer' ? params?.kind : undefined
+    if (kind === 'down') this.#pressQueued = true
+    else if (kind === 'up' || kind === 'click') this.#pressQueued = false
+    const hover = (kind === 'move' || kind === 'leave') && !this.#pressQueued && !this.#pageButtons.size && !this.#touching
     ++this.#queuedInputs
     this.#lastInputAt = performance.now()
+    if (!hover) {
+      ++this.#queuedActiveInputs
+      this.#lastActiveInputAt = performance.now()
+    }
     return () => {
       --this.#queuedInputs
       this.#lastInputAt = performance.now()
+      if (!hover) {
+        --this.#queuedActiveInputs
+        this.#lastActiveInputAt = performance.now()
+      }
       if (this.#queuedInputs <= 1 && this.#stream?.dirty) {
         if (this.#stream.dense && this.#stream.hasSharp && this.#queuedInputs === 0) {
-          this.#scheduleDenseRefine(this.#stream)
+          if (hover) this.#scheduleFrame(0)
+          else this.#scheduleDenseRefine(this.#stream)
         } else if (this.#queuedInputs === 1) {
           clearTimeout(this.#timer)
           this.#timer = undefined
@@ -825,7 +846,7 @@ export class PageContext {
       if (stream.damage !== data) {
         stream.damage = data
         stream.dirty = true
-        const interacting = this.#queuedInputs > 0 || (performance.now() - this.#lastInputAt) < denseInteractiveWindow
+        const interacting = this.#queuedActiveInputs > 0 || (performance.now() - this.#lastActiveInputAt) < denseInteractiveWindow
         const allowPreview = stream.hasSharp ? interacting : this.#progressiveFirstFrame
         if (allowPreview &&
             pixels.width === viewport.width && pixels.height === viewport.height &&

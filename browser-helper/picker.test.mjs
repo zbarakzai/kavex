@@ -652,6 +652,33 @@ test('dense display streams progressive CSS frames during interaction and refine
   assert.deepEqual([frames[2].width, frames[2].height], [720, 450])
 })
 
+test('a pointer passing over the page keeps a dense display sharp', async t => {
+  const { view, frames, screencast, displayClips } = await fixture(t)
+  const cast = screencast()
+  await view.resize(480, 300, 1.5)
+  view.visibility(true)
+  await eventually(() => cast.commands.some(([name]) => name === 'Page.startScreencast'))
+  cast.emit(1, 11, undefined, 1)
+  await eventually(() => frames.length === 1)
+
+  // A hover changes the page (a :hover style) but isn't scrolling or typing: it gets the HiDPI
+  // capture, never the CSS-resolution preview that reads as blurry text.
+  const release = view.queueInput('pointer', { kind: 'move', x: 50, y: 90 })
+  cast.emit(1, 12, undefined, 2)
+  await eventually(() => displayClips.length === 2)
+  release()
+  await wait(250)
+  assert.deepEqual(frames.map(frame => [frame.width, frame.height]).filter(([width]) => width !== 720), [])
+
+  // A drag is active input, even before its press has run.
+  const press = view.queueInput('pointer', { kind: 'down', x: 50, y: 90 })
+  const drag = view.queueInput('pointer', { kind: 'move', x: 80, y: 90 })
+  cast.emit(1, 13, undefined, 3)
+  await eventually(() => frames.some(frame => frame.width === 480))
+  press()
+  drag()
+})
+
 test('redundant mouse moves at the same coordinates are skipped before clicks and wheels', async t => {
   const { view, page } = await fixture(t)
   const moves = []

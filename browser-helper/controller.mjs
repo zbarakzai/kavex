@@ -698,7 +698,7 @@ export class BrowserController {
     const queues = dock ? this.#dockQueues : this.#queues
     const tab = this.#entries.get(id)
     const inputView = dockInput.has(method) ? tab?.dock?.view : previewInput.has(method) ? tab?.view : undefined
-    const releaseInput = inputView?.queueInput()
+    const releaseInput = inputView?.queueInput(method, params)
     // Establish the owner after earlier preview requests, but don't put the
     // expensive frontend attach on the preview input's serial queue.
     const previewSnapshot = dock ? (this.#queues.get(id)?.tail ?? Promise.resolve()).then(() => this.#entries.get(id)) : null
