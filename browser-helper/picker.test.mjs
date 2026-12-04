@@ -670,11 +670,16 @@ test('a pointer passing over the page or clicking it keeps a dense display sharp
   await wait(250)
   assert.deepEqual(frames.map(frame => [frame.width, frame.height]).filter(([width]) => width !== 720), [])
 
-  // Nor is a click, tapped or held, left or right.
+  // Nor is a click, tapped or held, left or right, even when the pointer wobbles while it's down:
+  // Windows reports a move with the button held during most clicks.
   const down = view.queueInput('pointer', { kind: 'down', x: 50, y: 90, button: 'right' })
+  const still = view.queueInput('pointer', { kind: 'move', x: 50, y: 90, button: 'right' })
+  const wobble = view.queueInput('pointer', { kind: 'move', x: 50.8, y: 89.6, button: 'right' })
   cast.emit(1, 13, undefined, 3)
   await eventually(() => displayClips.length === 3)
   down()
+  still()
+  wobble()
   const up = view.queueInput('pointer', { kind: 'up', x: 50, y: 90, button: 'right' })
   cast.emit(1, 14, undefined, 4)
   await eventually(() => displayClips.length === 4)

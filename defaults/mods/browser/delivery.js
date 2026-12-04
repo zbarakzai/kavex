@@ -164,12 +164,11 @@ export function createBrowserNoteDelivery(host) {
         live = await checkRecipient(host, bound, key, expected);
       }
       if (status(live) !== "idle") throw new Error("The terminal does not report an idle prompt for a guarded text send. Your notes were kept.");
-      // A shell-launched agent can return control to its parent while HC is
-      // waiting to send. Windows can retain its idle report at that point.
-      // A provider RPC can address those agents. Do not send Enter to the PTY.
-      if (!knownNames(key).includes(cmdName(live.argv?.[0])) && !(key === "codex" && npmCodex(live.argv))) {
-        throw new Error("This agent was launched inside a shell and has no safe automatic send here. Copy the draft and paste it into the agent. Your notes were kept.");
-      }
+      // Kavex opens every agent in a shell that stays when it quits, so the
+      // terminal's own program is that shell: checkRecipient has just seen the
+      // agent itself in front. Accepted risk (as for review comments): if the
+      // agent quits while HC holds the send for a person's draft, the shell
+      // gets the text and Enter (Windows can keep the idle report then).
       dispatched = true;
       const reply = await host.hc(["send", "--json", "--if", "idle", bound.address, references]);
       if (reply.code !== 0) {
