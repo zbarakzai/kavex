@@ -191,3 +191,13 @@ No Send action was performed; both dummy recorders received zero bytes.
 Successful delivery to a live coding agent and reference-build latency parity
 are not claimed. The owned app/core job emptied with no cleanup errors.
 Proof is under `.scratch/browser-workflow-qa/runs/kbw-8b0c8f985c/`.
+
+The first CI attempt could not acquire a macOS runner. Two later macOS runs
+passed the native browser ownership smoke but exposed an existing file-watch
+test assumption: the first notification batch could contain only the newly
+created folder. `src/files.rs` was unchanged from master and original PR #50.
+The follow-up changes only its `#[cfg(test)]` helpers to wait through unrelated
+batches for the exact file events, with a 10-second failure deadline. Both
+original file assertions and the between-waits write remain. Separate reviews
+found no weakened assertion or runtime change. The application code remains
+identical to the fresh Windows executable tested above.
