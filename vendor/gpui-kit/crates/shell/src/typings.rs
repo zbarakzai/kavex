@@ -181,7 +181,7 @@ fn base_declarations() -> String {
     declarations()
 }
 
-pub(crate) fn declarations_with_components(components: &crate::FrozenComponentRegistry) -> String {
+fn base_declarations_with_components(components: &crate::FrozenComponentRegistry) -> String {
     let (nullary, parametric) = style_methods();
 
     let mut out = String::with_capacity(160 * 1024);
@@ -348,7 +348,25 @@ pub(crate) fn declarations_with_components(components: &crate::FrozenComponentRe
     out.push_str(FPS);
     out.push_str("}\n");
     out.push_str(STANDARD_RUNTIME);
-    out.push_str(&host_modules());
+    out
+}
+
+pub(crate) fn declarations_with_components(components: &crate::FrozenComponentRegistry) -> String {
+    // HERDR: cache the static base declaration block when no custom component
+    // descriptors are registered, avoiding probing all 50 parametric styles per load.
+    let base: std::borrow::Cow<'static, str> =
+        if components.descriptors().len() == 0 && components.states().len() == 0 {
+            static EMPTY_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            std::borrow::Cow::Borrowed(
+                EMPTY_BASE.get_or_init(|| base_declarations_with_components(components)),
+            )
+        } else {
+            std::borrow::Cow::Owned(base_declarations_with_components(components))
+        };
+    let host = host_modules();
+    let mut out = String::with_capacity(base.len() + host.len() + WINDOW_GLOBAL.len());
+    out.push_str(&base);
+    out.push_str(&host);
     out.push_str(WINDOW_GLOBAL);
     out
 }
@@ -533,8 +551,10 @@ pub(crate) fn write_application_with_components(
             first_error.get_or_insert(error);
         }
     }
+    // HERDR: build the declarations once for all directories in the application.
+    let current = declarations_with_components(components);
     for directory in directories {
-        match refresh_with_components(&directory, components) {
+        match refresh_content(&directory, &current) {
             Ok(Some(path)) => written.push(path),
             Ok(None) => {}
             Err(error) => {
@@ -649,10 +669,17 @@ fn imports_builtin(source: &str) -> bool {
 /// Nothing is written when the file already matches, so an editor watching the
 /// directory is not woken on every launch, and a read-only checkout is not an
 /// error worth reporting. Returns the path only when it actually wrote.
+// HERDR: kept for callers and tests outside the fast cached refresh path.
+#[allow(dead_code)]
 pub(crate) fn refresh_with_components(
     directory: &Path,
     components: &crate::FrozenComponentRegistry,
 ) -> std::io::Result<Option<PathBuf>> {
+    let current = declarations_with_components(components);
+    refresh_content(directory, &current)
+}
+
+fn refresh_content(directory: &Path, current: &str) -> std::io::Result<Option<PathBuf>> {
     let path = directory.join(FILE_NAME);
     if std::fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
         return Err(std::io::Error::new(
@@ -660,7 +687,6 @@ pub(crate) fn refresh_with_components(
             format!("refusing to replace symlink {}", path.display()),
         ));
     }
-    let current = declarations_with_components(components);
 
     if std::fs::read_to_string(&path).is_ok_and(|committed| committed == current) {
         return Ok(None);

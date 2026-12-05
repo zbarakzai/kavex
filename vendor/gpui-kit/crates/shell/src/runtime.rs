@@ -295,6 +295,9 @@ pub(crate) struct CallbackArena<T> {
     /// remains beside each entry so dropping a snapshot can retire its whole
     /// group without making callback lookup linear in the number of handlers.
     live: HashMap<CallbackId, (u64, CallbackEntry<T>)>,
+    /// HERDR: reverse index from generation to callback ids so retiring one
+    /// snapshot is O(retired) rather than O(all live callbacks across views).
+    by_generation: HashMap<u64, Vec<CallbackId>>,
 }
 
 impl<T> Default for CallbackArena<T> {
@@ -304,6 +307,7 @@ impl<T> Default for CallbackArena<T> {
             next_callback: 0,
             building: None,
             live: HashMap::new(),
+            by_generation: HashMap::new(),
         }
     }
 }
@@ -340,11 +344,15 @@ impl<T: Clone> CallbackArena<T> {
     /// Publishes the open generation, so its handlers become callable.
     pub(crate) fn commit(&mut self) {
         if let Some((generation, entries)) = self.building.take() {
-            self.live.extend(
-                entries
-                    .into_iter()
-                    .map(|(id, entry)| (id, (generation, entry))),
-            );
+            if !entries.is_empty() {
+                let mut ids = Vec::with_capacity(entries.len());
+                self.live.reserve(entries.len());
+                for (id, entry) in entries {
+                    ids.push(id);
+                    self.live.insert(id, (generation, entry));
+                }
+                self.by_generation.insert(generation, ids);
+            }
         }
     }
 
@@ -369,8 +377,11 @@ impl<T: Clone> CallbackArena<T> {
     /// Releases the handlers of one committed generation, called when the
     /// snapshot that owns them is dropped.
     pub(crate) fn retire(&mut self, generation: u64) {
-        self.live
-            .retain(|_, (live_generation, _)| *live_generation != generation);
+        if let Some(ids) = self.by_generation.remove(&generation) {
+            for id in ids {
+                self.live.remove(&id);
+            }
+        }
     }
 
     /// Retains only callbacks accepted by `keep`, including a generation still
@@ -381,6 +392,10 @@ impl<T: Clone> CallbackArena<T> {
             entries.retain(|(_, entry)| keep(entry));
         }
         self.live.retain(|_, (_, entry)| keep(entry));
+        self.by_generation.retain(|_, ids| {
+            ids.retain(|id| self.live.contains_key(id));
+            !ids.is_empty()
+        });
     }
 
     pub(crate) fn push(&mut self, entry: CallbackEntry<T>) -> CallbackId {
@@ -428,6 +443,7 @@ impl<T: Clone> CallbackArena<T> {
     pub(crate) fn clear(&mut self) {
         self.building = None;
         self.live.clear();
+        self.by_generation.clear();
     }
 }
 

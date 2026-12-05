@@ -144,6 +144,8 @@ pub struct ShellRoot {
     toasts: ToastManager<SharedString, ToastRequest>,
     toast_state: ToastStackState,
     toast_focus_handle: FocusHandle,
+    /// HERDR: whether the toast lifecycle timer is active (only while toasts exist).
+    toast_clock_running: bool,
     /// Source of ids for toasts pushed without one. Monotonic so that a
     /// replaced id can never collide with a live toast.
     next_toast_ordinal: u64,
@@ -217,9 +219,8 @@ impl ShellRoot {
     /// Takes an [`AnyView`] rather than an `Entity<ScriptView>` so the host can
     /// mount a Rust view too — the error screen a failed script load falls back
     /// to is not a `ScriptView`, and the root must be able to carry it.
-    pub fn new(content: AnyView, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(content: AnyView, _window: &mut Window, cx: &mut Context<Self>) -> Self {
         install_key_bindings(cx);
-        Self::spawn_toast_clock(window, cx);
 
         Self {
             content,
@@ -231,6 +232,7 @@ impl ShellRoot {
             toasts: ToastManager::new(ToastMotion::sonner()),
             toast_state: ToastStackState::default(),
             toast_focus_handle: cx.focus_handle().tab_stop(true),
+            toast_clock_running: false,
             next_toast_ordinal: 0,
             tooltip_overlay: cx.new(|_| TooltipOverlay::new().render_with(render_tooltip)),
             fps_hud: None,
@@ -512,7 +514,7 @@ impl ShellRoot {
     pub fn push_toast(
         &mut self,
         toast: ToastRequest,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !overlay_mutation_allowed("push_toast") {
@@ -528,6 +530,8 @@ impl ShellRoot {
         };
         self.toasts
             .push(id, toast, options, cx.background_executor().now());
+        // HERDR: start the 50 ms clock lazily only when at least one toast is live.
+        self.ensure_toast_clock(window, cx);
         cx.notify();
     }
 
@@ -558,15 +562,26 @@ impl ShellRoot {
         }
     }
 
-    /// Samples the toast lifecycle clock forever, until the root is dropped.
-    ///
-    /// Toast timeouts are the one part of this host that advances without any
-    /// input, so nothing else would wake the view to retire them.
-    fn spawn_toast_clock(window: &mut Window, cx: &mut Context<Self>) {
+    /// HERDR: samples the toast lifecycle clock only while at least one toast
+    /// is mounted, stopping automatically once empty so idle roots never wake.
+    fn ensure_toast_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.toast_clock_running || self.toasts.is_empty() {
+            return;
+        }
+        self.toast_clock_running = true;
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(TOAST_TICK).await;
-                if this.update(cx, |this, cx| this.advance_toasts(cx)).is_err() {
+                let keep_running = this.update(cx, |this, cx| {
+                    this.advance_toasts(cx);
+                    if this.toasts.is_empty() {
+                        this.toast_clock_running = false;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if !matches!(keep_running, Ok(true)) {
                     break;
                 }
             }
@@ -877,7 +892,10 @@ impl Render for ShellRoot {
             })
             .children(self.sheet_layer(&colors, &spacing, cx))
             .children(self.dialog_layer(&colors, &radius, &spacing, cx))
-            .child(self.toast_layer(&colors, &radius, &spacing, cx))
+            // HERDR: skip deferred ToastStack allocation when no toast is mounted.
+            .when(!self.toasts.is_empty(), |root| {
+                root.child(self.toast_layer(&colors, &radius, &spacing, cx))
+            })
             .child(self.tooltip_overlay.clone())
             .children(self.fps_layer(window, cx))
     }

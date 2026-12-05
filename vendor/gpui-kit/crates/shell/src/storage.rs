@@ -89,6 +89,9 @@ pub struct Storage {
     waiting: Vec<(u64, Settle)>,
     /// Waiters that an encode failure settled, parked for the driver to collect.
     stalled: Vec<Wake>,
+    /// HERDR: cached pretty-encoded body for the latest revision so `set` + `begin_write`
+    /// only serialize the store once instead of three times.
+    encoded: Option<(u64, Vec<u8>)>,
 }
 
 /// A write the host should perform, and the revision it will land.
@@ -124,6 +127,7 @@ impl Storage {
             failed: None,
             waiting: Vec::new(),
             stalled: Vec::new(),
+            encoded: None,
         }
     }
 
@@ -158,8 +162,12 @@ impl Storage {
     /// the host driving [`Storage::begin_write`] afterwards.
     pub fn touch(&mut self) {
         self.revision += 1;
+        self.encoded = None;
     }
 
+    // HERDR: validates and mutates in place (restoring on error) and caches the
+    // pretty-encoded bytes so `set` + `begin_write` avoids cloning the whole map
+    // and re-serializing every key multiple times on the UI thread.
     pub fn set(&mut self, key: String, value: Json) -> Result<(), String> {
         let value_size = serde_json::to_vec(&value)
             .map_err(|error| format!("cannot encode store value `{key}`: {error}"))?
@@ -171,11 +179,45 @@ impl Storage {
             ));
         }
 
-        let mut candidate = self.values()?.clone();
-        candidate.insert(key, value);
-        validate_values(&candidate)?;
-        self.values = Some(candidate);
+        let values = self.values()?;
+        if !values.contains_key(&key) && values.len() >= MAX_STORE_KEYS {
+            return Err(format!("store exceeded the {MAX_STORE_KEYS}-key limit"));
+        }
+        let previous = values.insert(key.clone(), value);
+        let encoded = serde_json::to_vec_pretty(values)
+            .map_err(|error| format!("cannot encode the store: {error}"));
+        let body = match encoded {
+            Ok(body) if body.len() as u64 <= MAX_STORE_BYTES => body,
+            Ok(body) => {
+                match previous {
+                    Some(prev) => {
+                        values.insert(key, prev);
+                    }
+                    None => {
+                        values.remove(&key);
+                    }
+                }
+                return Err(format!(
+                    "store is {} bytes, over the {MAX_STORE_BYTES}-byte limit",
+                    body.len()
+                ));
+            }
+            Err(error) => {
+                match previous {
+                    Some(prev) => {
+                        values.insert(key, prev);
+                    }
+                    None => {
+                        values.remove(&key);
+                    }
+                }
+                return Err(error);
+            }
+        };
         self.touch();
+        if self.persisted {
+            self.encoded = Some((self.revision, body));
+        }
         Ok(())
     }
 
@@ -351,7 +393,12 @@ impl Storage {
         ready
     }
 
-    fn encode(&self) -> Result<Option<Vec<u8>>, String> {
+    fn encode(&mut self) -> Result<Option<Vec<u8>>, String> {
+        if let Some((rev, body)) = self.encoded.take() {
+            if rev == self.revision {
+                return Ok(Some(body));
+            }
+        }
         let Some(values) = &self.values else {
             return Ok(None);
         };
