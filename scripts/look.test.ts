@@ -7,7 +7,7 @@ const element = () => new Proxy({}, { get: (_t, _k, self) => () => self });
 mock.module("gpui-kit", () => ({ div: element, image: element, svg: element }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element }));
 mock.module("herdr", () => ({ layout: () => null, run: () => {}, shared: () => null }));
-const { look, groupHue } = await import("../defaults/mods/spaces/look.js");
+const { look, groupHue, popoverOn } = await import("../defaults/mods/spaces/look.js");
 const { TURN } = await import("../defaults/mods/agents/loader.js");
 const { fileIconPath, folderIconPath } = await import("../defaults/mods/files/filetypes.js");
 
@@ -63,6 +63,15 @@ test("the kavex theme's values come through untouched", () => {
 test("the light theme carries the design's light values", () => {
   const light = look(JSON.parse(readFileSync(join(root, "themes/kavex-light.json"), "utf8")).colors);
   expect([light.canvas, light.surface, light.accent, light.blocked, light.solid, light.group_rose]).toEqual(["#EFEEEA", "#FFFFFF", "#6A55E6", "#E09A00", "#1A1A1A", "#C8457A"]);
+});
+
+test("menus separate from their host in both Kavex themes", () => {
+  const light = look(JSON.parse(readFileSync(join(root, "themes/kavex-light.json"), "utf8")).colors);
+  const dark = look(kavex.colors);
+  expect(popoverOn(light, light.panel)).toBe(light.canvas);
+  expect(popoverOn(light, light.canvas)).toBe(light.popover);
+  expect(popoverOn(dark, dark.panel)).toBe(dark.popover);
+  expect(popoverOn(dark, dark.canvas)).toBe(dark.popover);
 });
 
 test("no color is missing under a theme without the design's names", () => {

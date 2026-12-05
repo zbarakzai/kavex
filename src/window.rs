@@ -373,6 +373,8 @@ impl OverlayKind {
 struct Overlay {
     id: String,
     kind: OverlayKind,
+    /// The layout color behind a pointer menu when it opened.
+    popup_host: Option<String>,
     slot: String,
     at: Point<Pixels>,
     /// As designed; drawn at the current zoom. Up to 1: a share of the window.
@@ -4022,9 +4024,20 @@ impl AppWindow {
         }
         let first_term = layout.as_ref().and_then(|l| l.visible_blocks().into_iter().find(|n| matches!(n.content(), Some(Content::Terminal { .. }))).map(|n| n.id.clone()));
         let has_layout = layout.is_some();
+        let popup_host = if kind == OverlayKind::Popup && top.is_none() {
+            let bounds = self.bounds.borrow();
+            if self.overlays.iter().any(|o| o.kind == OverlayKind::Window && bounds.get(&o.slot).is_some_and(|b| b.contains(&at))) {
+                Some("popover".to_owned())
+            } else {
+                popup_host_at(&self.chrome, &bounds, at).map(str::to_owned)
+            }
+        } else {
+            None
+        };
         self.overlays.push(Overlay {
             id,
             kind,
+            popup_host,
             slot,
             at,
             size,
@@ -4833,8 +4846,8 @@ impl AppWindow {
                 .when(sized(o.size.width), |d| d.w(w))
                 .when(sized(o.size.height), |d| if o.fit { d.max_h(h) } else { d.h(h) })
                 .when(!o.bare, |d| {
-                    // Flat fill and a shadow, no outline: the design separates surfaces by shadow.
-                    let d = d.bg(c("popover"));
+                    let fill = c("popover");
+                    let d = d.bg(if o.popup_host.as_deref().is_some_and(|host| c(host) == fill) { c("canvas") } else { fill });
                     if large { d.rounded(settings::z(DIALOG_RADIUS)).shadow_lg() } else { d.rounded(settings::z(OVERLAY_RADIUS)).shadow_md() }
                 })
                 .overflow_hidden()
@@ -5294,6 +5307,17 @@ fn visible_nodes(n: &Node) -> Vec<&Node> {
     out
 }
 
+/// The innermost visible layout background under the menu's anchor.
+fn popup_host_at<'a>(layout: &'a Node, bounds: &HashMap<String, Bounds<Pixels>>, at: Point<Pixels>) -> Option<&'a str> {
+    let background = visible_nodes(layout).into_iter().rev()
+        .filter(|n| bounds.get(&n.id).is_some_and(|b| b.contains(&at)))
+        .find_map(|n| n.background.as_ref());
+    match background {
+        Some(Paint::Color(color)) => Some(color),
+        _ => None,
+    }
+}
+
 fn fill_ids(n: &mut Node, m: &mut Model) {
     n.fill_ids(&mut || m.fresh_id("n"));
 }
@@ -5518,6 +5542,24 @@ impl Render for AppWindow {
 mod tests {
     use gpui::{div, point, px, size, Context, IntoElement, Render, TestAppContext, Window};
     use gpui::prelude::*;
+
+    #[test]
+    fn pointer_menus_inherit_the_background_of_the_visible_host() {
+        let layout = serde_json::from_value(serde_json::json!({
+            "id": "root", "type": "row", "background": "canvas", "children": [
+                {"id": "agents", "type": "block", "content": {"mod": "agents"}},
+                {"id": "panel", "type": "stack", "active": "changes", "background": "surface", "children": [
+                    {"id": "changes", "type": "block", "content": {"mod": "changes"}},
+                    {"id": "hidden", "type": "block", "background": "well", "content": {"mod": "files"}}
+                ]}
+            ]
+        })).unwrap();
+        let rect = |left, width| gpui::Bounds::new(point(px(left), px(0.)), size(px(width), px(80.)));
+        let bounds = [("root", rect(0., 240.)), ("agents", rect(0., 80.)), ("panel", rect(80., 160.)),
+            ("changes", rect(80., 160.)), ("hidden", rect(80., 160.))].map(|(id, r)| (id.to_owned(), r)).into();
+        assert_eq!(super::popup_host_at(&layout, &bounds, point(px(20.), px(20.))), Some("canvas"));
+        assert_eq!(super::popup_host_at(&layout, &bounds, point(px(90.), px(20.))), Some("surface"));
+    }
 
     #[test]
     fn agent_commands_keep_arguments_out_of_shell_source() {

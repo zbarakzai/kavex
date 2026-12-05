@@ -296,6 +296,26 @@ beforeEach(() => {
   };
 });
 
+test("the Agents menu can change a saved space filter and sort independently", async () => {
+  const { view } = await open();
+  const header = view.header(look(colors), { label: "Priority" }, false).el;
+  const tools = header.kids.filter((child: any) => mine(child)?.calls.some(([method]) => method === "trigger"));
+  expect(tools).toHaveLength(1);
+  expect(arg(arg(mine(tools[0])!, "trigger").el, "id")).toBe("ag-sort");
+  state.props = { sortMenu: true, overlay: "sort-popup" };
+  state.shared["agents.scope"] = "space";
+  const menu = () => view.render(cx).el;
+  const scope = () => byId(menu(), "ag-scope")!;
+  expect(words(scope())).toContain("This space only");
+  clicks(scope());
+  expect(state.shared["agents.scope"]).toBe("all");
+  clicks(byId(menu(), "sort-grouped")!);
+  expect(state.shared["agents.sort"]).toBe("grouped");
+  clicks(scope());
+  expect(state.shared["agents.scope"]).toBe("space");
+  expect(state.shared["agents.sort"]).toBe("grouped");
+});
+
 test("a Claude row shows how full its session is", async () => {
   const term = running("t1", 101);
   state.terminals = [term];

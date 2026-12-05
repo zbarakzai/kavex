@@ -218,7 +218,7 @@ on this screen in `shared("spaces.recent")`.
   use `machine/address` for another machine. Names and non-live addresses aren't links.
 - **The Agents list** (the `agents` mod, under Spaces) groups agents by space, Pinned first; click a
   group's name to fold it to a count, amber when one needs you. Its sort button orders the groups by
-  urgency (Priority) or keeps their order (Grouped by space); its layers button shows this space only,
+  urgency (Priority) or keeps their order (Grouped by space); the same menu’s **This space only** filter shows just the current space,
   kept in `shared("agents.scope")` (`"space"` or `"all"`). A row spells out only "Needs you" and
   "Failed"; idle and working are a small dot that opens into its word when clicked. Hover offers Pin.
   A space row shows an amber dot when one of its agents needs you, else a spinner while one works.

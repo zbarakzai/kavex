@@ -1,12 +1,12 @@
 // Agents under a label per space, which folds to a count; sub-agents hang off a rail under their
 // parent, and a parent takes its most urgent sub-agent's place. By priority, what needs you comes
-// first, and its space with it; grouped by space, the spaces keep their order. The layers button
-// shows this space only. A viewed done agent stays where done sits until left.
+// first, and its space with it; grouped by space, the spaces keep their order. The menu can also limit the list
+// to this space. A viewed done agent stays where done sits until left.
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, focused, spaces, machines, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, layout } from "herdr";
-import { look, duration, sectionLabel, agentLogo, agentRing, statusPill, iconButton, menuItem, menuCaption, kx, MONO } from "./look.js";
+import { look, duration, sectionLabel, agentLogo, agentRing, statusPill, iconButton, menuItem, menuCaption, menuSeparator, kx, MONO } from "./look.js";
 import { tooltip, railTooltip } from "./tooltip.js";
 import { fitRow } from "./fit.js";
 import { dropdown } from "./dropdown.js";
@@ -55,9 +55,8 @@ const SORTS = [
   { id: "grouped", label: "Grouped by space", icon: "heroicons/square-3-stack-3d" },
 ];
 const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
-// The menu: its 6 px padding, the caption's 26 px, a 30 px row per sort.
-const SORT_HEIGHT = 2 * 6 + 26 + SORTS.length * 30;
-// "This space only" (the layers button), kept like the sort.
+// Padding, caption, sort rows, separator, and the space filter.
+const SORT_HEIGHT = 2 * 6 + 26 + SORTS.length * 30 + 11 + 30;
 const SCOPE = "agents.scope";
 const scopedOf = () => shared(SCOPE) === "space";
 
@@ -288,7 +287,16 @@ export default class Agents extends View {
           setShared("agents.sort", s.id);
           closeOverlay(props().overlay);
         },
-      })));
+      })))
+      .child(menuSeparator(k))
+      .child(menuItem(k, "ag-scope", {
+        label: "This space only",
+        checked: scopedOf(),
+        onClick: () => {
+          setShared(SCOPE, scopedOf() ? "all" : "space");
+          closeOverlay(props().overlay);
+        },
+      }));
   }
 
   peek(addr) {
@@ -456,21 +464,12 @@ export default class Agents extends View {
     const sorting = iconButton(k, "ag-sort", kx("list"), {
       size: 26,
       label: "Sort agents",
-      onClick: () => openOverlay({ mod: "agents", kind: "popup", width: 230, height: SORT_HEIGHT, props: { sortMenu: true } }),
-    });
-    const scope = iconButton(k, "ag-scope", kx("layers"), {
-      size: 26,
       active: scoped,
-      label: "Show this space only",
-      onClick: (_e, cx) => {
-        setShared(SCOPE, scoped ? "all" : "space");
-        cx.notify();
-      },
+      onClick: () => openOverlay({ mod: "agents", kind: "popup", width: 230, height: SORT_HEIGHT, props: { sortMenu: true } }),
     });
     return h_flex().h(28).flex_none().gap(1).items_center()
       .child(div().flex_1().min_w(0).px(9).child(sectionLabel(k, "Agents")))
-      .child(tooltip("ag-sort", `Sort agents: ${sort.label}`, sorting, k))
-      .child(tooltip("ag-scope", scoped ? "Showing this space only" : "Show this space only", scope, k));
+      .child(tooltip("ag-sort", `Sort agents: ${sort.label}`, sorting, k));
   }
 
   render(cx) {

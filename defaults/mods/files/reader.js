@@ -4,7 +4,7 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, InputState, Input, MarkdownState, TextView, Popover, HoverCard } from "gpui-base";
 import { theme } from "herdr";
-import { look, MONO, soft, kx, segmented } from "./look.js";
+import { look, popoverOn, MONO, soft, kx, segmented } from "./look.js";
 import { READER_FONT, headingFor } from "./markdown.js";
 
 const OUTLINE_ROWS = 500, TIP_DELAY = 500, PARSE_TRIES = 12, PARSE_WAIT = 120;
@@ -144,12 +144,14 @@ export class Reader {
   // Every heading in the menu's text color, indented by its level under the top one.
   headings(t) {
     const rows = this.doc.outline().slice(0, OUTLINE_ROWS), top = Math.min(...rows.map(row => row.level));
-    return v_flex().id("files-headings").w(240).max_h(420).overflow_y_scrollbar().mt(4).p(6).rounded(14).bg(t.popover).shadow_md().text_size(13).text_color(t.foreground)
+    const list = v_flex().id("files-heading-rows").max_h(408).overflow_y_scrollbar()
       .child(h_flex().h(26).flex_none().px(10).items_center().text_size(12).text_color(t.muted).child("Outline"))
       .when(!rows.length, el => el.child(div().px(10).pt(6).pb(10).text_color(t.muted).child("No headings")))
       .children(rows.map((row, i) => h_flex().id(`files-heading-${i}`).min_h(30).flex_none().ml((row.level - top) * 14).px(10).items_center().rounded(9).cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => { this.outlineOpen = false; this.doc.scroll_to(row.block); cx.notify(); })
         .child(div().flex_1().min_w(0).truncate().child(row.text))));
+    return v_flex().id("files-headings").mt(4).w(240).p(6).rounded(14).bg(popoverOn(t, t.surface)).shadow_md().text_size(13).text_color(t.foreground)
+      .child(list);
   }
 
   tools(t) {
@@ -164,7 +166,7 @@ export class Reader {
   findBar(t) {
     const asked = Boolean(this.findInput?.value()), many = this.found > 1;
     const step = (id, name, by) => iconButton(id, name, t, { size: 24, disabled: !many }).when(many, el => el.on_click((_e, cx) => this.step(by, cx)));
-    return h_flex().absolute().top(4).right(16).w(340).h(36).pl(12).pr(6).gap(6).items_center().rounded(12).bg(t.popover).shadow_md()
+    return h_flex().absolute().top(4).right(16).w(340).h(36).pl(12).pr(6).gap(6).items_center().rounded(12).bg(popoverOn(t, t.surface)).shadow_md()
       .on_key_down((e, cx) => { if (e.key === "escape") { cx.stop_propagation(); this.closeFind(cx); } })
       .child(svg(I("heroicons/magnifying-glass")).size(16).flex_none().text_color(t.muted))
       .child(div().flex_1().min_w(0).child(Input.new(this.findInput).h_full().text_size(13).text_color(t.foreground)))

@@ -283,6 +283,9 @@ export function stepper(k, id, value, onMinus, onPlus, opts = {}) {
     .child(side("plus", kx("plus"), onPlus, opts.maxDisabled));
 }
 
+// Use the secondary canvas when a menu would disappear into its host panel.
+export const popoverOn = (k, host) => k.popover.toLowerCase() === host.toLowerCase() ? k.canvas : k.popover;
+
 // Menus: popover fill, radius 14, 6 px padding (the overlay's frame draws the fill and shadow).
 // Items 30 px, radius 9, 10 px gaps, an optional leading icon, a trailing mono hint, a trailing tick.
 // The pointed or keyboard-selected item is the pill fill (the hover grey barely shows on a popover).

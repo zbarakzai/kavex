@@ -5,7 +5,7 @@
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, MarkdownState, Popover, TextView } from "gpui-base";
 import { exec, pickFolder, shared, setShared, window } from "herdr";
-import { MONO, groupHue, kx, soft, spinner } from "./look.js";
+import { MONO, popoverOn, groupHue, kx, soft, spinner } from "./look.js";
 import {
   CATALOG_REPO, TARGETS, addFolder, autoOn, body, busy, cachedCatalog, checkSkills, checksOn, fromGitHub, hold, install, openFolder,
   readSkill, remove, scan, setEnabled, update, updateAll, webUrl,
@@ -372,7 +372,7 @@ export class SkillsPage {
   // fill, radius 14, 6 px inside, the menu shadow.
   dropdown(t) {
     const box = (w) => v_flex().id("cz-menu-box").relative().top(this.menuIn ? 0 : -MENU_RISE).opacity(this.menuIn ? 1 : 0).transition("opacity", MENU_EASE).transition("top", MENU_EASE)
-      .mt(6).w(w).p(6).gap(2).rounded(14).bg(t.popover).shadow_md();
+      .mt(6).w(w).p(6).gap(2).rounded(14).bg(popoverOn(t, t.panel)).shadow_md();
     const item = (id, icon, title, about, onClick) => h_flex().id(id).w_full().px(10).py(7).gap(10).items_start().rounded(9).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(onClick)
       .child(svg(icon).size(16).mt(2).flex_none().text_color(t.text_secondary))
       .child(v_flex().flex_1().min_w(0).gap(2).child(div().text_size(13).text_color(t.foreground).child(title)).child(div().text_size(12).text_color(t.muted).child(about)));

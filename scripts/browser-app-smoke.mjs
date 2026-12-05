@@ -2,6 +2,7 @@
 // Launches Kavex with a disposable home, core, and HTTP server; no OS input or
 // screen capture.
 import assert from 'node:assert/strict'
+import { assertRoundedPromptBars, codexFixture } from './terminal-bars-smoke.mjs'
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { access, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from 'node:fs/promises'
@@ -156,8 +157,13 @@ async function smoke(kavex, hc) {
     assert.equal(painted(await until('the first native frame', captureWindow)), false,
       'the fixture colors must not already be in the window')
 
+    const firstOwner = await json('do', 'space.new', JSON.stringify({ name: 'Browser ownership', folder: root, argv: codexFixture() }))
+    for (const appearance of ['light', 'dark']) {
+      await writeFile(join(home, 'settings.json'), JSON.stringify({ core: hc, telemetry: false, appearance }))
+      await until('rounded prompt bars in ' + appearance, async () => assertRoundedPromptBars(await captureWindow(), appearance))
+    }
+    console.log('Verified rounded submitted messages and input pixels in light and dark')
     console.log(`Opening ${url} in Kavex`)
-    const firstOwner = await json('do', 'space.new', JSON.stringify({ name: 'Browser ownership', folder: root }))
     assert.equal((await json('do', 'browser.open', '--url', url)).slot, 'browser')
     const preview = await until('a visible Browser preview with the fixture title', async () => {
       const listed = await json('browser', 'list')

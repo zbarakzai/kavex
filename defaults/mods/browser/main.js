@@ -6,7 +6,7 @@ import { noteAnchor } from "./note-anchor.js";
 import { insertChip, readComment, removeChip, seedComment } from "./note-runs.js";
 import { submitBrowserNotes } from "./delivery.js";
 import { clampDimension, cssDimension, DEVICE_DPRS, DEVICE_SCALES, DEVICES, deviceGrips, dockWidth, dprLabel, fitDevice, initialDevice, percent } from "./device.js";
-import { kx, look, menuSeparator, MONO, soft, spinner } from "./look.js";
+import { kx, look, popoverOn, menuSeparator, MONO, soft, spinner } from "./look.js";
 
 const EMPTY = { url: "", title: "", loading: false, canBack: false, canForward: false, error: null, inspecting: false };
 const ICONS = "mods/workspace-chrome/icons/heroicons/";
@@ -1700,7 +1700,7 @@ export default class Browser extends View {
         .when(Boolean(detail), el => el.child(div().flex_none().font_family(MONO).text_size(11).text_color(k.muted).child(detail))), pick, k)));
     return pageOverlay(v_flex().id("browser-device-menu-" + menu)
       .absolute().top(4).left(Math.min(left, Math.max(0, available - width - 6))).w(width).p(6)
-      .rounded(14).bg(k.popover).shadow_md()
+      .rounded(14).bg(popoverOn(k, k.well)).shadow_md()
       .track_focus(this.deviceMenuFocus).tab_index(0).accessibility_label(menu === "preset" ? "Device presets" : menu === "scale" ? "Preview zoom" : "Device pixel ratio and touch")
       .child(rows));
   }
@@ -1969,13 +1969,14 @@ export default class Browser extends View {
     const feedback = this.captureError ? { error: true, text: this.captureError } : context.feedback;
     if (feedback?.text) parts.push([feedbackLine(k, feedback, context.sending), FEEDBACK]);
     // Padding and the 1 px border that shows keyboard focus on Browser options.
+    const fill = popoverOn(k, this.tab.devicePreview ? k.well : k.panel);
     const height = 14 + parts.reduce((sum, [, h]) => sum + h, 0) + MENU_GAP * (parts.length - 1);
     // The card is placed at the top right; the rows scroll inside it. A scrollbar wraps the element
     // it's on and keeps only its size, so on the card it would drop the card's place and leave it
     // in the flow, under the page.
     return pageOverlay(v_flex().id("browser-annotation-menu")).absolute().top(6).right(8).w(300).max_w("96%")
       .h(Math.min(Math.max(1, (this.bodyHeight || this.previewSize?.height || 410) - 12), height))
-      .flex_none().rounded(14).bg(k.popover).border_1().border_color(k.popover).shadow_md().overflow_hidden()
+      .flex_none().rounded(14).bg(fill).border_1().border_color(fill).shadow_md().overflow_hidden()
       .when(mode === "browser", el => el.accessibility_label("Browser options").track_focus(this.browserMenuFocus).tab_index(0)
         .focus(style => style.border_color(k.accent)))
       .child(v_flex().id("browser-annotation-menu-rows").size_full().p(6).gap(MENU_GAP).overflow_y_scrollbar()
