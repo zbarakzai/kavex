@@ -2,40 +2,30 @@
 // preserves the original observation time for recoverable failures.
 import { agents as liveAgents, knownAgents, machines, notify, setShared, shared, spaces } from "herdr";
 import { hasCursorDesktop, hostFor, shellFinds, shellPath, usageOff } from "./provider-host.js";
-import { CHECKS, fingerprint, readAccountUsage } from "./provider-readers.js";
+import { checking, EVERY, NEAR, nearLimit, POPOVER_HEIGHT, POPOVER_WIDTH, subscriptions, timeText } from "./usage-meta.js";
 
-import { readOnOwner } from "./provider-owner.js";
+// Load the provider probe modules lazily inside the async probe pass so app
+// startup skips parsing ~90 KB of CLI/HTTP/probe code on the first-paint path.
+let readersMod = null;
+const loadReaders = () => (readersMod ??= import("./provider-readers.js"));
+let ownerMod = null;
+const loadOwner = () => (ownerMod ??= import("./provider-owner.js"));
 
-export { usageOff };
-export const EVERY = 15 * 60_000;
-export const NEAR = 90;
-export const POPOVER_WIDTH = 420;
-export const POPOVER_HEIGHT = 540;
+export { checking, EVERY, NEAR, nearLimit, POPOVER_HEIGHT, POPOVER_WIDTH, subscriptions, timeText, usageOff };
 
 const REUSE = 5 * 60_000;
-const BUSY = 60_000;
-const STALE = 30 * 60_000;
-const THROTTLED_STALE = 24 * 60 * 60_000;
 const RETRY_FLOOR = 30_000;
 const HISTORY_SPAN = 30 * 24 * 60 * 60_000;
 const HISTORY_LIMIT = 240;
 const HISTORY_KEY = "usage.history";
 const HISTORY_STEP = 15 * 60_000;
-const HERE = "This computer";
 
 const entryId = (agent, machine) => `${agent}|${machine ?? ""}`;
 const OPENCODE = entryId("opencode");
 
-export function timeText(ms) {
-  const minutes = Math.floor(ms / 60_000), hours = Math.floor(minutes / 60), days = Math.floor(hours / 24);
-  if (days) return `${days}d ${hours % 24}h`;
-  if (hours) return `${hours}h ${minutes % 60}m`;
-  return minutes ? `${minutes}m` : "<1m";
-}
-
 // `run` counts only as the agent's own program at a path of its own. Its flags would land in a
 // background check, ahead of `auth status`, where nobody can say what they'd spend.
-function programOf({ key, run }) {
+function programOf({ key, run }, CHECKS) {
   const program = CHECKS[key]?.program ?? key;
   const name = run[0].split(/[\\/]/).pop().replace(/\.(exe|cmd)$/i, "");
   return name === program ? run[0] : program;
@@ -64,7 +54,7 @@ function usageConsent(key, on = null) {
     : shared("usage.consent")?.[on ? entryId(key, on) : key];
 }
 
-function withDiscoveredAgents(known, on) {
+function withDiscoveredAgents(known, on, CHECKS) {
   const names = new Set(known.map((agent) => agent.key));
   const homes = new Map(spaces().map((space) => [space.id, space.machine ?? null]));
   const running = liveAgents().filter((agent) => homes.get(agent.space) === on);
@@ -81,7 +71,7 @@ function withDiscoveredAgents(known, on) {
   return [...known, ...more];
 }
 
-async function checked(base, read) {
+async function checked(base, read, fingerprint) {
   try {
     const report = await read();
     if (!report) return null;
@@ -106,12 +96,14 @@ async function checkMachine(on, last, cycle, publish) {
     }
   };
   if (on && machines().find((machine) => machine.name === on)?.layout === "unavailable") return keepAll();
-  const [known, path] = await Promise.all([knownAgents({ on }).catch(() => []), shellPath(on)]);
+  const [known, path, { CHECKS, fingerprint, readAccountUsage }, { readOnOwner }] = await Promise.all([
+    knownAgents({ on }).catch(() => []), shellPath(on), loadReaders(), loadOwner(),
+  ]);
   if (!known.length) keepAll();
   const where = { on, path };
-  const catalog = withDiscoveredAgents(known, on);
+  const catalog = withDiscoveredAgents(known, on, CHECKS);
   const providers = catalog.filter(({ key }) => CHECKS[key] || UNSUPPORTED[key])
-    .map((agent) => ({ ...agent, program: programOf(agent) }));
+    .map((agent) => ({ ...agent, program: programOf(agent, CHECKS) }));
   const sure = (agent) => agent.installed && agent.program === agent.run[0];
   const finds = await shellFinds(where, providers.filter((agent) => !sure(agent)).map((agent) => agent.program));
   await Promise.all(providers.map(async (agent) => {
@@ -143,7 +135,7 @@ async function checkMachine(on, last, cycle, publish) {
     const read = provider.needsConsent && provider.ownerModule
       ? () => readOnAccountOwner(provider.read)
       : () => readAccountUsage(key, provider, source, alternate);
-    const report = await checked(base, read);
+    const report = await checked(base, read, fingerprint);
     if (report && !report.failed && !report.state) report.state = "ok";
     if (!allowed() || (alternate && usageConsent(key, on) !== answer)) return;
     if (report?.failed) {
@@ -164,8 +156,6 @@ function probeDue(saved, { now, activate, force, within }) {
   const reset = saved.limits.some((limit) => limit.resetsAt > saved.attemptedAt && limit.resetsAt <= now);
   return reset || now - saved.attemptedAt >= (activate ? REUSE : within);
 }
-
-export const checking = (usage, now) => Boolean(usage.startedAt) && now - usage.startedAt < BUSY;
 
 function withOpencode(entries, entry) {
   const { [OPENCODE]: _, ...others } = entries ?? {};
@@ -294,13 +284,14 @@ export async function allowOpencode() {
     ...usage, startedAt: mine ?? usage.startedAt,
     entries: { ...usage.entries, [OPENCODE]: { ...base, state: "fetching" } },
   });
+  const [{ CHECKS, fingerprint }, { readOnOwner }] = await Promise.all([loadReaders(), loadOwner()]);
   const provider = CHECKS.opencode;
   const allowed = () => !usageOff() && shared("usage")?.era === usage.era && usageConsent("opencode") === true;
   const source = hostFor({ on: null, path: "", program: "opencode" }, provider, allowed);
   const found = (await checked(base, async () => {
     const reading = await readOnOwner({ on: null, path: "", program: "opencode" }, "opencode", provider, allowed);
     return reading === undefined ? provider.read(source) : reading;
-  })) ??
+  }, fingerprint)) ??
     { ...base, state: "signed-out", limits: [], attemptedAt: Date.now() };
   const current = shared("usage");
   if (!allowed() || current.checkedAt > now) return;
@@ -317,26 +308,3 @@ function saveUsage(current, started, next) {
   warnNear();
   if (current.refreshPending && !checking({ startedAt }, Date.now())) return checkUsage({ force: true });
 }
-
-export function subscriptions(entries, now, merge = true) {
-  const rows = new Map();
-  for (const entry of Object.values(entries ?? {})) {
-    const key = (merge && entry.who) || entryId(entry.agent, entry.machine), place = entry.machine ?? HERE, had = rows.get(key);
-    if (!had) rows.set(key, { ...entry, machines: [place] });
-    else {
-      const age = (entry.checkedAt ?? 0) - (had.checkedAt ?? 0);
-      const latest = age > 0 || (age === 0 && had.failed && !entry.failed) ? entry : had;
-      rows.set(key, { ...latest, machines: [...had.machines, place] });
-    }
-  }
-  const all = [...rows.values()];
-  return all.map((row) => {
-    const named = row.machines.length > 1 || row.machines[0] !== HERE || all.some((other) => other !== row && other.agent === row.agent);
-    const retention = row.kind === "rate-limited" || (row.agent === "claude" && row.kind === "stale-token") ? THROTTLED_STALE : STALE;
-    const recent = !row.failed || now - row.checkedAt < retention;
-    const limits = recent ? row.limits.filter((limit) => !limit.resetsAt || limit.resetsAt > now) : [];
-    return { ...row, limits, expired: limits.length < row.limits.length, place: named ? row.machines.join(", ") : null };
-  });
-}
-
-export const nearLimit = (entries, now) => subscriptions(entries, now).some((row) => row.limits.some((limit) => limit.used >= NEAR));

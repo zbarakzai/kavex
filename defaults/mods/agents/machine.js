@@ -1,6 +1,7 @@
 // The one place that knows how machines differ: this computer or an added one, and Windows, which
 // has no `sh`.
 
+import * as herdr from "herdr";
 import { exec, home, readTextFile, window, writeTextFile } from "herdr";
 
 export const BLOCK = 1048576;
@@ -151,11 +152,36 @@ function underneath(root, table) {
   for (const line of table.split("\n")) {
     const [pid, parent, at] = line.trim().split(" ").map(Number);
     if (!pid) continue;
-    kids.set(parent, [...(kids.get(parent) ?? []), pid]);
+    let list = kids.get(parent);
+    if (!list) { list = []; kids.set(parent, list); }
+    list.push(pid);
     started.set(pid, at);
   }
-  const found = [root];
-  for (const pid of found) found.push(...(kids.get(pid) ?? []).filter((kid) => !found.includes(kid)));
+  const found = [root], seen = new Set(found);
+  for (let i = 0; i < found.length; i++) {
+    for (const kid of kids.get(found[i]) ?? []) {
+      if (!seen.has(kid)) { seen.add(kid); found.push(kid); }
+    }
+  }
+  return found.map((pid) => ({ pid, started: started.get(pid) ?? NaN }));
+}
+
+function underneathList(root, processes) {
+  const kids = new Map(), started = new Map();
+  for (const p of processes) {
+    if (!p?.pid) continue;
+    let list = kids.get(p.parent);
+    if (!list) { list = []; kids.set(p.parent, list); }
+    list.push(p.pid);
+    // systemSnapshot().processes[].start is microseconds since Unix epoch.
+    started.set(p.pid, Number.isFinite(p.start) ? Math.floor(p.start / 1000) : NaN);
+  }
+  const found = [root], seen = new Set(found);
+  for (let i = 0; i < found.length; i++) {
+    for (const kid of kids.get(found[i]) ?? []) {
+      if (!seen.has(kid)) { seen.add(kid); found.push(kid); }
+    }
+  }
   return found.map((pid) => ({ pid, started: started.get(pid) ?? NaN }));
 }
 
@@ -188,7 +214,16 @@ function windows(on) {
     inside: async (folder) => sizesFrom(await output(SIZES_INSIDE, folder)),
     find: async (folder, names) => (await output(ALL_SESSIONS, folder)).split("\n").filter((path) => names.some((name) => path.endsWith(name))),
     async processes(pid) {
-      if (due(lastWalk, pid, WALKED)) walked.set(pid, underneath(pid, await output(PROCESSES).catch(() => "")));
+      if (due(lastWalk, pid, WALKED)) {
+        if (!on && typeof herdr.systemSnapshot === "function") {
+          const snap = await herdr.systemSnapshot().catch(() => null);
+          if (Array.isArray(snap?.processes)) {
+            walked.set(pid, underneathList(pid, snap.processes));
+            return walked.get(pid);
+          }
+        }
+        walked.set(pid, underneath(pid, await output(PROCESSES).catch(() => "")));
+      }
       return walked.get(pid);
     },
   };

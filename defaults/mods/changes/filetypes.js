@@ -1,7 +1,6 @@
 // Files and Changes keep identical helpers so each mod can load within its own folder.
-import { svg } from "gpui-kit";
-import { kx } from "./look.js";
 import theme from "./symbols-theme.js";
+export { fileIcon, fileTint, folderIcon } from "./file-icons.js";
 
 function lowercaseKeys(associations) {
   return Object.fromEntries(Object.entries(associations).map(([name, icon]) => [name.toLowerCase(), icon]));
@@ -37,26 +36,4 @@ export function fileIconPath(path) {
 export function folderIconPath(path) {
   const name = leaf(path);
   return iconPath(Object.hasOwn(folderNames, name) ? folderNames[name] : theme.folder);
-}
-
-// One outline shape for every file, tinted by its type; any other type is grey.
-const TINTS = {
-  __proto__: null,
-  md: (k) => k.groups.blue.text, markdown: (k) => k.groups.blue.text, mdx: (k) => k.groups.blue.text,
-  rs: (k) => k.ansi3,
-  json: (k) => k.groups.teal.text, jsonc: (k) => k.groups.teal.text,
-  lock: (k) => k.text_faint,
-};
-
-export function fileTint(path, k) {
-  const name = leaf(path), dot = name.lastIndexOf(".");
-  return (dot > 0 && TINTS[name.slice(dot + 1)]?.(k)) || k.muted;
-}
-
-export function fileIcon(path, k) {
-  return svg(kx("file")).size(16).flex_none().text_color(fileTint(path, k));
-}
-
-export function folderIcon(k) {
-  return svg(kx("folder")).size(16).flex_none().text_color(k.text_secondary);
 }

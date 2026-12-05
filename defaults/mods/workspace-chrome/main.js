@@ -2,10 +2,19 @@ import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, run, props, window, shared, setShared, updates, layout, spaces, terminals, focused, openOverlay, closeOverlay, settings, nextCommand } from "herdr";
 import { allowOpencode, checkUsage, EVERY, nearLimit, POPOVER_HEIGHT, POPOVER_WIDTH, usageOff } from "./checks.js";
+import { SKILLS_EVERY } from "./usage-meta.js";
 import { look, iconButton, menuItem, kx } from "./look.js";
 import { tooltip, railTooltip } from "./tooltip.js";
 import { SETTLE_MS, SIDEBAR_MIN, SIDEBAR_RAIL, snapTarget } from "./snap.js";
-import { checkSkills, EVERY as SKILLS_EVERY } from "./skills.js";
+
+// Load skills updater lazily so startup (and the brand row) skips parsing 30 KB
+// of skills catalog/install code until the first background check runs.
+let skillsMod = null, skillsLoading = null;
+function runSkills(fn) {
+  if (skillsMod) return fn(skillsMod);
+  if (!skillsLoading) skillsLoading = import("./skills.js").then((m) => (skillsMod = m));
+  return skillsLoading.then(fn);
+}
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -126,10 +135,10 @@ export default class WorkspaceChrome extends View {
       if (window()?.active !== false) cx.spawn(() => checkUsage({ activate: true }));
     });
     // Skills follow the same rule: any footer may run a due check (skills.js).
-    cx.timer.after(FIRST_SKILLS_CHECK, (cx) => cx.spawn(() => checkSkills({ within: SKILLS_EVERY })));
+    cx.timer.after(FIRST_SKILLS_CHECK, (cx) => cx.spawn(() => runSkills((m) => m.checkSkills({ within: SKILLS_EVERY }))));
     cx.timer.every(WATCH, (cx) => {
       if (window()?.active !== false) cx.spawn(() => checkUsage({ within: EVERY }));
-      cx.spawn(() => checkSkills({ within: SKILLS_EVERY }));
+      cx.spawn(() => runSkills((m) => m.checkSkills({ within: SKILLS_EVERY })));
       // A limit passing its reset time changes no data, so nothing else would redraw the dot.
       const warned = this.warned;
       this.warned = menuShowsUsage() && warning();
@@ -141,7 +150,7 @@ export default class WorkspaceChrome extends View {
         if (command === "check-usage") cx.spawn(() => checkUsage());
         if (command === "refresh-usage") cx.spawn(() => checkUsage({ force: true }));
         if (command === "allow-opencode") cx.spawn(() => allowOpencode());
-        if (command === "check-skills") cx.spawn(() => checkSkills({ force: true }));
+        if (command === "check-skills") cx.spawn(() => runSkills((m) => m.checkSkills({ force: true })));
       }
     });
   }

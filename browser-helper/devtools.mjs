@@ -41,32 +41,34 @@ export function devToolsLocal(url) {
   } catch { return false }
 }
 
+export const bootModulePaths = [
+  'entrypoints/devtools_app/devtools_app.js',
+  'entrypoints/inspector_main/inspector_main.js',
+  'entrypoints/main/main.js',
+  'core/root/root.js',
+  'core/common/common.js',
+  'core/sdk/sdk.js',
+  'core/host/host.js',
+  'core/protocol_client/protocol_client.js',
+  'core/i18n/i18n.js',
+  'core/platform/platform.js',
+  'models/bindings/bindings.js',
+  'models/workspace/workspace.js',
+  'ui/legacy/legacy.js',
+  'ui/legacy/components/object_ui/object_ui.js',
+  'ui/components/code_highlighter/code_highlighter.js',
+  'ui/components/text_editor/text_editor.js',
+  'panels/elements/elements.js',
+  'panels/elements/elements-meta.js',
+  'panels/console/console.js',
+  'panels/console/console-meta.js',
+  'panels/console_counters/console_counters.js',
+  'third_party/codemirror.next/codemirror.next.js',
+]
+
 const bootPreloads = [
   '<link rel="preload" href="/core/i18n/locales/en-US.json" as="fetch" crossorigin>',
-  ...[
-    '/entrypoints/devtools_app/devtools_app.js',
-    '/entrypoints/inspector_main/inspector_main.js',
-    '/entrypoints/main/main.js',
-    '/core/root/root.js',
-    '/core/common/common.js',
-    '/core/sdk/sdk.js',
-    '/core/host/host.js',
-    '/core/protocol_client/protocol_client.js',
-    '/core/i18n/i18n.js',
-    '/core/platform/platform.js',
-    '/models/bindings/bindings.js',
-    '/models/workspace/workspace.js',
-    '/ui/legacy/legacy.js',
-    '/ui/legacy/components/object_ui/object_ui.js',
-    '/ui/components/code_highlighter/code_highlighter.js',
-    '/ui/components/text_editor/text_editor.js',
-    '/panels/elements/elements.js',
-    '/panels/elements/elements-meta.js',
-    '/panels/console/console.js',
-    '/panels/console/console-meta.js',
-    '/panels/console_counters/console_counters.js',
-    '/third_party/codemirror.next/codemirror.next.js',
-  ].map(href => `<link rel="modulepreload" href="${href}">`),
+  ...bootModulePaths.map(path => `<link rel="modulepreload" href="/${path}">`),
 ].join('\n')
 const staticAllowedCommands = new Set()
 const specialCommands = new Set([
@@ -319,10 +321,10 @@ export async function openDevTools({ target, profile, executablePath, viewport =
       if (product.split('/').at(-1) !== chromiumVersion) {
         throw new Error('This Chromium version does not match the bundled DevTools frontend.')
       }
-      return targetInfo
+      return { protocol, targetInfo }
     })
-    const [{ context, page: createdPage, frontendProtocol, mainFrameId }, protocol, assets, targetInfo] = await Promise.all([
-      pageReady, protocolReady, bundledFrontend(executablePath), targetInfoReady,
+    const [{ context, page: createdPage, frontendProtocol, mainFrameId }, assets, { protocol, targetInfo }] = await Promise.all([
+      pageReady, bundledFrontend(executablePath), targetInfoReady,
     ])
     page = createdPage
     requireTarget()
@@ -335,28 +337,33 @@ export async function openDevTools({ target, profile, executablePath, viewport =
       // in parallel instead of discovering them across an ES module waterfall.
       .replace('<script type="module"', `${bootPreloads}\n<script type="module"`)) : null
     const entryHtmlBase64 = entryHtml?.toString('base64')
+    const frontendSession = frontendProtocol._connection.toImpl?.(frontendProtocol)?._session
+    const sendFrontend = frontendSession
+      ? (method, params) => frontendSession.send(method, params)
+      : (method, params) => frontendProtocol.send(method, params)
+    const cacheHeader = { name: 'cache-control', value: 'public, max-age=31536000, immutable' }
     frontendProtocol.on('Fetch.requestPaused', ev => {
       if (!eligible()) {
-        void frontendProtocol.send('Fetch.failRequest', { requestId: ev.requestId, errorReason: 'Aborted' }).catch(() => {})
+        void sendFrontend('Fetch.failRequest', { requestId: ev.requestId, errorReason: 'Aborted' }).catch(() => {})
         return
       }
       let url
       try { url = new URL(ev.request.url) } catch {
-        void frontendProtocol.send('Fetch.failRequest', { requestId: ev.requestId, errorReason: 'BlockedByClient' }).catch(() => {})
+        void sendFrontend('Fetch.failRequest', { requestId: ev.requestId, errorReason: 'BlockedByClient' }).catch(() => {})
         return
       }
       const navigation = ev.resourceType === 'Document'
       if (url.origin !== frontendOrigin || ev.request.method !== 'GET' ||
           (navigation && (url.href !== entry.href || ev.frameId !== mainFrameId))) {
-        void frontendProtocol.send('Fetch.failRequest', { requestId: ev.requestId, errorReason: 'BlockedByClient' }).catch(() => {})
+        void sendFrontend('Fetch.failRequest', { requestId: ev.requestId, errorReason: 'BlockedByClient' }).catch(() => {})
         return
       }
       if (navigation) {
         if (!entryHtmlBase64) {
-          void frontendProtocol.send('Fetch.fulfillRequest', { requestId: ev.requestId, responseCode: 404, responseHeaders: [], body: '' }).catch(() => {})
+          void sendFrontend('Fetch.fulfillRequest', { requestId: ev.requestId, responseCode: 404, responseHeaders: [], body: '' }).catch(() => {})
           return
         }
-        void frontendProtocol.send('Fetch.fulfillRequest', {
+        void sendFrontend('Fetch.fulfillRequest', {
           requestId: ev.requestId, responseCode: 200,
           responseHeaders: [
             { name: 'content-type', value: entryAsset.contentType },
@@ -366,38 +373,23 @@ export async function openDevTools({ target, profile, executablePath, viewport =
         }).catch(() => {})
         return
       }
-      const encoded = assets.encoded ? assets.encoded(url.pathname.slice(1)) : (() => {
-        const asset = assets(url.pathname.slice(1))
+      const path = url.pathname.slice(1)
+      const encoded = assets.encoded ? assets.encoded(path) : (() => {
+        const asset = assets(path)
         return asset ? { base64: asset.body.toString('base64'), contentType: asset.contentType } : null
       })()
       if (!encoded) {
-        void frontendProtocol.send('Fetch.fulfillRequest', { requestId: ev.requestId, responseCode: 404, responseHeaders: [], body: '' }).catch(() => {})
+        void sendFrontend('Fetch.fulfillRequest', { requestId: ev.requestId, responseCode: 404, responseHeaders: [], body: '' }).catch(() => {})
         return
       }
-      void frontendProtocol.send('Fetch.fulfillRequest', {
+      void sendFrontend('Fetch.fulfillRequest', {
         requestId: ev.requestId, responseCode: 200,
-        responseHeaders: [{ name: 'content-type', value: encoded.contentType }],
+        responseHeaders: [{ name: 'content-type', value: encoded.contentType }, cacheHeader],
         body: encoded.base64,
       }).catch(() => {})
     })
     await Promise.all([
       frontendProtocol.send('Fetch.enable', { patterns: [{ urlPattern: '*' }] }),
-      // Keep the context-wide route as a safety guard for sub-targets/workers.
-      context.route('**/*', async route => {
-        const request = route.request()
-        const url = new URL(request.url())
-        const navigation = request.isNavigationRequest()
-        if (url.origin !== frontendOrigin || request.method() !== 'GET' ||
-            (navigation && (url.href !== entry.href || request.frame() !== page?.mainFrame()))) {
-          await route.abort()
-          return
-        }
-        const asset = assets(url.pathname.slice(1))
-        if (!asset) { await route.fulfill({ status: 404 }); return }
-        const body = navigation && entryHtml ? entryHtml : asset.body
-        const headers = navigation ? { 'content-security-policy': csp } : {}
-        await route.fulfill({ ...asset, body, headers })
-      }),
       context.routeWebSocket('**/*', socket => {
         if (socket.url() !== pipeUrl || connected || !eligible()) { void socket.close(); return }
         connected = true
