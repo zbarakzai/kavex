@@ -515,6 +515,24 @@ pub fn clear_exit_handler() {
     EXIT_HANDLER.with(|installed| *installed.borrow_mut() = None);
 }
 
+/// An embedding window can present diagnostics in its own notification UI.
+#[derive(Clone, Copy)]
+pub struct DiagnosticPresenter(pub fn(&str, &str, &mut Window, &mut App));
+impl gpui::Global for DiagnosticPresenter {}
+
+fn presented(heading: &str, message: &str, window: &mut Window, cx: &mut App) -> bool {
+    let Some(presenter) = cx.try_global::<DiagnosticPresenter>().copied() else { return false };
+    // A render can run every frame. A dismissed failure stays dismissed until
+    // its message changes or this surface recovers and fails again.
+    let last = window.use_keyed_state("shell-reported-diagnostic", cx, |_, _| String::new());
+    let key = format!("{heading}\n{message}");
+    if last.read(cx) != &key {
+        last.update(cx, |last, _| *last = key);
+        (presenter.0)(heading, message, window, cx);
+    }
+    true
+}
+
 /// A failure reported over an interface that still works.
 ///
 /// A render that throws does not take the last valid description with it — the
@@ -528,6 +546,7 @@ pub fn clear_exit_handler() {
 /// interface underneath is one render behind, which the banner says out loud
 /// rather than leaving the reader to discover.
 pub fn error_banner(message: &str, window: &mut Window, cx: &mut App) -> AnyElement {
+    if presented("Could not refresh this view", message, window, cx) { return div().into_any_element(); }
     let defaults = ColorTokens::default();
     let surface = token("surface", defaults.surface);
     let foreground = token("foreground", defaults.foreground);
@@ -653,6 +672,7 @@ pub fn failure_surface(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    if presented(heading, message, window, cx) { return div().into_any_element(); }
     let defaults = ColorTokens::default();
     let background = token("background", defaults.background);
     let surface = token("surface", defaults.surface);

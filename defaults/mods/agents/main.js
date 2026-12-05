@@ -3,7 +3,7 @@
 // first, and its space with it; grouped by space, the spaces keep their order. The menu can also limit the list
 // to this space. A viewed done agent stays where done sits until left.
 
-import { View, div, svg } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, focused, spaces, machines, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, layout } from "herdr";
 import { look, duration, sectionLabel, agentLogo, agentRing, statusPill, iconButton, menuItem, menuCaption, menuSeparator, kx, MONO } from "./look.js";
@@ -450,13 +450,17 @@ export default class Agents extends View {
     const name = a.program?.name || a.tab_name || "Agent";
     const label = [...new Set([name, a.space_name, machine].filter(Boolean))].join(" · ");
     const status = failed(a, words);
-    const button = h_flex().id(`ag-${a.address}`).size(32).flex_none().relative().items_center().justify_center().rounded(16)
+    const iconSize = 16;
+    const glyph = a.program?.icon && !a.program.tint
+      ? image(a.program.icon).size(iconSize).flex_none()
+      : agentLogo(a.program, iconSize, k);
+    const button = h_flex().id(`ag-${a.address}`).size(32).flex_none().relative().items_center().justify_center().rounded(10)
       .accessibility_label(label).cursor_pointer()
-      .when(a.focused, (el) => el.bg(k.pill))
-      .hover((el) => el.bg(k.hover_strong))
+      .when(a.focused, (el) => el.bg(k.solid))
+      .when(!a.focused, (el) => el.hover((s) => s.bg(k.hover_strong)))
       .on_click(() => run("pane.focus", { pane: a.pane }))
-      .child(agentRing(k, agentLogo(a.program, 26, k), { working: status === "working", size: 32 }))
-      .when(LOUD.has(status), (el) => el.child(div().absolute().right(0).bottom(0).size(8).rounded(4).bg(k.status[status].dot)));
+      .child(agentRing(k, glyph, { working: status === "working", size: 24 }))
+      .when(LOUD.has(status), (el) => el.child(div().absolute().right(0).bottom(0).size(10).rounded(5).border_2().border_color(k.canvas).bg(k.status[status].dot)));
     return railTooltip(`agent-${a.address}`, label, button, k);
   }
 

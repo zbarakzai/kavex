@@ -410,19 +410,19 @@ export default class Spaces extends View {
       .text_size(11).font_semibold().child([...w.name][0]?.toUpperCase() ?? "?");
   }
 
-  // The rail's 30 px letter. Its agents' state is a dot at its corner: amber if any needs you,
+  // The rail's 32 px space button. Its agents' state is a dot at its corner: amber if any needs you,
   // the foreground white if any works, ringed in the window's color so it reads off the letter.
   compact({ w }, k, status) {
     const id = `space-${w.id}`, name = w.machine ? `${w.name} · ${w.machine}` : w.name;
     const dot = status === "blocked" ? k.blocked : status === "working" ? k.foreground : null;
-    const button = h_flex().id(id).size(30).flex_none().relative().items_center().justify_center().rounded(10)
+    const button = h_flex().id(id).size(32).flex_none().relative().items_center().justify_center().rounded(10)
       .accessibility_label(name).cursor_pointer()
       .bg(w.active ? k.solid : k.pill).text_color(w.active ? k.solid_foreground : k.text_secondary)
       .when(!w.active, (el) => el.hover((s) => s.bg(k.hover_strong).text_color(k.foreground)))
       .on_click(() => run("space.select", { id: w.id }))
       .on_mouse_down("right", () => this.menu(w))
-      .child(div().text_size(16.5).font_semibold().child([...w.name][0]?.toUpperCase() ?? "?"))
-      .when(Boolean(dot), (el) => el.child(div().absolute().top(-4).right(-4).size(12).rounded(6).border_2().border_color(k.canvas).bg(dot)));
+      .child(div().flex_none().text_size(15).font_semibold().child([...w.name][0]?.toUpperCase() ?? "?"))
+      .when(Boolean(dot), (el) => el.child(div().absolute().bottom(0).right(0).size(10).rounded(5).border_2().border_color(k.canvas).bg(dot)));
     return railTooltip(id, name, button, k);
   }
 

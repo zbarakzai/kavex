@@ -129,7 +129,7 @@ pub use host_modules::{
 pub use metrics::RuntimeMetrics;
 pub use root::{DialogOptions, ShellRoot, ToastLevel, ToastRequest};
 pub use runtime::{
-    ExitHandler, ExitRequest, clear_exit_handler, failure_surface, on_exit_request,
+    DiagnosticPresenter, ExitHandler, ExitRequest, clear_exit_handler, failure_surface, on_exit_request,
     resolve_app_root,
 };
 pub use scope::{ScopePhase, with_current_app};
