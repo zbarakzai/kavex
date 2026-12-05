@@ -29,10 +29,12 @@ export default class Toast extends View {
       .rounded(14)
       .cursor_pointer()
       .hover((s) => s.bg(k.hover))
-      .on_click(() => {
+      .on_click((_event, cx) => {
+        if (p.details) cx.write_to_clipboard(p.details);
         if (p.action?.name) run(p.action.name, p.action.args ?? {});
         closeOverlay(p.overlay);
       })
+      .when(Boolean(p.details), (el) => el.tooltip("Copy error details"))
       .child(h_flex().size(20).flex_none().items_center().justify_center()
         .child(p.icon ? image(p.icon).w(18).h(18).flex_none() : div().size(8).rounded(4).flex_none().bg(dot(k, p))))
       .child(
@@ -43,6 +45,7 @@ export default class Toast extends View {
           .overflow_hidden()
           .child(div().truncate().font_semibold().text_size(13).text_color(k.foreground).child(p.title ?? ""))
           .when(Boolean(p.body), (el) => el.child(div().truncate().text_size(12).text_color(k.muted).child(p.body ?? ""))),
-      );
+      )
+      .when(Boolean(p.details), (el) => el.child(div().flex_none().text_size(12).text_color(k.text_secondary).child("Copy")));
   }
 }

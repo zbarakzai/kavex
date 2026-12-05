@@ -625,6 +625,7 @@ pub struct AppWindow {
     update_dismissed: Option<String>,
     update_success: bool,
     update_status_gen: u64,
+    reported_core_error: Option<String>,
     focus: FocusHandle,
     _tasks: Vec<Task<()>>,
     /// Gives the keyboard back when what had it leaves the screen (`restore_focus`).
@@ -637,6 +638,7 @@ pub struct AppWindow {
 
 impl AppWindow {
     pub fn new(mut ready: CoreReady, requests: async_channel::Receiver<Request>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.set_global(gpui_shell::DiagnosticPresenter(Self::report_diagnostic));
         let runtime = {
             let _span = crate::bench::span("start:js_runtime");
             ShellRuntime::new(cx).map_err(|e| tracing::error!("script runtime failed, mods are off: {e:#}")).ok()
@@ -718,6 +720,7 @@ impl AppWindow {
             update_dismissed: None,
             update_success: false,
             update_status_gen: crate::update::status_generation(),
+            reported_core_error: None,
             focus: cx.focus_handle(),
             _tasks: Vec::new(),
             _focus_lost: None,
@@ -1896,11 +1899,29 @@ impl AppWindow {
         self.pane_term(pane).map(|t| t.focus.clone())
     }
 
+    fn report_diagnostic(title: &str, details: &str, window: &mut Window, cx: &mut App) {
+        let note = json!({"title": title, "body": details.lines().next(), "details": details, "level": "error"});
+        window.defer(cx, move |window, cx| {
+            if let Some(root) = window.root::<Self>().flatten() {
+                root.update(cx, |this, cx| {
+                    if this.overlays.iter().filter(|o| o.kind == OverlayKind::Toast)
+                        .filter_map(|o| this.copies.get(&o.slot))
+                        .any(|c| c.inst.props["details"] == note["details"] && c.inst.props["title"] == note["title"]) { return; }
+                    this.open_overlay(mods::new_overlay_id(), json!({"kind":"toast", "notification":note}), window, cx);
+                });
+            }
+        });
+    }
+
     fn load(&self, inst: Instance, window: &mut Window, cx: &mut Context<Self>) -> Copy {
         let _span = crate::bench::span("ui:mod_load");
         let mut copy = Copy { inst, id: 0, root: None, _watch: None, error: None };
         let (Some(runtime), Some(folder)) = (&self.runtime, self.folders.get(&copy.inst.name)) else {
-            copy.error = Some(format!("no mod folder ~/.config/kavex/mods/{}", copy.inst.name));
+            let details = format!("no mod folder ~/.config/kavex/mods/{}", copy.inst.name);
+            if copy.inst.name != "toast" {
+                Self::report_diagnostic(&format!("{} did not load", copy.inst.name), &details, window, cx);
+            }
+            copy.error = Some(details);
             return copy;
         };
         copy.id = mods::prepare_load(&copy.inst);
@@ -1913,7 +1934,11 @@ impl AppWindow {
             }
             Err(e) => {
                 tracing::warn!("mod {} failed to load: {e:#}", copy.inst.name);
-                copy.error = Some(format!("{e:#}"));
+                let details = format!("{e:#}");
+                if copy.inst.name != "toast" {
+                    Self::report_diagnostic(&format!("{} did not load", copy.inst.name), &details, window, cx);
+                }
+                copy.error = Some(details);
             }
         }
         copy
@@ -4304,6 +4329,14 @@ impl AppWindow {
             cx.notify();
         }
         // The settings screen shows versions and progress: redraw mods when they move.
+        let core_error = crate::update::core().error;
+        if core_error != self.reported_core_error {
+            if let Some(error) = &core_error {
+                let note = json!({"title":"Core update failed", "body":error, "level":"error", "action":{"name":"app.settings","args":{"section":"updates"}}});
+                self.open_overlay(mods::new_overlay_id(), json!({"kind":"toast","notification":note}), window, cx);
+            }
+            self.reported_core_error = core_error;
+        }
         let status_gen = crate::update::status_generation();
         if status_gen != self.update_status_gen {
             self.update_status_gen = status_gen;
@@ -4379,6 +4412,7 @@ impl AppWindow {
             let error = runtime.reload_now(root, window, cx).err().map(|e| format!("{e:#}"));
             if let Some(e) = &error {
                 tracing::warn!("mod reload failed: {e}");
+                Self::report_diagnostic(&format!("Could not reload {}", copy.inst.name), e, window, cx);
             }
             copy.error = error;
         }
@@ -4664,14 +4698,14 @@ impl AppWindow {
                 // view that changed, so a spinner step would rebuild the mod).
                 .map(|d| if in_overlay { d.h_auto().min_h_0().flex().flex_col().child(root.clone()) } else { d.child(root.clone()) })
                 .into_any_element(),
-            Some(Copy { error, inst, .. }) => div()
+            Some(Copy { error, inst, .. }) if inst.name == "toast" => div()
                 .id(SharedString::from(format!("err-{slot}")))
                 .size_full()
                 .p(settings::z(8.0))
                 .overflow_y_scroll()
                 .child(load_error(&inst.name, error.as_deref().unwrap_or("?")))
                 .into_any_element(),
-            None => div().into_any_element(),
+            _ => div().into_any_element(),
         }
     }
 
@@ -4825,8 +4859,14 @@ impl AppWindow {
         }
         // Windows under dialogs, popups and toasts; each kind in the order opened
         // (a window pressed last is last: on top).
-        let order = self.overlays.iter().filter(|o| o.kind == OverlayKind::Window).chain(self.overlays.iter().filter(|o| o.kind != OverlayKind::Window));
+        let order = self.overlays.iter().filter(|o| o.kind == OverlayKind::Window)
+            .chain(self.overlays.iter().filter(|o| !matches!(o.kind, OverlayKind::Window | OverlayKind::Toast)))
+            .chain(self.overlays.iter().rev().filter(|o| o.kind == OverlayKind::Toast));
         for o in order {
+            // Keep transient notifications below the draggable window chrome, even in a burst.
+            if o.kind == OverlayKind::Toast && settings::z(toast_y + o.size.height + 48.0) > viewport.height {
+                continue;
+            }
             let id = o.id.clone();
             // Up to 1: a share of the window (terminals in overlays want room, not px).
             let span = |v: f32, full: Pixels| if v <= 1.0 { full * v } else { settings::z(v) };
@@ -4855,7 +4895,15 @@ impl AppWindow {
                 // Scroll, hover and cursor stop here, not on the pane behind.
                 .occlude()
                 .when(o.kind != OverlayKind::Window, |d| d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
-                .child(content);
+                .when(o.kind == OverlayKind::Toast, |d| d.items_center())
+                .child(if o.kind == OverlayKind::Toast { div().min_w_0().flex_1().h_full().child(content).into_any_element() } else { content })
+                .when(o.kind == OverlayKind::Toast, |d| {
+                    let id = o.id.clone();
+                    d.child(div().id("dismiss-toast").aria_label("Dismiss notification").flex_none().mr(settings::z(8.0)).size(settings::z(26.0))
+                        .rounded(settings::z(8.0)).flex().items_center().justify_center().cursor_pointer()
+                        .text_color(c("text_secondary")).hover(|s| s.bg(c("card"))).child("×")
+                        .on_click(cx.listener(move |this, _, w, cx| this.close_overlay(&id, w, cx))))
+                });
             match o.kind {
                 OverlayKind::Window => out.push(self.render_window(o, body, viewport, cx)),
                 OverlayKind::Dialog => out.push(
@@ -4900,19 +4948,6 @@ impl AppWindow {
                     toast_y += o.size.height + 8.0;
                 }
             }
-        }
-        if let Some(error) = crate::update::core().error {
-            // The update pill's error form: a red warning mark, the error, and the way to Updates.
-            out.push(div().absolute().right(settings::z(16.0)).bottom(settings::z(toast_y))
-                .max_w(settings::z(560.0)).min_h(settings::z(UPDATE_PILL_HEIGHT)).pl(settings::z(16.0)).pr(settings::z(16.0))
-                .flex().items_center().gap(settings::z(10.0)).rounded(settings::z(UPDATE_PILL_HEIGHT / 2.0)).bg(c("popover")).shadow_md()
-                .occlude().text_size(settings::z(13.0)).text_color(c("foreground"))
-                .id("core-update-error").cursor_pointer()
-                .on_click(cx.listener(|this, _, w, cx| this.run("app.settings", json!({ "section": "updates" }), w, cx)))
-                .child(div().flex_none().text_color(c("failed")).font_weight(FontWeight::SEMIBOLD).child("⚠"))
-                .child(div().min_w_0().child(format!("herdr-core update failed: {error}")))
-                .child(div().flex_none().text_color(c("accent_text")).child("Open Updates"))
-                .into_any_element());
         }
         out.extend(pill);
         out

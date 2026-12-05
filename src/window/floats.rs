@@ -137,12 +137,6 @@ impl AppWindow {
             (_, Some(Copy { root: Some(root), inst, .. }), _) => {
                 div().key_context(format!("Mod mod = {}", inst.name).as_str()).child(root.clone()).into_any_element()
             }
-            (_, Some(Copy { error: Some(e), inst, .. }), _) => div()
-                .rounded(settings::z(12.0))
-                .bg(c("popover"))
-                .shadow_md()
-                .child(super::load_error(&inst.name, e))
-                .into_any_element(),
             _ => div().into_any_element(),
         };
         let measure = |key: String| {
