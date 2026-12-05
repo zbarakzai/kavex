@@ -1064,7 +1064,8 @@ export default class Changes extends View {
   }
 
   menuBox(width, t, rows, host = t.surface) {
-    return this.arrive(v_flex()).id("changes-menu-box").w(width).max_h(380).overflow_y_scrollbar().p(6).rounded(14).bg(popoverOn(t, host)).shadow_md().text_size(13).text_color(t.foreground).children(rows);
+    return this.arrive(v_flex()).id("changes-menu-box").w(width).p(6).rounded(14).bg(popoverOn(t, host)).shadow_md().text_size(13).text_color(t.foreground)
+      .child(v_flex().id("changes-menu-rows").max_h(368).overflow_y_scrollbar().children(rows));
   }
 
   item(id, label, action, t, { hint = null, on = false, danger = false, enabled = true, icon = null, glyph = null, sub = null } = {}) {

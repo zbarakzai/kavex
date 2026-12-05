@@ -2,6 +2,7 @@
 // Launches Kavex with a disposable home, core, and HTTP server; no OS input or
 // screen capture.
 import assert from 'node:assert/strict'
+import { assertRoundedPromptBars, codexFixture } from './terminal-bars-smoke.mjs'
 import { execFile, spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { access, mkdir, mkdtemp, open, readFile, realpath, rm, writeFile } from 'node:fs/promises'
@@ -118,7 +119,7 @@ async function smoke(kavex, hc) {
       await mkdir(dir, { recursive: true })
     }
     await writeFile(join(env.XDG_CONFIG_HOME, 'herdr-core/config.toml'), 'notes = false\n')
-    await writeFile(join(home, 'settings.json'), JSON.stringify({ core: hc, telemetry: false }))
+    await writeFile(join(home, 'settings.json'), JSON.stringify({ core: hc, telemetry: false, appearance: 'light' }))
     await writeFile(join(home, 'shared.json'), JSON.stringify({
       layout: 'main', 'frame.welcomed': 'skipped', 'usage.enabled': false, 'skills.checks': false,
     }))
@@ -156,8 +157,10 @@ async function smoke(kavex, hc) {
     assert.equal(painted(await until('the first native frame', captureWindow)), false,
       'the fixture colors must not already be in the window')
 
+    const firstOwner = await json('do', 'space.new', JSON.stringify({ name: 'Browser ownership', folder: root, argv: codexFixture() }))
+    await until('rounded Codex message and input in the native window', async () => assertRoundedPromptBars(await captureWindow()))
+    console.log('Verified rounded Codex message and input pixels')
     console.log(`Opening ${url} in Kavex`)
-    const firstOwner = await json('do', 'space.new', JSON.stringify({ name: 'Browser ownership', folder: root }))
     assert.equal((await json('do', 'browser.open', '--url', url)).slot, 'browser')
     const preview = await until('a visible Browser preview with the fixture title', async () => {
       const listed = await json('browser', 'list')

@@ -144,12 +144,14 @@ export class Reader {
   // Every heading in the menu's text color, indented by its level under the top one.
   headings(t) {
     const rows = this.doc.outline().slice(0, OUTLINE_ROWS), top = Math.min(...rows.map(row => row.level));
-    return v_flex().id("files-headings").w(240).max_h(420).overflow_y_scrollbar().mt(4).p(6).rounded(14).bg(popoverOn(t, t.surface)).shadow_md().text_size(13).text_color(t.foreground)
+    const list = v_flex().id("files-heading-rows").max_h(408).overflow_y_scrollbar()
       .child(h_flex().h(26).flex_none().px(10).items_center().text_size(12).text_color(t.muted).child("Outline"))
       .when(!rows.length, el => el.child(div().px(10).pt(6).pb(10).text_color(t.muted).child("No headings")))
       .children(rows.map((row, i) => h_flex().id(`files-heading-${i}`).min_h(30).flex_none().ml((row.level - top) * 14).px(10).items_center().rounded(9).cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => { this.outlineOpen = false; this.doc.scroll_to(row.block); cx.notify(); })
         .child(div().flex_1().min_w(0).truncate().child(row.text))));
+    return v_flex().id("files-headings").mt(4).w(240).p(6).rounded(14).bg(popoverOn(t, t.surface)).shadow_md().text_size(13).text_color(t.foreground)
+      .child(list);
   }
 
   tools(t) {

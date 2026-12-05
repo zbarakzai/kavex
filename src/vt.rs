@@ -77,14 +77,32 @@ pub fn theme() -> Theme {
 fn is_agent_bar(bg: Rgb, terminal: Rgb) -> bool {
     let (r, g, b) = (i16::from(bg.0), i16::from(bg.1), i16::from(bg.2));
     let near = |base: i16| (16..=64).contains(&(r - base).abs());
-    r.max(g).max(b) - r.min(g).min(b) <= 12 && (near(i16::from(terminal.0)) || near(0))
+    // With a light terminal, Codex darkens the queried background by only 4%.
+    // Its cached white-terminal tint (truecolor or ANSI 256) can survive a theme switch.
+    let light_tint = terminal.0 >= 128 && (6..16).contains(&(i16::from(terminal.0) - r));
+    let cached_light = bg != terminal && matches!(bg, Rgb(245, 245, 245) | Rgb(238, 238, 238));
+    r.max(g).max(b) - r.min(g).min(b) <= 12 && (near(i16::from(terminal.0)) || near(0) || light_tint || cached_light)
 }
 
 // The terminal program may have chosen white ink for its original dark bar. When Kavex
 // replaces the paper it also supplies the neutral ink. Colored command tokens keep their hue.
 fn agent_bar_ink(ink: Rgb, theme_fg: Rgb) -> Rgb {
-    let Rgb(r, g, b) = ink;
-    if r.max(g).max(b) - r.min(g).min(b) <= 12 { theme_fg } else { ink }
+    if neutral_ink(ink) { theme_fg } else { ink }
+}
+
+fn neutral_ink(Rgb(r, g, b): Rgb) -> bool {
+    r.max(g).max(b) - r.min(g).min(b) <= 12
+}
+
+// Claude and Codex can echo a prompt with no background at all. Only recognize their
+// gutter marker followed by whitespace; ordinary output, shell prompts and quotes keep their ink.
+fn plain_agent_prompt(row: &[Cell], bg: Rgb, selection: Option<(u16, u16)>) -> bool {
+    let Some(i) = row.iter().take(3).position(|c| !c.text.trim().is_empty()) else { return false };
+    let marker = &row[i];
+    matches!(marker.text.as_str(), "❯" | "›")
+        && (selection.is_some_and(|(start, end)| (start..=end).contains(&(i as u16)))
+            || ((marker.bg.is_none() || marker.bg == Some(bg)) && (marker.text == "›" || neutral_ink(marker.fg))))
+        && row.get(i + 1).is_some_and(|c| c.text.trim().is_empty())
 }
 
 /// The columns a row's rule covers, when a rule (`─`) across most of the row is all it holds.
@@ -662,6 +680,14 @@ fn install_png_decoder() {
     });
 }
 
+#[derive(Clone)]
+struct CachedRow {
+    cells: Rc<Vec<Cell>>,
+    selection: Option<(u16, u16)>,
+    continued_prompt: bool,
+    plain_prompt: bool,
+}
+
 pub struct Vt {
     term: GhosttyTerminal,
     shared: Box<Shared>,
@@ -688,7 +714,7 @@ pub struct Vt {
     drawn: (CursorKey, u64, u64),
     /// The rows read last frame by libghostty's row id, with their selection:
     /// one that isn't dirty is the same row and isn't read again.
-    seen: HashMap<[u64; 2], (Rc<Vec<Cell>>, Option<(u16, u16)>)>,
+    seen: HashMap<[u64; 2], CachedRow>,
     agent: bool,
     /// The rows an agent's ruled input took last frame, as read and as drawn (`bar_between_rules`).
     ruled: Vec<(Rc<Vec<Cell>>, Rc<Vec<Cell>>)>,
@@ -1407,11 +1433,14 @@ impl Vt {
             let mut seen = HashMap::with_capacity(self.rows as usize);
             let mut rows = Vec::with_capacity(self.rows as usize);
             let mut wraps = Vec::with_capacity(self.rows as usize);
+            let mut continued_prompt = false;
+            let agent_bar = self.theme.agent_bar.filter(|_| self.agent);
             ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &mut self.rows_it as *mut _ as *mut c_void);
             while ghostty_render_state_row_iterator_next(self.rows_it) {
                 let mut raw: GhosttyRow = Default::default();
                 let mut wrap = false;
-                if ghostty_render_state_row_get(self.rows_it, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &mut raw as *mut _ as *mut c_void) == GHOSTTY_SUCCESS {
+                let have_raw = ghostty_render_state_row_get(self.rows_it, GHOSTTY_RENDER_STATE_ROW_DATA_RAW, &mut raw as *mut _ as *mut c_void) == GHOSTTY_SUCCESS;
+                if have_raw {
                     ghostty_row_get(raw, GHOSTTY_ROW_DATA_WRAP, &mut wrap as *mut _ as *mut c_void);
                 }
                 wraps.push(wrap);
@@ -1426,9 +1455,16 @@ impl Vt {
                 if !all {
                     ghostty_render_state_row_get(self.rows_it, GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY, &mut row_dirty as *mut _ as *mut c_void);
                 }
-                let same = (known && !row_dirty).then(|| self.seen.get(&id.bits)).flatten().filter(|(_, s)| *s == selection);
+                let previous = known.then(|| self.seen.get(&id.bits)).flatten();
+                if have_raw && rows.is_empty() && previous.is_some_and(|row| row.continued_prompt) {
+                    let mut continuation = false;
+                    if ghostty_row_get(raw, GHOSTTY_ROW_DATA_WRAP_CONTINUATION, &mut continuation as *mut _ as *mut c_void) == GHOSTTY_SUCCESS {
+                        continued_prompt = continuation;
+                    }
+                }
+                let same = previous.filter(|row| !row_dirty && row.selection == selection && row.continued_prompt == continued_prompt);
                 let row = match same {
-                    Some((row, _)) => row.clone(),
+                    Some(row) => row.clone(),
                     None => {
                         ghostty_render_state_row_get(self.rows_it, GHOSTTY_RENDER_STATE_ROW_DATA_CELLS, &mut self.cells as *mut _ as *mut c_void);
                         let mut row = Vec::with_capacity(self.cols as usize);
@@ -1437,18 +1473,29 @@ impl Vt {
                             row.push(self.read_cell(fg_default, selected && x >= sel.start_x && x <= sel.end_x));
                             x += 1;
                         }
-                        Rc::new(row)
+                        let prompt_color = agent_bar.filter(|_| continued_prompt || plain_agent_prompt(&row, bg_default, selection));
+                        if let Some(color) = prompt_color {
+                            for c in &mut row {
+                                if c.bg.is_none() || (c.bg == Some(bg_default) && c.bg != Some(self.theme.selection_bg)) {
+                                    c.bg = Some(color);
+                                    c.fg = agent_bar_ink(c.fg, self.theme.fg);
+                                    c.bar = true;
+                                }
+                            }
+                        }
+                        CachedRow { cells: Rc::new(row), selection, continued_prompt, plain_prompt: prompt_color.is_some() }
                     }
                 };
+                continued_prompt = row.plain_prompt && wrap;
+                rows.push(row.cells.clone());
                 if known {
-                    seen.insert(id.bits, (row.clone(), selection));
+                    seen.insert(id.bits, row);
                 }
-                rows.push(row);
             }
             (self.seen, self.seen_with) = (seen, with);
             let mut cur = GhosttyRenderStateCursor { size: std::mem::size_of::<GhosttyRenderStateCursor>(), ..Default::default() };
             ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_CURSOR, &mut cur as *mut _ as *mut c_void);
-            self.ruled = match self.theme.agent_bar.filter(|_| self.agent) {
+            self.ruled = match agent_bar {
                 Some(color) => bar_between_rules(&mut rows, color, self.theme.fg, cur.viewport_has_value.then_some(usize::from(cur.viewport_y)), &self.ruled),
                 None => Vec::new(),
             };
@@ -1888,6 +1935,47 @@ mod tests {
                 assert_eq!(cell.fg, fg);
             }
         }
+    }
+
+    #[test]
+    fn unpainted_submitted_prompts_keep_their_bar_through_a_soft_wrap() {
+        let mut vt = Vt::new(16, 8);
+        vt.write("❯ a submitted message\r\nreply\r\n> quote\r\n\x1b[34m❯ choice\x1b[0m\r\n› current".as_bytes());
+        assert!(vt.frame().rows.iter().all(|row| row.iter().all(|c| !c.bar)));
+        vt.set_agent(true);
+        for (fg, bg, card) in [
+            (Rgb(26, 26, 26), Rgb(255, 255, 255), Rgb(244, 243, 240)),
+            (Rgb(237, 237, 237), Rgb(24, 24, 24), Rgb(34, 34, 34)),
+        ] {
+            vt.set_theme(Theme { fg, bg, agent_bar: Some(card), ..theme() });
+            let frame = vt.frame();
+            for y in [0, 1, 5] {
+                assert!(frame.rows[y].iter().all(|c| c.bar && c.bg == Some(card)), "prompt row {y}");
+            }
+            for y in [2, 3, 4] {
+                assert!(frame.rows[y].iter().all(|c| !c.bar), "ordinary output or picker row {y}");
+            }
+            assert_eq!(frame.rows[0][2].fg, fg);
+            assert!(Rc::ptr_eq(&frame.rows[1], &vt.frame().rows[1]));
+        }
+        vt.write(b"\x1b[1;1Hx");
+        let frame = vt.frame();
+        assert!(frame.rows[..2].iter().all(|row| row.iter().all(|c| !c.bar)), "a redrawn prefix invalidates the wrapped row too");
+    }
+
+    #[test]
+    fn codex_light_terminal_tints_use_the_rounded_bar_for_history_and_input() {
+        let mut vt = Vt::new(24, 6);
+        vt.set_agent(true);
+        let light = Rgb(255, 255, 255);
+        let card = theme().agent_bar.unwrap();
+        vt.set_theme(Theme { bg: light, ..theme() });
+        vt.write("\x1b[48;2;245;245;245m› message               \x1b[0m\r\nanswer\r\n\x1b[48;5;255m› input                 \x1b[0m".as_bytes());
+        let frame = vt.frame();
+        for y in [0, 2] {
+            assert!(frame.rows[y].iter().all(|c| c.bar && c.bg == Some(card)), "colored cells drawn as a rounded surface");
+        }
+        assert!(frame.rows[1].iter().all(|c| !c.bar));
     }
 
     #[test]
