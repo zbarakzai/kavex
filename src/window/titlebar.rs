@@ -322,7 +322,8 @@ mod win {
 
 #[cfg(all(test, windows))]
 mod tests {
-    use super::*;
+    use super::{WIN_BUTTON, WIN_STRIP, settings, win};
+    use gpui::{Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, WindowControlArea, div, point};
 
     #[gpui::test]
     fn caption_controls_receive_hits_above_a_modal_scrim(cx: &mut gpui::TestAppContext) {
