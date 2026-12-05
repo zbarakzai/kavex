@@ -1,5 +1,14 @@
 # Kavex changelog
 
+## [0.9.1] - 2026-12-05
+
+### Fixed
+
+- Kavex starts faster and uses less CPU when terminals, mods and Browser are idle. (#53)
+- Submitted agent messages keep their secondary background and stay readable in both themes. Codex messages and input have rounded corners on macOS, and Antigravity input follows the Kavex theme. (#54)
+- Changes and Files menus have rounded corners and a visible shadow. In light mode, menus stand out against their panel. The Agents panel keeps one control for sorting and grouping. (#54)
+- The system monitor shows CPU and memory history dots on Windows. (#54)
+
 ## [0.9.0] - 2026-12-04
 
 ### New
