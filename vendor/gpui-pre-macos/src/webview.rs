@@ -1,0 +1,1023 @@
+//! HERDR: Native macOS WKWebView bridge composited behind GPUIView's transparent
+//! CAMetalLayer cutout for zero-copy 60/120 Hz GPU rendering.
+
+#![allow(non_snake_case, non_upper_case_globals, clippy::too_many_arguments)]
+
+use block2::{Block, RcBlock};
+use cocoa::{
+    appkit::{NSApplication, NSEventModifierFlags, NSView, NSWindowOrderingMode},
+    base::{id, nil},
+    foundation::{NSAutoreleasePool, NSData, NSDictionary, NSInteger, NSPoint, NSRect, NSSize, NSString, NSUInteger},
+};
+use objc::{
+    class,
+    declare::ClassDecl,
+    msg_send,
+    runtime::{BOOL, Class, NO, Object, Protocol, Sel, YES},
+    sel, sel_impl,
+};
+use objc2::runtime::AnyObject;
+use parking_lot::Mutex;
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{
+    collections::HashMap,
+    ffi::{CStr, c_char, c_void},
+    ptr,
+    sync::{Once, OnceLock},
+};
+
+#[link(name = "WebKit", kind = "framework")]
+unsafe extern "C" {}
+
+const TAB_ID_IVAR: &str = "kavexTabId";
+const HOST_VIEW_IVAR: &str = "kavexHostView";
+const NS_BITMAP_IMAGE_FILE_TYPE_PNG: NSUInteger = 4;
+const WK_USER_SCRIPT_INJECTION_TIME_AT_DOCUMENT_START: NSInteger = 0;
+const WK_NAVIGATION_ACTION_POLICY_CANCEL: NSInteger = 0;
+const WK_NAVIGATION_ACTION_POLICY_ALLOW: NSInteger = 1;
+
+static CLASSES_INIT: Once = Once::new();
+static mut WK_WEBVIEW_SUBCLASS: *const Class = ptr::null();
+static mut WK_DELEGATE_CLASS: *const Class = ptr::null();
+
+#[derive(Debug, Clone)]
+pub enum WebViewEvent {
+    NavStart { tab_id: u64, url: String },
+    NavCommit { tab_id: u64, url: String, title: String, can_back: bool, can_forward: bool },
+    NavFinish { tab_id: u64, url: String, title: String, can_back: bool, can_forward: bool },
+    NavFail { tab_id: u64, url: String, error: String },
+    Popup { tab_id: u64, url: String },
+    ScriptMessage { tab_id: u64, body: String },
+}
+
+type EventSink = Box<dyn Fn(WebViewEvent) + Send + Sync>;
+type PolicyCheck = Box<dyn Fn(u64, &str) -> bool + Send + Sync>;
+
+static EVENT_SINK: OnceLock<Mutex<Option<EventSink>>> = OnceLock::new();
+static POLICY_CHECK: OnceLock<Mutex<Option<PolicyCheck>>> = OnceLock::new();
+static WEBVIEW_BY_TAB: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+
+fn event_sink() -> &'static Mutex<Option<EventSink>> {
+    EVENT_SINK.get_or_init(|| Mutex::new(None))
+}
+
+fn policy_check() -> &'static Mutex<Option<PolicyCheck>> {
+    POLICY_CHECK.get_or_init(|| Mutex::new(None))
+}
+
+fn webview_map() -> &'static Mutex<HashMap<u64, usize>> {
+    WEBVIEW_BY_TAB.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn emit_event(ev: WebViewEvent) {
+    if let Some(cb) = event_sink().lock().as_ref() {
+        cb(ev);
+    }
+}
+
+pub fn set_callbacks(
+    on_event: impl Fn(WebViewEvent) + Send + Sync + 'static,
+    allow_nav: impl Fn(u64, &str) -> bool + Send + Sync + 'static,
+) {
+    *event_sink().lock() = Some(Box::new(on_event));
+    *policy_check().lock() = Some(Box::new(allow_nav));
+}
+
+pub fn host_ns_view(window: &gpui::Window) -> Option<usize> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::AppKit(h) => Some(h.ns_view.as_ptr() as usize),
+        _ => None,
+    }
+}
+
+unsafe fn nsstring(s: &str) -> id {
+    unsafe { NSString::alloc(nil).init_str(s) }
+}
+
+unsafe fn from_nsstring(obj: id) -> String {
+    unsafe {
+        if obj.is_null() {
+            return String::new();
+        }
+        let cstr: *const c_char = msg_send![obj, UTF8String];
+        if cstr.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(cstr).to_string_lossy().into_owned()
+        }
+    }
+}
+
+unsafe fn webview_url_string(wv: id) -> String {
+    unsafe {
+        let url: id = msg_send![wv, URL];
+        if url.is_null() {
+            return String::new();
+        }
+        let abs: id = msg_send![url, absoluteString];
+        from_nsstring(abs)
+    }
+}
+
+unsafe fn webview_title_string(wv: id) -> String {
+    unsafe {
+        let title: id = msg_send![wv, title];
+        from_nsstring(title)
+    }
+}
+
+/// Returns true for Kavex app-level Cmd shortcuts that should route to GPUI
+/// instead of being swallowed by WKWebView. Never intercepts clipboard/editing
+/// shortcuts (Cmd+C/X/V/A/Z).
+pub fn is_kavex_macos_shortcut(key: &str, cmd: bool, shift: bool, alt: bool, ctrl: bool) -> bool {
+    if key.eq_ignore_ascii_case("f12") {
+        return true;
+    }
+    if ctrl && !cmd && !alt && key == "\t" {
+        return true;
+    }
+    if !cmd || ctrl {
+        return false;
+    }
+    let lower = key.to_ascii_lowercase();
+    // Preserve native clipboard & text editing in WKWebView.
+    if !alt && matches!(lower.as_str(), "c" | "x" | "v" | "a" | "z") {
+        return false;
+    }
+    if alt && !shift && lower == "i" {
+        return true; // Cmd+Opt+I DevTools
+    }
+    if shift && !alt && matches!(lower.as_str(), "p" | "i" | "[" | "]") {
+        return true;
+    }
+    if !shift && !alt {
+        return matches!(
+            lower.as_str(),
+            "l" | "r" | "w" | "t" | "n" | "k" | "," | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+        );
+    }
+    false
+}
+
+extern "C" fn wk_perform_key_equivalent(this: &Object, _sel: Sel, event: id) -> BOOL {
+    unsafe {
+        let flags: NSEventModifierFlags = msg_send![event, modifierFlags];
+        let cmd = flags.contains(NSEventModifierFlags::NSCommandKeyMask);
+        let shift = flags.contains(NSEventModifierFlags::NSShiftKeyMask);
+        let alt = flags.contains(NSEventModifierFlags::NSAlternateKeyMask);
+        let ctrl = flags.contains(NSEventModifierFlags::NSControlKeyMask);
+        let chars_obj: id = msg_send![event, charactersIgnoringModifiers];
+        let key = from_nsstring(chars_obj);
+        if is_kavex_macos_shortcut(&key, cmd, shift, alt, ctrl) {
+            let host_ptr: usize = *this.get_ivar(HOST_VIEW_IVAR);
+            if host_ptr != 0 {
+                let host = host_ptr as id;
+                let handled: BOOL = msg_send![host, performKeyEquivalent: event];
+                if handled == YES {
+                    return YES;
+                }
+                let _: () = msg_send![host, keyDown: event];
+                return YES;
+            }
+        }
+        msg_send![super(this, class!(WKWebView)), performKeyEquivalent: event]
+    }
+}
+
+extern "C" fn delegate_decide_policy(
+    this: &Object,
+    _sel: Sel,
+    _webview: id,
+    navigation_action: id,
+    decision_handler: *const c_void,
+) {
+    unsafe {
+        let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
+        let request: id = msg_send![navigation_action, request];
+        let url_obj: id = msg_send![request, URL];
+        let abs: id = if !url_obj.is_null() {
+            msg_send![url_obj, absoluteString]
+        } else {
+            nil
+        };
+        let url = from_nsstring(abs);
+        let target_frame: id = msg_send![navigation_action, targetFrame];
+        let is_main = if target_frame.is_null() {
+            true
+        } else {
+            let main: BOOL = msg_send![target_frame, isMainFrame];
+            main == YES
+        };
+        let allow = if !is_main {
+            true
+        } else if let Some(check) = policy_check().lock().as_ref() {
+            check(tab_id, &url)
+        } else {
+            true
+        };
+        let policy = if allow {
+            WK_NAVIGATION_ACTION_POLICY_ALLOW
+        } else {
+            WK_NAVIGATION_ACTION_POLICY_CANCEL
+        };
+        if !decision_handler.is_null() {
+            let block = &*(decision_handler as *const Block<dyn Fn(NSInteger)>);
+            block.call((policy,));
+        }
+    }
+}
+
+extern "C" fn delegate_did_start(this: &Object, _sel: Sel, webview: id, _nav: id) {
+    unsafe {
+        let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
+        let url = webview_url_string(webview);
+        emit_event(WebViewEvent::NavStart { tab_id, url });
+    }
+}
+
+extern "C" fn delegate_did_commit(this: &Object, _sel: Sel, webview: id, _nav: id) {
+    unsafe {
+        let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
+        let url = webview_url_string(webview);
+        let title = webview_title_string(webview);
+        let can_back: BOOL = msg_send![webview, canGoBack];
+        let can_forward: BOOL = msg_send![webview, canGoForward];
+        emit_event(WebViewEvent::NavCommit {
+            tab_id,
+            url,
+            title,
+            can_back: can_back == YES,
+            can_forward: can_forward == YES,
+        });
+    }
+}
+
+extern "C" fn delegate_did_finish(this: &Object, _sel: Sel, webview: id, _nav: id) {
+    unsafe {
+        let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
+        let url = webview_url_string(webview);
+        let title = webview_title_string(webview);
+        let can_back: BOOL = msg_send![webview, canGoBack];
+        let can_forward: BOOL = msg_send![webview, canGoForward];
+        emit_event(WebViewEvent::NavFinish {
+            tab_id,
+            url,
+            title,
+            can_back: can_back == YES,
+            can_forward: can_forward == YES,
+        });
+    }
+}
+
+extern "C" fn delegate_did_fail(this: &Object, _sel: Sel, webview: id, _nav: id, error: id) {
+    unsafe {
+        if !error.is_null() {
+            let code: NSInteger = msg_send![error, code];
+            // NSURLErrorCancelled (-999) or WebKitFrameLoadInterruptedByPolicyChange (102)
+            if code == -999 || code == 102 {
+                return;
+            }
+        }
+        let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
+        let url = webview_url_string(webview);
+        let desc: id = if !error.is_null() {
+            msg_send![error, localizedDescription]
+        } else {
+            nil
+        };
+        let err_str = from_nsstring(desc);
+        emit_event(WebViewEvent::NavFail {
+            tab_id,
+            url,
+            error: if err_str.is_empty() {
+                "Navigation failed".into()
+            } else {
+                err_str
+            },
+        });
+    }
+}
+
+extern "C" fn delegate_create_webview(
+    this: &Object,
+    _sel: Sel,
+    _webview: id,
+    _config: id,
+    navigation_action: id,
+    _features: id,
+) -> id {
+    unsafe {
+        let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
+        let request: id = msg_send![navigation_action, request];
+        let url_obj: id = msg_send![request, URL];
+        let abs: id = if !url_obj.is_null() {
+            msg_send![url_obj, absoluteString]
+        } else {
+            nil
+        };
+        let url = from_nsstring(abs);
+        if !url.is_empty() {
+            emit_event(WebViewEvent::Popup { tab_id, url });
+        }
+        nil
+    }
+}
+
+extern "C" fn delegate_script_message(this: &Object, _sel: Sel, _ucc: id, message: id) {
+    unsafe {
+        let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
+        let body: id = msg_send![message, body];
+        let text = if !body.is_null() {
+            let is_str: BOOL = msg_send![body, isKindOfClass: class!(NSString)];
+            if is_str == YES {
+                from_nsstring(body)
+            } else {
+                let desc: id = msg_send![body, description];
+                from_nsstring(desc)
+            }
+        } else {
+            String::new()
+        };
+        emit_event(WebViewEvent::ScriptMessage { tab_id, body: text });
+    }
+}
+
+fn ensure_classes() {
+    CLASSES_INIT.call_once(|| unsafe {
+        let wk_super = class!(WKWebView);
+        let mut wv_decl = ClassDecl::new("KavexWKWebView", wk_super)
+            .expect("register KavexWKWebView");
+        wv_decl.add_ivar::<usize>(HOST_VIEW_IVAR);
+        wv_decl.add_method(
+            sel!(performKeyEquivalent:),
+            wk_perform_key_equivalent as extern "C" fn(&Object, Sel, id) -> BOOL,
+        );
+        WK_WEBVIEW_SUBCLASS = wv_decl.register();
+
+        let mut del_decl = ClassDecl::new("KavexWKDelegate", class!(NSObject))
+            .expect("register KavexWKDelegate");
+        del_decl.add_ivar::<u64>(TAB_ID_IVAR);
+        if let Some(proto) = Protocol::get("WKNavigationDelegate") {
+            del_decl.add_protocol(proto);
+        }
+        if let Some(proto) = Protocol::get("WKUIDelegate") {
+            del_decl.add_protocol(proto);
+        }
+        if let Some(proto) = Protocol::get("WKScriptMessageHandler") {
+            del_decl.add_protocol(proto);
+        }
+        del_decl.add_method(
+            sel!(webView:decidePolicyForNavigationAction:decisionHandler:),
+            delegate_decide_policy as extern "C" fn(&Object, Sel, id, id, *const c_void),
+        );
+        del_decl.add_method(
+            sel!(webView:didStartProvisionalNavigation:),
+            delegate_did_start as extern "C" fn(&Object, Sel, id, id),
+        );
+        del_decl.add_method(
+            sel!(webView:didCommitNavigation:),
+            delegate_did_commit as extern "C" fn(&Object, Sel, id, id),
+        );
+        del_decl.add_method(
+            sel!(webView:didFinishNavigation:),
+            delegate_did_finish as extern "C" fn(&Object, Sel, id, id),
+        );
+        del_decl.add_method(
+            sel!(webView:didFailProvisionalNavigation:withError:),
+            delegate_did_fail as extern "C" fn(&Object, Sel, id, id, id),
+        );
+        del_decl.add_method(
+            sel!(webView:didFailNavigation:withError:),
+            delegate_did_fail as extern "C" fn(&Object, Sel, id, id, id),
+        );
+        del_decl.add_method(
+            sel!(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:),
+            delegate_create_webview as extern "C" fn(&Object, Sel, id, id, id, id) -> id,
+        );
+        del_decl.add_method(
+            sel!(userContentController:didReceiveScriptMessage:),
+            delegate_script_message as extern "C" fn(&Object, Sel, id, id),
+        );
+        WK_DELEGATE_CLASS = del_decl.register();
+    });
+}
+
+/// Handle to a native macOS `WKWebView` wrapped in a clipping `NSView` ordered
+/// directly underneath `GPUIView` inside the window's `contentView`.
+pub struct NativeWebView {
+    tab_id: u64,
+    host_view: id,
+    clip_view: id,
+    webview: id,
+    delegate: id,
+}
+
+impl NativeWebView {
+    /// Must be called on the macOS AppKit main thread.
+    pub fn new(tab_id: u64, host_view_ptr: usize, init_script: &str, non_persistent: bool) -> Result<Self, String> {
+        ensure_classes();
+        if host_view_ptr == 0 {
+            return Err("missing host NSView".into());
+        }
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let host_view = host_view_ptr as id;
+            let content_view: id = msg_send![host_view, superview];
+            if content_view.is_null() {
+                pool.drain();
+                return Err("host NSView has no superview".into());
+            }
+
+            let config: id = msg_send![class!(WKWebViewConfiguration), alloc];
+            let config: id = msg_send![config, init];
+            if non_persistent {
+                let store: id = msg_send![class!(WKWebsiteDataStore), nonPersistentDataStore];
+                let _: () = msg_send![config, setWebsiteDataStore: store];
+            }
+            let ucc: id = msg_send![config, userContentController];
+
+            let delegate: id = msg_send![WK_DELEGATE_CLASS, alloc];
+            let delegate: id = msg_send![delegate, init];
+            (*delegate).set_ivar(TAB_ID_IVAR, tab_id);
+
+            let handler_name = nsstring("kavex");
+            let _: () = msg_send![ucc, addScriptMessageHandler: delegate name: handler_name];
+            let _: () = msg_send![handler_name, release];
+
+            if !init_script.is_empty() {
+                let src = nsstring(init_script);
+                let script: id = msg_send![class!(WKUserScript), alloc];
+                let script: id = msg_send![
+                    script,
+                    initWithSource: src
+                    injectionTime: WK_USER_SCRIPT_INJECTION_TIME_AT_DOCUMENT_START
+                    forMainFrameOnly: YES
+                ];
+                let _: () = msg_send![ucc, addUserScript: script];
+                let _: () = msg_send![script, release];
+                let _: () = msg_send![src, release];
+            }
+
+            let prefs: id = msg_send![config, preferences];
+            let key = nsstring("developerExtrasEnabled");
+            let val: id = msg_send![class!(NSNumber), numberWithBool: YES];
+            let _: () = msg_send![prefs, setValue: val forKey: key];
+            let _: () = msg_send![key, release];
+
+            let initial = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1000.0, 700.0));
+            let clip_view: id = msg_send![class!(NSView), alloc];
+            let clip_view: id = NSView::initWithFrame_(clip_view, initial);
+            clip_view.setWantsLayer(YES);
+            let clip_layer: id = msg_send![clip_view, layer];
+            if !clip_layer.is_null() {
+                let _: () = msg_send![clip_layer, setMasksToBounds: YES];
+            }
+            let _: () = msg_send![clip_view, setHidden: YES];
+
+            let webview: id = msg_send![WK_WEBVIEW_SUBCLASS, alloc];
+            let webview: id = msg_send![webview, initWithFrame: initial configuration: config];
+            (*webview).set_ivar(HOST_VIEW_IVAR, host_view_ptr);
+            let _: () = msg_send![webview, setNavigationDelegate: delegate];
+            let _: () = msg_send![webview, setUIDelegate: delegate];
+            let can_inspect: BOOL = msg_send![webview, respondsToSelector: sel!(setInspectable:)];
+            if can_inspect == YES {
+                let _: () = msg_send![webview, setInspectable: YES];
+            }
+
+            clip_view.addSubview_(webview);
+            // Order directly BELOW GPUIView so GPUI's transparent CAMetalLayer
+            // composites overlays (Design Mode pins, annotation box, popups, modals) on top.
+            let _: () = msg_send![
+                content_view,
+                addSubview: clip_view
+                positioned: NSWindowOrderingMode::NSWindowBelow
+                relativeTo: host_view
+            ];
+
+            let _: () = msg_send![config, release];
+            pool.drain();
+
+            webview_map().lock().insert(tab_id, webview as usize);
+
+            Ok(Self {
+                tab_id,
+                host_view,
+                clip_view,
+                webview,
+                delegate,
+            })
+        }
+    }
+
+    pub fn set_layout(
+        &self,
+        fit: (f64, f64, f64, f64),
+        clip: (f64, f64, f64, f64),
+        visible: bool,
+    ) {
+        unsafe {
+            let content_view: id = msg_send![self.host_view, superview];
+            if content_view.is_null() {
+                return;
+            }
+            let content_bounds = NSView::bounds(content_view);
+            let total_h = content_bounds.size.height;
+
+            let (cx, cy, cw, ch) = clip;
+            let (fx, fy, fw, fh) = fit;
+            let cw = cw.max(1.0);
+            let ch = ch.max(1.0);
+            let fw = fw.max(1.0);
+            let fh = fh.max(1.0);
+
+            // Convert top-left GPUI points into AppKit bottom-left NSView coordinates.
+            let clip_rect = NSRect::new(
+                NSPoint::new(cx, total_h - (cy + ch)),
+                NSSize::new(cw, ch),
+            );
+            let wv_rect = NSRect::new(
+                NSPoint::new(fx - cx, (cy + ch) - (fy + fh)),
+                NSSize::new(fw, fh),
+            );
+            let _: () = msg_send![self.clip_view, setFrame: clip_rect];
+            let _: () = msg_send![self.webview, setFrame: wv_rect];
+            let _: () = msg_send![self.clip_view, setHidden: if visible { NO } else { YES }];
+        }
+    }
+
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            let _: () = msg_send![self.clip_view, setHidden: if visible { NO } else { YES }];
+        }
+    }
+
+    pub fn navigate(&self, url: &str) {
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let s = nsstring(url);
+            let nsurl: id = msg_send![class!(NSURL), URLWithString: s];
+            if !nsurl.is_null() {
+                let req: id = msg_send![class!(NSURLRequest), requestWithURL: nsurl];
+                let _: id = msg_send![self.webview, loadRequest: req];
+            }
+            let _: () = msg_send![s, release];
+            pool.drain();
+        }
+    }
+
+    pub fn load_html(&self, html: &str) {
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let s = nsstring(html);
+            let _: id = msg_send![self.webview, loadHTMLString: s baseURL: nil];
+            let _: () = msg_send![s, release];
+            pool.drain();
+        }
+    }
+
+    pub fn go_back(&self) {
+        unsafe {
+            let _: id = msg_send![self.webview, goBack];
+        }
+    }
+
+    pub fn go_forward(&self) {
+        unsafe {
+            let _: id = msg_send![self.webview, goForward];
+        }
+    }
+
+    pub fn reload(&self) {
+        unsafe {
+            let _: id = msg_send![self.webview, reload];
+        }
+    }
+
+    pub fn stop(&self) {
+        unsafe {
+            let _: () = msg_send![self.webview, stopLoading];
+        }
+    }
+
+    pub fn url(&self) -> String {
+        unsafe { webview_url_string(self.webview) }
+    }
+
+    pub fn title(&self) -> String {
+        unsafe { webview_title_string(self.webview) }
+    }
+
+    pub fn can_go_back(&self) -> bool {
+        unsafe {
+            let b: BOOL = msg_send![self.webview, canGoBack];
+            b == YES
+        }
+    }
+
+    pub fn can_go_forward(&self) -> bool {
+        unsafe {
+            let b: BOOL = msg_send![self.webview, canGoForward];
+            b == YES
+        }
+    }
+
+    pub fn is_loading(&self) -> bool {
+        unsafe {
+            let b: BOOL = msg_send![self.webview, isLoading];
+            b == YES
+        }
+    }
+
+    pub fn set_custom_user_agent(&self, ua: Option<&str>) {
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            match ua {
+                Some(ua) if !ua.is_empty() => {
+                    let s = nsstring(ua);
+                    let _: () = msg_send![self.webview, setCustomUserAgent: s];
+                    let _: () = msg_send![s, release];
+                }
+                _ => {
+                    let _: () = msg_send![self.webview, setCustomUserAgent: nil];
+                }
+            }
+            pool.drain();
+        }
+    }
+
+    pub fn set_page_zoom(&self, zoom: f64) {
+        unsafe {
+            let responds: BOOL = msg_send![self.webview, respondsToSelector: sel!(setPageZoom:)];
+            if responds == YES {
+                let _: () = msg_send![self.webview, setPageZoom: zoom.clamp(0.25, 4.0)];
+            }
+        }
+    }
+
+    pub fn history(&self) -> (Vec<(String, String)>, usize) {
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let list: id = msg_send![self.webview, backForwardList];
+            if list.is_null() {
+                pool.drain();
+                return (Vec::new(), 0);
+            }
+            let back: id = msg_send![list, backList];
+            let current: id = msg_send![list, currentItem];
+            let forward: id = msg_send![list, forwardList];
+            let mut items = Vec::new();
+            let push_item = |items: &mut Vec<(String, String)>, item: id| {
+                if item.is_null() {
+                    return;
+                }
+                let url_obj: id = msg_send![item, URL];
+                let abs: id = if !url_obj.is_null() {
+                    msg_send![url_obj, absoluteString]
+                } else {
+                    nil
+                };
+                let title_obj: id = msg_send![item, title];
+                items.push((from_nsstring(abs), from_nsstring(title_obj)));
+            };
+            if !back.is_null() {
+                let n: NSUInteger = msg_send![back, count];
+                for i in 0..n {
+                    let item: id = msg_send![back, objectAtIndex: i];
+                    push_item(&mut items, item);
+                }
+            }
+            let index = items.len();
+            push_item(&mut items, current);
+            if !forward.is_null() {
+                let n: NSUInteger = msg_send![forward, count];
+                for i in 0..n {
+                    let item: id = msg_send![forward, objectAtIndex: i];
+                    push_item(&mut items, item);
+                }
+            }
+            pool.drain();
+            (items, index)
+        }
+    }
+
+    pub fn focus(&self) {
+        unsafe {
+            let win: id = msg_send![self.host_view, window];
+            if !win.is_null() {
+                let _: BOOL = msg_send![win, makeFirstResponder: self.webview];
+            }
+        }
+    }
+
+    pub fn forward_current_mouse_or_scroll(&self, kind: &str, button: Option<gpui::MouseButton>) -> bool {
+        unsafe {
+            let app = NSApplication::sharedApplication(nil);
+            let event: id = msg_send![app, currentEvent];
+            if event.is_null() {
+                return false;
+            }
+            let pt_in_win: NSPoint = msg_send![event, locationInWindow];
+            let content_view: id = msg_send![self.host_view, superview];
+            if content_view.is_null() {
+                return false;
+            }
+            let pt_in_content: NSPoint =
+                msg_send![content_view, convertPoint: pt_in_win fromView: nil];
+            let pt_in_clip: NSPoint =
+                msg_send![self.clip_view, convertPoint: pt_in_content fromView: content_view];
+            let hit: id = msg_send![self.webview, hitTest: pt_in_clip];
+            let target = if hit.is_null() { self.webview } else { hit };
+            match (kind, button) {
+                ("wheel", _) => {
+                    let _: () = msg_send![target, scrollWheel: event];
+                    true
+                }
+                ("move", Some(gpui::MouseButton::Left)) => {
+                    let _: () = msg_send![target, mouseDragged: event];
+                    true
+                }
+                ("move", Some(gpui::MouseButton::Right)) => {
+                    let _: () = msg_send![target, rightMouseDragged: event];
+                    true
+                }
+                ("move", _) => {
+                    let _: () = msg_send![target, mouseMoved: event];
+                    true
+                }
+                ("down", Some(gpui::MouseButton::Left)) => {
+                    let _: () = msg_send![target, mouseDown: event];
+                    true
+                }
+                ("up", Some(gpui::MouseButton::Left)) => {
+                    let _: () = msg_send![target, mouseUp: event];
+                    true
+                }
+                ("down", Some(gpui::MouseButton::Right)) => {
+                    let _: () = msg_send![target, rightMouseDown: event];
+                    true
+                }
+                ("up", Some(gpui::MouseButton::Right)) => {
+                    let _: () = msg_send![target, rightMouseUp: event];
+                    true
+                }
+                ("down", Some(gpui::MouseButton::Middle)) => {
+                    let _: () = msg_send![target, otherMouseDown: event];
+                    true
+                }
+                ("up", Some(gpui::MouseButton::Middle)) => {
+                    let _: () = msg_send![target, otherMouseUp: event];
+                    true
+                }
+                _ => false,
+            }
+        }
+    }
+
+    pub fn eval_js_string(&self, script: &str, done: impl FnOnce(Result<String, String>) + 'static) {
+        let done_cell = std::cell::RefCell::new(Some(done));
+        let block = RcBlock::new(move |result: *mut AnyObject, error: *mut AnyObject| {
+            let Some(cb) = done_cell.borrow_mut().take() else {
+                return;
+            };
+            unsafe {
+                let result = result as id;
+                let error = error as id;
+                if !error.is_null() {
+                    let desc: id = msg_send![error, localizedDescription];
+                    cb(Err(from_nsstring(desc)));
+                } else if result.is_null() {
+                    cb(Ok(String::new()));
+                } else {
+                    let is_str: BOOL = msg_send![result, isKindOfClass: class!(NSString)];
+                    if is_str == YES {
+                        cb(Ok(from_nsstring(result)));
+                    } else {
+                        let desc: id = msg_send![result, description];
+                        cb(Ok(from_nsstring(desc)));
+                    }
+                }
+            }
+        });
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let js = nsstring(script);
+            let block_ptr = RcBlock::as_ptr(&block) as *const c_void;
+            let _: () = msg_send![
+                self.webview,
+                evaluateJavaScript: js
+                completionHandler: block_ptr
+            ];
+            let _: () = msg_send![js, release];
+            pool.drain();
+        }
+    }
+
+    /// Capture a live GPU-composited snapshot of the WKWebView (or optional
+    /// sub-rect in top-left CSS points) as PNG bytes without disturbing the viewport.
+    pub fn take_snapshot_png(
+        &self,
+        rect: Option<(f64, f64, f64, f64)>,
+        snapshot_width: Option<f64>,
+        done: impl FnOnce(Result<Vec<u8>, String>) + 'static,
+    ) {
+        let done_cell = std::cell::RefCell::new(Some(done));
+        let block = RcBlock::new(move |ns_image: *mut AnyObject, error: *mut AnyObject| {
+            let Some(cb) = done_cell.borrow_mut().take() else {
+                return;
+            };
+            unsafe {
+                let ns_image = ns_image as id;
+                let error = error as id;
+                if !error.is_null() {
+                    let desc: id = msg_send![error, localizedDescription];
+                    cb(Err(from_nsstring(desc)));
+                    return;
+                }
+                if ns_image.is_null() {
+                    cb(Err("WKWebView snapshot returned nil image".into()));
+                    return;
+                }
+                let pool = NSAutoreleasePool::new(nil);
+                let tiff: id = msg_send![ns_image, TIFFRepresentation];
+                if tiff.is_null() {
+                    pool.drain();
+                    cb(Err("failed to extract TIFF from snapshot NSImage".into()));
+                    return;
+                }
+                let rep: id = msg_send![class!(NSBitmapImageRep), imageRepWithData: tiff];
+                if rep.is_null() {
+                    pool.drain();
+                    cb(Err("failed to create NSBitmapImageRep".into()));
+                    return;
+                }
+                let empty_props: id = NSDictionary::dictionary(nil);
+                let png_data: id = msg_send![
+                    rep,
+                    representationUsingType: NS_BITMAP_IMAGE_FILE_TYPE_PNG
+                    properties: empty_props
+                ];
+                if png_data.is_null() {
+                    pool.drain();
+                    cb(Err("failed to encode PNG from NSBitmapImageRep".into()));
+                    return;
+                }
+                let len = NSData::length(png_data) as usize;
+                let ptr = NSData::bytes(png_data) as *const u8;
+                let bytes = if len > 0 && !ptr.is_null() {
+                    std::slice::from_raw_parts(ptr, len).to_vec()
+                } else {
+                    Vec::new()
+                };
+                pool.drain();
+                if bytes.is_empty() {
+                    cb(Err("snapshot PNG was empty".into()));
+                } else {
+                    cb(Ok(bytes));
+                }
+            }
+        });
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let cfg: id = msg_send![class!(WKSnapshotConfiguration), alloc];
+            let cfg: id = msg_send![cfg, init];
+            if let Some((x, y, w, h)) = rect {
+                let r = NSRect::new(NSPoint::new(x, y), NSSize::new(w, h));
+                let _: () = msg_send![cfg, setRect: r];
+            }
+            if let Some(sw) = snapshot_width {
+                let num: id = msg_send![class!(NSNumber), numberWithDouble: sw];
+                let _: () = msg_send![cfg, setSnapshotWidth: num];
+            }
+            let responds: BOOL =
+                msg_send![cfg, respondsToSelector: sel!(setAfterScreenUpdates:)];
+            if responds == YES {
+                let _: () = msg_send![cfg, setAfterScreenUpdates: YES];
+            }
+            let block_ptr = RcBlock::as_ptr(&block) as *const c_void;
+            let _: () = msg_send![
+                self.webview,
+                takeSnapshotWithConfiguration: cfg
+                completionHandler: block_ptr
+            ];
+            let _: () = msg_send![cfg, release];
+            pool.drain();
+        }
+    }
+}
+
+impl Drop for NativeWebView {
+    fn drop(&mut self) {
+        webview_map().lock().remove(&self.tab_id);
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let wv_cfg: id = msg_send![self.webview, configuration];
+            if !wv_cfg.is_null() {
+                let ucc: id = msg_send![wv_cfg, userContentController];
+                if !ucc.is_null() {
+                    let handler_name = nsstring("kavex");
+                    let _: () = msg_send![ucc, removeScriptMessageHandlerForName: handler_name];
+                    let _: () = msg_send![handler_name, release];
+                }
+            }
+            let _: () = msg_send![self.webview, setNavigationDelegate: nil];
+            let _: () = msg_send![self.webview, setUIDelegate: nil];
+            let _: () = msg_send![self.webview, stopLoading];
+            let _: () = msg_send![self.webview, removeFromSuperview];
+            let _: () = msg_send![self.clip_view, removeFromSuperview];
+            let _: () = msg_send![self.webview, release];
+            let _: () = msg_send![self.clip_view, release];
+            let _: () = msg_send![self.delegate, release];
+            pool.drain();
+        }
+    }
+}
+
+pub fn return_focus_to_host(host_view_ptr: usize) {
+    if host_view_ptr == 0 {
+        return;
+    }
+    unsafe {
+        let host_view = host_view_ptr as id;
+        let win: id = msg_send![host_view, window];
+        if !win.is_null() {
+            let _: BOOL = msg_send![win, makeFirstResponder: host_view];
+        }
+    }
+}
+
+pub fn forward_event_for_tab(
+    tab_id: u64,
+    kind: &str,
+    button: Option<gpui::MouseButton>,
+) -> bool {
+    let Some(wv_ptr) = webview_map().lock().get(&tab_id).copied() else {
+        return false;
+    };
+    unsafe {
+        let wv = wv_ptr as id;
+        let clip_view: id = msg_send![wv, superview];
+        if clip_view.is_null() {
+            return false;
+        }
+        let content_view: id = msg_send![clip_view, superview];
+        if content_view.is_null() {
+            return false;
+        }
+        let app = NSApplication::sharedApplication(nil);
+        let event: id = msg_send![app, currentEvent];
+        if event.is_null() {
+            return false;
+        }
+        let pt_in_win: NSPoint = msg_send![event, locationInWindow];
+        let pt_in_content: NSPoint =
+            msg_send![content_view, convertPoint: pt_in_win fromView: nil];
+        let pt_in_clip: NSPoint =
+            msg_send![clip_view, convertPoint: pt_in_content fromView: content_view];
+        let hit: id = msg_send![wv, hitTest: pt_in_clip];
+        let target = if hit.is_null() { wv } else { hit };
+        match (kind, button) {
+            ("wheel", _) => {
+                let _: () = msg_send![target, scrollWheel: event];
+                true
+            }
+            ("move", Some(gpui::MouseButton::Left)) => {
+                let _: () = msg_send![target, mouseDragged: event];
+                true
+            }
+            ("move", Some(gpui::MouseButton::Right)) => {
+                let _: () = msg_send![target, rightMouseDragged: event];
+                true
+            }
+            ("move", _) => {
+                let _: () = msg_send![target, mouseMoved: event];
+                true
+            }
+            ("down", Some(gpui::MouseButton::Left)) => {
+                let _: () = msg_send![target, mouseDown: event];
+                true
+            }
+            ("up", Some(gpui::MouseButton::Left)) => {
+                let _: () = msg_send![target, mouseUp: event];
+                true
+            }
+            ("down", Some(gpui::MouseButton::Right)) => {
+                let _: () = msg_send![target, rightMouseDown: event];
+                true
+            }
+            ("up", Some(gpui::MouseButton::Right)) => {
+                let _: () = msg_send![target, rightMouseUp: event];
+                true
+            }
+            ("down", Some(gpui::MouseButton::Middle)) => {
+                let _: () = msg_send![target, otherMouseDown: event];
+                true
+            }
+            ("up", Some(gpui::MouseButton::Middle)) => {
+                let _: () = msg_send![target, otherMouseUp: event];
+                true
+            }
+            _ => false,
+        }
+    }
+}

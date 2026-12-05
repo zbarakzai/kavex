@@ -5040,14 +5040,15 @@ impl Window {
             order: 0,
             bounds,
             content_mask,
-            image_buffer,
+            image_buffer: Some(image_buffer),
         });
     }
 
-    /// HERDR: Paint a transparent cutout into the DirectComposition swapchain at
-    /// the current z-index so a native backdrop visual (e.g. WebView2) shows
-    /// through while subsequent GPUI primitives alpha-blend on top.
-    #[cfg(target_os = "windows")]
+    /// HERDR: Paint a transparent cutout into the window swapchain/layer at
+    /// the current z-index so a native backdrop view (WebView2 on Windows,
+    /// WKWebView on macOS) shows through while subsequent GPUI primitives
+    /// alpha-blend on top.
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub fn paint_native_surface(&mut self, bounds: Bounds<Pixels>) {
         use crate::PaintSurface;
 
@@ -5059,6 +5060,26 @@ impl Window {
             order: 0,
             bounds,
             content_mask,
+            #[cfg(target_os = "macos")]
+            image_buffer: None,
+        });
+    }
+
+    /// HERDR: Paint a live native BGRA GPU texture registered with the WGPU
+    /// renderer at the current z-index (used by the Linux CEF browser engine).
+    #[cfg(target_os = "linux")]
+    pub fn paint_native_surface_texture(&mut self, surface_id: u64, bounds: Bounds<Pixels>) {
+        use crate::PaintSurface;
+
+        self.invalidator.debug_assert_paint();
+
+        let bounds = self.snap_bounds(bounds);
+        let content_mask = self.snapped_content_mask();
+        self.next_frame.scene.insert_primitive(PaintSurface {
+            order: 0,
+            bounds,
+            content_mask,
+            surface_id,
         });
     }
 

@@ -4225,7 +4225,7 @@ impl AppWindow {
                     } else if let Some(path) = cmd.get("shot").and_then(Value::as_str)
                         && crate::browser::has_native_surfaces()
                     {
-                        #[cfg(target_os = "windows")]
+                        #[cfg(any(target_os = "windows", target_os = "macos"))]
                         {
                             let path = path.to_owned();
                             let win_handle = window.window_handle();
@@ -4252,7 +4252,7 @@ impl AppWindow {
                             })
                             .detach();
                         }
-                        #[cfg(not(target_os = "windows"))]
+                        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
                         {
                             let _ = path;
                             let _ = reply.send(self.control(cmd, window, cx));
