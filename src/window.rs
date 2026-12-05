@@ -97,9 +97,16 @@ fn mtime(p: &std::path::Path) -> Option<SystemTime> {
 
 pub fn shell() -> String {
     if cfg!(windows) {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let pwsh = std::env::split_paths(&path).any(|d| d.join("pwsh.exe").is_file());
-        return if pwsh { "pwsh.exe" } else { "powershell.exe" }.into();
+        static SHELL: std::sync::OnceLock<&'static str> = std::sync::OnceLock::new();
+        return (*SHELL.get_or_init(|| {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            if std::env::split_paths(&path).any(|d| d.join("pwsh.exe").is_file()) {
+                "pwsh.exe"
+            } else {
+                "powershell.exe"
+            }
+        }))
+        .into();
     }
     std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into())
 }
@@ -227,15 +234,19 @@ fn missing_mods(name: &str) -> Vec<String> {
     used
 }
 
-fn install_layouts() {
-    if let Err(e) = mods::sync_layouts(&mods::app_dir(), LAYOUTS) {
+pub fn install_layouts_at(home: &std::path::Path) {
+    if let Err(e) = mods::sync_layouts(home, LAYOUTS) {
         tracing::warn!("cannot install layouts: {e}");
     }
     for (name, versions) in RETIRED_LAYOUT_PREVIEWS {
-        if let Err(e) = mods::retire_shipped_file(&file(&format!("layouts/{name}")), versions) {
+        if let Err(e) = mods::retire_shipped_file(&home.join(format!("layouts/{name}")), versions) {
             tracing::warn!("cannot retire layout preview {name}: {e}");
         }
     }
+}
+
+fn install_layouts() {
+    install_layouts_at(&mods::app_dir());
 }
 
 fn clone_layout(name: &str, to: &str) -> std::io::Result<()> {
@@ -426,6 +437,87 @@ struct Watched {
     programs: Option<SystemTime>,
 }
 
+type CoreSubscription = (u32, async_channel::Receiver<crate::hc::Stream>, Value);
+
+struct CoreInitial {
+    sub: Option<CoreSubscription>,
+    doc: (String, crate::mirror_sync::Outcome),
+    machines: Option<Value>,
+}
+
+/// A connected core plus the initial subscribe/document/machine snapshot
+/// fetched on the startup thread so the window populates on its first sync.
+pub struct CoreReady {
+    core: Arc<Core>,
+    initial: Option<CoreInitial>,
+}
+
+impl CoreReady {
+    pub fn bare(core: Arc<Core>) -> Self {
+        Self { core, initial: None }
+    }
+}
+
+pub fn prefetch_core(core: Arc<Core>) -> CoreReady {
+    let _span = crate::bench::span("start:core_prefetch");
+    let initial = std::thread::scope(|s| {
+        let c1 = &core;
+        let sub = s.spawn(move || c1.subscribe().ok());
+        let c2 = &core;
+        let doc = s.spawn(move || {
+            crate::mirror_sync::round(
+                c2,
+                crate::mirror_sync::Work { machine: String::new(), version: 0, write: None },
+            )
+        });
+        let c3 = &core;
+        let machines = s.spawn(move || c3.call("machine.list", json!({})).ok());
+        CoreInitial {
+            sub: sub.join().ok().flatten(),
+            doc: doc.join().unwrap_or_else(|_| {
+                (String::new(), crate::mirror_sync::Outcome::Unavailable("prefetch failed".into()))
+            }),
+            machines: machines.join().ok().flatten(),
+        }
+    });
+    CoreReady { core, initial: Some(initial) }
+}
+
+enum CoreWait {
+    Event(Result<crate::hc::Stream, async_channel::RecvError>),
+    Wake,
+    Timer,
+}
+
+async fn wait_core(
+    events: Option<&async_channel::Receiver<crate::hc::Stream>>,
+    wake: &async_channel::Receiver<()>,
+    timer: gpui::Task<()>,
+) -> CoreWait {
+    use std::future::Future;
+    let mut ev = std::pin::pin!(async {
+        match events {
+            Some(rx) => Some(rx.recv().await),
+            None => std::future::pending().await,
+        }
+    });
+    let mut wk = std::pin::pin!(wake.recv());
+    let mut tm = std::pin::pin!(timer);
+    std::future::poll_fn(move |cx| {
+        if let std::task::Poll::Ready(Some(res)) = ev.as_mut().poll(cx) {
+            return std::task::Poll::Ready(CoreWait::Event(res));
+        }
+        if let std::task::Poll::Ready(_) = wk.as_mut().poll(cx) {
+            return std::task::Poll::Ready(CoreWait::Wake);
+        }
+        if let std::task::Poll::Ready(()) = tm.as_mut().poll(cx) {
+            return std::task::Poll::Ready(CoreWait::Timer);
+        }
+        std::task::Poll::Pending
+    })
+    .await
+}
+
 pub struct AppWindow {
     core: Arc<Core>,
     runtime: Option<Rc<ShellRuntime>>,
@@ -472,6 +564,7 @@ pub struct AppWindow {
     /// The shown layout as its file has it; `chrome` is this plus the clicks
     /// (layout_sync.rs).
     file_chrome: Node,
+    last_saved_chrome: Option<Node>,
     written_state: String,
     /// Whether the shown layout's file read and parsed (or is simply
     /// missing): a broken one is never written over.
@@ -497,6 +590,8 @@ pub struct AppWindow {
     born: RefCell<HashMap<String, Instant>>,
     /// Connection epoch: ignore replies from an old connection.
     core_generation: u64,
+    core_wake: async_channel::Sender<()>,
+    documents_dirty: bool,
     checking_closed: bool,
     documents_watching: bool,
     draining: bool,
@@ -521,34 +616,36 @@ pub struct AppWindow {
     system_dark: bool,
     /// The OS tells us when files change (`files.rs`); else the disk is polled.
     file_events: Option<async_channel::Receiver<crate::files::Changed>>,
-    polls: u64,
+    last_disk_poll: Instant,
     /// The downloaded update the frame's pill offers, and the one closed for now.
     /// What's waiting, in words (`update_label`).
     update_ready: Option<String>,
     update_dismissed: Option<String>,
     update_success: bool,
-    update_status: String,
+    update_status_gen: u64,
     focus: FocusHandle,
     _tasks: Vec<Task<()>>,
     /// Gives the keyboard back when what had it leaves the screen (`restore_focus`).
     _focus_lost: Option<Subscription>,
     /// Remembers where the window is (`place.rs`); the write waiting to settle.
     _place: Option<Subscription>,
+    _window_subs: Vec<Subscription>,
     place_write: Option<Task<()>>,
 }
 
 impl AppWindow {
-    pub fn new(core: Arc<Core>, requests: async_channel::Receiver<Request>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(mut ready: CoreReady, requests: async_channel::Receiver<Request>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let runtime = {
             let _span = crate::bench::span("start:js_runtime");
             ShellRuntime::new(cx).map_err(|e| tracing::error!("script runtime failed, mods are off: {e:#}")).ok()
         };
-        mods::note_fonts(cx);
         let seen = std::fs::read_to_string(file("seen.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let main_layout = default_layout("main");
+        let (core_wake, core_wake_rx) = async_channel::bounded(1);
         let mut w = AppWindow {
-            core,
+            core: ready.core,
             runtime,
-            chrome: default_layout("main"),
+            chrome: main_layout.clone(),
             layout_name: "main".into(),
             agent: None,
             agent_focused: None,
@@ -573,7 +670,8 @@ impl AppWindow {
             bounds: Default::default(),
             drag: None,
             written_layout: String::new(),
-            file_chrome: default_layout("main"),
+            file_chrome: main_layout,
+            last_saved_chrome: None,
             written_state: String::new(),
             layout_file_ok: true,
             written_view: String::new(),
@@ -588,6 +686,8 @@ impl AppWindow {
             folders_checked: HashMap::new(),
             born: RefCell::new(HashMap::new()),
             core_generation: 0,
+            core_wake,
+            documents_dirty: true,
             checking_closed: false,
             documents_watching: false,
             draining: false,
@@ -611,21 +711,38 @@ impl AppWindow {
             window_active: true,
             system_dark: is_dark(window.appearance()),
             file_events: crate::files::watch(&mods::app_dir()),
-            polls: 0,
+            last_disk_poll: Instant::now(),
             update_ready: None,
             update_dismissed: None,
             update_success: false,
-            update_status: String::new(),
+            update_status_gen: crate::update::status_generation(),
             focus: cx.focus_handle(),
             _tasks: Vec::new(),
             _focus_lost: None,
             _place: None,
+            _window_subs: Vec::new(),
             place_write: None,
         };
         w._focus_lost = Some(cx.on_focus_lost(window, |this, window, cx| this.restore_focus(window, cx)));
         w._place = Some(cx.observe_window_bounds(window, |this, window, cx| {
             if let Some(t) = crate::place::changed(window, cx) {
                 this.place_write = Some(t);
+            }
+        }));
+        w._window_subs.push(cx.observe_window_activation(window, |this, window, cx| {
+            let active = window.is_window_active();
+            if active != this.window_active {
+                this.window_active = active;
+                if active {
+                    this.sync(window, cx);
+                }
+            }
+        }));
+        w._window_subs.push(cx.observe_window_appearance(window, |this, window, cx| {
+            let dark = is_dark(window.appearance());
+            if dark != this.system_dark {
+                this.system_dark = dark;
+                this.apply_look(window, cx);
             }
         }));
         let closing = cx.weak_entity();
@@ -643,12 +760,8 @@ impl AppWindow {
             crate::place::save(window, cx);
             true
         });
-        // The shipped themes and icons are in the home already (main.rs).
-        w.reload_config(window, cx);
-        {
-            let _span = crate::bench::span("start:install_layouts");
-            install_layouts();
-        }
+        // Shipped themes, icons, mods and layouts are in the home already (main.rs).
+        w.reload_config_inner(false, window, cx);
         let name = mods::shared("layout").and_then(|v| v.as_str().map(str::to_owned)).filter(|n| layout_path(n).exists());
         // A layout whose mods are gone (Zen, T4, ADE after the update took
         // theirs) starts on Kavex's instead of a wall of "did not load".
@@ -662,16 +775,60 @@ impl AppWindow {
             w.open_overlay(mods::new_overlay_id(), json!({ "kind": "toast", "notification": note }), window, cx);
         }
 
+        // Apply the prefetched core snapshot synchronously before the first sync,
+        // so mods render with real spaces/terminals once and terminals attach on frame 0.
+        let mut initial_sub = None;
+        let mut initial_lines = crate::hc::EventLines::default();
+        let mut initial_gen = u64::MAX;
+        if let Some(init) = ready.initial.take() {
+            initial_gen = w.core_generation;
+            if let Some((channel, events, snapshot)) = init.sub {
+                initial_lines = crate::hc::EventLines::new(&snapshot);
+                let mut closed = false;
+                let mut credit_bytes = 0usize;
+                while let Ok(ev) = events.try_recv() {
+                    if let crate::hc::Stream::Data(bytes) = ev {
+                        credit_bytes += bytes.len();
+                        initial_lines.push(&bytes);
+                    } else {
+                        closed = true;
+                    }
+                }
+                if credit_bytes > 0 {
+                    w.core.credit(channel, credit_bytes);
+                }
+                if !closed {
+                    initial_sub = Some((channel, events));
+                    w.documents_watching = true;
+                }
+            }
+            w.documents.entry(String::new()).or_default().connection(true, None, None);
+            w.documents_updated(init.machines, vec![init.doc], window, cx);
+            if initial_sub.is_some() {
+                w.terminals_listed_inner(initial_lines.live(), false, window, cx);
+            }
+        }
+
         w._tasks.push(cx.spawn_in(window, async move |this, cx| {
             loop {
-                let Ok(scan) = this.update_in(cx, |this, window, cx| this.poll(window, cx)) else { break };
+                let Ok((scan, wait)) = this.update_in(cx, |this, window, cx| {
+                    let scan = this.poll(window, cx);
+                    let wait = if this.overlays.iter().any(|o| o.expires.is_some()) {
+                        Duration::from_millis(250)
+                    } else if this.file_events.is_none() {
+                        Duration::from_millis(400)
+                    } else {
+                        Duration::from_millis(1000)
+                    };
+                    (scan, wait)
+                }) else { break };
                 if scan {
                     let Ok(read) = Self::read_folders(&this, cx).await else { break };
                     if this.update_in(cx, |this, window, cx| this.sync_folders(read, window, cx)).is_err() {
                         break;
                     }
                 }
-                cx.background_executor().timer(Duration::from_millis(400)).await;
+                cx.background_executor().timer(wait).await;
             }
         }));
         if let Some(events) = w.file_events.clone() {
@@ -703,13 +860,12 @@ impl AppWindow {
             }
         }));
         w._tasks.push(cx.spawn_in(window, async move |this, cx| {
-            // The terminals come from the core's events (a snapshot, then each
-            // change), not from listing them all every tick; machines, which
-            // send no events, are asked now and then.
-            let mut subscription = None;
-            let mut subscribed_generation = u64::MAX;
-            let mut event_lines = crate::hc::EventLines::default();
-            let (mut tick, mut relist) = (0u64, false);
+            // Event-driven core stream: wakes immediately on terminal/doc events,
+            // polls machines every 2.5 s (or retries subscribe every 500 ms if disconnected).
+            let mut subscription = initial_sub;
+            let mut subscribed_generation = initial_gen;
+            let mut event_lines = initial_lines;
+            let mut prev_working = false;
             loop {
                 let Ok((core, generation)) = this.update(cx, |this, _| {
                     (this.core.clone(), this.core_generation)
@@ -718,59 +874,137 @@ impl AppWindow {
                     drop(subscription.take());
                     event_lines = crate::hc::EventLines::default();
                     subscribed_generation = generation;
+                    prev_working = false;
                     let local_core = core.clone();
-                    let (sub, result) = cx.background_executor().spawn(async move {
-                        let sub = local_core.subscribe().ok();
-                        let result = crate::mirror_sync::round(&local_core, crate::mirror_sync::Work {
-                            machine: String::new(), version: 0, write: None,
-                        });
-                        (sub, result)
+                    let (sub, result, machines) = cx.background_executor().spawn(async move {
+                        std::thread::scope(|s| {
+                            let c1 = &local_core;
+                            let sub = s.spawn(move || c1.subscribe().ok());
+                            let c2 = &local_core;
+                            let doc = s.spawn(move || {
+                                crate::mirror_sync::round(
+                                    c2,
+                                    crate::mirror_sync::Work { machine: String::new(), version: 0, write: None },
+                                )
+                            });
+                            let c3 = &local_core;
+                            let machines = s.spawn(move || c3.call("machine.list", json!({})).ok());
+                            (
+                                sub.join().ok().flatten(),
+                                doc.join().unwrap_or_else(|_| {
+                                    (String::new(), crate::mirror_sync::Outcome::Unavailable("core sync failed".into()))
+                                }),
+                                machines.join().ok().flatten(),
+                            )
+                        })
                     }).await;
-                    subscription = sub.map(|(channel, events, snapshot)| {
+                    let mut listed = None;
+                    if let Some((channel, events, snapshot)) = sub {
                         event_lines = crate::hc::EventLines::new(&snapshot);
-                        (channel, events)
-                    });
-                    (tick, relist) = (0, true);
+                        let mut closed = false;
+                        let mut credit_bytes = 0usize;
+                        while let Ok(ev) = events.try_recv() {
+                            if let crate::hc::Stream::Data(bytes) = ev {
+                                credit_bytes += bytes.len();
+                                event_lines.push(&bytes);
+                            } else {
+                                closed = true;
+                            }
+                        }
+                        if credit_bytes > 0 {
+                            core.credit(channel, credit_bytes);
+                        }
+                        if !closed {
+                            listed = Some(event_lines.live());
+                            subscription = Some((channel, events));
+                        }
+                    }
+                    let watching = subscription.is_some();
                     if this.update_in(cx, |this, window, cx| {
                         if generation != this.core_generation { return; }
+                        this.documents_watching = watching;
                         this.documents.entry(String::new()).or_default().connection(true, None, None);
-                        this.documents_updated(None, vec![result], window, cx);
+                        this.documents_updated(machines, vec![result], window, cx);
+                        if let Some(v) = listed {
+                            this.terminals_listed_inner(v, false, window, cx);
+                        }
                         this.sync(window, cx);
+                        this.flush_documents(false, window, cx);
                     }).is_err() { break; }
+                    continue;
                 }
-                let ask_machines = tick.is_multiple_of(5);
-                tick += 1;
-                let relisting = std::mem::take(&mut relist);
-                let (sub, machines, refresh, listed, lines) = cx.background_executor().spawn(async move {
-                    // The local stream forwards remote doc events too.
-                    let mut sub = subscription;
-                    let (mut refresh, mut terminals) = (false, relisting);
-                    if sub.is_none() && let Ok((channel, events, snapshot)) = core.subscribe() {
-                        event_lines = crate::hc::EventLines::new(&snapshot);
-                        sub = Some((channel, events));
-                        (refresh, terminals) = (true, true);
+
+                let wait_ms = if subscription.is_some() { 2500 } else { 500 };
+                let waited = wait_core(
+                    subscription.as_ref().map(|(_, rx)| rx),
+                    &core_wake_rx,
+                    cx.background_executor().timer(Duration::from_millis(wait_ms)),
+                )
+                .await;
+                let (mut refresh, mut terminals, mut closed, mut ask_machines) = (false, false, false, false);
+                match waited {
+                    CoreWait::Wake => continue,
+                    CoreWait::Timer => {
+                        ask_machines = true;
                     }
-                    let mut closed = false;
-                    if let Some((channel, events)) = &sub {
-                        while let Ok(event) = events.try_recv() {
-                            if let crate::hc::Stream::Data(bytes) = event {
+                    CoreWait::Event(first) => {
+                        let mut credit_bytes = 0usize;
+                        let mut apply_ev = |ev: crate::hc::Stream| {
+                            if let crate::hc::Stream::Data(bytes) = ev {
+                                credit_bytes += bytes.len();
                                 let pushed = event_lines.push(&bytes);
                                 refresh |= pushed.docs;
                                 terminals |= pushed.terminals;
-                                core.credit(*channel, bytes.len());
-                            } else { (refresh, closed) = (true, true); }
+                            } else {
+                                refresh = true;
+                                closed = true;
+                            }
+                        };
+                        match first {
+                            Ok(ev) => apply_ev(ev),
+                            Err(_) => apply_ev(crate::hc::Stream::Lost),
+                        }
+                        if let Some((channel, events)) = &subscription {
+                            while let Ok(ev) = events.try_recv() {
+                                apply_ev(ev);
+                            }
+                            if credit_bytes > 0 {
+                                core.credit(*channel, credit_bytes);
+                            }
+                        }
+                        if closed {
+                            subscription = None;
                         }
                     }
-                    // A stream that ended is subscribed to again, with a fresh snapshot.
-                    if closed { sub = None; }
-                    let machines = if ask_machines || terminals { core.call("machine.list", json!({})).ok() } else { None };
-                    let listed = terminals.then(|| event_lines.live());
-                    (sub, machines, refresh, listed, event_lines)
-                }).await;
-                let watching = sub.is_some();
-                subscription = sub;
-                event_lines = lines;
+                }
+
+                let need_sub = subscription.is_none();
+                let machines = if need_sub || ask_machines {
+                    let local_core = core.clone();
+                    let (sub, machines) = cx.background_executor().spawn(async move {
+                        let sub = if need_sub { local_core.subscribe().ok() } else { None };
+                        let machines = local_core.call("machine.list", json!({})).ok();
+                        (sub, machines)
+                    }).await;
+                    if let Some((channel, events, snapshot)) = sub {
+                        event_lines = crate::hc::EventLines::new(&snapshot);
+                        subscription = Some((channel, events));
+                        refresh = true;
+                        terminals = true;
+                    }
+                    machines
+                } else {
+                    None
+                };
+
+                let watching = subscription.is_some();
                 let working = watching && event_lines.local_agents_working(Instant::now());
+                let working_changed = working != prev_working;
+                prev_working = working;
+                if !refresh && !terminals && !working_changed && machines.is_none() && !closed && !ask_machines {
+                    continue;
+                }
+                let listed = terminals.then(|| event_lines.live());
                 if this.update_in(cx, |this, window, cx| {
                     if generation != this.core_generation { return; }
                     this.documents_watching = watching;
@@ -782,12 +1016,14 @@ impl AppWindow {
                     let changed = this.documents_updated(machines, vec![], window, cx);
                     match listed {
                         Some(v) => this.terminals_listed(v, window, cx),
-                        None => this.tend_terminals(false, window, cx),
+                        None if ask_machines => this.tend_terminals(false, window, cx),
+                        None => {}
                     }
                     if changed { this.sync(window, cx); }
-                    this.flush_documents(refresh, window, cx);
+                    if refresh || changed {
+                        this.flush_documents(refresh, window, cx);
+                    }
                 }).is_err() { break; }
-                cx.background_executor().timer(Duration::from_millis(500)).await;
             }
         }));
         w._tasks.push(cx.spawn_in(window, async move |this, cx| {
@@ -811,6 +1047,7 @@ impl AppWindow {
         }));
         Self::note_core(&w.core);
         w.sync(window, cx);
+        w.flush_documents(false, window, cx);
         // The first time the app opens: the frame's welcome (it sets
         // "frame.welcomed" when you start or skip).
         cx.defer_in(window, |this, window, cx| this.open_kept_windows(window, cx));
@@ -889,6 +1126,7 @@ impl AppWindow {
         tracing::info!("reconnected to the core");
         self.core_generation += 1;
         self.documents_watching = false;
+        self.documents_dirty = true;
         self.awake.set_working(false);
         for (machine, slot) in &mut self.documents {
             slot.available = false;
@@ -899,6 +1137,7 @@ impl AppWindow {
         }
         Self::note_core(&core);
         self.core = core.clone();
+        let _ = self.core_wake.try_send(());
         self.publish(cx);
         for t in self.terms.values() {
             t.view.update(cx, |v, cx| v.reattach(core.clone(), cx));
@@ -946,6 +1185,10 @@ impl AppWindow {
     }
 
     fn reload_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_config_inner(true, window, cx);
+    }
+
+    fn reload_config_inner(&mut self, apply_look: bool, window: &mut Window, cx: &mut Context<Self>) {
         let s_time = mtime(&settings::path());
         if s_time.is_none() || s_time != self.watched.settings {
             let loaded = settings::load_person();
@@ -958,7 +1201,9 @@ impl AppWindow {
                 Err(e) => self.report("settings", &e),
             }
             self.watched.settings = mtime(&settings::path());
-            self.apply_look(window, cx);
+            if apply_look {
+                self.apply_look(window, cx);
+            }
         }
         let k_time = mtime(&crate::keys::path());
         if k_time.is_none() || k_time != self.watched.keys {
@@ -1031,6 +1276,7 @@ impl AppWindow {
         }
         state.apply(&mut chrome);
         self.chrome = chrome;
+        self.last_saved_chrome = None;
         self.written_state.clear();
         if self.layout_file_ok {
             self.write_state(&state);
@@ -1109,6 +1355,7 @@ impl AppWindow {
                 };
                 self.file_chrome = n.clone();
                 self.chrome = n;
+                self.last_saved_chrome = None;
                 state.apply(&mut self.chrome);
                 self.write_state(&state);
                 let _ = std::fs::remove_file(file("layout.error"));
@@ -1144,26 +1391,30 @@ impl AppWindow {
         if QUITTING.load(std::sync::atomic::Ordering::SeqCst) {
             return;
         }
+        self.documents_dirty = true;
         self.note_pane_folders();
-        let state = layout_sync::State::between(&self.file_chrome, &self.chrome);
-        if self.layout_file_ok {
-            self.write_state(&state);
-        }
-        let edited = layout_sync::without_clicks(&self.file_chrome, &self.chrome);
-        if edited != self.file_chrome && self.layout_file_ok && !shipped_layouts().contains(&self.layout_name.as_str()) {
-            let path = layout_path(&self.layout_name);
-            // Someone (an agent) changed the file since we read it: theirs
-            // wins; the watcher loads it next.
-            let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
-            if !self.written_layout.is_empty() && on_disk != self.written_layout {
-                tracing::info!("layouts/{}.json changed meanwhile: not overwritten", self.layout_name);
-            } else {
-                let layout = layout_sync::text_of(&edited);
-                if write_atomic(&path, &layout) {
-                    self.written_layout = layout;
-                    self.file_chrome = edited;
+        if self.last_saved_chrome.as_ref() != Some(&self.chrome) {
+            let state = layout_sync::State::between(&self.file_chrome, &self.chrome);
+            if self.layout_file_ok {
+                self.write_state(&state);
+            }
+            let edited = layout_sync::without_clicks(&self.file_chrome, &self.chrome);
+            if edited != self.file_chrome && self.layout_file_ok && !shipped_layouts().contains(&self.layout_name.as_str()) {
+                let path = layout_path(&self.layout_name);
+                // Someone (an agent) changed the file since we read it: theirs
+                // wins; the watcher loads it next.
+                let on_disk = std::fs::read_to_string(&path).unwrap_or_default();
+                if !self.written_layout.is_empty() && on_disk != self.written_layout {
+                    tracing::info!("layouts/{}.json changed meanwhile: not overwritten", self.layout_name);
+                } else {
+                    let layout = layout_sync::text_of(&edited);
+                    if write_atomic(&path, &layout) {
+                        self.written_layout = layout;
+                        self.file_chrome = edited;
+                    }
                 }
             }
+            self.last_saved_chrome = Some(self.chrome.clone());
         }
         self.save_view();
     }
@@ -1686,6 +1937,19 @@ impl AppWindow {
         }
     }
 
+    fn refresh_shared_readers(&self, key: &str, cx: &mut Context<Self>) {
+        let _span = crate::bench::span("ui:refresh_mods");
+        if let Some(runtime) = &self.runtime {
+            for c in self.copies.values() {
+                if let Some(root) = &c.root
+                    && mods::reads_shared(c.id, key)
+                {
+                    let _ = runtime.refresh(root, cx);
+                }
+            }
+        }
+    }
+
     /// The copies that have read any of `parts` (`mods::part`) build again; the
     /// others can't show the change, and a build runs the copy's whole script.
     fn refresh_readers(&self, parts: u16, cx: &mut Context<Self>) {
@@ -1844,18 +2108,26 @@ impl AppWindow {
     }
 
     fn flush_documents(&mut self, refresh: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let _span = crate::bench::span("ui:flush_documents");
         if self.draining || !self.documents_watching { return; }
+        if !refresh && !self.documents_dirty && self.documents.values().all(|s| s.available && !s.dirty) {
+            return;
+        }
+        let _span = crate::bench::span("ui:flush_documents");
         let generation = self.core_generation;
+        let mut all_settled = self.drag.is_none();
         for (machine, slot) in &mut self.documents {
             slot.dirty |= refresh;
-            if !slot.ready() { continue; }
+            if !slot.ready() {
+                all_settled = false;
+                continue;
+            }
             let doc = crate::mirror::Document::capture(&self.model, (!machine.is_empty()).then_some(machine.as_str()));
             let write = (self.drag.is_none() && slot.available && slot.document.as_ref() != Some(&doc)).then_some(doc);
             if write.is_none() && slot.available && !slot.dirty { continue; }
             let (tx, rx) = std::sync::mpsc::channel();
             slot.pending = Some(rx);
             slot.dirty = false;
+            all_settled = false;
             let work = crate::mirror_sync::Work { machine: machine.clone(), version: slot.version, write };
             let core = self.core.clone();
             // Quit can block the foreground before the continuation gets a turn.
@@ -1870,9 +2142,16 @@ impl AppWindow {
                     if generation != this.core_generation || this.draining { return; }
                     let result = this.documents.get_mut(&machine).and_then(|s| s.pending.take()).and_then(|rx| rx.try_recv().ok());
                     if let Some(result) = result
-                        && this.documents_updated(None, vec![(machine, result)], window, cx) { this.sync(window, cx); }
+                        && this.documents_updated(None, vec![(machine, result)], window, cx)
+                    {
+                        this.sync(window, cx);
+                    }
+                    this.flush_documents(false, window, cx);
                 });
             }).detach();
+        }
+        if all_settled {
+            self.documents_dirty = false;
         }
     }
 
@@ -2014,6 +2293,7 @@ impl AppWindow {
             changed |= before != self.model.spaces.len();
         }
         if !listing || changed || shown(&self.documents) != was {
+            self.documents_dirty = true;
             self.publish(cx);
             cx.notify();
         }
@@ -2038,6 +2318,10 @@ impl AppWindow {
     }
 
     fn terminals_listed(&mut self, v: Value, window: &mut Window, cx: &mut Context<Self>) {
+        self.terminals_listed_inner(v, true, window, cx);
+    }
+
+    fn terminals_listed_inner(&mut self, v: Value, allow_sync: bool, window: &mut Window, cx: &mut Context<Self>) {
         let mut list = v.get("terminals").cloned().unwrap_or(Value::Array(vec![]));
         let mut live = HashMap::new();
         let mut relabel = Vec::new();
@@ -2056,6 +2340,11 @@ impl AppWindow {
                 obj.insert("title".into(), title.into());
             }
             if let Some(a) = obj.get("address").and_then(Value::as_str) {
+                if !self.written_where.contains_key(a)
+                    && let Some(place) = obj.get("labels").and_then(|l| l.get("where")).and_then(Value::as_str)
+                {
+                    self.written_where.insert(a.to_owned(), place.to_owned());
+                }
                 live.insert(a.to_owned(), Value::Object(obj.clone()));
             }
         }
@@ -2075,7 +2364,7 @@ impl AppWindow {
         self.closing_terminals.retain(|addr, completed| !*completed || self.live.contains_key(addr));
         // A new sub-agent changes only this list; mods that show teams need to redraw.
         let terminals_changed = mods::publish_terminals(list);
-        self.tend_terminals(true, window, cx);
+        self.tend_terminals_inner(true, allow_sync, window, cx);
         if terminals_changed {
             self.refresh_readers(mods::part::TERMINALS, cx);
         }
@@ -2086,6 +2375,10 @@ impl AppWindow {
     /// finished agent you're looking at is no longer news), their folders, their
     /// streams. `listed`: the list itself changed.
     fn tend_terminals(&mut self, listed: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.tend_terminals_inner(listed, true, window, cx);
+    }
+
+    fn tend_terminals_inner(&mut self, listed: bool, allow_sync: bool, window: &mut Window, cx: &mut Context<Self>) {
         let _span = crate::bench::span("ui:tend_terminals");
         // Place newly labeled terminals first: one that is blocked on its first
         // listing is ours, and must ring.
@@ -2117,7 +2410,7 @@ impl AppWindow {
             self.tell_term(&t.view, &t.address, cx);
         }
         self.listed_once = true;
-        if changed {
+        if allow_sync && changed {
             self.sync(window, cx);
         } else if listed {
             self.publish(cx);
@@ -3384,6 +3677,7 @@ impl AppWindow {
                 }
                 let state = layout_sync::State::between(&self.file_chrome, &n);
                 self.chrome = self.file_chrome.clone();
+                self.last_saved_chrome = None;
                 state.apply(&mut self.chrome);
                 self.apply_look(window, cx);
             }
@@ -3399,6 +3693,7 @@ impl AppWindow {
                     self.layout_file_ok = true;
                     self.file_chrome = n.clone();
                     self.chrome = n;
+                    self.last_saved_chrome = None;
                     self.write_state(&layout_sync::State::default());
                     self.apply_look(window, cx);
                 }
@@ -3864,9 +4159,14 @@ impl AppWindow {
                 let _ = reply.try_send(found);
             }
             Request::CloseOverlay { id } => self.close_overlay(&id, window, cx),
-            Request::Refresh => {
-                self.read_awake_mode(window, cx);
-                self.refresh_mods(cx);
+            Request::Refresh(key) => {
+                if key.is_none() || key.as_deref() == Some(crate::awake::MODE_KEY) {
+                    self.read_awake_mode(window, cx);
+                }
+                match key.as_deref() {
+                    Some(k) => self.refresh_shared_readers(k, cx),
+                    None => self.refresh_mods(cx),
+                }
             }
             Request::Control { cmd, reply } => match cmd.get("do").and_then(Value::as_str) {
                 Some(name) => {
@@ -3991,29 +4291,29 @@ impl AppWindow {
             cx.notify();
         }
         // The settings screen shows versions and progress: redraw mods when they move.
-        let status = {
-            let _span = crate::bench::span("ui:update_status");
-            crate::update::status().to_string()
-        };
-        if status != self.update_status {
-            self.update_status = status;
+        let status_gen = crate::update::status_generation();
+        if status_gen != self.update_status_gen {
+            self.update_status_gen = status_gen;
             self.refresh_mods(cx);
         }
-        if let Some(r) = &self.runtime {
+        if crate::bench::events_on()
+            && let Some(r) = &self.runtime
+        {
             crate::bench::note_mods(&r.read_metrics());
         }
         // With file events the disk is only checked now and then, in case one
         // was missed.
-        self.polls += 1;
-        if self.polls.is_multiple_of(25) {
+        let now = Instant::now();
+        let periodic = now.saturating_duration_since(self.last_disk_poll) >= Duration::from_secs(10);
+        if periodic {
+            self.last_disk_poll = now;
             self.observe();
         }
-        let disk = self.file_events.is_none() || self.polls.is_multiple_of(25);
+        let disk = self.file_events.is_none() || periodic;
         if disk {
             self.reload_config(window, cx);
             self.check_layout_file(window, cx);
         }
-        let now = Instant::now();
         let expired: Vec<String> = self.overlays.iter().filter(|o| o.expires.is_some_and(|e| e <= now)).map(|o| o.id.clone()).collect();
         for id in expired {
             self.close_overlay(&id, window, cx);
@@ -4036,9 +4336,16 @@ impl AppWindow {
     /// Files people or agents edited: apply what they change. `folders`: the
     /// mod folders as read after the change (with mod files among `changed`).
     fn files_changed(&mut self, changed: Vec<std::path::PathBuf>, folders: Option<(u64, Vec<Found>)>, window: &mut Window, cx: &mut Context<Self>) {
+        gpui_shell::invalidate_asset_cache();
         let top = |p: &std::path::PathBuf| p.components().next().and_then(|c| c.as_os_str().to_str().map(str::to_owned)).unwrap_or_default();
+        if changed.iter().any(|p| matches!(top(p).as_str(), "fonts" | "mods")) {
+            settings::mark_home_fonts_dirty();
+        }
         if changed.iter().any(|p| matches!(top(p).as_str(), "settings.json" | "keys.json" | "programs.json" | "themes")) {
             self.reload_config(window, cx);
+        }
+        if changed.iter().any(|p| top(p) == "fonts") {
+            self.apply_look(window, cx);
         }
         if changed.iter().any(|p| top(p) == "layouts") {
             self.check_layout_file(window, cx);
@@ -4810,12 +5117,46 @@ fn recheck(last: Option<&FolderCheck>, cwd: &str, busy: bool, active: bool) -> b
 /// saved layout stays as it was.
 pub static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+fn local_folder_info(cwd: &str) -> Option<(model::FolderInfo, bool)> {
+    let start = std::path::Path::new(cwd);
+    if !start.is_dir() {
+        return None;
+    }
+    let mut cur = Some(start);
+    while let Some(dir) = cur {
+        let git = dir.join(".git");
+        if git.is_dir() {
+            let head = std::fs::read_to_string(git.join("HEAD")).ok()?;
+            let head = head.trim();
+            let branch = if let Some(b) = head.strip_prefix("ref: refs/heads/") {
+                Some(b.to_owned())
+            } else if head.len() >= 7 && head.bytes().all(|b| b.is_ascii_hexdigit()) {
+                None
+            } else {
+                return None;
+            };
+            let top = dir.to_string_lossy().replace('\\', "/");
+            return Some((model::FolderInfo { top, branch }, true));
+        }
+        if git.is_file() {
+            return None;
+        }
+        cur = dir.parent();
+    }
+    Some((model::FolderInfo { top: cwd.into(), branch: None }, false))
+}
+
 /// The repo a folder is in (a worktree counts as its main checkout's), else the
 /// folder itself, and the branch; and whether it is a repo (or git couldn't say).
 fn folder_info(cwd: &str, home: &str, on: Option<&str>) -> (model::FolderInfo, bool) {
     let none = model::FolderInfo { top: cwd.into(), branch: None };
     if on.is_none() && cwd == home {
         return (none, false);
+    }
+    if on.is_none()
+        && let Some(fast) = local_folder_info(cwd)
+    {
+        return fast;
     }
     let args = ["-C", cwd, "rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"].map(str::to_owned);
     let ran = match on {

@@ -50,7 +50,7 @@ fn watched(rel: &Path) -> bool {
     let first = parts.next().and_then(|c| c.as_os_str().to_str()).unwrap_or_default();
     match first {
         "mods" => mod_file_counts(parts),
-        "layouts" | "themes" => true,
+        "layouts" | "themes" | "fonts" => true,
         "settings.json" | "keys.json" | "programs.json" => parts.next().is_none(),
         _ => false,
     }
@@ -80,17 +80,55 @@ struct Folder {
     _watcher: notify::RecommendedWatcher,
     waiters: Vec<async_channel::Sender<Vec<String>>>,
     pending: Vec<String>,
-    flushing: bool,
+    pending_set: std::collections::HashSet<String>,
+    flush_at: Option<std::time::Instant>,
 }
 
-static FOLDERS: OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, Folder>>> = OnceLock::new();
+static FOLDERS: OnceLock<(std::sync::Mutex<std::collections::HashMap<PathBuf, Folder>>, std::sync::Condvar)> = OnceLock::new();
 /// Changes are batched this long (an editor's save is several events).
 const BATCH: std::time::Duration = std::time::Duration::from_millis(150);
 /// At most this many folders watched for mods at once.
 const MAX_FOLDERS: usize = 64;
 
-fn folders() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, Folder>> {
-    FOLDERS.get_or_init(Default::default)
+fn folders() -> &'static (std::sync::Mutex<std::collections::HashMap<PathBuf, Folder>>, std::sync::Condvar) {
+    FOLDERS.get_or_init(|| {
+        let _ = std::thread::Builder::new().name("watch-debounce".into()).spawn(|| {
+            loop {
+                let (lock, cv) = folders();
+                let mut all = lock.lock().unwrap();
+                let now = std::time::Instant::now();
+                let mut next: Option<std::time::Instant> = None;
+                for f in all.values_mut() {
+                    if let Some(at) = f.flush_at {
+                        if at <= now {
+                            f.flush_at = None;
+                            if !f.waiters.is_empty() {
+                                f.pending_set.clear();
+                                let batch = std::mem::take(&mut f.pending);
+                                for w in f.waiters.drain(..) {
+                                    let _ = w.try_send(batch.clone());
+                                }
+                            }
+                        } else {
+                            next = Some(next.map_or(at, |n| n.min(at)));
+                        }
+                    }
+                }
+                match next {
+                    None => {
+                        drop(cv.wait(all).unwrap());
+                    }
+                    Some(at) => {
+                        let wait = at.saturating_duration_since(std::time::Instant::now());
+                        if !wait.is_zero() {
+                            drop(cv.wait_timeout(all, wait).unwrap());
+                        }
+                    }
+                }
+            }
+        });
+        (std::sync::Mutex::new(std::collections::HashMap::new()), std::sync::Condvar::new())
+    })
 }
 
 /// The next changes under `path` (recursive), as absolute paths: at once if
@@ -98,15 +136,26 @@ fn folders() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, Fol
 pub async fn next_change(path: String) -> Result<Vec<String>, String> {
     let root = Path::new(&path).canonicalize().map_err(|e| format!("{path}: {e}"))?;
     let rx = {
-        let mut all = folders().lock().unwrap();
+        let (lock, _) = folders();
+        let mut all = lock.lock().unwrap();
         if !all.contains_key(&root) {
             if all.len() >= MAX_FOLDERS {
                 return Err(format!("already watching {MAX_FOLDERS} folders"));
             }
-            all.insert(root.clone(), Folder { _watcher: start_folder(&root)?, waiters: Vec::new(), pending: Vec::new(), flushing: false });
+            all.insert(
+                root.clone(),
+                Folder {
+                    _watcher: start_folder(&root)?,
+                    waiters: Vec::new(),
+                    pending: Vec::new(),
+                    pending_set: std::collections::HashSet::new(),
+                    flush_at: None,
+                },
+            );
         }
         let f = all.get_mut(&root).unwrap();
-        if !f.pending.is_empty() && !f.flushing {
+        if !f.pending.is_empty() && f.flush_at.is_none() {
+            f.pending_set.clear();
             return Ok(std::mem::take(&mut f.pending));
         }
         let (tx, rx) = async_channel::bounded(1);
@@ -123,30 +172,18 @@ fn start_folder(root: &Path) -> Result<notify::RecommendedWatcher, String> {
         if matches!(event.kind, notify::EventKind::Access(_)) {
             return;
         }
-        let mut all = folders().lock().unwrap();
+        let (lock, cv) = folders();
+        let mut all = lock.lock().unwrap();
         let Some(f) = all.get_mut(&key) else { return };
         for p in event.paths {
             let p = p.to_string_lossy().into_owned();
-            if !f.pending.contains(&p) {
+            if f.pending_set.insert(p.clone()) {
                 f.pending.push(p);
             }
         }
-        if !f.flushing {
-            f.flushing = true;
-            let key = key.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(BATCH);
-                let mut all = folders().lock().unwrap();
-                let Some(f) = all.get_mut(&key) else { return };
-                f.flushing = false;
-                if f.waiters.is_empty() {
-                    return;
-                }
-                let batch = std::mem::take(&mut f.pending);
-                for w in f.waiters.drain(..) {
-                    let _ = w.try_send(batch.clone());
-                }
-            });
+        if f.flush_at.is_none() {
+            f.flush_at = Some(std::time::Instant::now() + BATCH);
+            cv.notify_one();
         }
     })
     .map_err(|e| format!("cannot watch: {e}"))?;

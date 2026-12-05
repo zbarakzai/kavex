@@ -36,6 +36,8 @@ struct WgpuAtlasTextures {
     storage: WgpuAtlasStorage,
     pending_uploads: Vec<PendingUpload>,
     next_texture_generation: u64,
+    // HERDR: pool unreferenced Polychrome textures to avoid per-frame GPU reallocations.
+    recycled_polychrome: Vec<WgpuAtlasTexture>,
 }
 
 pub struct WgpuTextureInfo {
@@ -59,6 +61,7 @@ impl WgpuAtlas {
             storage: WgpuAtlasStorage::default(),
             pending_uploads: Vec::new(),
             next_texture_generation: 0,
+            recycled_polychrome: Vec::new(),
         })))
     }
 
@@ -94,6 +97,7 @@ impl WgpuAtlas {
         self.0.lock().clear(|textures| {
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
+            textures.recycled_polychrome.clear();
         });
     }
 
@@ -106,6 +110,7 @@ impl WgpuAtlas {
             textures.color_texture_format = context.color_texture_format();
             textures.storage = WgpuAtlasStorage::default();
             textures.pending_uploads.clear();
+            textures.recycled_polychrome.clear();
         });
     }
 }
@@ -151,6 +156,13 @@ impl AtlasBackend for WgpuAtlasTextures {
                 self.storage[id.kind]
                     .free_list
                     .push(texture.id.index as usize);
+                // HERDR: retain up to 4 unreferenced Polychrome textures for reuse.
+                if id.kind == AtlasTextureKind::Polychrome {
+                    if self.recycled_polychrome.len() >= 4 {
+                        self.recycled_polychrome.remove(0);
+                    }
+                    self.recycled_polychrome.push(texture);
+                }
             } else {
                 *texture_slot = Some(texture);
             }
@@ -200,6 +212,43 @@ impl WgpuAtlasTextures {
             AtlasTextureKind::Monochrome => wgpu::TextureFormat::R8Unorm,
             AtlasTextureKind::Subpixel | AtlasTextureKind::Polychrome => self.color_texture_format,
         };
+        // HERDR: reuse a pooled Polychrome texture of the exact same size and format.
+        if kind == AtlasTextureKind::Polychrome {
+            let target_size = device_size_to_etagere(size);
+            if let Some(pos) = self
+                .recycled_polychrome
+                .iter()
+                .position(|t| t.format == format && t.allocator.size() == target_size)
+            {
+                let mut atlas_texture = self.recycled_polychrome.swap_remove(pos);
+                let texture_list = &mut self.storage[kind];
+                let index = texture_list.free_list.pop();
+                let generation = self.next_texture_generation;
+                self.next_texture_generation = self.next_texture_generation.wrapping_add(1);
+                atlas_texture.id = AtlasTextureId {
+                    index: index.unwrap_or(texture_list.textures.len()) as u32,
+                    kind,
+                };
+                atlas_texture.generation = generation;
+                atlas_texture.allocator.clear();
+                atlas_texture.live_atlas_keys = 0;
+                return if let Some(ix) = index {
+                    texture_list.textures[ix] = Some(atlas_texture);
+                    texture_list
+                        .textures
+                        .get_mut(ix)
+                        .and_then(|t| t.as_mut())
+                        .expect("texture must exist")
+                } else {
+                    texture_list.textures.push(Some(atlas_texture));
+                    texture_list
+                        .textures
+                        .last_mut()
+                        .and_then(|t| t.as_mut())
+                        .expect("texture must exist")
+                };
+            }
+        }
 
         let texture = self.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("atlas"),

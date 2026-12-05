@@ -35,9 +35,25 @@ fn defaults() -> BTreeMap<String, BTreeMap<String, String>> {
     serde_json::from_str(DEFAULTS).expect("defaults/keys.json is valid")
 }
 
+struct CachedListing {
+    path: std::path::PathBuf,
+    modified: Option<std::time::SystemTime>,
+    items: Vec<(String, String, String)>,
+}
+
+static LISTING_CACHE: std::sync::Mutex<Option<CachedListing>> = std::sync::Mutex::new(None);
+
 /// Every binding as `(section, keys, action)`, for the keybind help.
 pub fn listing() -> Vec<(String, String, String)> {
-    let text = std::fs::read_to_string(path()).unwrap_or_default();
+    let p = path();
+    let modified = std::fs::metadata(&p).ok().and_then(|m| m.modified().ok());
+    if let Some(cached) = LISTING_CACHE.lock().unwrap().as_ref()
+        && cached.path == p
+        && cached.modified == modified
+    {
+        return cached.items.clone();
+    }
+    let text = std::fs::read_to_string(&p).unwrap_or_default();
     let sections: BTreeMap<String, BTreeMap<String, String>> = serde_json::from_str(&text).unwrap_or_else(|_| defaults());
     let mut out = Vec::new();
     for (s, keys) in sections {
@@ -49,6 +65,7 @@ pub fn listing() -> Vec<(String, String, String)> {
         }
     }
     out.push(("global".into(), ESCAPE_HATCH.into(), "app.reset".into()));
+    *LISTING_CACHE.lock().unwrap() = Some(CachedListing { path: p, modified, items: out.clone() });
     out
 }
 
@@ -109,6 +126,7 @@ fn valid_action(action: &str) -> bool {
 
 /// Reads keys.json (writing the defaults if it's missing) into bindings, or says what's wrong.
 pub fn load() -> Result<Vec<KeyBinding>, String> {
+    *LISTING_CACHE.lock().unwrap() = None;
     let p = path();
     if !p.exists() {
         let _ = std::fs::write(&p, DEFAULTS);

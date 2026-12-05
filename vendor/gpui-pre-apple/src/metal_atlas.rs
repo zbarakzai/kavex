@@ -18,6 +18,7 @@ impl MetalAtlas {
             supports_shared_storage,
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
+            recycled_polychrome: Vec::new(),
         })))
     }
 
@@ -35,6 +36,8 @@ struct MetalAtlasTextures {
     supports_shared_storage: bool,
     monochrome_textures: AtlasTextureList<MetalAtlasTexture>,
     polychrome_textures: AtlasTextureList<MetalAtlasTexture>,
+    // HERDR: pool unreferenced Polychrome textures to avoid per-frame Metal reallocations.
+    recycled_polychrome: Vec<MetalAtlasTexture>,
 }
 
 impl PlatformAtlas for MetalAtlas {
@@ -88,6 +91,13 @@ impl AtlasBackend for MetalAtlasTextures {
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
                 textures.free_list.push(id.index as usize);
+                // HERDR: retain up to 4 unreferenced Polychrome textures for reuse.
+                if id.kind == AtlasTextureKind::Polychrome {
+                    if self.recycled_polychrome.len() >= 4 {
+                        self.recycled_polychrome.remove(0);
+                    }
+                    self.recycled_polychrome.push(texture);
+                }
             } else {
                 *texture_slot = Some(texture);
             }
@@ -136,6 +146,34 @@ impl MetalAtlasTextures {
             height: DevicePixels(16384),
         };
         let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        // HERDR: reuse a pooled Polychrome texture of the exact same size if available.
+        if kind == AtlasTextureKind::Polychrome {
+            let target_size = size_to_etagere(size);
+            if let Some(pos) = self
+                .recycled_polychrome
+                .iter()
+                .position(|t| t.allocator.size() == target_size)
+            {
+                let mut atlas_texture = self.recycled_polychrome.swap_remove(pos);
+                let index = self.polychrome_textures.free_list.pop();
+                atlas_texture.id = AtlasTextureId {
+                    index: index.unwrap_or(self.polychrome_textures.textures.len()) as u32,
+                    kind,
+                };
+                atlas_texture.allocator.clear();
+                atlas_texture.live_atlas_keys = 0;
+                return if let Some(ix) = index {
+                    self.polychrome_textures.textures[ix] = Some(atlas_texture);
+                    self.polychrome_textures.textures.get_mut(ix)
+                } else {
+                    self.polychrome_textures.textures.push(Some(atlas_texture));
+                    self.polychrome_textures.textures.last_mut()
+                }
+                .unwrap()
+                .as_mut()
+                .unwrap();
+            }
+        }
         let texture_descriptor = metal::TextureDescriptor::new();
         texture_descriptor.set_width(size.width.into());
         texture_descriptor.set_height(size.height.into());

@@ -252,6 +252,7 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
         recent: AtomicU64::new(0),
         viewport: Mutex::new(None),
         emulation: Mutex::new(Value::Null),
+        emulation_state: Mutex::new(EmulationState::default()),
         emulation_layout: Mutex::new(None),
         ruler_guides: Mutex::new(surface::RulerGuides::default()),
         events: async_channel::bounded(64),
@@ -260,6 +261,7 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
             open: AtomicBool::new(false),
             epoch: AtomicU64::new(0),
             viewport: Mutex::new(None),
+            sent_viewport: Mutex::new(None),
             frames: async_channel::bounded(1),
         },
         state: Mutex::new(Value::Null),
@@ -473,6 +475,37 @@ struct Rect {
     height: f32,
 }
 
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct EmulationState {
+    pub(super) enabled: bool,
+    pub(super) size: Option<(u32, u32)>,
+    pub(super) scale: Option<f32>,
+    pub(super) rulers: bool,
+    pub(super) touch: bool,
+}
+
+impl EmulationState {
+    fn from_value(v: &Value) -> Self {
+        let enabled = v["enabled"] == true;
+        let size = if enabled {
+            v["width"]
+                .as_u64()
+                .zip(v["height"].as_u64())
+                .map(|(w, h)| (w as u32, h as u32))
+        } else {
+            None
+        };
+        let scale = v["scale"].as_f64().map(|value| value as f32);
+        Self {
+            enabled,
+            size,
+            scale,
+            rulers: size.is_some() && v["rulers"] == true,
+            touch: size.is_some() && v["touch"] == true,
+        }
+    }
+}
+
 struct Session {
     key: String,
     copy: u64,
@@ -483,6 +516,7 @@ struct Session {
     generation: AtomicU64,
     viewport: Mutex<Option<Viewport>>,
     emulation: Mutex<Value>,
+    emulation_state: Mutex<EmulationState>,
     emulation_layout: Mutex<Option<(Viewport, Rect)>>,
     ruler_guides: Mutex<surface::RulerGuides>,
     events: (async_channel::Sender<Value>, async_channel::Receiver<Value>),
@@ -500,6 +534,7 @@ struct Dock {
     open: AtomicBool,
     epoch: AtomicU64,
     viewport: Mutex<Option<Viewport>>,
+    sent_viewport: Mutex<Option<Viewport>>,
     frames: (
         async_channel::Sender<FrameUpdate>,
         async_channel::Receiver<FrameUpdate>,
@@ -543,24 +578,26 @@ impl Session {
                 self.touched();
             }
             if method == "devtoolsOpen" {
-                // Pass the window's known display scale so DevTools opens at
-                // native HiDPI on its very first frame instead of restarting
-                // the screencast when the mounted surface reports its scale.
-                if let Some(scale) = self
-                    .dock
-                    .viewport
-                    .lock()
-                    .unwrap()
+                // Pass the known dock viewport and display scale so DevTools
+                // opens at the right size and native HiDPI on its first frame
+                // without a redundant devtoolsResize round-trip.
+                let dock_vp = *self.dock.viewport.lock().unwrap();
+                let scale = dock_vp
                     .or_else(|| *self.viewport.lock().unwrap())
-                    .map(|vp| vp.scale)
-                {
+                    .map(|vp| vp.scale);
+                if dock_vp.is_some() || scale.is_some() {
                     if !params.is_object() {
                         params = json!({});
                     }
-                    if let Some(obj) = params.as_object_mut()
-                        && !obj.contains_key("scale")
-                    {
-                        obj.insert("scale".into(), json!(scale));
+                    if let Some(obj) = params.as_object_mut() {
+                        if let Some(vp) = dock_vp {
+                            obj.entry("width").or_insert_with(|| json!(vp.width));
+                            obj.entry("height").or_insert_with(|| json!(vp.height));
+                            *self.dock.sent_viewport.lock().unwrap() = Some(vp);
+                        }
+                        if let Some(scale) = scale {
+                            obj.entry("scale").or_insert_with(|| json!(scale));
+                        }
                     }
                 }
             }
@@ -660,6 +697,7 @@ impl Session {
     }
 
     fn send_dock_viewport(&self, service: &Service, viewport: Viewport) {
+        *self.dock.sent_viewport.lock().unwrap() = Some(viewport);
         let _ = service.send(
             &self.key,
             "devtoolsResize",
@@ -710,11 +748,13 @@ impl Session {
             self.dock.open.store(open, Relaxed);
             if open {
                 if let Some(viewport) = *self.dock.viewport.lock().unwrap()
+                    && *self.dock.sent_viewport.lock().unwrap() != Some(viewport)
                     && let Some(service) = self.connected()
                 {
                     self.send_dock_viewport(&service, viewport);
                 }
             } else {
+                *self.dock.sent_viewport.lock().unwrap() = None;
                 let _ = self.dock.frames.0.force_send(FrameUpdate::Clear);
             }
         }
@@ -729,6 +769,7 @@ impl Session {
                     self.highlight.lock().unwrap().apply(&json!({"kind":"leave"}), true);
                     *self.emulation_layout.lock().unwrap() = None;
                 }
+                *self.emulation_state.lock().unwrap() = EmulationState::from_value(&data);
                 *current = data;
                 let _ = self.frames.0.try_send(FrameUpdate::Redraw);
             }
@@ -756,6 +797,14 @@ impl Session {
                 return;
             }
             highlight.apply(&data, ready_to_inspect(&state));
+            // Hover and leave highlights are painted directly by the native
+            // surface; the Browser mod ignores them, so don't wake QuickJS.
+            if matches!(data["kind"].as_str(), Some("hover" | "leave")) {
+                drop(highlight);
+                drop(state);
+                let _ = self.frames.0.try_send(FrameUpdate::Redraw);
+                return;
+            }
         }
         if event == "annotations" {
             // Geometry changes are for the native overlay only. In particular,
@@ -904,11 +953,27 @@ fn try_coalesce_write(back: &mut QueuedWrite, next: &QueuedWrite) -> bool {
     }
 }
 
+const FRAME_POOL_MAX_BYTES: usize = 8 * 1024 * 1024;
+const FRAME_POOL_MAX_SLOTS: usize = 6;
+
+enum PendingPayload {
+    Json(Vec<u8>),
+    Binary { header_len: usize, raw: Vec<u8> },
+}
+
+impl PendingPayload {
+    fn into_buf(self) -> Vec<u8> {
+        match self {
+            Self::Json(raw) | Self::Binary { raw, .. } => raw,
+        }
+    }
+}
+
 struct PendingFrame {
     session: Arc<Session>,
     dock: bool,
     dock_epoch: u64,
-    raw: Vec<u8>,
+    payload: PendingPayload,
 }
 
 struct FrameDecodeState {
@@ -934,40 +999,57 @@ impl FrameDecoder {
             }),
             ready: Condvar::new(),
         });
-        let worker = decoder.clone();
-        std::thread::spawn(move || {
-            let mut b64_buf = Vec::new();
-            let mut scratch = Vec::new();
-            while let Some(pending) = worker.take_next() {
-                let current = |p: &PendingFrame| {
-                    p.session.shown.load(Relaxed)
-                        && (!p.dock
-                            || (p.session.dock.open.load(Relaxed)
-                                && p.session.dock.epoch.load(Relaxed) == p.dock_epoch))
-                };
-                if current(&pending)
-                    && let Some(decoded) =
-                        decode_frame_json(&pending.raw, &mut b64_buf, &mut scratch)
-                    && current(&pending)
-                {
-                    if pending.dock {
-                        let _ = pending
-                            .session
-                            .dock
-                            .frames
-                            .0
-                            .force_send(FrameUpdate::Image(decoded));
+        // Two worker threads let the page and DevTools dock decode in parallel.
+        for _ in 0..2 {
+            let worker = decoder.clone();
+            std::thread::spawn(move || {
+                let mut b64_buf = Vec::new();
+                let mut scratch = Vec::new();
+                while let Some(pending) = worker.take_next() {
+                    let current = |p: &PendingFrame| {
+                        p.session.shown.load(Relaxed)
+                            && (!p.dock
+                                || (p.session.dock.open.load(Relaxed)
+                                    && p.session.dock.epoch.load(Relaxed) == p.dock_epoch))
+                    };
+                    let decoded = if current(&pending) {
+                        match &pending.payload {
+                            PendingPayload::Json(raw) => {
+                                decode_frame_json(raw, &mut b64_buf, &mut scratch)
+                            }
+                            PendingPayload::Binary { header_len, raw } => {
+                                decode_frame_binary(
+                                    &raw[..*header_len],
+                                    &raw[*header_len..],
+                                    &mut scratch,
+                                )
+                            }
+                        }
                     } else {
-                        let _ = pending
-                            .session
-                            .frames
-                            .0
-                            .force_send(FrameUpdate::Image(decoded));
+                        None
+                    };
+                    if let Some(decoded) = decoded
+                        && current(&pending)
+                    {
+                        if pending.dock {
+                            let _ = pending
+                                .session
+                                .dock
+                                .frames
+                                .0
+                                .force_send(FrameUpdate::Image(decoded));
+                        } else {
+                            let _ = pending
+                                .session
+                                .frames
+                                .0
+                                .force_send(FrameUpdate::Image(decoded));
+                        }
                     }
+                    worker.recycle(pending.payload.into_buf());
                 }
-                worker.recycle(pending.raw);
-            }
-        });
+            });
+        }
         decoder
     }
 
@@ -981,17 +1063,17 @@ impl FrameDecoder {
     }
 
     fn recycle(&self, mut buf: Vec<u8>) {
-        if buf.capacity() == 0 || buf.capacity() > 2 * 1024 * 1024 {
+        if buf.capacity() == 0 || buf.capacity() > FRAME_POOL_MAX_BYTES {
             return;
         }
         buf.clear();
         let mut state = self.state.lock().unwrap();
-        if !state.closed && state.pool.len() < 4 {
+        if !state.closed && state.pool.len() < FRAME_POOL_MAX_SLOTS {
             state.pool.push(buf);
         }
     }
 
-    fn push(&self, session: Arc<Session>, dock: bool, raw: Vec<u8>) {
+    fn push(&self, session: Arc<Session>, dock: bool, payload: PendingPayload) {
         let dock_epoch = session.dock.epoch.load(Relaxed);
         let mut state = self.state.lock().unwrap();
         if state.closed {
@@ -1004,13 +1086,14 @@ impl FrameDecoder {
                 session,
                 dock,
                 dock_epoch,
-                raw,
+                payload,
             },
         );
-        if let Some(mut old) = replaced {
-            if old.raw.capacity() <= 2 * 1024 * 1024 && state.pool.len() < 4 {
-                old.raw.clear();
-                state.pool.push(old.raw);
+        if let Some(old) = replaced {
+            let mut buf = old.payload.into_buf();
+            if buf.capacity() <= FRAME_POOL_MAX_BYTES && state.pool.len() < FRAME_POOL_MAX_SLOTS {
+                buf.clear();
+                state.pool.push(buf);
             }
         } else {
             state.order.push_back(key);
@@ -1109,9 +1192,43 @@ impl Service {
         });
         let receiver = service.clone();
         std::thread::spawn(move || {
-            let mut reader = BufReader::with_capacity(64 * 1024, out);
+            let mut reader = BufReader::with_capacity(512 * 1024, out);
             let mut bytes = Vec::new();
             loop {
+                let first = match reader.fill_buf() {
+                    Ok(&[]) | Err(_) => break,
+                    Ok(buf) => buf[0],
+                };
+                if first == 0x01 {
+                    reader.consume(1);
+                    let mut lens = [0u8; 8];
+                    if reader.read_exact(&mut lens).is_err() {
+                        break;
+                    }
+                    let hdr_len = u32::from_le_bytes([lens[0], lens[1], lens[2], lens[3]]) as usize;
+                    let body_len = u32::from_le_bytes([lens[4], lens[5], lens[6], lens[7]]) as usize;
+                    let total = hdr_len.saturating_add(body_len);
+                    if hdr_len == 0 || hdr_len > 64 * 1024 || total as u64 > MAX_LINE {
+                        break;
+                    }
+                    bytes.clear();
+                    bytes.resize(total, 0);
+                    if reader.read_exact(&mut bytes).is_err() {
+                        break;
+                    }
+                    if let Some((dock, key)) = extract_frame_header(&bytes[..hdr_len])
+                        && let Some(session) =
+                            find(key).filter(|s| s.generation.load(Relaxed) == receiver.generation)
+                        && session.shown.load(Relaxed)
+                        && (!dock || session.dock.open.load(Relaxed))
+                    {
+                        let raw = std::mem::replace(&mut bytes, receiver.decoder.take_buffer());
+                        receiver
+                            .decoder
+                            .push(session, dock, PendingPayload::Binary { header_len: hdr_len, raw });
+                    }
+                    continue;
+                }
                 bytes.clear();
                 let Ok(size) = (&mut reader)
                     .take(MAX_LINE + 1)
@@ -1131,7 +1248,9 @@ impl Service {
                         && (!dock || session.dock.open.load(Relaxed))
                     {
                         let raw = std::mem::replace(&mut bytes, receiver.decoder.take_buffer());
-                        receiver.decoder.push(session, dock, raw);
+                        receiver
+                            .decoder
+                            .push(session, dock, PendingPayload::Json(raw));
                     }
                     continue;
                 }
@@ -1317,6 +1436,35 @@ struct FrameMessage<'a> {
     data: FramePayload<'a>,
 }
 
+#[derive(Deserialize)]
+struct BinaryFrameHeader<'a> {
+    width: u64,
+    height: u64,
+    #[serde(default)]
+    emulated: bool,
+    viewport: Option<FrameViewport>,
+    #[serde(rename = "visualScale")]
+    visual_scale: Option<f64>,
+    #[serde(default, borrow)]
+    format: Option<Cow<'a, str>>,
+}
+
+fn decode_frame_binary(header: &[u8], body: &[u8], scratch: &mut Vec<u8>) -> Option<Frame> {
+    let parsed: BinaryFrameHeader<'_> = serde_json::from_slice(header).ok()?;
+    let viewport = parsed.viewport.map(|vp| (vp.width, vp.height));
+    let is_jpeg = parsed.format.as_deref() == Some("jpeg");
+    build_frame_bytes(
+        parsed.width,
+        parsed.height,
+        parsed.emulated,
+        viewport,
+        body,
+        is_jpeg,
+        parsed.visual_scale,
+        scratch,
+    )
+}
+
 fn decode_frame_json(raw: &[u8], b64_buf: &mut Vec<u8>, scratch: &mut Vec<u8>) -> Option<Frame> {
     let parsed: FrameMessage<'_> = serde_json::from_slice(raw).ok()?;
     let data = parsed.data;
@@ -1369,6 +1517,33 @@ fn build_frame(
     b64_buf: &mut Vec<u8>,
     scratch: &mut Vec<u8>,
 ) -> Option<Frame> {
+    b64_buf.clear();
+    base64::engine::general_purpose::STANDARD
+        .decode_vec(png_base64, b64_buf)
+        .ok()?;
+    build_frame_bytes(
+        width,
+        height,
+        emulated,
+        viewport,
+        b64_buf,
+        false,
+        visual_scale,
+        scratch,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_frame_bytes(
+    width: u64,
+    height: u64,
+    emulated: bool,
+    viewport: Option<(u64, u64)>,
+    image_bytes: &[u8],
+    is_jpeg: bool,
+    visual_scale: Option<f64>,
+    scratch: &mut Vec<u8>,
+) -> Option<Frame> {
     let width = u32::try_from(width).ok()?;
     let height = u32::try_from(height).ok()?;
     if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
@@ -1390,11 +1565,11 @@ fn build_frame(
         // Older helpers sent CSS-sized images with no separate viewport.
         (width, height)
     };
-    b64_buf.clear();
-    base64::engine::general_purpose::STANDARD
-        .decode_vec(png_base64, b64_buf)
-        .ok()?;
-    let bgra = decode_png_to_bgra(b64_buf, width, height, scratch)?;
+    let bgra = if is_jpeg {
+        decode_jpeg_to_bgra(image_bytes, width, height)?
+    } else {
+        decode_png_to_bgra(image_bytes, width, height, scratch)?
+    };
     Some(Frame {
         image: Arc::new(gpui::RenderImage::new(smallvec::smallvec![
             image::Frame::new(bgra),
@@ -1405,6 +1580,18 @@ fn build_frame(
             .filter(|scale| (0.01..=100.).contains(scale))
             .map_or(1., |scale| scale as f32),
     })
+}
+
+fn decode_jpeg_to_bgra(jpeg_bytes: &[u8], width: u32, height: u32) -> Option<image::RgbaImage> {
+    let img = image::load_from_memory_with_format(jpeg_bytes, image::ImageFormat::Jpeg).ok()?;
+    if img.width() != width || img.height() != height {
+        return None;
+    }
+    let mut rgba = img.into_rgba8();
+    for px in rgba.as_mut().chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+    Some(rgba)
 }
 
 fn decode_png_to_bgra(
@@ -1555,7 +1742,11 @@ fn helper_command() -> Result<Command, String> {
         std::path::absolute(crate::mods::app_dir().join("browser")).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&profile).map_err(|e| format!("cannot create Browser profile: {e}"))?;
     let mut command = crate::spawn::command(node);
-    command.arg(helper).arg("--profile").arg(profile);
+    command
+        .arg(helper)
+        .arg("--profile")
+        .arg(profile)
+        .env("KAVEX_BINARY_FRAMES", "1");
     if let Some(chromium) = std::env::var_os("KAVEX_BROWSER_CHROMIUM") {
         command.arg("--chromium").arg(chromium);
     } else if dir.join("browsers").is_dir() {

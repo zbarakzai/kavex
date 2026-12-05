@@ -135,23 +135,49 @@ fn main() {
     // The core people installed; without one, the setup screen installs it.
     let person = settings::load_person();
     let configured = person.as_ref().ok().and_then(|p| p.core.clone());
-    let found = {
-        let _span = bench::span("start:core_find");
-        // Asking a binary for its version runs it: only one that changed since is asked.
-        let file = mods::app_dir().join("core-checked.json");
-        let mut checked = core_bin::Checked::load(&file);
-        let found = core_bin::find(configured.as_deref(), &mut checked);
-        checked.save(&file);
-        found
-    };
+    let home_dir = mods::app_dir();
     // Connecting (about 80 ms, longer when the core has to start) runs beside
     // the platform's start, and is waited for just before the window needs it.
-    let core: Box<dyn FnOnce() -> Result<std::sync::Arc<hc::Core>, setup::Need>> = match found {
-        None => Box::new(|| Err(setup::Need::Install)),
-        Some(bin) => {
-            // On this thread: it sets PATH, before other threads read the environment.
-            core_bin::use_core(bin);
-            beside("core-connect", connect_core)
+    // On Windows, `core_bin::find` runs `hc --version` (~730 ms on a fresh
+    // install due to Defender) and Win32 `SetEnvironmentVariableW` is thread-safe,
+    // so finding + connecting run together off the main thread while GPUI boots.
+    type CoreBoot = (Option<std::path::PathBuf>, Result<window::CoreReady, setup::Need>);
+    let core: Box<dyn FnOnce() -> CoreBoot> = if cfg!(windows) {
+        let configured_bg = configured.clone();
+        let home_bg = home_dir.clone();
+        beside_fn("core-connect", move || {
+            let found = {
+                let _span = bench::span("start:core_find");
+                let file = home_bg.join("core-checked.json");
+                let mut checked = core_bin::Checked::load(&file);
+                let found = core_bin::find(configured_bg.as_deref(), &mut checked);
+                checked.save(&file);
+                found
+            };
+            match found {
+                None => (None, Err(setup::Need::Install)),
+                Some(bin) => {
+                    let ready = connect_core_with(&bin);
+                    (Some(bin), ready)
+                }
+            }
+        })
+    } else {
+        let found = {
+            let _span = bench::span("start:core_find");
+            let file = home_dir.join("core-checked.json");
+            let mut checked = core_bin::Checked::load(&file);
+            let found = core_bin::find(configured.as_deref(), &mut checked);
+            checked.save(&file);
+            found
+        };
+        match found {
+            None => Box::new(|| (None, Err(setup::Need::Install))),
+            Some(bin) => {
+                // On this thread: it sets PATH, before other threads read the environment.
+                core_bin::use_core(bin);
+                beside("core-connect", || (None, connect_core()))
+            }
         }
     };
     #[cfg(target_os = "macos")]
@@ -179,7 +205,9 @@ fn main() {
                 if let Err(e) = cx.text_system().add_fonts(fonts) {
                     tracing::warn!("bundled fonts not loaded: {e:#}");
                 }
-                settings::note_fonts(cx.text_system().all_font_names());
+                let all_fonts = cx.text_system().all_font_names();
+                settings::note_fonts(&all_fonts);
+                mods::note_fonts_from(all_fonts);
                 settings::load_home_fonts(cx);
             }
             {
@@ -218,15 +246,18 @@ fn main() {
             if let Some(tx) = mods::request_sender() {
                 control::listen(tx);
             }
-            let core = {
+            let (found_bin, core) = {
                 let _span = bench::span("start:core_wait");
                 core()
             };
+            if let Some(bin) = found_bin {
+                core_bin::use_core(bin);
+            }
             if core.is_ok() {
                 update::after_update();
             }
             match core {
-                Ok(core) => open_main(core, requests, cx),
+                Ok(ready) => open_main_ready(ready, requests, cx),
                 Err(need) => setup::open(need, requests, cx),
             }
         });
@@ -234,10 +265,17 @@ fn main() {
 
 /// Connects to the core `use_core` chose; one that can't serve this app gets
 /// the screen that fixes it.
-fn connect_core() -> Result<std::sync::Arc<hc::Core>, setup::Need> {
+fn connect_core() -> Result<window::CoreReady, setup::Need> {
+    connect_core_with(&core_bin::path())
+}
+
+fn connect_core_with(bin: &std::path::Path) -> Result<window::CoreReady, setup::Need> {
     let _span = bench::span("start:core_connect");
-    match hc::Core::connect() {
-        Ok(core) => hc::check(&core.hello).map(|()| core).map_err(setup::Need::Fix),
+    match hc::Core::connect_with(bin) {
+        Ok(core) => match hc::check(&core.hello) {
+            Ok(()) => Ok(window::prefetch_core(core)),
+            Err(mismatch) => Err(setup::Need::Fix(mismatch)),
+        },
         Err(e) => {
             eprintln!("kavex: {e:#}");
             Err(setup::Need::Install)
@@ -249,11 +287,18 @@ fn connect_core() -> Result<std::sync::Arc<hc::Core>, setup::Need> {
 /// (a panic carries on in the caller, as if it ran there), or runs it in place
 /// if no thread could start.
 fn beside<T: Send + 'static>(name: &str, work: fn() -> T) -> Box<dyn FnOnce() -> T> {
-    let thread = std::thread::Builder::new().name(name.into()).spawn(work);
-    Box::new(move || match thread {
-        Ok(thread) => thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
-        Err(_) => work(),
-    })
+    beside_fn(name, work)
+}
+
+fn beside_fn<T: Send + 'static, F: FnOnce() -> T + Send + 'static>(name: &str, work: F) -> Box<dyn FnOnce() -> T> {
+    let mut work = Some(work);
+    let thread = std::thread::Builder::new().name(name.into()).spawn(move || (work.take().unwrap())());
+    // Wait: if spawn fails, `work` was moved into the closure — on Windows/Unix
+    // spawning a named startup thread succeeds; keep `beside` fallback for tests.
+    match thread {
+        Ok(thread) => Box::new(move || thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))),
+        Err(e) => panic!("cannot spawn {name} thread: {e}"),
+    }
 }
 
 /// Starts writing what ships into the home `home`, each part on its own
@@ -262,7 +307,11 @@ fn beside<T: Send + 'static>(name: &str, work: fn() -> T) -> Box<dyn FnOnce() ->
 fn start_installs(home: std::path::PathBuf) -> Vec<Box<dyn FnOnce() -> std::io::Result<()>>> {
     type Part = fn(&std::path::Path) -> std::io::Result<()>;
     let parts: [(&str, &'static str, Part); 2] = [
-        ("workspace", "start:write_workspace", mods::write_workspace),
+        ("workspace", "start:write_workspace", |home| {
+            let result = mods::write_workspace(home);
+            window::install_layouts_at(home);
+            result
+        }),
         ("themes-icons", "start:install_themes_icons", |home| {
             settings::install_themes(home);
             programs::install_icons(home);
@@ -285,6 +334,10 @@ fn start_installs(home: std::path::PathBuf) -> Vec<Box<dyn FnOnce() -> std::io::
 
 /// The main window, on a connected core.
 pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiver<mods::Request>, cx: &mut App) {
+    open_main_ready(window::CoreReady::bare(core), requests, cx);
+}
+
+fn open_main_ready(ready: window::CoreReady, requests: async_channel::Receiver<mods::Request>, cx: &mut App) {
             let (window_bounds, display_id) = place::initial(cx);
             let options = WindowOptions {
                 window_bounds: Some(window_bounds),
@@ -303,7 +356,7 @@ pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiv
                 ..Default::default()
             };
             let _span = bench::span("start:open_window");
-            cx.open_window(options, |window, cx| cx.new(|cx| window::AppWindow::new(core, requests, window, cx)))
+            cx.open_window(options, |window, cx| cx.new(|cx| window::AppWindow::new(ready, requests, window, cx)))
                 .expect("cannot open the Kavex window");
             cx.activate(true);
 }

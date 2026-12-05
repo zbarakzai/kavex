@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 const BUILT_IN: &str = include_str!("../defaults/programs.json");
 include!(concat!(env!("OUT_DIR"), "/default_icons.rs"));
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 struct Table {
     #[serde(default)]
     shells: Vec<String>,
@@ -126,8 +126,13 @@ fn installed_line(commands: &[String], fish: bool) -> String {
         .join(" ")
 }
 
+fn built_in_table() -> &'static Table {
+    static BUILT: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
+    BUILT.get_or_init(|| serde_json::from_str(BUILT_IN).expect("defaults/programs.json"))
+}
+
 thread_local! {
-    static TABLE: RefCell<Table> = RefCell::new(serde_json::from_str(BUILT_IN).expect("defaults/programs.json"));
+    static TABLE: RefCell<Table> = RefCell::new(built_in_table().clone());
 }
 
 pub fn path() -> std::path::PathBuf {
@@ -138,18 +143,43 @@ pub fn path() -> std::path::PathBuf {
 /// environment: it runs on a start thread, main.rs).
 pub fn install_icons(home: &std::path::Path) {
     let dir = home.join("icons");
-    let _ = std::fs::create_dir_all(&dir);
-    for (name, bytes) in DEFAULT_ICONS {
-        let file = dir.join(name);
-        if std::fs::read(&file).ok().as_deref() != Some(*bytes) {
-            let _ = crate::persist::write_atomic(&file, bytes);
+    let stamp = dir.join(".stamp");
+    if std::fs::read_to_string(&stamp).ok().as_deref() == Some(DEFAULT_ICONS_HASH) {
+        let count = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
+            .count();
+        if count >= DEFAULT_ICONS.len() {
+            return;
         }
     }
+    let _ = std::fs::create_dir_all(&dir);
+    let fresh = !stamp.exists();
+    let write_part = |part: &[(&str, &[u8])]| {
+        for (name, bytes) in part {
+            let file = dir.join(name);
+            if fresh {
+                let _ = std::fs::write(&file, bytes);
+            } else if std::fs::read(&file).ok().as_deref() != Some(*bytes) {
+                let _ = crate::persist::write_atomic(&file, bytes);
+            }
+        }
+    };
+    let threads = if cfg!(windows) { 8 } else { 4 };
+    let per_thread = DEFAULT_ICONS.len().div_ceil(threads);
+    std::thread::scope(|s| {
+        for part in DEFAULT_ICONS.chunks(per_thread) {
+            s.spawn(move || write_part(part));
+        }
+    });
+    let _ = std::fs::write(&stamp, DEFAULT_ICONS_HASH);
 }
 
 /// Reads the person's table on top of the built-in one. Err: what's wrong with their file.
 pub fn load() -> Result<(), String> {
-    let mut table: Table = serde_json::from_str(BUILT_IN).expect("defaults/programs.json");
+    let mut table: Table = built_in_table().clone();
     let result = match std::fs::read_to_string(path()) {
         Err(_) => Ok(()),
         Ok(text) => match serde_json::from_str::<Table>(&text) {
