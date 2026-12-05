@@ -2312,7 +2312,7 @@ mod tests {
                 function: false,
             },
             key: key.to_owned(),
-            key_char: None,
+            ..Default::default()
         };
         let primary_ctrl = !cfg!(target_os = "macos");
         let primary_cmd = cfg!(target_os = "macos");
