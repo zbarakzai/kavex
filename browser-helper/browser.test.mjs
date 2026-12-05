@@ -798,3 +798,51 @@ test('a shell startup opens the explicit loopback target without restoring an ol
   assert.equal(visits.includes('/unexpected'), false)
   assert.doesNotMatch(blocked.url, /outside\.localhost/)
 })
+
+test('clipboard copy, cut, and paste work in inputs, textareas, and contenteditable', async t => {
+  const server = createServer((req, res) => {
+    res.setHeader('content-type', 'text/html; charset=utf-8')
+    res.end(`<!doctype html><meta charset="utf-8"><body style="margin:0;padding:8px">
+      <input id="inp" style="display:block;width:220px;height:28px" value="HelloCopy">
+      <textarea id="area" style="display:block;width:220px;height:36px">CutThisValue</textarea>
+      <div id="ce" contenteditable="true" style="width:220px;height:28px;border:1px solid #999"></div>
+    </body>`)
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  const url = `http://127.0.0.1:${server.address().port}/`
+  const child = launch(await profile(t))
+  t.after(() => child.stop())
+  await child.call('visibility', { visible: true })
+  await child.call('resize', { width: 400, height: 300, scale: 1 })
+  await child.call('navigate', { url })
+
+  const snap = await child.call('snapshot')
+  const rectOf = sel => snap.elements.find(e => e.selector === sel).rect
+  const focusEl = async sel => {
+    const r = rectOf(sel)
+    await child.call('pointer', { kind: 'click', x: r.x + 12, y: r.y + 12 })
+  }
+
+  // Copy from <input>
+  await focusEl('#inp')
+  await child.call('key', { kind: 'press', key: 'a', modifiers: ['control'] })
+  const copied = await child.call('clipboard', { action: 'copy' })
+  assert.equal(copied.text, 'HelloCopy')
+
+  // Paste into <input> (replacing selection)
+  await child.call('clipboard', { action: 'paste', text: 'PastedInput' })
+  assert.equal((await child.call('snapshot')).elements.find(e => e.selector === '#inp').value, 'PastedInput')
+
+  // Cut from <textarea>
+  await focusEl('#area')
+  await child.call('key', { kind: 'press', key: 'a', modifiers: ['control'] })
+  const cut = await child.call('clipboard', { action: 'cut' })
+  assert.equal(cut.text, 'CutThisValue')
+  assert.equal((await child.call('snapshot')).elements.find(e => e.selector === '#area').value, '')
+
+  // Paste into [contenteditable]
+  await focusEl('#ce')
+  await child.call('clipboard', { action: 'paste', text: 'EditablePaste' })
+  assert.equal((await child.call('snapshot')).elements.find(e => e.selector === '#ce').text, 'EditablePaste')
+})

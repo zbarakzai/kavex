@@ -415,6 +415,7 @@ export class PageContext {
   #visible = false
   #frameEpoch = 0
   #displayScale = 1
+  #launchScale = 1
   #desktopViewport
   #emulation = { enabled: false }
   #displayMetrics
@@ -473,10 +474,11 @@ export class PageContext {
   #emulatedIdleCount = 0
   #progressiveFirstFrame = false
 
-  constructor(page, cdp, profile, publish, scale = 1, { progressiveFirstFrame = false } = {}) {
+  constructor(page, cdp, profile, publish, scale = 1, { progressiveFirstFrame = false, launchScale = 1 } = {}) {
     this.#page = page
     this.#cdp = cdp
     this.#displayScale = deviceScale(scale)
+    this.#launchScale = deviceScale(launchScale)
     this.#progressiveFirstFrame = Boolean(progressiveFirstFrame)
     this.#desktopViewport = page.viewportSize()
     page.on('framenavigated', frame => {
@@ -828,10 +830,12 @@ export class PageContext {
   async #startStream(epoch, viewport) {
     await this.#withRaster(async () => {
       if (!this.#visible || this.#frameEpoch !== epoch) return
-      const dense = this.#displayScale !== 1
-      const jpegPreview = binaryFrames && dense
+      // When Chromium launched at this monitor's device scale factor, Page.startScreencast
+      // renders native crisp HiDPI PNG frames directly at 60 FPS with zero blurry 1x fallback.
+      const nativeMatch = Math.abs(this.#displayScale - this.#launchScale) < 0.01
+      const dense = !nativeMatch
       const stream = {
-        viewport, dense, jpegPreview,
+        viewport, dense, nativeMatch, jpegPreview: false,
         verified: false,
         hadActivity: false,
         captureAgain: performance.now() + denseInputFrameInterval,
@@ -845,12 +849,9 @@ export class PageContext {
         if (this.#stream !== stream) { await cdp.detach(); return }
         stream.cdp = cdp
         cdp.on('Page.screencastFrame', frame => this.#streamFrame(stream, frame))
-        await cdp.send('Page.startScreencast', {
-          format: jpegPreview ? 'jpeg' : 'png',
-          ...(jpegPreview ? { quality: 90 } : {}),
-          maxFramesInFlight: jpegPreview ? 2 : 1,
-          sendLastFrame: true,
-        })
+        await cdp.send('Page.startScreencast', this.#launchScale === 1
+          ? { format: 'png', maxFramesInFlight: 1, sendLastFrame: true }
+          : { format: 'png', maxWidth: maxFrameSide, maxHeight: maxFrameSide, everyNthFrame: 1 })
       } catch {
         this.#fallbackFromStream(stream)
         return
@@ -866,16 +867,18 @@ export class PageContext {
     void stream.cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {})
     if (data.length < 32) return
     const viewport = stream.viewport
-    let pixels
-    if (stream.jpegPreview) {
+    // CDP already returns base64. Read just the PNG header for dimensions
+    // instead of decoding and re-encoding the entire compositor image.
+    const pixels = dimensionsBase64(data)
+    if (stream.dense) {
       if (metadata?.deviceWidth !== viewport.width || metadata?.deviceHeight !== viewport.height) return
-      pixels = { width: viewport.width, height: viewport.height }
+    } else if (this.#launchScale === 1) {
+      if (pixels.width !== viewport.width || pixels.height !== viewport.height) return
     } else {
-      // CDP already returns base64. Read just the PNG header for dimensions
-      // instead of decoding and re-encoding the entire compositor image.
-      pixels = dimensionsBase64(data)
-      if (stream.dense ? metadata?.deviceWidth !== viewport.width || metadata?.deviceHeight !== viewport.height :
-          pixels.width !== viewport.width || pixels.height !== viewport.height) {
+      const expectedW = Math.round(viewport.width * this.#launchScale)
+      const expectedH = Math.round(viewport.height * this.#launchScale)
+      if (metadata?.deviceWidth !== viewport.width || metadata?.deviceHeight !== viewport.height ||
+          Math.abs(pixels.width - expectedW) > 2 || Math.abs(pixels.height - expectedH) > 2) {
         return
       }
     }
@@ -897,19 +900,14 @@ export class PageContext {
         stream.dirty = true
         stream.verified = false
         stream.hadActivity = true
-        const activeInput = this.#queuedActiveInputs > 0 || (performance.now() - this.#lastActiveInputAt) < denseInteractiveWindow
-        const allowPreview = this.#progressiveFirstFrame || (stream.hasSharp && activeInput)
-        if (allowPreview &&
+        // Only emit an immediate first-paint preview on the DevTools dock before
+        // its initial sharp capture completes; never downgrade live page text to
+        // blurry 1x previews during scrolling, typing, or dragging.
+        if (this.#progressiveFirstFrame && !stream.hasSharp &&
             pixels.width === viewport.width && pixels.height === viewport.height &&
             data.length <= maxFramePngBytes * 4 / 3) {
-          // Stream live compositor frames immediately during active input
-          // (scroll/type/drag) or on the DevTools dock, then refine to crisp
-          // lossless HiDPI once motion settles.
-          const payload = stream.jpegPreview
-            ? { ...pixels, viewport, format: 'jpeg', jpeg: data }
-            : { ...pixels, viewport, png: data }
-          this.#queueStreamFrame(stream, payload)
-          this.#scheduleDenseRefine(stream, stream.hasSharp ? denseSettleInterval : 40)
+          this.#queueStreamFrame(stream, { ...pixels, viewport, png: data })
+          this.#scheduleDenseRefine(stream, 40)
           this.#triggerInspectRefresh()
         } else {
           this.#scheduleFrame(0)
@@ -918,7 +916,7 @@ export class PageContext {
       return
     }
     if (data.length > maxFramePngBytes * 4 / 3) {
-      // The 1x screenshot path may fit at full size with stronger compression.
+      // The screenshot path may fit at full size with stronger compression.
       this.#fallbackFromStream(stream)
       return
     }
@@ -1540,6 +1538,113 @@ export class PageContext {
       await this.#page.keyboard.insertText(text)
     }
     return null
+  }
+
+  async clipboard({ action, text = '' }) {
+    if (!['copy', 'cut', 'paste'].includes(action)) throw new Error('A valid browser clipboard action is required.')
+    if (typeof text !== 'string' || text.length > 256_000) throw new Error('Browser clipboard text is too large.')
+    if (this.#inspecting) return { text: '' }
+    if (this.#stream?.capturing) this.#stream.dirty = true
+    this.#lastInputAt = performance.now()
+    if (action === 'paste') {
+      if (!text) return { text: '' }
+      const handled = await this.#page.evaluate(pasted => {
+        let doc = document
+        let el = doc.activeElement
+        while (el) {
+          if (el.shadowRoot?.activeElement) { el = el.shadowRoot.activeElement; continue }
+          if (el.tagName === 'IFRAME') {
+            try {
+              if (el.contentDocument?.activeElement) { doc = el.contentDocument; el = doc.activeElement; continue }
+            } catch {}
+          }
+          break
+        }
+        const target = el || doc.body || doc.documentElement
+        if (!target) return false
+        let prevented = false
+        try {
+          const dt = new DataTransfer()
+          dt.setData('text/plain', pasted)
+          const ev = new ClipboardEvent('paste', { bubbles: true, cancelable: true, clipboardData: dt })
+          prevented = !target.dispatchEvent(ev)
+        } catch {}
+        if (prevented) return true
+        try {
+          if (doc.execCommand('insertText', false, pasted)) return true
+        } catch {}
+        if (target && ('value' in target) && typeof target.selectionStart === 'number' && typeof target.selectionEnd === 'number' && !target.readOnly && !target.disabled) {
+          const start = target.selectionStart
+          const end = target.selectionEnd
+          target.setRangeText(pasted, start, end, 'end')
+          target.dispatchEvent(new Event('input', { bubbles: true }))
+          return true
+        }
+        return false
+      }, text).catch(() => false)
+      if (!handled) await this.#page.keyboard.insertText(text)
+      return { text }
+    }
+    // Copy or cut: read the active selection across inputs, textareas, shadow DOM, and iframes,
+    // and dispatch the native copy/cut command so pages with custom handlers or editors participate.
+    const copied = await this.#page.evaluate(mode => {
+      let doc = document
+      let win = window
+      let el = doc.activeElement
+      while (el) {
+        if (el.shadowRoot?.activeElement) { el = el.shadowRoot.activeElement; continue }
+        if (el.tagName === 'IFRAME') {
+          try {
+            if (el.contentDocument?.activeElement) {
+              doc = el.contentDocument
+              win = el.contentWindow || win
+              el = doc.activeElement
+              continue
+            }
+          } catch {}
+        }
+        break
+      }
+      const isTextControl = node => node && (node.tagName === 'TEXTAREA' || (node.tagName === 'INPUT' && typeof node.selectionStart === 'number'))
+      let fallback = ''
+      if (isTextControl(el)) {
+        const start = el.selectionStart ?? 0
+        const end = el.selectionEnd ?? 0
+        if (end > start) fallback = String(el.value ?? '').slice(start, end)
+      }
+      if (!fallback) {
+        const root = el?.getRootNode?.()
+        const rootSel = typeof root?.getSelection === 'function' ? root.getSelection() : null
+        fallback = (rootSel?.toString() || win.getSelection?.()?.toString() || '')
+      }
+      let captured = null
+      const listener = event => {
+        const orig = event.clipboardData?.setData?.bind(event.clipboardData)
+        if (orig) {
+          event.clipboardData.setData = (type, value) => {
+            if (type === 'text/plain' || type === 'text') captured = String(value ?? '')
+            return orig(type, value)
+          }
+        }
+      }
+      doc.addEventListener(mode, listener, true)
+      try {
+        doc.execCommand(mode)
+      } catch {} finally {
+        doc.removeEventListener(mode, listener, true)
+      }
+      if (captured !== null) return captured
+      if (mode === 'cut' && fallback && isTextControl(el) && !el.readOnly && !el.disabled) {
+        const start = el.selectionStart ?? 0
+        const end = el.selectionEnd ?? 0
+        if (end > start && String(el.value ?? '').slice(start, end) === fallback) {
+          el.setRangeText('', start, end, 'start')
+          el.dispatchEvent(new Event('input', { bubbles: true }))
+        }
+      }
+      return fallback
+    }, action).catch(() => '')
+    return { text: typeof copied === 'string' ? copied : '' }
   }
 
   dispose() {

@@ -69,6 +69,10 @@ pub(super) struct Surface {
     session: Arc<Session>,
     dock: bool,
     frame: Option<Frame>,
+    // Keep replaced frames alive across one render/present cycle so cached scenes or
+    // render_to_image never reference an already-removed GPU atlas texture (black flash).
+    pending_drop: Vec<Arc<RenderImage>>,
+    deferred_drop: Vec<Arc<RenderImage>>,
     focus: FocusHandle,
     marked: String,
     target: Rc<Cell<Option<(Bounds<Pixels>, Bounds<Pixels>, Viewport)>>>,
@@ -83,6 +87,14 @@ pub(super) struct Surface {
     in_page: bool,
     browsing: bool,
     was_inspecting: bool,
+    #[cfg(target_os = "windows")]
+    native_hwnd: isize,
+    #[cfg(target_os = "windows")]
+    had_native_focus: bool,
+    #[cfg(target_os = "windows")]
+    blur_hooked: bool,
+    #[cfg(target_os = "windows")]
+    wheel_lines: f32,
 }
 
 /// The overlay's colours, read from the theme's inspect tokens on every render so light and dark
@@ -422,12 +434,12 @@ impl Surface {
                         match event {
                             super::FrameUpdate::Image(frame) => {
                                 if let Some(old) = surface.frame.replace(frame) {
-                                    cx.drop_image(old.image, None);
+                                    surface.pending_drop.push(old.image);
                                 }
                             }
                             super::FrameUpdate::Clear => {
                                 if let Some(old) = surface.frame.take() {
-                                    cx.drop_image(old.image, None);
+                                    surface.pending_drop.push(old.image);
                                 }
                             }
                             super::FrameUpdate::Redraw => {}
@@ -445,6 +457,8 @@ impl Surface {
             session,
             dock,
             frame: None,
+            pending_drop: Vec::new(),
+            deferred_drop: Vec::new(),
             focus: cx.focus_handle(),
             marked: String::new(),
             target: Default::default(),
@@ -459,22 +473,53 @@ impl Surface {
             in_page: false,
             browsing: false,
             was_inspecting: false,
+            #[cfg(target_os = "windows")]
+            native_hwnd: 0,
+            #[cfg(target_os = "windows")]
+            had_native_focus: false,
+            #[cfg(target_os = "windows")]
+            blur_hooked: false,
+            #[cfg(target_os = "windows")]
+            wheel_lines: super::webview2::wheel_scroll_lines(),
         }
     }
 
     pub(super) fn release_frame(&mut self, window: &mut Window) {
+        #[cfg(target_os = "windows")]
+        if self.had_native_focus {
+            self.had_native_focus = false;
+            super::webview2::return_focus_to_host(self.native_hwnd);
+        }
         if let Some(frame) = self.frame.take() {
             let _ = window.drop_image(frame.image);
+        }
+        for image in self.pending_drop.drain(..).chain(self.deferred_drop.drain(..)) {
+            let _ = window.drop_image(image);
         }
     }
 
     pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         self.focus.focus(window, cx);
+        #[cfg(target_os = "windows")]
+        if super::webview2::is_enabled() && (self.dock || (!self.session.inspecting() && !self.session.region.load(Relaxed))) {
+            super::webview2::focus_surface(&self.session.key, self.dock);
+        }
         cx.notify();
     }
 
+    fn has_content(&self) -> bool {
+        if self.frame.is_some() {
+            return true;
+        }
+        #[cfg(target_os = "windows")]
+        if super::webview2::is_enabled() {
+            return super::webview2::surface_ready(&self.session.key, self.dock);
+        }
+        false
+    }
+
     fn pin_at(&self, position: Point<Pixels>) -> Option<Badge> {
-        if self.dock || self.frame.is_none()
+        if self.dock || !self.has_content()
             || !self.session.inspecting()
             || self.browsing
             || self.session.region.load(Relaxed)
@@ -583,6 +628,81 @@ impl Surface {
         ink
     }
 
+    #[cfg(target_os = "windows")]
+    fn native_mouse_vk(button: Option<MouseButton>, state: Modifiers) -> u32 {
+        use super::webview2_com::*;
+        let mut vk = VK_NONE;
+        if state.shift {
+            vk |= VK_SHIFT;
+        }
+        if state.control {
+            vk |= VK_CONTROL;
+        }
+        match button {
+            Some(MouseButton::Left) => vk |= VK_LEFT_BUTTON,
+            Some(MouseButton::Right) => vk |= VK_RIGHT_BUTTON,
+            Some(MouseButton::Middle) => vk |= VK_MIDDLE_BUTTON,
+            _ => {}
+        }
+        vk
+    }
+
+    #[cfg(target_os = "windows")]
+    fn send_native_wheel(
+        &mut self,
+        position: Point<Pixels>,
+        state: Modifiers,
+        delta: ScrollDelta,
+    ) -> bool {
+        use super::webview2_com::*;
+        if !super::webview2::is_enabled() {
+            return false;
+        }
+        let Some((bounds, clip, viewport)) = self.target.get() else {
+            return false;
+        };
+        if !clip.contains(&position) {
+            return false;
+        }
+        let vk = Self::native_mouse_vk(None, state);
+        let (dx, dy) = match delta {
+            ScrollDelta::Lines(p) => (
+                (-p.x / self.wheel_lines * 120.0).round() as i32,
+                (p.y / self.wheel_lines * 120.0).round() as i32,
+            ),
+            ScrollDelta::Pixels(p) => (
+                (-f32::from(p.x) * 1.2).round() as i32,
+                (f32::from(p.y) * 1.2).round() as i32,
+            ),
+        };
+        let mut sent = false;
+        if dy != 0 {
+            sent |= super::webview2::send_mouse(
+                &self.session.key,
+                self.dock,
+                MOUSE_WHEEL,
+                vk,
+                dy as u32,
+                position,
+                bounds,
+                viewport.scale,
+            );
+        }
+        if dx != 0 {
+            sent |= super::webview2::send_mouse(
+                &self.session.key,
+                self.dock,
+                MOUSE_HORIZONTAL_WHEEL,
+                vk,
+                dx as u32,
+                position,
+                bounds,
+                viewport.scale,
+            );
+        }
+        sent
+    }
+
     fn pointer(
         &mut self,
         kind: &str,
@@ -601,6 +721,47 @@ impl Surface {
             self.leave_page();
             if kind != "up" || !self.dock && self.session.inspecting() && !self.browsing {
                 return;
+            }
+        }
+        #[cfg(target_os = "windows")]
+        if super::webview2::is_enabled()
+            && (self.dock || !self.session.inspecting() || self.browsing)
+        {
+            use super::webview2_com::*;
+            let double_click = click_count >= 2 && click_count % 2 == 0;
+            let ev_kind = match (kind, button) {
+                ("move", _) => Some(MOUSE_MOVE),
+                ("down", Some(MouseButton::Left)) => {
+                    Some(if double_click { MOUSE_LEFT_DOUBLE_CLICK } else { MOUSE_LEFT_DOWN })
+                }
+                ("up", Some(MouseButton::Left)) => Some(MOUSE_LEFT_UP),
+                ("down", Some(MouseButton::Right)) => {
+                    Some(if double_click { MOUSE_RIGHT_DOUBLE_CLICK } else { MOUSE_RIGHT_DOWN })
+                }
+                ("up", Some(MouseButton::Right)) => Some(MOUSE_RIGHT_UP),
+                ("down", Some(MouseButton::Middle)) => {
+                    Some(if double_click { MOUSE_MIDDLE_DOUBLE_CLICK } else { MOUSE_MIDDLE_DOWN })
+                }
+                ("up", Some(MouseButton::Middle)) => Some(MOUSE_MIDDLE_UP),
+                _ => None,
+            };
+            if let Some(ev_kind) = ev_kind {
+                let vk = Self::native_mouse_vk(
+                    if kind == "up" { None } else { button },
+                    state,
+                );
+                if super::webview2::send_mouse(
+                    &self.session.key,
+                    self.dock,
+                    ev_kind,
+                    vk,
+                    0,
+                    position,
+                    bounds,
+                    viewport.scale,
+                ) {
+                    return;
+                }
             }
         }
         let point = surface_point(position, bounds, viewport);
@@ -646,6 +807,21 @@ impl Surface {
             if !self.dock {
                 self.session.highlight.lock().unwrap().hover = None;
             }
+            #[cfg(target_os = "windows")]
+            if super::webview2::is_enabled()
+                && let Some((bounds, _, viewport)) = self.target.get()
+            {
+                let _ = super::webview2::send_mouse(
+                    &self.session.key,
+                    self.dock,
+                    super::webview2_com::MOUSE_LEAVE,
+                    0,
+                    0,
+                    Point::default(),
+                    bounds,
+                    viewport.scale,
+                );
+            }
             self.session.surface_input(
                 self.dock,
                 "pointer",
@@ -678,6 +854,38 @@ impl Surface {
 
     fn ruler_scale(&self) -> f32 {
         self.frame.as_ref().map_or(1., |frame| frame.visual_scale)
+    }
+
+    fn handle_clipboard(&self, action: ClipboardAction, cx: &mut Context<Self>) -> bool {
+        match action {
+            ClipboardAction::Paste => {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text())
+                    && !text.is_empty()
+                {
+                    self.session.surface_input(
+                        self.dock,
+                        "clipboard",
+                        json!({"action": "paste", "text": text}),
+                    );
+                    return true;
+                }
+                false
+            }
+            ClipboardAction::Copy | ClipboardAction::Cut => {
+                let session = self.session.clone();
+                let dock = self.dock;
+                let mode = if action == ClipboardAction::Cut { "cut" } else { "copy" };
+                cx.spawn(async move |_, cx| {
+                    if let Some(text) = session.surface_clipboard(dock, mode, None).await {
+                        let _ = cx.update(|cx| {
+                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        });
+                    }
+                })
+                .detach();
+                true
+            }
+        }
     }
 
     fn key(&self, kind: &str, stroke: &Keystroke) -> bool {
@@ -713,6 +921,49 @@ fn modifiers(state: Modifiers) -> Vec<&'static str> {
     .collect()
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardAction {
+    Copy,
+    Cut,
+    Paste,
+}
+
+fn clipboard_action(stroke: &Keystroke) -> Option<ClipboardAction> {
+    let m = stroke.modifiers;
+    let primary = if cfg!(target_os = "macos") {
+        m.platform && !m.control && !m.alt
+    } else {
+        m.control && !m.platform && !m.alt
+    };
+    if primary && !m.shift {
+        if stroke.key.eq_ignore_ascii_case("c") {
+            return Some(ClipboardAction::Copy);
+        }
+        if stroke.key.eq_ignore_ascii_case("x") {
+            return Some(ClipboardAction::Cut);
+        }
+        if stroke.key.eq_ignore_ascii_case("v") {
+            return Some(ClipboardAction::Paste);
+        }
+    }
+    if primary && m.shift && stroke.key.eq_ignore_ascii_case("v") {
+        return Some(ClipboardAction::Paste);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        if m.shift && !m.control && !m.alt && !m.platform && stroke.key.eq_ignore_ascii_case("insert") {
+            return Some(ClipboardAction::Paste);
+        }
+        if m.control && !m.shift && !m.alt && !m.platform && stroke.key.eq_ignore_ascii_case("insert") {
+            return Some(ClipboardAction::Copy);
+        }
+        if m.shift && !m.control && !m.alt && !m.platform && stroke.key.eq_ignore_ascii_case("delete") {
+            return Some(ClipboardAction::Cut);
+        }
+    }
+    None
+}
+
 fn devtools_shortcut(stroke: &Keystroke) -> bool {
     let modifiers = stroke.modifiers;
     !modifiers.alt
@@ -725,6 +976,13 @@ fn devtools_shortcut(stroke: &Keystroke) -> bool {
 
 impl Render for Surface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        super::note_display_scale(window.scale_factor());
+        // Drop images retired on the PREVIOUS paint now that a newer scene has been drawn;
+        // move this frame's replaced images to deferred_drop so they stay valid until next paint.
+        for image in self.deferred_drop.drain(..) {
+            let _ = window.drop_image(image);
+        }
+        self.deferred_drop.append(&mut self.pending_drop);
         let session = self.session.clone();
         let paint_session = session.clone();
         let dock = self.dock;
@@ -754,6 +1012,38 @@ impl Render for Surface {
         let entity = cx.entity();
         let selecting_region = !dock && self.session.region.load(Relaxed);
         let inspecting = !dock && self.session.inspecting();
+        #[cfg(target_os = "windows")]
+        let native_mode = super::webview2::is_enabled();
+        #[cfg(not(target_os = "windows"))]
+        let native_mode = false;
+        #[cfg(target_os = "windows")]
+        let native_hwnd = {
+            if let Some(h) = super::webview2::window_hwnd(window) {
+                self.native_hwnd = h;
+            }
+            if !self.blur_hooked {
+                self.blur_hooked = true;
+                cx.on_blur(&self.focus, window, |this, _, _| {
+                    this.had_native_focus = false;
+                    super::webview2::return_focus_to_host(this.native_hwnd);
+                })
+                .detach();
+            }
+            let native_focused = native_mode
+                && focused
+                && !inspecting
+                && !selecting_region
+                && window.is_window_active();
+            if self.had_native_focus && !native_focused {
+                super::webview2::return_focus_to_host(self.native_hwnd);
+            } else if !self.had_native_focus && native_focused {
+                super::webview2::focus_surface(&self.session.key, self.dock);
+            }
+            self.had_native_focus = native_focused;
+            self.native_hwnd
+        };
+        #[cfg(target_os = "windows")]
+        let native_focused = self.had_native_focus;
         let ink = self.ink();
         let labels = self.labels.clone();
         if inspecting && !self.was_inspecting && !selecting_region {
@@ -877,6 +1167,11 @@ impl Render for Surface {
                     cx.stop_propagation();
                     return;
                 }
+                #[cfg(target_os = "windows")]
+                if this.send_native_wheel(ev.position, ev.modifiers, ev.delta) {
+                    cx.stop_propagation();
+                    return;
+                }
                 let delta = match ev.delta {
                     ScrollDelta::Pixels(p) => (-f32::from(p.x), -f32::from(p.y)),
                     ScrollDelta::Lines(p) => (-p.x * 40., -p.y * 40.),
@@ -892,7 +1187,11 @@ impl Render for Surface {
                     }
                     cx.stop_propagation();
                 } else if this.dock {
-                    if this.key("down", stroke) {
+                    if let Some(action) = clipboard_action(stroke) {
+                        if this.handle_clipboard(action, cx) || this.key("down", stroke) {
+                            cx.stop_propagation();
+                        }
+                    } else if this.key("down", stroke) {
                         cx.stop_propagation();
                     }
                 } else if stroke.key == "escape" {
@@ -931,6 +1230,10 @@ impl Render for Surface {
                             .input("key", json!({"kind":"down","key":stroke.key,"modifiers":modifiers(stroke.modifiers)}));
                     }
                     cx.stop_propagation();
+                } else if let Some(action) = clipboard_action(stroke) {
+                    if this.handle_clipboard(action, cx) || this.key("down", stroke) {
+                        cx.stop_propagation();
+                    }
                 } else if this.key("down", stroke) {
                     cx.stop_propagation();
                 }
@@ -942,7 +1245,7 @@ impl Render for Surface {
                     return;
                 }
                 if this.dock {
-                    if this.key("up", stroke) {
+                    if clipboard_action(stroke).is_some() || this.key("up", stroke) {
                         cx.stop_propagation();
                     }
                     return;
@@ -964,6 +1267,7 @@ impl Render for Surface {
                         && !stroke.modifiers.alt
                         && !stroke.modifiers.shift
                         && matches!(stroke.key.as_str(), "l" | "r")
+                    || clipboard_action(stroke).is_some()
                     || this.key("up", stroke)
                 {
                     cx.stop_propagation();
@@ -975,6 +1279,12 @@ impl Render for Surface {
             } else {
                 CursorStyle::Crosshair
             });
+        } else if native_mode {
+            #[cfg(target_os = "windows")]
+            {
+                let code = self.session.native_cursor.load(Relaxed);
+                view.style().mouse_cursor = Some(super::webview2::cursor_style_from_code(code));
+            }
         }
         view = view.on_mouse_up_out(
             MouseButton::Left,
@@ -1041,13 +1351,22 @@ impl Render for Surface {
             canvas(
                 move |bounds, window, _| {
                     let scale = window.scale_factor().clamp(0.5, 4.);
-                    // Match the helper's bounded CSS viewport, independent of raster scale.
-                    let width = f32::from(bounds.size.width)
-                        .round()
-                        .clamp(1., MAX_CSS_WIDTH as f32) as u32;
-                    let height = f32::from(bounds.size.height)
-                        .round()
-                        .clamp(1., MAX_CSS_HEIGHT as f32) as u32;
+                    let (width, height) = if native_mode {
+                        (
+                            f32::from(bounds.size.width).round().max(1.) as u32,
+                            f32::from(bounds.size.height).round().max(1.) as u32,
+                        )
+                    } else {
+                        // Match the helper's bounded CSS viewport, independent of raster scale.
+                        (
+                            f32::from(bounds.size.width)
+                                .round()
+                                .clamp(1., MAX_CSS_WIDTH as f32) as u32,
+                            f32::from(bounds.size.height)
+                                .round()
+                                .clamp(1., MAX_CSS_HEIGHT as f32) as u32,
+                        )
+                    };
                     let viewport = Viewport {
                         width,
                         height,
@@ -1055,10 +1374,14 @@ impl Render for Surface {
                     };
                     // Input and overlays follow the CSS viewport of the frame
                     // still on screen, not the bitmap or pending resize size.
-                    let shown_viewport = css_size.or(device_size).map_or(
-                        viewport,
-                        |(width, height)| Viewport { width, height, scale },
-                    );
+                    let shown_viewport = if native_mode {
+                        device_size.map_or(viewport, |(width, height)| Viewport { width, height, scale })
+                    } else {
+                        css_size.or(device_size).map_or(
+                            viewport,
+                            |(width, height)| Viewport { width, height, scale },
+                        )
+                    };
                     let (fit, clip) = if device_size.is_some() {
                         let (fit, zoom) = emulated_frame(bounds, shown_viewport, device_zoom);
                         let clip = fit.intersect(&frame_inset(bounds));
@@ -1074,6 +1397,8 @@ impl Render for Surface {
                             );
                         }
                         (fit, clip)
+                    } else if native_mode {
+                        (bounds, bounds)
                     } else {
                         let fit = css_size.map_or(bounds, |(width, height)| {
                             contained(bounds, width as f32, height as f32)
@@ -1081,7 +1406,7 @@ impl Render for Surface {
                         (fit, fit)
                     };
                     let interactive = !clip.is_empty()
-                        && ((!dock && device_size.is_none()) || css_size.is_some());
+                        && (native_mode || ((!dock && device_size.is_none()) || css_size.is_some()));
                     target.set(interactive.then_some((fit, clip, shown_viewport)));
                     if !bounds.is_empty() {
                         if dock {
@@ -1105,7 +1430,33 @@ impl Render for Surface {
                         window.paint_quad(quad(ring, px(0.), rgba(0), px(1.), ink.frame, BorderStyle::Solid));
                     }
                     window.with_content_mask(Some(ContentMask { bounds: clip }), |window| {
-                        if let Some(frame) = &frame {
+                        #[allow(unused_mut)]
+                        let mut has_surface_content = frame.is_some();
+                        #[cfg(target_os = "windows")]
+                        if native_mode {
+                            super::webview2::sync_surface_layout(
+                                &paint_session.key,
+                                dock,
+                                native_hwnd,
+                                fit,
+                                clip,
+                                viewport,
+                                window.scale_factor(),
+                                window.bounds().origin,
+                                native_focused,
+                            );
+                            if super::webview2::surface_ready(&paint_session.key, dock) {
+                                window.paint_native_surface(clip);
+                                has_surface_content = true;
+                                if rulers {
+                                    let guides = paint_session.ruler_guides.lock().unwrap();
+                                    paint_rulers(fit, clip, viewport, 1., &guides, ink.region, &mut labels.borrow_mut(), window, cx);
+                                }
+                            }
+                        }
+                        if !native_mode
+                            && let Some(frame) = &frame
+                        {
                             let _ = window.paint_image(
                                 clip,
                                 crisp(fit, frame.image.size(0), window.scale_factor()),
@@ -1131,7 +1482,7 @@ impl Render for Surface {
                                     BorderStyle::Solid,
                                 ));
                             }
-                        } else if inspecting && !selecting_region && frame.is_some() {
+                        } else if inspecting && !selecting_region && has_surface_content {
                             let highlight = paint_session.highlight.lock().unwrap();
                             for target in highlight
                                 .selected
@@ -1948,5 +2299,57 @@ mod tests {
         session.event("annotations", overlay);
         assert!(!session.highlight.lock().unwrap().has_selection());
         release(&session);
+    }
+
+    #[test]
+    fn clipboard_shortcuts_match_platform_conventions() {
+        let stroke = |key: &str, control: bool, shift: bool, alt: bool, platform: bool| gpui::Keystroke {
+            modifiers: gpui::Modifiers {
+                control,
+                alt,
+                shift,
+                platform,
+                function: false,
+            },
+            key: key.to_owned(),
+            key_char: None,
+        };
+        let primary_ctrl = !cfg!(target_os = "macos");
+        let primary_cmd = cfg!(target_os = "macos");
+        assert_eq!(
+            super::clipboard_action(&stroke("c", primary_ctrl, false, false, primary_cmd)),
+            Some(super::ClipboardAction::Copy)
+        );
+        assert_eq!(
+            super::clipboard_action(&stroke("x", primary_ctrl, false, false, primary_cmd)),
+            Some(super::ClipboardAction::Cut)
+        );
+        assert_eq!(
+            super::clipboard_action(&stroke("v", primary_ctrl, false, false, primary_cmd)),
+            Some(super::ClipboardAction::Paste)
+        );
+        assert_eq!(
+            super::clipboard_action(&stroke("v", primary_ctrl, true, false, primary_cmd)),
+            Some(super::ClipboardAction::Paste)
+        );
+        assert_eq!(
+            super::clipboard_action(&stroke("a", primary_ctrl, false, false, primary_cmd)),
+            None
+        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            assert_eq!(
+                super::clipboard_action(&stroke("insert", false, true, false, false)),
+                Some(super::ClipboardAction::Paste)
+            );
+            assert_eq!(
+                super::clipboard_action(&stroke("insert", true, false, false, false)),
+                Some(super::ClipboardAction::Copy)
+            );
+            assert_eq!(
+                super::clipboard_action(&stroke("delete", false, true, false, false)),
+                Some(super::ClipboardAction::Cut)
+            );
+        }
     }
 }

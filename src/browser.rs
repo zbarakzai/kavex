@@ -4,13 +4,17 @@
 mod surface;
 #[cfg(test)]
 mod tabs_tests;
+#[cfg(target_os = "windows")]
+mod webview2;
+#[cfg(target_os = "windows")]
+mod webview2_com;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -56,6 +60,44 @@ static SESSIONS: Mutex<Vec<Arc<Session>>> = Mutex::new(Vec::new());
 static RECENCY: AtomicU64 = AtomicU64::new(1);
 static OPEN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static SERVICE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+static DISPLAY_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+pub(super) fn note_display_scale(scale: f32) {
+    if scale.is_finite() && (0.5..=4.0).contains(&scale) {
+        DISPLAY_SCALE_BITS.store(scale.to_bits(), Relaxed);
+    }
+}
+
+pub fn attach_window(window: &Window, cx: &mut App) {
+    #[cfg(target_os = "windows")]
+    webview2::attach_window(window, cx);
+    #[cfg(not(target_os = "windows"))]
+    let _ = (window, cx);
+}
+
+pub fn has_native_surfaces() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        webview2::has_visible_surfaces()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub async fn capture_native_surfaces() -> Vec<webview2::CapturedSurface> {
+    webview2::capture_visible_surfaces().await
+}
+
+#[cfg(target_os = "windows")]
+pub fn composite_native_surfaces(
+    gpui_image: image::RgbaImage,
+    surfaces: Vec<webview2::CapturedSurface>,
+) -> image::RgbaImage {
+    webview2::composite_surfaces(gpui_image, surfaces)
+}
 
 thread_local! {
     static OPEN: std::cell::RefCell<Option<(u64, Value)>> = const { std::cell::RefCell::new(None) };
@@ -267,6 +309,7 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
         state: Mutex::new(Value::Null),
         highlight: Mutex::new(surface::Highlight::default()),
         region: AtomicBool::new(false),
+        native_cursor: AtomicU8::new(0),
     });
     sessions.push(session.clone());
     Ok(session)
@@ -312,6 +355,10 @@ fn release(session: &Session) {
     *retired = true;
     session.shown.store(false, Relaxed);
     session.clear_highlight();
+    #[cfg(target_os = "windows")]
+    if webview2::is_enabled() {
+        webview2::close_session(&session.key);
+    }
     if let Some(service) = session.connected() {
         let _ = service.send_control(&session.key, "visibility", json!({"visible":false}));
         let _ = service.send_control(&session.key, "close", Value::Null);
@@ -354,6 +401,10 @@ pub fn close_copy(copy: u64, window: &mut Window, cx: &mut App) {
 }
 
 pub fn shutdown() {
+    #[cfg(target_os = "windows")]
+    if webview2::is_enabled() {
+        webview2::shutdown();
+    }
     if let Some(service) = SERVICE.lock().unwrap().take() {
         service.write.close();
         service.decoder.close();
@@ -400,10 +451,9 @@ pub async fn agent(method: &str, params: Value) -> Reply {
     session.request(method, Value::Object(params)).await
 }
 
-fn agent_target<'a>(sessions: &'a [Arc<Session>], asked: Option<&str>) -> Option<&'a Session> {
+fn agent_target<'a>(sessions: &'a [Arc<Session>], asked: Option<&str>) -> Option<&'a Arc<Session>> {
     sessions
         .iter()
-        .map(Arc::as_ref)
         .filter(|session| {
             session.shown.load(Relaxed)
                 && session.generation.load(Relaxed) != 0
@@ -528,6 +578,7 @@ struct Session {
     dock: Dock,
     highlight: Mutex<surface::Highlight>,
     region: AtomicBool,
+    native_cursor: AtomicU8,
 }
 
 struct Dock {
@@ -546,7 +597,32 @@ impl Session {
         self.recent.store(RECENCY.fetch_add(1, Relaxed), Relaxed);
     }
 
-    async fn request(&self, method: &str, mut params: Value) -> Reply {
+    async fn request(self: &Arc<Self>, method: &str, mut params: Value) -> Reply {
+        #[cfg(target_os = "windows")]
+        if webview2::is_enabled() {
+            {
+                let retired = self.retired.lock().unwrap();
+                if *retired {
+                    return Err("the browser preview closed".into());
+                }
+                if params["localOnly"] == true && !self.shown.load(Relaxed) {
+                    return Err(
+                        "agent browser commands are limited to visible localhost previews".into(),
+                    );
+                }
+                self.generation.store(u64::MAX, Relaxed);
+                if method == "navigate" {
+                    self.touched();
+                }
+            }
+            let reply = webview2::request(self.clone(), method, params).await;
+            if method == "close" {
+                *self.state.lock().unwrap() = Value::Null;
+                self.clear_highlight();
+                let _ = self.frames.0.force_send(FrameUpdate::Clear);
+            }
+            return reply;
+        }
         let (service, recv) = {
             let retired = self.retired.lock().unwrap();
             if *retired {
@@ -621,10 +697,18 @@ impl Session {
 
     fn input(&self, method: &str, params: Value) {
         let retired = self.retired.lock().unwrap();
-        if !*retired
-            && self.shown.load(Relaxed)
-            && let Some(service) = self.connected()
-        {
+        if *retired || !self.shown.load(Relaxed) {
+            return;
+        }
+        #[cfg(target_os = "windows")]
+        if webview2::is_enabled() {
+            drop(retired);
+            if let Some(session) = find(&self.key) {
+                webview2::fire_request(session, method, params);
+            }
+            return;
+        }
+        if let Some(service) = self.connected() {
             let _ = service.send(&self.key, method, params, None);
         }
     }
@@ -638,12 +722,57 @@ impl Session {
                 "pointer" => "devtoolsPointer",
                 "key" => "devtoolsKey",
                 "text" => "devtoolsText",
+                "clipboard" => "devtoolsClipboard",
                 _ => return,
             }
         } else {
             method
         };
         self.input(method, params);
+    }
+
+    async fn surface_clipboard(&self, dock: bool, action: &str, text: Option<String>) -> Option<String> {
+        let method = if dock {
+            if !self.dock.open.load(Relaxed) {
+                return None;
+            }
+            "devtoolsClipboard"
+        } else {
+            "clipboard"
+        };
+        let params = match text {
+            Some(text) => json!({ "action": action, "text": text }),
+            None => json!({ "action": action }),
+        };
+        #[cfg(target_os = "windows")]
+        if webview2::is_enabled() {
+            let retired = self.retired.lock().unwrap();
+            if *retired || !self.shown.load(Relaxed) {
+                return None;
+            }
+            drop(retired);
+            let session = find(&self.key)?;
+            let value = webview2::request(session, method, params).await.ok()?;
+            return value["text"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        let (recv, _) = {
+            let retired = self.retired.lock().unwrap();
+            if *retired || !self.shown.load(Relaxed) {
+                return None;
+            }
+            let service = self.connected()?;
+            let (sender, recv) = async_channel::bounded(1);
+            service.send(&self.key, method, params, Some(sender)).ok()?;
+            (recv, service)
+        };
+        let value = recv.recv().await.ok()?.ok()?;
+        value["text"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     }
 
     fn update_visibility(&self, copy_shown: bool) {
@@ -653,6 +782,11 @@ impl Session {
             if !shown {
                 self.region.store(false, Relaxed);
                 self.clear_highlight();
+            }
+            #[cfg(target_os = "windows")]
+            if webview2::is_enabled() {
+                webview2::set_visibility(&self.key, shown);
+                return;
             }
             if let Some(service) = self.connected() {
                 let _ = service.send_control(&self.key, "visibility", json!({"visible":shown}));
@@ -1742,11 +1876,13 @@ fn helper_command() -> Result<Command, String> {
         std::path::absolute(crate::mods::app_dir().join("browser")).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&profile).map_err(|e| format!("cannot create Browser profile: {e}"))?;
     let mut command = crate::spawn::command(node);
+    let scale = f32::from_bits(DISPLAY_SCALE_BITS.load(Relaxed)).clamp(0.5, 4.0);
     command
         .arg(helper)
         .arg("--profile")
         .arg(profile)
-        .env("KAVEX_BINARY_FRAMES", "1");
+        .env("KAVEX_BINARY_FRAMES", "1")
+        .env("KAVEX_DISPLAY_SCALE", format!("{scale}"));
     if let Some(chromium) = std::env::var_os("KAVEX_BROWSER_CHROMIUM") {
         command.arg("--chromium").arg(chromium);
     } else if dir.join("browsers").is_dir() {

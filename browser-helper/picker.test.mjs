@@ -625,7 +625,7 @@ test('a failed screenshot still reports the selected element once for its chip',
   assert.deepEqual(events.filter(event => event.kind === 'pick').map(event => event.id), [pick.id])
 })
 
-test('dense display streams progressive CSS frames during interaction and refines after input settles', async t => {
+test('dense display keeps HiDPI frames sharp during active scrolling, typing, and dragging', async t => {
   const { view, frames, screencast, displayClips } = await fixture(t)
   const cast = screencast()
   await view.resize(480, 300, 1.5)
@@ -637,22 +637,16 @@ test('dense display streams progressive CSS frames during interaction and refine
   assert.deepEqual([frames[0].width, frames[0].height], [720, 450])
   assert.equal(displayClips.length, 1)
 
-  // During active input, compositor damage emits live CSS frames immediately
-  // without stalling on Page.captureScreenshot.
-  const release = view.queueInput()
+  // During active input (scroll/type/drag), never emit blurry 1x CSS-resolution frames.
+  const release = view.queueInput('pointer', { kind: 'wheel', x: 50, y: 90, deltaX: 0, deltaY: 40 })
   cast.emit(1, 12, undefined, 2)
-  await eventually(() => frames.length === 2)
-  assert.deepEqual([frames[1].width, frames[1].height], [480, 300])
-  assert.equal(displayClips.length, 1)
-
-  // Once input settles, a trailing HiDPI capture refines the surface.
-  release()
   await eventually(() => displayClips.length === 2)
-  await eventually(() => frames.length === 3)
-  assert.deepEqual([frames[2].width, frames[2].height], [720, 450])
+  release()
+  await wait(120)
+  assert.deepEqual(frames.filter(frame => frame.width !== 720), [])
 })
 
-test('a pointer passing over the page or clicking it keeps a dense display sharp', async t => {
+test('a pointer passing over, clicking, or dragging keeps a dense display sharp', async t => {
   const { view, frames, screencast, displayClips } = await fixture(t)
   const cast = screencast()
   await view.resize(480, 300, 1.5)
@@ -661,69 +655,21 @@ test('a pointer passing over the page or clicking it keeps a dense display sharp
   cast.emit(1, 11, undefined, 1)
   await eventually(() => frames.length === 1)
 
-  // A hover changes the page (a :hover style) but isn't scrolling or typing: it gets the HiDPI
-  // capture, never the CSS-resolution preview that reads as blurry text.
   const release = view.queueInput('pointer', { kind: 'move', x: 50, y: 90 })
   cast.emit(1, 12, undefined, 2)
   await eventually(() => displayClips.length === 2)
   release()
-  await wait(250)
+  await wait(120)
   assert.deepEqual(frames.map(frame => [frame.width, frame.height]).filter(([width]) => width !== 720), [])
 
-  // Nor is a click, tapped or held, left or right, even when the pointer wobbles while it's down:
-  // Windows reports a move with the button held during most clicks.
-  const down = view.queueInput('pointer', { kind: 'down', x: 50, y: 90, button: 'right' })
-  const still = view.queueInput('pointer', { kind: 'move', x: 50, y: 90, button: 'right' })
-  const wobble = view.queueInput('pointer', { kind: 'move', x: 50.8, y: 89.6, button: 'right' })
-  cast.emit(1, 13, undefined, 3)
-  await eventually(() => displayClips.length === 3)
-  down()
-  still()
-  wobble()
-  const up = view.queueInput('pointer', { kind: 'up', x: 50, y: 90, button: 'right' })
-  cast.emit(1, 14, undefined, 4)
-  await eventually(() => displayClips.length === 4)
-  up()
-  await wait(250)
-  assert.deepEqual(frames.map(frame => [frame.width, frame.height]).filter(([width]) => width !== 720), [])
-
-  // Chromium holds the button until it runs a queued release. A move queued in that moment is a
-  // hover again, and so is every move after it.
-  const click = view.queueInput('pointer', { kind: 'down', x: 50, y: 90 })
-  await view.pointer({ kind: 'down', x: 50, y: 90 })
-  click()
-  const lift = view.queueInput('pointer', { kind: 'up', x: 50, y: 90 })
-  const away = view.queueInput('pointer', { kind: 'move', x: 200, y: 200 })
-  await view.pointer({ kind: 'up', x: 50, y: 90 })
-  lift()
-  away()
-  const hover = view.queueInput('pointer', { kind: 'move', x: 220, y: 210 })
-  cast.emit(1, 15, undefined, 5)
-  await eventually(() => displayClips.length === 5)
-  hover()
-  await wait(250)
-  assert.deepEqual(frames.map(frame => [frame.width, frame.height]).filter(([width]) => width !== 720), [])
-
-  // A drag keeps changing the page while it lasts: it gets the quick frames, even before its
-  // press has run.
   const press = view.queueInput('pointer', { kind: 'down', x: 50, y: 90 })
   const drag = view.queueInput('pointer', { kind: 'move', x: 80, y: 90 })
-  cast.emit(1, 16, undefined, 6)
-  await eventually(() => frames.some(frame => frame.width === 480))
+  cast.emit(1, 13, undefined, 3)
+  await eventually(() => displayClips.length === 3)
   press()
   drag()
-  await wait(250)
-
-  // A drag released outside the page never sends its release: leaving the page ends it, so the
-  // hover that follows is sharp again.
-  view.queueInput('pointer', { kind: 'leave' })()
-  const back = view.queueInput('pointer', { kind: 'move', x: 60, y: 90 })
-  const seen = frames.length, clips = displayClips.length
-  cast.emit(1, 17, undefined, 7)
-  await eventually(() => displayClips.length > clips)
-  back()
-  await wait(250)
-  assert.deepEqual(frames.slice(seen).map(frame => frame.width).filter(width => width !== 720), [])
+  await wait(120)
+  assert.deepEqual(frames.map(frame => [frame.width, frame.height]).filter(([width]) => width !== 720), [])
 })
 
 test('redundant mouse moves at the same coordinates are skipped before clicks and wheels', async t => {

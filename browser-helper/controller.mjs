@@ -10,19 +10,19 @@ const defaultViewport = { width: 1000, height: 700 }
 const navigationTimeout = 12_000
 const popupTimeout = 5_000
 const devToolsMethods = new Set([
-  'devtoolsOpen', 'devtoolsClose', 'devtoolsInspect', 'devtoolsResize', 'devtoolsPointer', 'devtoolsKey', 'devtoolsText',
+  'devtoolsOpen', 'devtoolsClose', 'devtoolsInspect', 'devtoolsResize', 'devtoolsPointer', 'devtoolsKey', 'devtoolsText', 'devtoolsClipboard',
 ])
 const knownMethods = new Set([
   ...devToolsMethods,
   'state', 'navigate', 'back', 'forward', 'reload', 'stop', 'restart', 'close', 'history', 'adopt',
-  'resize', 'visibility', 'pointer', 'key', 'text', 'inspect', 'pick', 'screenshot', 'snapshot', 'console', 'network', 'annotations',
+  'resize', 'visibility', 'pointer', 'key', 'text', 'clipboard', 'inspect', 'pick', 'screenshot', 'snapshot', 'console', 'network', 'annotations',
   'emulation',
 ])
 const localMethods = new Set([...knownMethods].filter(method =>
-  !devToolsMethods.has(method) && !['resize', 'visibility', 'adopt', 'annotations', 'emulation'].includes(method)))
-const manualNetworkActions = new Set(['navigate', 'back', 'forward', 'reload', 'restart', 'pointer', 'key'])
-const previewInput = new Set(['pointer', 'key', 'text'])
-const dockInput = new Set(['devtoolsPointer', 'devtoolsKey', 'devtoolsText'])
+  !devToolsMethods.has(method) && !['resize', 'visibility', 'adopt', 'annotations', 'emulation', 'clipboard'].includes(method)))
+const manualNetworkActions = new Set(['navigate', 'back', 'forward', 'reload', 'restart', 'pointer', 'key', 'clipboard'])
+const previewInput = new Set(['pointer', 'key', 'text', 'clipboard'])
+const dockInput = new Set(['devtoolsPointer', 'devtoolsKey', 'devtoolsText', 'devtoolsClipboard'])
 
 function modifiersKey(modifiers) {
   if (!Array.isArray(modifiers) || !modifiers.length) return ''
@@ -119,6 +119,7 @@ export class BrowserController {
   #dockQueues = new Map()
   #saved = new Map()
   #context
+  #launchScale = 1
   #sparePage
   #starting
   #loading
@@ -171,6 +172,9 @@ export class BrowserController {
     if (this.#context) return this.#context
     if (!this.#starting) this.#starting = (async () => {
       await mkdir(this.#profile, { recursive: true, mode: 0o700 })
+      const envScale = Number(process.env.KAVEX_DISPLAY_SCALE)
+      const launchScale = deviceScale(Number.isFinite(envScale) && envScale > 0 ? envScale : 1)
+      this.#launchScale = launchScale
       // Write runtime.json in parallel with launching Chromium instead of
       // adding serial disk latency ahead of the cold browser launch.
       const runtime = join(this.#profile, 'runtime.json')
@@ -183,6 +187,7 @@ export class BrowserController {
           headless: true,
           chromiumSandbox: true,
           ...(this.#executable ? { executablePath: this.#executable } : {}),
+          ...(launchScale !== 1 ? { args: [`--force-device-scale-factor=${launchScale}`] } : {}),
           viewport: defaultViewport,
           acceptDownloads: false,
           timeout: navigationTimeout,
@@ -259,7 +264,8 @@ export class BrowserController {
   async #attach(id, context, page, options) {
     const cdp = await context.newCDPSession(page)
     const view = new PageContext(page, cdp, this.#profile, (event, data) =>
-      !this.#closing && this.#entries.get(id)?.page === page && this.#emit(id, event, data))
+      !this.#closing && this.#entries.get(id)?.page === page && this.#emit(id, event, data),
+      1, { launchScale: this.#launchScale })
     const tab = {
       id, page, cdp, view, loading: false, error: null, requested: null,
       localOnly: false, policyError: null,
@@ -495,6 +501,7 @@ export class BrowserController {
         const initialScale = Number.isFinite(scale) ? deviceScale(scale) : tab.view.displayScale
         dock = await openDevTools({
           target: tab.page, profile: this.#profile, executablePath: this.#executable, viewport, scale: initialScale,
+          launchScale: this.#launchScale,
           emit: (_event, data) => !this.#closing && this.#visible.has(tab.id) && tab.dock === dock &&
             this.#emit(tab.id, 'devtoolsFrame', data),
           onClose: () => {
@@ -529,6 +536,7 @@ export class BrowserController {
       case 'devtoolsPointer': return dock.view.pointer(params)
       case 'devtoolsKey': return dock.view.key(params)
       case 'devtoolsText': return dock.view.text(params.text)
+      case 'devtoolsClipboard': return dock.view.clipboard(params)
     }
   }
 
@@ -645,6 +653,7 @@ export class BrowserController {
       case 'pointer': return tab.view.pointer(params)
       case 'key': return tab.view.key(params)
       case 'text': return tab.view.text(params.text)
+      case 'clipboard': return tab.view.clipboard(params)
       case 'inspect': {
         if (typeof params.enabled !== 'boolean') throw new Error('Inspection mode requires an enabled flag.')
         tab.view.inspect(params.enabled)
