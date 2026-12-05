@@ -87,6 +87,13 @@ fn is_agent_bar(bg: Rgb, terminal: Rgb) -> bool {
     r.max(g).max(b) - r.min(g).min(b) <= 12 && (near(i16::from(terminal.0)) || near(0))
 }
 
+// The terminal program may have chosen white ink for its original dark bar. When Kavex
+// replaces the paper it also supplies the neutral ink. Colored command tokens keep their hue.
+fn agent_bar_ink(ink: Rgb, theme_fg: Rgb) -> Rgb {
+    let Rgb(r, g, b) = ink;
+    if r.max(g).max(b) - r.min(g).min(b) <= 12 { theme_fg } else { ink }
+}
+
 /// The columns a row's rule covers, when a rule (`─`) across most of the row is all it holds.
 fn rule(row: &[Cell]) -> Option<(usize, usize)> {
     let from = row.iter().position(|c| !c.text.trim().is_empty())?;
@@ -96,17 +103,25 @@ fn rule(row: &[Cell]) -> Option<(usize, usize)> {
 }
 
 /// Agents that put their input between two rules (Claude Code, Antigravity) get the bar the
-/// others paint: the lowest two rules on screen go, and what's between them is drawn on `color`.
+/// others paint. Antigravity can draw another ruled section for a running command below its input.
 /// `kept`: last frame's rows as read and as drawn, so a row that didn't change stays the same `Rc`.
 /// Returns this frame's, for the next.
-fn bar_between_rules(rows: &mut [Rc<Vec<Cell>>], color: Rgb, kept: &[(Rc<Vec<Cell>>, Rc<Vec<Cell>>)]) -> Vec<(Rc<Vec<Cell>>, Rc<Vec<Cell>>)> {
+fn bar_between_rules(rows: &mut [Rc<Vec<Cell>>], color: Rgb, fg: Rgb, cursor_y: Option<usize>, kept: &[(Rc<Vec<Cell>>, Rc<Vec<Cell>>)]) -> Vec<(Rc<Vec<Cell>>, Rc<Vec<Cell>>)> {
     let rules: Vec<(usize, (usize, usize))> = rows.iter().enumerate().filter_map(|(y, row)| rule(row).map(|r| (y, r))).collect();
-    let [.., (top, (from, to)), (bottom, (from_below, to_below))] = rules[..] else {
+    let input = rules.windows(2).filter(|pair| {
+        let ((top, (left, right)), (bottom, (lo, hi))) = (pair[0], pair[1]);
+        bottom - top >= 2 && left.abs_diff(lo) <= 1 && right.abs_diff(hi) <= 1
+    }).max_by_key(|pair| {
+        let (top, bottom) = (pair[0].0, pair[1].0);
+        let prompt = rows[top + 1].iter().find(|c| !c.text.trim().is_empty())
+            .is_some_and(|c| matches!(c.text.as_str(), ">" | "❯"));
+        // Prefer the live prompt. With the cursor hidden, its marker still distinguishes
+        // the input from the status below. Ties keep the lowest matching pair.
+        (prompt, cursor_y.is_some_and(|y| top < y && y < bottom))
+    });
+    let Some(&[(top, (from, to)), (bottom, (from_below, to_below))]) = input else {
         return Vec::new();
     };
-    if bottom - top < 2 || from.abs_diff(from_below) > 1 || to.abs_diff(to_below) > 1 {
-        return Vec::new();
-    }
     let (from, to) = (from.min(from_below), to.max(to_below));
     let mut drawn = Vec::with_capacity(bottom - top + 1);
     for (y, row) in rows.iter_mut().enumerate().take(bottom + 1).skip(top) {
@@ -123,6 +138,7 @@ fn bar_between_rules(rows: &mut [Rc<Vec<Cell>>], color: Rgb, kept: &[(Rc<Vec<Cel
                     // A cell with its own color (the cursor, the selection) keeps it, inside the bar.
                     if c.bg.is_none() {
                         (c.bg, c.bar) = (Some(color), true);
+                        c.fg = agent_bar_ink(c.fg, fg);
                     }
                 }
                 Rc::new(cells)
@@ -1296,13 +1312,12 @@ impl Vt {
                 rows.push(row);
             }
             (self.seen, self.seen_with) = (seen, with);
-            self.ruled = match self.theme.agent_bar.filter(|_| self.agent) {
-                Some(color) => bar_between_rules(&mut rows, color, &self.ruled),
-                None => Vec::new(),
-            };
-
             let mut cur = GhosttyRenderStateCursor { size: std::mem::size_of::<GhosttyRenderStateCursor>(), ..Default::default() };
             ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_CURSOR, &mut cur as *mut _ as *mut c_void);
+            self.ruled = match self.theme.agent_bar.filter(|_| self.agent) {
+                Some(color) => bar_between_rules(&mut rows, color, self.theme.fg, cur.viewport_has_value.then_some(usize::from(cur.viewport_y)), &self.ruled),
+                None => Vec::new(),
+            };
             let cursor = (cur.visible && cur.viewport_has_value).then(|| Cursor {
                 x: if cur.wide_tail { cur.viewport_x.saturating_sub(1) } else { cur.viewport_x },
                 y: cur.viewport_y,
@@ -1350,6 +1365,7 @@ impl Vt {
             let mut bar = false;
             if self.agent && !style.inverse && bg.is_some_and(|c| is_agent_bar(c, self.theme.bg)) && self.theme.agent_bar.is_some() {
                 bg = self.theme.agent_bar;
+                fg = agent_bar_ink(fg, self.theme.fg);
                 bar = true;
             }
             if style.inverse {
@@ -1711,6 +1727,39 @@ mod tests {
         assert!(is_agent_bar(Rgb(0xd9, 0xd8, 0xd4), light), "a bar worked out for the light theme");
         assert!(is_agent_bar(Rgb(0x2b, 0x2b, 0x2b), light), "one worked out for a black terminal");
         assert!(!is_agent_bar(Rgb(0x90, 0x90, 0x90), light), "a gray far from both");
+    }
+
+    #[test]
+    fn agent_input_follows_the_theme_even_with_an_explicit_foreground() {
+        let mut vt = Vt::new(20, 5);
+        vt.set_agent(true);
+        let rule = "─".repeat(20);
+        vt.write(format!("\x1b[48;2;43;43;43;38;2;255;255;255mpast\x1b[0m\r\n{rule}\r\n> \x1b[38;2;255;255;255mnow\x1b[0m\r\n{rule}").as_bytes());
+        for (fg, bg, card) in [
+            (Rgb(26, 26, 26), Rgb(241, 240, 236), Rgb(244, 243, 240)),
+            (Rgb(237, 237, 237), Rgb(15, 15, 15), Rgb(34, 34, 34)),
+        ] {
+            vt.set_theme(Theme { fg, bg, agent_bar: Some(card), ..theme() });
+            let frame = vt.frame();
+            for cell in [&frame.rows[0][0], &frame.rows[2][2]] {
+                assert!(cell.bar);
+                assert_eq!(cell.bg, Some(card));
+                assert_eq!(cell.fg, fg);
+            }
+        }
+    }
+
+    #[test]
+    fn antigravity_input_above_a_command_status_gets_the_rounded_bar() {
+        let mut vt = Vt::new(28, 8);
+        vt.set_agent(true);
+        let rule = "─".repeat(28);
+        vt.write(format!("Running command...\r\n{rule}\r\n> edit\r\n  more text\r\n{rule}\r\ncommand status\r\n{rule}\x1b[3;5H").as_bytes());
+        let frame = vt.frame();
+        assert!(frame.rows[2].iter().all(|cell| cell.bar));
+        assert!(frame.rows[3].iter().all(|cell| cell.bar));
+        assert!(frame.rows[5].iter().all(|cell| !cell.bar));
+        assert_eq!(frame.rows[6][0].text, "─");
     }
 
     #[test]

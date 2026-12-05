@@ -7,7 +7,7 @@ import { spaces, panes, focused, agents, exec, hc, appHome, readTextFile, watchF
 import * as fs from "fs/promises";
 import { MOST_ROWS, buttonAt, fileRows, hunkPatch, lineCount, newFile, parseDiff, signature, splitRows, stackedRows, stepped, wrapSpans } from "./diff.js";
 import { languageOf, painter } from "./tokens.js";
-import { look, soft, MONO, agentLogo, button, iconButton, inputFrame, menuCaption, menuItem, menuSeparator, spinner } from "./look.js";
+import { look, popoverOn, soft, MONO, agentLogo, button, iconButton, inputFrame, menuCaption, menuItem, menuSeparator, spinner } from "./look.js";
 import { fileIcon, folderIcon } from "./filetypes.js";
 import { panelHeader } from "./panel.js";
 import { buildTree, filtered, inTreeOrder, jumpList, middle, treeRows } from "./tree.js";
@@ -1055,8 +1055,8 @@ export default class Changes extends View {
     return box.relative().top(this.menuIn ? 0 : -MENU_RISE).opacity(this.menuIn ? 1 : 0).transition("opacity", MENU_EASE).transition("top", MENU_EASE);
   }
 
-  menuBox(width, t, rows) {
-    return this.arrive(v_flex()).id("changes-menu-box").w(width).max_h(380).overflow_y_scrollbar().p(6).rounded(14).bg(t.popover).shadow_md().text_size(13).text_color(t.foreground).children(rows);
+  menuBox(width, t, rows, host = t.surface) {
+    return this.arrive(v_flex()).id("changes-menu-box").w(width).max_h(380).overflow_y_scrollbar().p(6).rounded(14).bg(popoverOn(t, host)).shadow_md().text_size(13).text_color(t.foreground).children(rows);
   }
 
   item(id, label, action, t, { hint = null, on = false, danger = false, enabled = true, icon = null, glyph = null, sub = null } = {}) {
@@ -1178,7 +1178,7 @@ export default class Changes extends View {
     const rows = jumpList(this.files, this.jumpWanted), at = Math.min(this.jumpAt, rows.length - 1);
     const list = v_virtual_list("changes-jump", rows.length, JUMP_ROW, (i) => rows[i].path, (range) => rows.slice(range.start, range.end).map((row) => this.jumpRow(row, rows[at] === row, t)))
       .track_scroll(this.jumpScroll).size_full().on_item_click((path, cx) => this.jumpTo(rows.find((row) => row.path === path), cx));
-    return this.arrive(v_flex()).id("changes-jump-box").w(JUMP_WIDTH).mt(4).p(6).rounded(14).bg(t.popover).shadow_md().text_size(13)
+    return this.arrive(v_flex()).id("changes-jump-box").w(JUMP_WIDTH).mt(4).p(6).rounded(14).bg(popoverOn(t, t.surface)).shadow_md().text_size(13)
       .on_key_down((e, cx) => {
         if ((e.key !== "down" && e.key !== "up") || !rows.length) return;
         this.jumpAt = stepped(at, e.key === "down" ? 1 : -1, rows.length);
@@ -1240,7 +1240,7 @@ export default class Changes extends View {
       menuSeparator(t),
       ...(this.on ? [] : [this.item("file-open", "Open in editor", (cx) => this.openInEditor(file.path, null, cx), t, { icon: "ext" })]),
       this.item("file-copy", "Copy path", (cx) => cx.write_to_clipboard(file.path), t, { icon: "copy" }),
-    ]);
+    ], t.card);
   }
 
   // One quiet line in the middle of the panel's body.
@@ -1291,7 +1291,7 @@ export default class Changes extends View {
         : this.popover("send", "bottom_right", pick(), () => this.menuBox(260, t, [
           menuCaption(t, "Send to agent"),
           ...targets.map((a) => this.item(`send-${a.address}`, a.program?.name ?? a.address, (cx) => this.sendComments(a, cx), t, { glyph: agentLogo(a.program, 18, t), sub: `${a.space_name} · ${a.tab_name}` })),
-        ]));
+        ], t.card));
     return h_flex().flex_none().mx(8).mt(8).h(38).pl(14).pr(6).gap(8).items_center().rounded(12).bg(t.card)
       .child(div().flex_1().min_w(0).truncate().text_color(t.text_secondary).child(plural(count, "comment")))
       .child(button(t, "changes-comments-clear", "Clear", "ghost", { small: true, onClick: (_e, cx) => this.clearComments(cx) }))
