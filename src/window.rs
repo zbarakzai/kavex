@@ -379,6 +379,7 @@ struct Overlay {
     at: Point<Pixels>,
     /// As designed; drawn at the current zoom. Up to 1: a share of the window.
     size: Size<f32>,
+    toast_timeout: Duration,
     expires: Option<Instant>,
     focus: FocusHandle,
     /// Blocks instead of one mod (terminals too), ids prefixed with the overlay's.
@@ -4066,7 +4067,8 @@ impl AppWindow {
             slot,
             at,
             size,
-            expires: (kind == OverlayKind::Toast).then(|| Instant::now() + Duration::from_millis(timeout as u64)),
+            toast_timeout: Duration::from_millis(timeout as u64),
+            expires: None,
             focus,
             layout,
             top,
@@ -4849,7 +4851,7 @@ impl AppWindow {
         }
     }
 
-    fn render_overlays(&self, viewport: Size<Pixels>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_overlays(&mut self, viewport: Size<Pixels>, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = Vec::new();
         let mut toast_y = 16.0;
         // Drawn last, so it stays clickable over an open dialog.
@@ -4857,16 +4859,26 @@ impl AppWindow {
         if pill.is_some() {
             toast_y += UPDATE_PILL_HEIGHT + 8.0;
         }
+        // Reserve the title bar. Notifications waiting for room get their full
+        // reading time when an earlier toast is dismissed or expires.
+        let mut next_y = toast_y;
+        let now = Instant::now();
+        let mut full = false;
+        for toast in self.overlays.iter_mut().filter(|o| o.kind == OverlayKind::Toast) {
+            full |= settings::z(next_y + toast.size.height + 48.0) > viewport.height;
+            if full {
+                toast.expires = None;
+            } else {
+                toast.expires.get_or_insert_with(|| now + toast.toast_timeout);
+                next_y += toast.size.height + 8.0;
+            }
+        }
         // Windows under dialogs, popups and toasts; each kind in the order opened
         // (a window pressed last is last: on top).
         let order = self.overlays.iter().filter(|o| o.kind == OverlayKind::Window)
             .chain(self.overlays.iter().filter(|o| !matches!(o.kind, OverlayKind::Window | OverlayKind::Toast)))
-            .chain(self.overlays.iter().rev().filter(|o| o.kind == OverlayKind::Toast));
+            .chain(self.overlays.iter().filter(|o| o.kind == OverlayKind::Toast && o.expires.is_some()));
         for o in order {
-            // Keep transient notifications below the draggable window chrome, even in a burst.
-            if o.kind == OverlayKind::Toast && settings::z(toast_y + o.size.height + 48.0) > viewport.height {
-                continue;
-            }
             let id = o.id.clone();
             // Up to 1: a share of the window (terminals in overlays want room, not px).
             let span = |v: f32, full: Pixels| if v <= 1.0 { full * v } else { settings::z(v) };
