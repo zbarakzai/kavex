@@ -126,6 +126,46 @@ impl AppWindow {
         }
     }
 
+    /// Keep the window controls above dialog scrims. With server decorations the
+    /// compositor already owns a title bar outside the application's viewport.
+    pub(super) fn dialog_caption(&self, window: &Window, cx: &mut Context<Self>) -> Option<(Pixels, AnyElement)> {
+        if window.is_fullscreen() || !self.overlays.iter().any(|o| o.kind == OverlayKind::Dialog) {
+            return None;
+        }
+        #[cfg(windows)]
+        let (height, strip) = {
+            let _ = cx;
+            (settings::z(WIN_STRIP), win::strip(window.is_maximized()))
+        };
+        #[cfg(target_os = "macos")]
+        let (height, strip) = {
+            let y = self.chrome.traffic_lights.unwrap_or(MAC_LIGHTS)[1];
+            let height = px(MAC_STRIP.max(y + 20.0));
+            (height, self.window_drag(div().h(height).w_full(), cx).into_any_element())
+        };
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let (height, strip) = {
+            if !matches!(window.window_decorations(), Decorations::Client { .. }) { return None; }
+            let height = settings::z(32.0);
+            let controls = window.window_controls();
+            let button = |command: &'static str, label: &'static str, icon: &'static str, cx: &mut Context<Self>| {
+                div().id(command).aria_label(label).w(settings::z(36.0)).h_full().flex()
+                    .items_center().justify_center().cursor_pointer().hover(|s| s.bg(c("card")))
+                    .child(svg().path(icon).size(settings::z(16.0)).text_color(c("foreground")))
+                    .on_click(cx.listener(move |this, _, w, cx| { this.window_command(command, w, cx); }))
+            };
+            let maximize = if window.is_maximized() { "mods/workspace-chrome/icons/win-restore.svg" } else { "mods/workspace-chrome/icons/win-maximize.svg" };
+            let strip = div().flex().w_full().h(height)
+                .child(self.window_drag(div().flex_1().h_full(), cx))
+                .when(controls.minimize, |d| d.child(button("window.minimize", "Minimize", "mods/workspace-chrome/icons/win-minimize.svg", cx)))
+                .when(controls.maximize, |d| d.child(button("window.maximize", "Maximize or restore", maximize, cx)))
+                .child(button("window.close", "Close window", "mods/workspace-chrome/icons/close.svg", cx));
+            (height, strip.into_any_element())
+        };
+        Some((height, div().absolute().top_0().left_0().right_0().h(height)
+            .bg(c("canvas")).occlude().child(strip).into_any_element()))
+    }
+
     /// Wraps the layout in what the window itself needs: on macOS a strip for the
     /// window buttons (system title bar), on Linux resize edges (client decorations).
     pub(super) fn window_frame(&self, tree: AnyElement, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -140,10 +180,11 @@ impl AppWindow {
         }
         #[cfg(windows)]
         {
+            let _ = cx;
             if self.titlebar() == Titlebar::Layout || window.is_fullscreen() {
                 return tree;
             }
-            let strip = win::strip(window.is_maximized(), cx);
+            let strip = win::strip(window.is_maximized());
             div().size_full().flex().flex_col().child(strip).child(div().flex_1().min_h_0().flex().child(tree)).into_any_element()
         }
         #[cfg(not(any(target_os = "macos", windows)))]
@@ -250,7 +291,7 @@ mod win {
 
     /// The `system` title bar: a strip in the theme, Windows' buttons on the
     /// right. Windows itself handles the areas (drag, snap layouts, double-click).
-    pub(super) fn strip(maximized: bool, _cx: &mut Context<AppWindow>) -> AnyElement {
+    pub(super) fn strip(maximized: bool) -> AnyElement {
         let button = |id: &'static str, icon: &'static str, area: WindowControlArea, hover: Hsla, hover_text: Hsla| {
             div()
                 .id(id)
@@ -276,5 +317,31 @@ mod win {
             .child(button("win-max", if maximized { "mods/workspace-chrome/icons/win-restore.svg" } else { "mods/workspace-chrome/icons/win-maximize.svg" }, WindowControlArea::Max, c("raised"), c("foreground")))
             .child(button("win-close", "mods/workspace-chrome/icons/win-close.svg", WindowControlArea::Close, red, gpui::white()))
             .into_any_element()
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::{WIN_BUTTON, WIN_STRIP, settings, win};
+    use gpui::{Context, InteractiveElement, IntoElement, ParentElement, Render, Styled, Window, WindowControlArea, div, point};
+
+    #[gpui::test]
+    fn caption_controls_receive_hits_above_a_modal_scrim(cx: &mut gpui::TestAppContext) {
+        struct Caption;
+        impl Render for Caption {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().relative()
+                    .child(div().absolute().inset_0().occlude())
+                    .child(div().absolute().top_0().left_0().right_0().occlude().child(win::strip(false)))
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Caption);
+        cx.run_until_parked();
+        let right = cx.update(|window, _| window.viewport_size().width);
+        let button = settings::z(WIN_BUTTON);
+        for (offset, area) in [(3.5, WindowControlArea::Drag), (2.5, WindowControlArea::Min),
+                               (1.5, WindowControlArea::Max), (0.5, WindowControlArea::Close)] {
+            assert_eq!(cx.window_control_at(point(right - button * offset, settings::z(WIN_STRIP / 2.0))), Some(area));
+        }
     }
 }
