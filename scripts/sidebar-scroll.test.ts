@@ -136,6 +136,10 @@ test("the rail shows workspace and agent avatars with names in right-side toolti
   const letter = byId(side, "space-s0"), logo = byId(agents, "ag-a0");
   expect([arg(letter, "size"), arg(letter, "rounded"), arg(letter, "bg"), arg(letter, "text_color")]).toEqual([30, 10, colors.solid, colors.solid_foreground]);
   expect([arg(logo, "size"), arg(logo, "bg")]).toEqual([32, colors.pill]);
+  const ring = logo.kids[0].el;
+  const glyph = ring.kids.at(-1).el;
+  expect([arg(ring, "size"), arg(glyph, "size")]).toEqual([24, 16]);
+  expect(glyph.calls.some(([name]: [string]) => name === "flex_none")).toBe(true);
   for (const [root, id, name] of [
     [side, "kavex-chrome-tooltip-space-new", "New space"],
     [side, "kavex-chrome-tooltip-space-s0", "Workspace alpha"],
