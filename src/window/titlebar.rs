@@ -133,7 +133,10 @@ impl AppWindow {
             return None;
         }
         #[cfg(windows)]
-        let (height, strip) = (settings::z(WIN_STRIP), win::strip(window.is_maximized(), cx));
+        let (height, strip) = {
+            let _ = cx;
+            (settings::z(WIN_STRIP), win::strip(window.is_maximized()))
+        };
         #[cfg(target_os = "macos")]
         let (height, strip) = {
             let y = self.chrome.traffic_lights.unwrap_or(MAC_LIGHTS)[1];
@@ -177,10 +180,11 @@ impl AppWindow {
         }
         #[cfg(windows)]
         {
+            let _ = cx;
             if self.titlebar() == Titlebar::Layout || window.is_fullscreen() {
                 return tree;
             }
-            let strip = win::strip(window.is_maximized(), cx);
+            let strip = win::strip(window.is_maximized());
             div().size_full().flex().flex_col().child(strip).child(div().flex_1().min_h_0().flex().child(tree)).into_any_element()
         }
         #[cfg(not(any(target_os = "macos", windows)))]
@@ -287,7 +291,7 @@ mod win {
 
     /// The `system` title bar: a strip in the theme, Windows' buttons on the
     /// right. Windows itself handles the areas (drag, snap layouts, double-click).
-    pub(super) fn strip(maximized: bool, _cx: &mut Context<AppWindow>) -> AnyElement {
+    pub(super) fn strip(maximized: bool) -> AnyElement {
         let button = |id: &'static str, icon: &'static str, area: WindowControlArea, hover: Hsla, hover_text: Hsla| {
             div()
                 .id(id)
@@ -313,5 +317,30 @@ mod win {
             .child(button("win-max", if maximized { "mods/workspace-chrome/icons/win-restore.svg" } else { "mods/workspace-chrome/icons/win-maximize.svg" }, WindowControlArea::Max, c("raised"), c("foreground")))
             .child(button("win-close", "mods/workspace-chrome/icons/win-close.svg", WindowControlArea::Close, red, gpui::white()))
             .into_any_element()
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn caption_controls_receive_hits_above_a_modal_scrim(cx: &mut gpui::TestAppContext) {
+        struct Caption;
+        impl Render for Caption {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().relative()
+                    .child(div().absolute().inset_0().occlude())
+                    .child(div().absolute().top_0().left_0().right_0().occlude().child(win::strip(false)))
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Caption);
+        cx.run_until_parked();
+        let right = cx.update(|window, _| window.viewport_size().width);
+        let button = settings::z(WIN_BUTTON);
+        for (offset, area) in [(3.5, WindowControlArea::Drag), (2.5, WindowControlArea::Min),
+                               (1.5, WindowControlArea::Max), (0.5, WindowControlArea::Close)] {
+            assert_eq!(cx.window_control_at(point(right - button * offset, settings::z(WIN_STRIP / 2.0))), Some(area));
+        }
     }
 }

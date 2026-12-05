@@ -120,7 +120,7 @@ async function smoke(kavex, hc) {
     }
     const diagnosticMod = join(home, 'mods', 'test-render-failure')
     await mkdir(diagnosticMod, { recursive: true })
-    await writeFile(join(diagnosticMod, 'mod.json'), JSON.stringify({ place: 'none' }))
+    await writeFile(join(diagnosticMod, 'mod.json'), JSON.stringify({ place: 'none', overlay: { kind: 'dialog', modal: true, width: 1, height: 1, frame: 'none' } }))
     await writeFile(join(diagnosticMod, 'main.js'), `import { View, div } from "gpui-kit";
       export default class extends View {
         init(props, cx) {
@@ -264,10 +264,14 @@ async function smoke(kavex, hc) {
     await activeSession(preview)
     await json('do', 'tab.select', JSON.stringify({ id: other.tab }))
     await emptyOwner()
-    await json('do', 'tab.new', JSON.stringify({ mod: 'test-render-failure', name: 'Render failure' }))
+    await json('do', 'mod.open', JSON.stringify({ name: 'test-render-failure' }))
     await until('a render failure toast over the last working view', async () => {
       assert.equal((await json('status')).overlays.filter(name => name === 'toast').length, 1)
-      assert(pixelsNear(await captureWindow(), [169, 26, 197], 4096))
+      const shot = await captureWindow()
+      assert(pixelsNear(shot, [169, 26, 197], 4096))
+      const topCenter = 4 * (shot.width * 5 + Math.floor(shot.width / 2))
+      assert.notDeepEqual([...shot.data.subarray(topCenter, topCenter + 3)], [169, 26, 197],
+        'the full-window dialog must leave the native title bar clear')
     })
     await until('the diagnostic expires without reopening', async () => {
       assert(!(await json('status')).overlays.includes('toast'))

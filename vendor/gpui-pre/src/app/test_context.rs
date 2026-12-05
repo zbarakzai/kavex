@@ -991,6 +991,16 @@ impl VisualTestContext {
         self.update(|window, _| window.rendered_frame.debug_bounds.get(selector).copied())
     }
 
+    /// The native caption target reachable through the current hit-test stack.
+    pub fn window_control_at(&mut self, position: Point<Pixels>) -> Option<crate::WindowControlArea> {
+        self.update(|window, _| {
+            let frame = &window.rendered_frame;
+            let hits = frame.hit_test(position);
+            frame.window_control_hitboxes.iter()
+                .find_map(|(area, hitbox)| hits.ids.contains(&hitbox.id).then_some(*area))
+        })
+    }
+
     /// Draw an element to the window. Useful for simulating events or actions
     pub fn draw<E>(
         &mut self,
