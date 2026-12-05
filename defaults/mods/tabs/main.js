@@ -31,6 +31,7 @@ function find(root, ids) {
 
 const tabState = () => ({ groups: shared("tab.groups") ?? {}, colors: shared("tab.colors") ?? {} });
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const sameArray = (a, b) => a.length === b.length && a.every((v, i) => v === b[i]);
 const machineOf = (id) => (id.includes("/") ? id.split("/")[0] : null);
 // The bar's top padding, a chip's height, and the bar's sides: the 38 px block is 8 over a 30 px
 // chip, and the panes' own padding below makes the 6 under it.
@@ -104,8 +105,8 @@ export default class Tabs extends View {
 
   // Shared state says how tabs should stand, whoever changed it; this makes it so. `all` and
   // `terms` are the render's spaces() and terminals(): each read is a copy of the whole list.
-  reconcile(space, { groups, colors }, ps, all, terms, right) {
-    const ready = (m) => machines().some((k) => k.name === m && k.layout === "ready");
+  reconcile(space, { groups, colors }, ps, all, terms, right, readyMachines) {
+    const ready = (m) => readyMachines.has(m);
     const known = new Set(all.flatMap((p) => p.tabs.map((c) => c.id)));
     const kept = (id) => known.has(id) || !ready(machineOf(id));
     let next = this.byLabel(pruned(groups, kept), space, ps, terms);
@@ -136,9 +137,14 @@ export default class Tabs extends View {
   // that where its tab sits is the person's to change.
   byLabel(groups, space, ps, terms) {
     let next = groups;
+    let tabByTerminal = null, spaceTabs = null;
     for (const k of terms) {
-      const name = k.labels?.["kavex.group"], tab = name && ps.find((p) => p.terminal === k.address)?.tab;
-      if (!tab || this.placed.has(k.address) || !space.tabs.some((c) => c.id === tab)) continue;
+      const name = k.labels?.["kavex.group"];
+      if (!name || this.placed.has(k.address)) continue;
+      tabByTerminal ??= new Map(ps.map((p) => [p.terminal, p.tab]));
+      spaceTabs ??= new Set(space.tabs.map((c) => c.id));
+      const tab = tabByTerminal.get(k.address);
+      if (!tab || !spaceTabs.has(tab)) continue;
       next = labeled(next, tab, name, HUES, `g${Date.now().toString(36)}${this.placed.size}`);
       this.placed.add(k.address);
       localStorage.setItem("labeled", JSON.stringify([...this.placed]));
@@ -437,7 +443,8 @@ export default class Tabs extends View {
     const right = column?.content?.mod === "tabs-column" && shared("tabs.placement") === "right";
     const space = all.find(p => p.active);
     const machine = space?.machine ?? null;
-    const ready = () => machine === null || machines().some(m => m.name === machine && m.layout === "ready");
+    const readyMachines = new Set(machines().filter((m) => m.layout === "ready").map((m) => m.name));
+    const ready = () => machine === null || readyMachines.has(machine);
     if (!ready()) this.agentMachine = undefined;
     else if (this.agentMachine !== machine) {
       this.agentMachine = machine;
@@ -445,15 +452,15 @@ export default class Tabs extends View {
       // Seed the first visit. Later checks belong to the menu, which may already have a better result.
       if (!shared(cache)) cx.spawn(async () => {
         const agents = await knownAgents({ on: machine }).catch(() => []);
-        if (agents.length && ready() && !shared(cache)) setShared(cache, agents);
+        if (agents.length && (machine === null || machines().some((m) => m.name === machine && m.layout === "ready")) && !shared(cache)) setShared(cache, agents);
       });
     }
     const shown = space?.tabs ?? [];
     const s = tabState();
     const ps = panes();
-    if (space) this.reconcile(space, s, ps, all, terms, right);
+    if (space) this.reconcile(space, s, ps, all, terms, right, readyMachines);
     const v = { k, s, ps, words: new Map(terms.map((x) => [x.address, x.status])), space, order: shown.map((c) => c.id), picked: space ? this.picked(space) : [] };
-    if (this.drag?.next && same(v.order, this.drag.next)) this.drag = null;
+    if (this.drag?.next && sameArray(v.order, this.drag.next)) this.drag = null;
     const d = this.drag;
     const bar = runs(shown, s.groups).filter((r) => !d || (r.group ? r.group !== d.moving.group : !d.moving.tabs?.includes(r.tab.id)));
     const stop = (_e, cx) => cx.stop_propagation();

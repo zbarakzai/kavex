@@ -240,7 +240,7 @@ export default class Browser extends View {
       this.tab.address = this.addressInput.value();
       this.tab.addressError = null;
       this.tab.editingAddress = this.tab.address !== this.tab.displayedAddress;
-      this.saveTabs();
+      this.saveTabsSoon(cx);
       cx.notify();
     });
     this.addressInput.on("submit", (_e, cx) => this.go(cx));
@@ -346,7 +346,16 @@ export default class Browser extends View {
     cx.notify();
   }
 
+  saveTabsSoon(cx) {
+    const owner = this.owner;
+    const token = (this._saveTabsToken = (this._saveTabsToken ?? 0) + 1);
+    cx.timer.after(250, () => {
+      if (this._saveTabsToken === token) this.saveTabs(owner);
+    });
+  }
+
   saveTabs(owner = this.owner) {
+    this._saveTabsToken = (this._saveTabsToken ?? 0) + 1;
     const context = this.contexts.get(owner);
     if (!context) return;
     if (owner === this.owner) context.tab = this.tab;

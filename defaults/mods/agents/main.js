@@ -305,15 +305,17 @@ export default class Agents extends View {
 
   // Nested sub-agents of `addr`, depth first, each with the rails in front of it: "│" where an
   // ancestor's rail runs on past it, "" where it ended, then "├" or "└" for its own.
-  tree(nested, addr, lead = []) {
-    const kids = nested.filter((k) => k.parent === addr);
-    return kids.flatMap((k, i) => {
-      const last = i === kids.length - 1;
-      return [
-        { t: k, lines: [...lead, last ? "└" : "├"], first: i === 0 },
-        ...this.tree(nested, k.address, [...lead, last ? "" : "│"]),
-      ];
-    });
+  tree(childrenByParent, addr, lead = []) {
+    const kids = childrenByParent.get(addr);
+    if (!kids?.length) return [];
+    const out = [];
+    for (let i = 0; i < kids.length; i++) {
+      const k = kids[i], last = i === kids.length - 1;
+      out.push({ t: k, lines: [...lead, last ? "└" : "├"], first: i === 0 });
+      const sub = this.tree(childrenByParent, k.address, [...lead, last ? "" : "│"]);
+      for (let j = 0; j < sub.length; j++) out.push(sub[j]);
+    }
+    return out;
   }
 
   // Pinned agents first, then a group per space, in the order the list reaches its first agent:
@@ -481,7 +483,19 @@ export default class Agents extends View {
     const all = terminals(), words = new Map(all.map((x) => [x.address, x.status]));
     // An agent with its own row also roots its own subtree.
     const listed = new Set(everyone.map((a) => a.address));
-    const nested = all.filter((x) => x.parent && x.state === "live" && !listed.has(x.address));
+    const childrenByParent = new Map();
+    for (const x of all) {
+      if (!x.parent || x.state !== "live" || listed.has(x.address)) continue;
+      let kids = childrenByParent.get(x.parent);
+      if (!kids) { kids = []; childrenByParent.set(x.parent, kids); }
+      kids.push(x);
+    }
+    const trees = new Map();
+    const treeOf = (addr) => {
+      let cached = trees.get(addr);
+      if (!cached) { cached = this.tree(childrenByParent, addr); trees.set(addr, cached); }
+      return cached;
+    };
     const shown = focused()?.agent;
     const now = Date.now();
     this.track(everyone, now);
@@ -489,15 +503,20 @@ export default class Agents extends View {
     this.prunePins(all);
     const here = spaces().find((s) => s.active)?.id;
     let list = scoped ? everyone.filter((a) => a.space === here) : everyone;
-    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...this.tree(nested, a.address).map((s) => RANK[kidStatus(s.t)] ?? 0))]));
+    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...treeOf(a.address).map((s) => RANK[kidStatus(s.t)] ?? 0))]));
     const rankOf = (a) => urgency.get(a.address);
     if (sort.id === "priority") list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
     const groups = this.groups(list);
     const order = groups.flatMap((g) => g.members);
-    setAgentOrder(order.map((a) => a.address));
+    const orderAddrs = order.map((a) => a.address);
+    const orderKey = orderAddrs.join("\0");
+    if (orderKey !== this.lastOrderKey) {
+      this.lastOrderKey = orderKey;
+      setAgentOrder(orderAddrs);
+    }
 
     const withKids = (a) => {
-      const subs = this.tree(nested, a.address);
+      const subs = treeOf(a.address);
       const r = this.row(a, subs, k, now, words);
       return this.folded.has(a.address) ? [r] : [r, ...subs.map((s) => this.subRow(s, k, shown))];
     };

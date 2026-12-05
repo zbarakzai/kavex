@@ -52,7 +52,9 @@ export async function bundledFrontend(executablePath) {
   if (cache.has(dir)) return await cache.get(dir)
   const load = (async () => {
     const resources = new Map()
-    for (const name of ['headless_lib_strings.pak', 'headless_lib_data.pak', 'resources.pak']) {
+    // Check headless_lib_data.pak first: Chromium headless shell stores the
+    // DevTools frontend there, avoiding reading unused string packs.
+    for (const name of ['headless_lib_data.pak', 'headless_lib_strings.pak', 'resources.pak']) {
       const bytes = await readFile(join(dir, name)).catch(error => {
         if (error.code !== 'ENOENT') throw error
         return null

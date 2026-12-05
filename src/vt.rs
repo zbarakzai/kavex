@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub struct Rgb(pub u8, pub u8, pub u8);
 
 impl From<GhosttyColorRgb> for Rgb {
@@ -66,14 +66,7 @@ pub struct Theme {
 
 /// The terminal colors from settings.json's theme.
 pub fn theme() -> Theme {
-    use crate::settings::rgb;
-    let t = crate::settings::theme();
-    let get = |k: &str| rgb(t.get(k).map(String::as_str).unwrap_or("#ff00ff"));
-    let mut palette16 = [Rgb::default(); 16];
-    for (i, c) in palette16.iter_mut().enumerate() {
-        *c = get(&format!("ansi{i}"));
-    }
-    Theme { fg: get("terminal_foreground"), bg: get("background"), cursor: get("cursor"), selection_bg: get("selection"), agent_bar: t.get("card").or_else(|| t.get("hover")).map(|c| rgb(c)), palette16, minimum_contrast: crate::settings::get().minimum_contrast }
+    crate::settings::vt_theme()
 }
 
 /// A bar an agent paints behind the person's words and its input: a plain gray near the terminal's
@@ -150,10 +143,150 @@ fn bar_between_rules(rows: &mut [Rc<Vec<Cell>>], color: Rgb, fg: Rgb, cursor_y: 
     drawn
 }
 
-#[derive(Clone, Default, PartialEq)]
+/// Inline UTF-8 cell text: up to 22 bytes on the stack (covers ASCII, box
+/// drawing, CJK, and nearly all grapheme clusters without heap allocation),
+/// spilling to `Box<str>` only for longer multi-codepoint clusters.
+#[derive(Clone, Debug)]
+pub enum CellText {
+    Inline { len: u8, buf: [u8; 22] },
+    Heap(Box<str>),
+}
+
+impl Default for CellText {
+    #[inline]
+    fn default() -> Self {
+        Self::Inline { len: 0, buf: [0; 22] }
+    }
+}
+
+impl CellText {
+    #[inline]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { len, buf } => std::str::from_utf8(&buf[..*len as usize]).unwrap_or(""),
+            Self::Heap(s) => s,
+        }
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn from_codepoints(cps: &[u32]) -> Self {
+        let mut buf = [0u8; 22];
+        let mut len = 0usize;
+        let mut heap: Option<String> = None;
+        for &cp in cps {
+            let Some(c) = char::from_u32(cp) else { continue };
+            if let Some(s) = &mut heap {
+                s.push(c);
+                continue;
+            }
+            let n = c.len_utf8();
+            if len + n <= buf.len() {
+                c.encode_utf8(&mut buf[len..len + n]);
+                len += n;
+            } else {
+                let mut s = String::with_capacity(len + n + 8);
+                s.push_str(std::str::from_utf8(&buf[..len]).unwrap_or(""));
+                s.push(c);
+                heap = Some(s);
+            }
+        }
+        match heap {
+            Some(s) => Self::Heap(s.into_boxed_str()),
+            None => Self::Inline { len: len as u8, buf },
+        }
+    }
+}
+
+impl std::ops::Deref for CellText {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl AsRef<str> for CellText {
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl PartialEq for CellText {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl Eq for CellText {}
+
+impl PartialEq<&str> for CellText {
+    #[inline]
+    fn eq(&self, other: &&str) -> bool {
+        self.as_str() == *other
+    }
+}
+
+impl PartialEq<str> for CellText {
+    #[inline]
+    fn eq(&self, other: &str) -> bool {
+        self.as_str() == other
+    }
+}
+
+impl PartialEq<String> for CellText {
+    #[inline]
+    fn eq(&self, other: &String) -> bool {
+        self.as_str() == other.as_str()
+    }
+}
+
+impl std::hash::Hash for CellText {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_str().hash(state);
+    }
+}
+
+impl From<&str> for CellText {
+    fn from(s: &str) -> Self {
+        if s.len() <= 22 {
+            let mut buf = [0u8; 22];
+            buf[..s.len()].copy_from_slice(s.as_bytes());
+            Self::Inline { len: s.len() as u8, buf }
+        } else {
+            Self::Heap(s.into())
+        }
+    }
+}
+
+impl From<String> for CellText {
+    fn from(s: String) -> Self {
+        if s.len() <= 22 {
+            Self::from(s.as_str())
+        } else {
+            Self::Heap(s.into_boxed_str())
+        }
+    }
+}
+
+impl From<char> for CellText {
+    fn from(c: char) -> Self {
+        let mut buf = [0u8; 22];
+        let len = c.encode_utf8(&mut buf).len() as u8;
+        Self::Inline { len, buf }
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
 pub struct Cell {
     /// Empty for blank cells and for the tail half of a wide character.
-    pub text: String,
+    pub text: CellText,
     pub fg: Rgb,
     pub bg: Option<Rgb>,
     /// Part of an agent's bar, painted as one rounded shape rather than cell by cell.
@@ -1266,7 +1399,8 @@ impl Vt {
             // Rows libghostty keeps clean are taken as read last frame (see
             // "Row Identity" in its render.h); a resize or new colors (which
             // don't mark rows dirty) read them all.
-            let with = (self.cols, self.drawable().2);
+            let drawable = self.drawable();
+            let with = (self.cols, drawable.2);
             let mut dirty: GhosttyRenderStateDirty = GHOSTTY_RENDER_STATE_DIRTY_FULL;
             ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_DIRTY, &mut dirty as *mut _ as *mut c_void);
             let all = dirty == GHOSTTY_RENDER_STATE_DIRTY_FULL || with != self.seen_with;
@@ -1330,7 +1464,7 @@ impl Vt {
                 color: if colors.cursor_has_value { colors.cursor.into() } else { fg_default },
             });
 
-            self.drawn = self.drawable();
+            self.drawn = drawable;
             ghostty_render_state_clean(state);
             let cursor_cell = cur.viewport_has_value.then_some((cur.viewport_x, cur.viewport_y));
             Frame { rows, wraps, all, cursor, cursor_cell, bg: bg_default }
@@ -1377,14 +1511,21 @@ impl Vt {
                 bg = Some(self.theme.selection_bg);
                 bar = false;
             }
-            let mut text = String::new();
+            let mut text = CellText::default();
             if wide != GHOSTTY_CELL_WIDE_SPACER_TAIL && wide != GHOSTTY_CELL_WIDE_SPACER_HEAD && !style.invisible {
                 let mut len: u32 = 0;
                 ghostty_render_state_row_cells_get(c, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_LEN, &mut len as *mut _ as *mut c_void);
                 if len > 0 {
-                    let mut cps = vec![0u32; len as usize];
-                    ghostty_render_state_row_cells_get(c, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, cps.as_mut_ptr() as *mut c_void);
-                    text = cps.into_iter().filter_map(char::from_u32).collect();
+                    let len = len as usize;
+                    if len <= 8 {
+                        let mut cps = [0u32; 8];
+                        ghostty_render_state_row_cells_get(c, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, cps.as_mut_ptr() as *mut c_void);
+                        text = CellText::from_codepoints(&cps[..len]);
+                    } else {
+                        let mut cps = vec![0u32; len];
+                        ghostty_render_state_row_cells_get(c, GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_BUF, cps.as_mut_ptr() as *mut c_void);
+                        text = CellText::from_codepoints(&cps);
+                    }
                 }
             }
 

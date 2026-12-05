@@ -25,7 +25,7 @@ mod windows {
     use serde_json::{Value, json};
     use std::ffi::c_void;
     use std::mem::size_of;
-    use std::sync::OnceLock;
+    use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
 
     const SYSTEM_PROCESS_INFORMATION_CLASS: u32 = 5;
@@ -150,7 +150,11 @@ mod windows {
     }
 
     fn read_processes() -> Result<Vec<Value>, String> {
-        let mut words = vec![0u64; INITIAL_U64S];
+        static PROC_BUF: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+        let mut words = PROC_BUF.lock().unwrap_or_else(|e| e.into_inner());
+        if words.len() < INITIAL_U64S {
+            words.resize(INITIAL_U64S, 0);
+        }
         let mut returned = 0u32;
         loop {
             let byte_len = words.len() * size_of::<u64>();

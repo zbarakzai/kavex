@@ -822,6 +822,7 @@ fn materialize_node(
         MOVING.with(|m| m.set(true));
     }
     if DOTS_HOSTED.with(|h| h.get())
+        && FADE_DYNAMIC.with(|d| d.get() == 0)
         && !checking()
         && is_dot(&component, node, &refinement, &behavior, &states, &motions, &slot_specs)
     {
@@ -1474,6 +1475,7 @@ fn materialize_component(
             // HERDR: `spin`.
             if let Some(ms) = behavior.spin
                 && HOSTED.with(|h| h.get())
+                && FADE_DYNAMIC.with(|d| d.get() == 0)
                 && !checking()
             {
                 return spin_slot(window.current_view(), path, inherited, ms, &refinement);
@@ -2597,14 +2599,12 @@ pub(in crate::materialize) fn resolve_ops(
                 refinement = style::apply_nullary(*index, refinement);
             }
             SpecOp::ParamStyle(name, args) => {
-                match style::apply_param(name, args, refinement.clone()) {
-                    Ok(next) => refinement = next,
-                    Err(error) => {
-                        // Argument coercion already ran when the op was
-                        // recorded, so reaching here means a host bug rather
-                        // than a script error. Keep the frame renderable.
-                        tracing::error!("style `{name}` failed during materialize: {error}");
-                    }
+                // HERDR: mutate refinement in place instead of cloning per style op.
+                if let Err(error) = style::apply_param_in_place(name, args, &mut refinement) {
+                    // Argument coercion already ran when the op was
+                    // recorded, so reaching here means a host bug rather
+                    // than a script error. Keep the frame renderable.
+                    tracing::error!("style `{name}` failed during materialize: {error}");
                 }
             }
             SpecOp::Method("transition", args) => {
@@ -2878,6 +2878,8 @@ thread_local! {
     static KEEP_INLINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The opacity the node being built is painted with (its ancestors' and its own).
     static FADE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    /// HERDR: nesting depth of ancestors whose opacity/visibility changes on hover/active/focus.
+    static FADE_DYNAMIC: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     // HERDR: hosted dots (see `Dot`), down to MOVING.
     static DOTS: RefCell<std::collections::HashMap<gpui::EntityId, Vec<Dot>>> =
         RefCell::new(std::collections::HashMap::new());
@@ -2898,11 +2900,13 @@ thread_local! {
 // whole mod views (tab bar, spaces, agents) rebuilding 20-30 times a second
 // for ten dots each. Same pixels: the background times the opacity GPUI would
 // apply, with the same corners, mask and clock.
+// HERDR: lightweight hosted dot payload (solid color + radii instead of cloning gpui::Style at 30 fps).
 #[derive(Clone)]
 struct Dot {
     bounds: Bounds<Pixels>,
     mask: gpui::ContentMask<Pixels>,
-    style: Rc<gpui::Style>,
+    color: gpui::Hsla,
+    corner_radii: gpui::Corners<AbsoluteLength>,
     fade: f32,
     lap: Rc<Loop>,
 }
@@ -2955,23 +2959,35 @@ pub(crate) fn wake_view_now(window: &Window, cx: &mut App) {
 }
 
 /// While a node is built: the opacity it's painted with, for a spinner in it.
-struct Fade(f32);
+// HERDR: scope dynamic hover/active/focus opacity to the subtree rather than disabling
+// hosted dots/spinners for the entire view when an unrelated button has hover opacity.
+struct Fade {
+    prev_fade: f32,
+    dynamic: bool,
+}
 
 impl Fade {
     fn enter(refinement: &StyleRefinement, states: &StateStyles) -> Self {
         let changes = |s: &Option<StyleRefinement>| s.as_ref().is_some_and(|s| s.opacity.is_some() || s.visibility.is_some());
-        if changes(&states.hover) || changes(&states.active) || changes(&states.focus) {
-            KEEP_INLINE.with(|o| o.set(true));
+        let dynamic = changes(&states.hover) || changes(&states.active) || changes(&states.focus);
+        if dynamic {
+            FADE_DYNAMIC.with(|d| d.set(d.get() + 1));
         }
         let hidden = refinement.visibility == Some(gpui::Visibility::Hidden);
         let own = if hidden { 0.0 } else { refinement.opacity.unwrap_or(1.0) };
-        Fade(FADE.with(|f| f.replace(f.get() * own)))
+        Fade {
+            prev_fade: FADE.with(|f| f.replace(f.get() * own)),
+            dynamic,
+        }
     }
 }
 
 impl Drop for Fade {
     fn drop(&mut self) {
-        FADE.with(|f| f.set(self.0));
+        FADE.with(|f| f.set(self.prev_fade));
+        if self.dynamic {
+            FADE_DYNAMIC.with(|d| d.set(d.get().saturating_sub(1)));
+        }
     }
 }
 
@@ -3031,13 +3047,18 @@ fn is_dot(
 fn dot_slot(view: gpui::EntityId, refinement: &StyleRefinement, lap: Loop) -> AnyElement {
     DOT_BUILT.with(|o| o.set(true));
     let fade = FADE.with(|f| f.get());
-    let mut style = gpui::Style::default();
-    style.refine(refinement);
-    let style = Rc::new(style);
+    let color = refinement
+        .background
+        .as_ref()
+        .and_then(|fill| fill.color())
+        .and_then(|bg| bg.as_solid())
+        .unwrap_or_default();
+    let mut corner_radii = gpui::Corners::<AbsoluteLength>::default();
+    corner_radii.refine(&refinement.corner_radii);
     let lap = Rc::new(lap);
     let mut slot = gpui::canvas(
         move |bounds, window, _| {
-            let dot = Dot { bounds, mask: window.content_mask(), style, fade, lap };
+            let dot = Dot { bounds, mask: window.content_mask(), color, corner_radii, fade, lap };
             DOTS.with(|s| s.borrow_mut().entry(view).or_default().push(dot));
         },
         |_, _, _, _| {},
@@ -3053,7 +3074,7 @@ fn dot_slot(view: gpui::EntityId, refinement: &StyleRefinement, lap: Loop) -> An
 /// `view`'s dots at their loops' opacity now, painted as their `div` would be;
 /// while there are any, the view this is drawn in (a ShellRoot) is woken at
 /// the rate an inline loop wakes its view.
-fn paint_dots(view: gpui::EntityId, window: &mut Window, cx: &mut App) {
+fn paint_dots(view: gpui::EntityId, window: &mut Window, _cx: &mut App) {
     if DOTS_INLINE.with(|s| s.borrow().contains(&view)) || INLINE.with(|s| s.borrow().contains(&view)) {
         return;
     }
@@ -3062,13 +3083,15 @@ fn paint_dots(view: gpui::EntityId, window: &mut Window, cx: &mut App) {
         return;
     }
     let now = loop_clock_ms();
+    let rem_size = window.rem_size();
     for d in dots {
         let opacity = d.fade * loop_now(&d.lap, now).clamp(0.0, 1.0);
-        let mut style = (*d.style).clone();
-        style.background = style.background.and_then(|fill| fill.color()).map(|b| gpui::Fill::Color(b.opacity(opacity)));
-        window.with_content_mask(Some(d.mask), |window| style.paint(d.bounds, window, cx, |_, _| {}));
+        let corner_radii = d.corner_radii.to_pixels(rem_size).clamp_radii_for_quad_size(d.bounds.size);
+        window.with_content_mask(Some(d.mask), |window| {
+            window.paint_quad(gpui::fill(d.bounds, d.color.opacity(opacity)).corner_radii(corner_radii));
+        });
     }
-    wake_view_after(Duration::from_secs_f64(1.0 / 30.0), window, cx);
+    wake_view_after(Duration::from_secs_f64(1.0 / 30.0), window, _cx);
 }
 
 /// `view`'s spinners, turned to now; while there are any, the view this is
@@ -3347,9 +3370,8 @@ fn resolve_state(arena: &SpecArena, node: SpecId) -> StyleRefinement {
         match op {
             SpecOp::NullaryStyle(index) => refinement = style::apply_nullary(*index, refinement),
             SpecOp::ParamStyle(name, args) => {
-                if let Ok(next) = style::apply_param(name, args, refinement.clone()) {
-                    refinement = next;
-                }
+                // HERDR: mutate state refinement in place without cloning.
+                let _ = style::apply_param_in_place(name, args, &mut refinement);
             }
             _ => {}
         }

@@ -9,9 +9,10 @@ use crate::vt::Rgb;
 use gpui::{Hsla, Pixels, Rgba, px};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// A terminal palette, as a theme file holds it.
@@ -532,31 +533,98 @@ pub fn path() -> std::path::PathBuf {
     crate::mods::app_dir().join("settings.json")
 }
 
+struct ResolvedState {
+    settings: Rc<Settings>,
+    theme: Rc<Theme>,
+    hsla: HashMap<String, Hsla>,
+    vt_theme: crate::vt::Theme,
+}
+
+static REVISION: AtomicU64 = AtomicU64::new(1);
+
+impl ResolvedState {
+    fn new(settings: Settings, theme: Theme) -> Self {
+        let hsla: HashMap<String, Hsla> = theme
+            .iter()
+            .filter_map(|(k, v)| Some((k.clone(), parse_hex(v)?)))
+            .collect();
+        let vt_theme = build_vt_theme(&theme, settings.minimum_contrast);
+        Self {
+            settings: Rc::new(settings),
+            theme: Rc::new(theme),
+            hsla,
+            vt_theme,
+        }
+    }
+}
+
+fn build_vt_theme(t: &Theme, minimum_contrast: f32) -> crate::vt::Theme {
+    const ANSI_KEYS: [&str; 16] = [
+        "ansi0", "ansi1", "ansi2", "ansi3", "ansi4", "ansi5", "ansi6", "ansi7",
+        "ansi8", "ansi9", "ansi10", "ansi11", "ansi12", "ansi13", "ansi14", "ansi15",
+    ];
+    let get = |k: &str| rgb(t.get(k).map(String::as_str).unwrap_or("#ff00ff"));
+    let mut palette16 = [Rgb::default(); 16];
+    for (i, c) in palette16.iter_mut().enumerate() {
+        *c = get(ANSI_KEYS[i]);
+    }
+    crate::vt::Theme {
+        fg: get("terminal_foreground"),
+        bg: get("background"),
+        cursor: get("cursor"),
+        selection_bg: get("selection"),
+        agent_bar: t.get("card").or_else(|| t.get("hover")).map(|c| rgb(c)),
+        palette16,
+        minimum_contrast,
+    }
+}
+
 thread_local! {
-    static CURRENT: RefCell<(Rc<Settings>, Rc<Theme>)> =
-        RefCell::new((Rc::new(Settings::default()), Rc::new(resolve(&shipped_palette(DARK).0, &BTreeMap::new()))));
+    static CURRENT: RefCell<ResolvedState> = RefCell::new(ResolvedState::new(
+        Settings::default(),
+        resolve(&shipped_palette(DARK).0, &BTreeMap::new()),
+    ));
 }
 
 const ZOOM_MIN: f32 = 0.5;
 const ZOOM_MAX: f32 = 3.0;
 
+pub fn revision() -> u64 {
+    REVISION.load(Ordering::Relaxed)
+}
+
 pub fn get() -> Rc<Settings> {
-    CURRENT.with(|c| c.borrow().0.clone())
+    CURRENT.with(|c| c.borrow().settings.clone())
 }
 
 /// The resolved theme: every color by name.
 pub fn theme() -> Rc<Theme> {
-    CURRENT.with(|c| c.borrow().1.clone())
+    CURRENT.with(|c| c.borrow().theme.clone())
+}
+
+/// Cached terminal theme (rebuilt only when settings/theme change).
+pub fn vt_theme() -> crate::vt::Theme {
+    CURRENT.with(|c| c.borrow().vt_theme.clone())
 }
 
 /// A theme color as GPUI paint (magenta if missing, so mistakes show).
 pub fn color(name: &str) -> Hsla {
-    theme().get(name).and_then(|v| parse_hex(v)).unwrap_or(gpui::hsla(0.83, 1.0, 0.5, 1.0))
+    CURRENT.with(|c| c.borrow().hsla.get(name).copied().unwrap_or(gpui::hsla(0.83, 1.0, 0.5, 1.0)))
 }
 
 /// A theme color name, or a literal `#rrggbb[aa]`.
 pub fn color_or_literal(v: &str) -> Hsla {
-    parse_hex(v).unwrap_or_else(|| color(v))
+    if v.starts_with('#') {
+        parse_hex(v).unwrap_or_else(|| color(v))
+    } else {
+        CURRENT.with(|c| {
+            c.borrow()
+                .hsla
+                .get(v)
+                .copied()
+                .unwrap_or_else(|| parse_hex(v).unwrap_or(gpui::hsla(0.83, 1.0, 0.5, 1.0)))
+        })
+    }
 }
 
 /// Reads settings.json (writing the defaults if it's missing), or says why it can't be used.
@@ -598,7 +666,7 @@ pub fn set(s: Settings) -> bool {
         OptionAsAlt::On => Some(true),
     });
     CURRENT.with(|c| {
-        if *c.borrow().0 == s {
+        if *c.borrow().settings == s {
             return false;
         }
         // A broken theme file shows the half as shipped (problems() names it).
@@ -606,7 +674,8 @@ pub fn set(s: Settings) -> bool {
         colors.extend(s.colors.clone());
         let theme = resolve(&p, &colors);
         gpui_shell::set_pixel_scale(s.zoom);
-        *c.borrow_mut() = (Rc::new(s), Rc::new(theme));
+        REVISION.fetch_add(1, Ordering::Relaxed);
+        *c.borrow_mut() = ResolvedState::new(s, theme);
         true
     })
 }
@@ -665,15 +734,26 @@ pub fn ui_font_size() -> f32 {
 /// Font families on this machine (the bundled ones and the home's included).
 static FONTS: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
 
-pub fn note_fonts(names: Vec<String>) {
-    *FONTS.lock().unwrap() = Some(names.into_iter().map(|n| n.to_lowercase()).collect());
+pub fn note_fonts(names: &[String]) {
+    *FONTS.lock().unwrap() = Some(names.iter().map(|n| n.to_lowercase()).collect());
+    REVISION.fetch_add(1, Ordering::Relaxed);
+}
+
+static HOME_FONTS_DIRTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+pub fn mark_home_fonts_dirty() {
+    HOME_FONTS_DIRTY.store(true, Ordering::Relaxed);
 }
 
 /// Font files the home brings: `fonts/` and each mod's `fonts/` (a layout's
 /// look travels with its mod). Loads the ones not loaded
 /// yet; true when any was.
 pub fn load_home_fonts(cx: &mut gpui::App) -> bool {
-    static LOADED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+    if !HOME_FONTS_DIRTY.swap(false, Ordering::Relaxed) {
+        return false;
+    }
+    static LOADED: std::sync::LazyLock<Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
     let home = crate::mods::app_dir();
     let mut dirs = vec![home.join("fonts")];
     dirs.extend(std::fs::read_dir(home.join("mods")).into_iter().flatten().flatten().map(|e| e.path().join("fonts")));
@@ -684,7 +764,7 @@ pub fn load_home_fonts(cx: &mut gpui::App) -> bool {
             let font = path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e.to_lowercase().as_str(), "ttf" | "otf" | "ttc"));
             if font && !loaded.contains(&path) && let Ok(bytes) = std::fs::read(&path) {
                 new.push(std::borrow::Cow::Owned(bytes));
-                loaded.push(path);
+                loaded.insert(path);
             }
         }
     }
@@ -695,7 +775,9 @@ pub fn load_home_fonts(cx: &mut gpui::App) -> bool {
         tracing::warn!("fonts in {} not loaded: {e:#}", home.display());
     }
     FONTS_ADDED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    note_fonts(cx.text_system().all_font_names());
+    let all = cx.text_system().all_font_names();
+    note_fonts(&all);
+    crate::mods::note_fonts_from(all);
     true
 }
 

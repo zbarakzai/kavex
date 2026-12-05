@@ -8,7 +8,7 @@ import * as fs from "fs/promises";
 import { MOST_ROWS, buttonAt, fileRows, hunkPatch, lineCount, newFile, parseDiff, signature, splitRows, stackedRows, stepped, wrapSpans } from "./diff.js";
 import { languageOf, painter } from "./tokens.js";
 import { look, popoverOn, soft, MONO, agentLogo, button, iconButton, inputFrame, menuCaption, menuItem, menuSeparator, spinner } from "./look.js";
-import { fileIcon, folderIcon } from "./filetypes.js";
+import { fileIcon, folderIcon } from "./file-icons.js";
 import { panelHeader } from "./panel.js";
 import { buildTree, filtered, inTreeOrder, jumpList, middle, treeRows } from "./tree.js";
 import { DIFF, READ, SNAPSHOT, chooseBase, parseCounts, parseLog, parseNumstat, parseRefs, planAction, reviewMessage, untrackedPaths } from "./git.js";
@@ -193,11 +193,14 @@ export default class Changes extends View {
         this.root = root; this.on = on; this.error = null;
         this.remember(root);
         this.watch(root, cx);
-        const head = await git(["rev-parse", "--verify", "-q", "HEAD"]);
-        const branch = await git(["branch", "--show-current"]);
+        const [head, branch, staged] = await Promise.all([
+          git(["rev-parse", "--verify", "-q", "HEAD"]),
+          git(["branch", "--show-current"]),
+          git(["diff", "--cached", "--name-only", "-z"]),
+        ]);
         this.hasHead = head.code === 0; this.head = head.stdout.trim();
         this.branch = branch.stdout.trim() || this.head.slice(0, 7) || "HEAD";
-        this.staged = (await git(["diff", "--cached", "--name-only", "-z"])).stdout.split("\0").filter(Boolean).length;
+        this.staged = staged.stdout.split("\0").filter(Boolean).length;
         const spec = await this.resolve(git, root, on);
         if (!current()) return;
         if (spec.empty) { this.spec = null; this.clear(spec.empty); return; }
@@ -263,11 +266,16 @@ export default class Changes extends View {
     if (status.code !== 0) throw new Error(status.stderr.trim());
     const paths = untrackedPaths(status.stdout), files = [];
     this.limited = paths.length > MOST_UNTRACKED;
-    for (const path of paths.slice(0, MOST_UNTRACKED)) {
-      const text = await readTextFile(`${root}/${path}`, { on }).catch(() => null);
-      if (text === null) files.push({ ...newFile(path, ""), add: 0, del: 0, binary: true, note: "Too large to preview" });
-      else if (text.includes("\0")) files.push({ ...newFile(path, ""), add: 0, del: 0, binary: true, note: "Binary file" });
-      else { const file = newFile(path, text); files.push({ ...file, add: file.hunks[0]?.newCount ?? 0, del: 0 }); }
+    const sliced = paths.slice(0, MOST_UNTRACKED);
+    for (let i = 0; i < sliced.length; i += 16) {
+      const batch = sliced.slice(i, i + 16);
+      const texts = await Promise.all(batch.map((path) => readTextFile(`${root}/${path}`, { on }).catch(() => null)));
+      for (let j = 0; j < batch.length; j++) {
+        const path = batch[j], text = texts[j];
+        if (text === null) files.push({ ...newFile(path, ""), add: 0, del: 0, binary: true, note: "Too large to preview" });
+        else if (text.includes("\0")) files.push({ ...newFile(path, ""), add: 0, del: 0, binary: true, note: "Binary file" });
+        else { const file = newFile(path, text); files.push({ ...file, add: file.hunks[0]?.newCount ?? 0, del: 0 }); }
+      }
     }
     return files;
   }
@@ -1348,7 +1356,7 @@ export default class Changes extends View {
     this.keepWide();
     const t = look(theme()), file = this.currentFile(), hasRows = this.rows.length > 0, one = Boolean(file) && this.oneFile();
     this.tones = this.toned(t);
-    this.paintSome(12);
+    this.paintSome(4);
     if (this.job) this.paintRest(cx);
     const line = (text, color) => div().flex_none().px(4).pt(6).text_size(12).text_color(color).child(text);
     const diff = v_flex().flex_1().min_w(0).min_h(0).h_full()

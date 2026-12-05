@@ -1,5 +1,5 @@
 // The notes owner tells the footer about the visible session; notes stay in their own files.
-import { setShared, shared } from "herdr";
+import { setShared, shared, window } from "herdr";
 import { noteScope, noteSource, noteSourceKey } from "./notes-scope.js";
 import { listNotes } from "./notes-store.js";
 
@@ -7,7 +7,11 @@ export class NotesStatus {
   start(cx) {
     cx.timer.after(0, (cx) => this.refresh(cx));
     // Claude can start a new conversation without changing its process or terminal label.
-    cx.timer.every(2000, (cx) => this.refresh(cx));
+    cx.timer.every(2000, (cx) => {
+      if (window()?.active === false) return;
+      if (noteSource()?.program?.key !== "claude") return;
+      this.refresh(cx);
+    });
   }
 
   follow(cx) {

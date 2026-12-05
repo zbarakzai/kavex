@@ -215,7 +215,12 @@ fn file_url(url: &str, remote: bool) -> Option<PathBuf> {
 
 /// Whether a name from a terminal's text is a Markdown file on this disk.
 pub fn on_disk(word: &str, cwd: Option<&Path>) -> bool {
-    resolve(word, cwd).and_then(|target| markdown_file(&target, false)).is_some_and(|path| path.exists())
+    match resolve(word, cwd) {
+        // `Target::File` already verified the path exists on disk inside `resolve`.
+        Some(Target::File(path)) => is_markdown(&path),
+        Some(Target::Url(url)) => file_url(&url, false).is_some_and(|path| is_markdown(&path) && path.exists()),
+        None => false,
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -234,20 +239,23 @@ pub fn resolve(link: &str, cwd: Option<&Path>) -> Option<Target> {
         return Some(Target::Url(link.to_owned()));
     }
     // `~\x` and `$PWD\x` are read below by their `/`, which Windows takes as well.
-    let link = if cfg!(windows) { link.replace('\\', "/") } else { link.to_owned() };
-    let home = std::env::home_dir();
+    let link: std::borrow::Cow<'_, str> = if cfg!(windows) && link.contains('\\') {
+        std::borrow::Cow::Owned(link.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(link)
+    };
     let expanded = if let Some(rest) = link.strip_prefix("~/") {
-        home?.join(rest)
+        std::env::home_dir()?.join(rest)
     } else if let Some(var) = link.strip_prefix('$') {
         let (name, rest) = var.split_once('/').unwrap_or((var, ""));
         let base = match name {
             "PWD" => cwd?.to_path_buf(),
-            "HOME" => home?,
+            "HOME" => std::env::home_dir()?,
             _ => PathBuf::from(std::env::var_os(name)?),
         };
         base.join(rest)
     } else {
-        PathBuf::from(&link)
+        PathBuf::from(link.as_ref())
     };
     let full = if expanded.is_absolute() { expanded } else { cwd?.join(expanded) };
     // Windows ignores a trailing period when checking whether a path exists.

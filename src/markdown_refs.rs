@@ -14,6 +14,7 @@ use std::time::Duration;
 
 pub const RECHECK: Duration = Duration::from_secs(3);
 
+#[derive(Clone)]
 struct Reference {
     word: String,
     spans: Spans,
@@ -27,6 +28,9 @@ pub struct MarkdownRefs {
     rows: Vec<Rc<Vec<Cell>>>,
     wraps: Vec<bool>,
     refs: Vec<Reference>,
+    /// Per logical line `(start_row..=end_row)` references from the previous
+    /// read so unchanged rows skip rescanning and regex matching.
+    line_refs: Vec<(usize, usize, Vec<Reference>)>,
     known: HashMap<String, bool>,
     asking: bool,
     rechecking: bool,
@@ -56,6 +60,7 @@ impl MarkdownRefs {
             (self.cwd, self.remote) = (cwd.map(PathBuf::from), remote);
             self.known.clear();
             self.rows.clear();
+            self.line_refs.clear();
         }
     }
 
@@ -90,42 +95,83 @@ impl MarkdownRefs {
         if same {
             return;
         }
-        (self.rows, self.wraps) = (rows.to_vec(), wraps.to_vec());
+        let prev_rows = std::mem::replace(&mut self.rows, rows.to_vec());
+        let prev_wraps = std::mem::replace(&mut self.wraps, wraps.to_vec());
+        let prev_line_refs = std::mem::take(&mut self.line_refs);
         self.refs.clear();
         if self.remote {
             return;
         }
+        let mut prev_idx = 0usize;
         let mut first = 0;
         while first < rows.len() {
             let mut last = first;
             while last + 1 < rows.len() && wraps.get(last).copied().unwrap_or(false) {
                 last += 1;
             }
-            self.read_line(rows, first..=last);
+            while prev_idx < prev_line_refs.len() && prev_line_refs[prev_idx].0 < first {
+                prev_idx += 1;
+            }
+            let unchanged = prev_rows.len() > last
+                && prev_wraps.len() > last
+                && (first == 0 || !prev_wraps[first - 1])
+                && prev_wraps[first..=last] == wraps[first..=last]
+                && (first..=last).all(|y| Rc::ptr_eq(&prev_rows[y], &rows[y]));
+            if unchanged {
+                if let Some((s, e, cached)) = prev_line_refs.get(prev_idx)
+                    && *s == first
+                    && *e == last
+                {
+                    self.refs.extend(cached.iter().cloned());
+                    self.line_refs.push((*s, *e, cached.clone()));
+                }
+            } else {
+                let start_len = self.refs.len();
+                self.read_line(rows, first..=last);
+                if self.refs.len() > start_len {
+                    self.line_refs.push((first, last, self.refs[start_len..].to_vec()));
+                }
+            }
             first = last + 1;
         }
     }
 
     fn read_line(&mut self, rows: &[Rc<Vec<Cell>>], line: RangeInclusive<usize>) {
-        let mut text = String::new();
-        // The row and column of each byte of `text`.
-        let mut spots = Vec::new();
+        // Fast zero-allocation pre-scan: skip building `text`/`spots` unless
+        // the line actually contains `.m` or `.M`.
         let (mut dot, mut mentioned, mut after_wide) = (false, false, false);
+        for y in line.clone() {
+            for cell in rows[y].iter() {
+                if std::mem::replace(&mut after_wide, cell.wide) && cell.text.is_empty() {
+                    continue;
+                }
+                if dot && matches!(cell.text.as_str(), "m" | "M") {
+                    mentioned = true;
+                    break;
+                }
+                dot = cell.text == ".";
+            }
+            if mentioned {
+                break;
+            }
+        }
+        if !mentioned {
+            return;
+        }
+        let mut text = String::with_capacity(rows[*line.start()].len() * (line.end() - line.start() + 1));
+        // The row and column of each byte of `text`.
+        let mut spots = Vec::with_capacity(text.capacity());
+        let mut after_wide = false;
         for y in line {
             for (x, cell) in rows[y].iter().enumerate() {
                 // A wide character's second cell is part of it, not a gap.
                 if std::mem::replace(&mut after_wide, cell.wide) && cell.text.is_empty() {
                     continue;
                 }
-                mentioned |= dot && matches!(cell.text.as_str(), "m" | "M");
-                dot = cell.text == ".";
                 let shown = if cell.text.is_empty() { " " } else { cell.text.as_str() };
                 text.push_str(shown);
                 spots.resize(spots.len() + shown.len(), (y as u16, x as u16));
             }
-        }
-        if !mentioned {
-            return;
         }
         for word in links::markdown_words(links::PathStyle::of(self.remote), &text) {
             let mut spans = Spans::new();
@@ -172,7 +218,7 @@ mod tests {
     use super::*;
 
     fn row(text: &str) -> Rc<Vec<Cell>> {
-        Rc::new(text.chars().map(|c| Cell { text: c.to_string(), ..Default::default() }).collect())
+        Rc::new(text.chars().map(|c| Cell { text: c.into(), ..Default::default() }).collect())
     }
 
     fn cwd_with(files: &[&str]) -> PathBuf {
@@ -250,7 +296,7 @@ mod tests {
         let mut refs = refs_in(&dir);
         let mut cells = Vec::new();
         for c in ['文', '档'] {
-            cells.push(Cell { text: c.to_string(), wide: true, ..Default::default() });
+            cells.push(Cell { text: c.into(), wide: true, ..Default::default() });
             cells.push(Cell::default());
         }
         cells.extend(row(".md").iter().cloned());

@@ -19,9 +19,34 @@ function options(args) {
 
 const maxLineBytes = 8 * 1024 * 1024
 const maxRequestBytes = 256 * 1024
+const binaryFrames = process.env.KAVEX_BINARY_FRAMES === '1'
 
 function send(output, message, disposable = false) {
   if (output.destroyed || (disposable && output.writableNeedDrain)) return false
+  if (binaryFrames && (message.event === 'frame' || message.event === 'devtoolsFrame') && message.data) {
+    const { png, jpeg, ...meta } = message.data
+    const encoded = jpeg ?? png
+    if (typeof encoded === 'string') {
+      const imgBuf = Buffer.from(encoded, 'base64')
+      const header = JSON.stringify({
+        event: message.event,
+        session: message.session,
+        ...meta,
+        format: meta.format ?? (jpeg ? 'jpeg' : 'png'),
+      })
+      const hdrBuf = Buffer.from(header, 'utf8')
+      const total = 9 + hdrBuf.length + imgBuf.length
+      if (total > maxLineBytes) return false
+      const packet = Buffer.allocUnsafe(total)
+      packet[0] = 0x01
+      packet.writeUInt32LE(hdrBuf.length, 1)
+      packet.writeUInt32LE(imgBuf.length, 5)
+      hdrBuf.copy(packet, 9)
+      imgBuf.copy(packet, 9 + hdrBuf.length)
+      output.write(packet)
+      return true
+    }
+  }
   const line = JSON.stringify(message)
   if (Buffer.byteLength(line) + 1 > maxLineBytes) return false
   output.write(line + '\n')
@@ -36,7 +61,9 @@ async function run() {
   const args = options(process.argv.slice(2))
   // Node writes to stdout pipes synchronously on Windows. Use worker-backed
   // file writes there so a slow frame reader can't block Chromium input too.
-  const output = process.platform === 'win32' ? createWriteStream(null, { fd: 1, autoClose: false }) : process.stdout
+  const output = process.platform === 'win32'
+    ? createWriteStream(null, { fd: 1, autoClose: false, highWaterMark: 2 * 1024 * 1024 })
+    : process.stdout
   const browser = new BrowserController({
     ...args,
     emit: (session, event, data) => send(output, { event, session, data }, ['frame', 'devtoolsFrame', 'console', 'network'].includes(event)),

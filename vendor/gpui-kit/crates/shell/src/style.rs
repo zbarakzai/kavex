@@ -412,24 +412,35 @@ pub fn param_style_name(name: &str) -> Option<&'static str> {
 pub fn apply_param(
     name: &str,
     args: &[Bridged],
-    refinement: StyleRefinement,
+    mut refinement: StyleRefinement,
 ) -> ShellResult<StyleRefinement> {
+    apply_param_in_place(name, args, &mut refinement)?;
+    Ok(refinement)
+}
+
+// HERDR: parses arguments before touching `refinement`, then moves the refinement
+// without cloning heap fields so every parametric style op is allocation-free.
+pub fn apply_param_in_place(
+    name: &str,
+    args: &[Bridged],
+    refinement: &mut StyleRefinement,
+) -> ShellResult<()> {
     /// Reads argument 0 as a `Length` (`"auto"` allowed).
     macro_rules! length {
         () => {
-            length(&arg(args, 0, name)?, name)?
+            length(arg(args, 0, name)?, name)?
         };
     }
     /// Reads argument 0 as a `DefiniteLength` (`"auto"` rejected).
     macro_rules! definite {
         () => {
-            definite_length(&arg(args, 0, name)?, name)?
+            definite_length(arg(args, 0, name)?, name)?
         };
     }
     /// Reads argument 0 as an `AbsoluteLength` (percentages rejected).
     macro_rules! absolute {
         () => {
-            absolute_length(&arg(args, 0, name)?, name)?
+            absolute_length(arg(args, 0, name)?, name)?
         };
     }
     /// Reads argument 0 as a color, via token name or `#rrggbb`.
@@ -444,83 +455,90 @@ pub fn apply_param(
             arg(args, 0, name)?.as_f32()?
         };
     }
+    macro_rules! apply {
+        ($method:ident, $val:expr) => {{
+            let val = $val;
+            *refinement = std::mem::take(refinement).$method(val);
+        }};
+    }
 
-    Ok(match name {
-        "w" => refinement.w(length!()),
-        "h" => refinement.h(length!()),
-        "size" => refinement.size(length!()),
-        "min_w" => refinement.min_w(length!()),
-        "min_h" => refinement.min_h(length!()),
-        "min_size" => refinement.min_size(length!()),
-        "max_w" => refinement.max_w(length!()),
-        "max_h" => refinement.max_h(length!()),
-        "max_size" => refinement.max_size(length!()),
+    match name {
+        "w" => apply!(w, length!()),
+        "h" => apply!(h, length!()),
+        "size" => apply!(size, length!()),
+        "min_w" => apply!(min_w, length!()),
+        "min_h" => apply!(min_h, length!()),
+        "min_size" => apply!(min_size, length!()),
+        "max_w" => apply!(max_w, length!()),
+        "max_h" => apply!(max_h, length!()),
+        "max_size" => apply!(max_size, length!()),
 
-        "p" => refinement.p(definite!()),
-        "px" => refinement.px(definite!()),
-        "py" => refinement.py(definite!()),
-        "pt" => refinement.pt(definite!()),
-        "pb" => refinement.pb(definite!()),
-        "pl" => refinement.pl(definite!()),
-        "pr" => refinement.pr(definite!()),
+        "p" => apply!(p, definite!()),
+        "px" => apply!(px, definite!()),
+        "py" => apply!(py, definite!()),
+        "pt" => apply!(pt, definite!()),
+        "pb" => apply!(pb, definite!()),
+        "pl" => apply!(pl, definite!()),
+        "pr" => apply!(pr, definite!()),
 
-        "m" => refinement.m(length!()),
-        "mx" => refinement.mx(length!()),
-        "my" => refinement.my(length!()),
-        "mt" => refinement.mt(length!()),
-        "mb" => refinement.mb(length!()),
-        "ml" => refinement.ml(length!()),
-        "mr" => refinement.mr(length!()),
+        "m" => apply!(m, length!()),
+        "mx" => apply!(mx, length!()),
+        "my" => apply!(my, length!()),
+        "mt" => apply!(mt, length!()),
+        "mb" => apply!(mb, length!()),
+        "ml" => apply!(ml, length!()),
+        "mr" => apply!(mr, length!()),
 
-        "inset" => refinement.inset(length!()),
-        "top" => refinement.top(length!()),
-        "bottom" => refinement.bottom(length!()),
-        "left" => refinement.left(length!()),
-        "right" => refinement.right(length!()),
+        "inset" => apply!(inset, length!()),
+        "top" => apply!(top, length!()),
+        "bottom" => apply!(bottom, length!()),
+        "left" => apply!(left, length!()),
+        "right" => apply!(right, length!()),
 
-        "gap" => refinement.gap(definite!()),
-        "gap_x" => refinement.gap_x(definite!()),
-        "gap_y" => refinement.gap_y(definite!()),
-        "flex_grow" => refinement.flex_grow(number!()),
-        "flex_shrink" => refinement.flex_shrink(number!()),
-        "flex_basis" => refinement.flex_basis(length!()),
+        "gap" => apply!(gap, definite!()),
+        "gap_x" => apply!(gap_x, definite!()),
+        "gap_y" => apply!(gap_y, definite!()),
+        "flex_grow" => apply!(flex_grow, number!()),
+        "flex_shrink" => apply!(flex_shrink, number!()),
+        "flex_basis" => apply!(flex_basis, length!()),
 
-        "bg" => refinement.bg(color!()),
-        "text_color" => refinement.text_color(color!()),
-        "text_bg" => refinement.text_bg(color!()),
-        "text_size" => refinement.text_size(absolute!()),
-        "font_family" => refinement.font_family(arg(args, 0, name)?.as_str()?.to_owned()),
-        "font_weight" => refinement.font_weight(font_weight(number!(), name)?),
+        "bg" => apply!(bg, color!()),
+        "text_color" => apply!(text_color, color!()),
+        "text_bg" => apply!(text_bg, color!()),
+        "text_size" => apply!(text_size, absolute!()),
+        "font_family" => apply!(font_family, arg(args, 0, name)?.as_str()?.to_owned()),
+        "font_weight" => apply!(font_weight, font_weight(number!(), name)?),
         // Line height is the one length whose bare number is a multiplier, not
         // pixels: `line_height(1.45)` means 1.45x the font size everywhere else
         // in the industry, and 1.45px is never what anyone meant. A string
         // (`"18px"`, `"120%"`) still goes through the ordinary grammar.
-        "line_height" => refinement.line_height(line_height(&arg(args, 0, name)?, name)?),
-        "opacity" => refinement.opacity(number!()),
+        "line_height" => apply!(line_height, line_height(arg(args, 0, name)?, name)?),
+        "opacity" => apply!(opacity, number!()),
 
-        "border" => refinement.border(absolute!()),
-        "border_t" => refinement.border_t(absolute!()),
-        "border_b" => refinement.border_b(absolute!()),
-        "border_l" => refinement.border_l(absolute!()),
-        "border_r" => refinement.border_r(absolute!()),
-        "border_x" => refinement.border_x(absolute!()),
-        "border_y" => refinement.border_y(absolute!()),
-        "border_color" => refinement.border_color(color!()),
+        "border" => apply!(border, absolute!()),
+        "border_t" => apply!(border_t, absolute!()),
+        "border_b" => apply!(border_b, absolute!()),
+        "border_l" => apply!(border_l, absolute!()),
+        "border_r" => apply!(border_r, absolute!()),
+        "border_x" => apply!(border_x, absolute!()),
+        "border_y" => apply!(border_y, absolute!()),
+        "border_color" => apply!(border_color, color!()),
 
-        "rounded" => refinement.rounded(absolute!()),
-        "rounded_t" => refinement.rounded_t(absolute!()),
-        "rounded_b" => refinement.rounded_b(absolute!()),
-        "rounded_l" => refinement.rounded_l(absolute!()),
-        "rounded_r" => refinement.rounded_r(absolute!()),
-        "rounded_tl" => refinement.rounded_tl(absolute!()),
-        "rounded_tr" => refinement.rounded_tr(absolute!()),
-        "rounded_bl" => refinement.rounded_bl(absolute!()),
-        "rounded_br" => refinement.rounded_br(absolute!()),
+        "rounded" => apply!(rounded, absolute!()),
+        "rounded_t" => apply!(rounded_t, absolute!()),
+        "rounded_b" => apply!(rounded_b, absolute!()),
+        "rounded_l" => apply!(rounded_l, absolute!()),
+        "rounded_r" => apply!(rounded_r, absolute!()),
+        "rounded_tl" => apply!(rounded_tl, absolute!()),
+        "rounded_tr" => apply!(rounded_tr, absolute!()),
+        "rounded_bl" => apply!(rounded_bl, absolute!()),
+        "rounded_br" => apply!(rounded_br, absolute!()),
 
         other => {
             return Err(ShellError::runtime(unknown_message(other)));
         }
-    })
+    }
+    Ok(())
 }
 
 /// The closest known style method name, for "did you mean" errors.

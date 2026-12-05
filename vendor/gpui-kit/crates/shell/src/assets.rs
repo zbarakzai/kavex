@@ -17,8 +17,9 @@
 use std::{
     borrow::Cow,
     cell::RefCell,
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use cap_std::{ambient_authority, fs::Dir};
@@ -28,6 +29,62 @@ const MAX_ASSET_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_ASSET_LIST_ENTRIES: usize = 10_000;
 const MAX_ASSET_LIST_NAME_BYTES: usize = 1024 * 1024;
 const MAX_REPORTED_MISSING_ASSETS: usize = 256;
+// HERDR: bounded in-memory cache of loaded assets (icons/SVGs) so repeated
+// paints do not hit Windows filesystem syscalls on the UI thread.
+const MAX_CACHED_ASSETS: usize = 512;
+const MAX_CACHED_ASSET_BYTES: usize = 256 * 1024;
+const MAX_CACHE_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Default)]
+struct AssetCache {
+    entries: HashMap<(PathBuf, PathBuf), Arc<[u8]>>,
+    order: VecDeque<(PathBuf, PathBuf)>,
+    total_bytes: usize,
+}
+
+impl AssetCache {
+    fn get(&self, key: &(PathBuf, PathBuf)) -> Option<Arc<[u8]>> {
+        self.entries.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: (PathBuf, PathBuf), bytes: Arc<[u8]>) {
+        if bytes.len() > MAX_CACHED_ASSET_BYTES {
+            return;
+        }
+        if let Some(prev) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(prev.len());
+        }
+        while (self.entries.len() >= MAX_CACHED_ASSETS
+            || self.total_bytes + bytes.len() > MAX_CACHE_TOTAL_BYTES)
+            && let Some(oldest) = self.order.pop_front()
+        {
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            }
+        }
+        self.total_bytes += bytes.len();
+        self.order.push_back(key.clone());
+        self.entries.insert(key, bytes);
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+}
+
+fn asset_cache() -> &'static Mutex<AssetCache> {
+    static CACHE: OnceLock<Mutex<AssetCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(AssetCache::default()))
+}
+
+/// HERDR: clears cached asset bytes after files change on disk.
+pub fn invalidate_asset_cache() {
+    if let Ok(mut cache) = asset_cache().lock() {
+        cache.clear();
+    }
+}
 
 /// Serves files from one application directory.
 #[derive(Clone, Debug)]
@@ -55,7 +112,7 @@ impl AppAssets {
     ///
     /// The lexical pass stays as the cheap half: it turns `../..` into a refusal
     /// here rather than an `errno` from below.
-    fn resolve(&self, path: &str) -> Option<(Dir, PathBuf)> {
+    fn normalize(path: &str) -> Option<PathBuf> {
         let mut resolved = PathBuf::new();
         for component in std::path::Path::new(path).components() {
             match component {
@@ -70,7 +127,11 @@ impl AppAssets {
         if resolved.as_os_str().is_empty() {
             return None;
         }
+        Some(resolved)
+    }
 
+    fn resolve(&self, path: &str) -> Option<(Dir, PathBuf)> {
+        let resolved = Self::normalize(path)?;
         let dir = Dir::open_ambient_dir(&self.root, ambient_authority()).ok()?;
         Some((dir, resolved))
     }
@@ -78,6 +139,15 @@ impl AppAssets {
 
 impl AssetSource for AppAssets {
     fn load(&self, path: &str) -> anyhow::Result<Option<Cow<'static, [u8]>>> {
+        // HERDR: check normalized path against in-memory cache before hitting the OS.
+        if let Some(resolved) = Self::normalize(path) {
+            let key = (self.root.clone(), resolved);
+            if let Ok(cache) = asset_cache().lock()
+                && let Some(hit) = cache.get(&key)
+            {
+                return Ok(Some(Cow::Owned(hit.to_vec())));
+            }
+        }
         let Some((dir, resolved)) = self.resolve(path) else {
             anyhow::bail!("`{path}` is outside the application directory");
         };
@@ -98,6 +168,11 @@ impl AssetSource for AppAssets {
                     .read_to_end(&mut bytes)?;
                 if bytes.len() as u64 > MAX_ASSET_BYTES {
                     anyhow::bail!("asset `{path}` grew over the {MAX_ASSET_BYTES}-byte limit");
+                }
+                if bytes.len() <= MAX_CACHED_ASSET_BYTES
+                    && let Ok(mut cache) = asset_cache().lock()
+                {
+                    cache.insert((self.root.clone(), resolved), Arc::from(bytes.as_slice()));
                 }
                 Ok(Some(Cow::Owned(bytes)))
             }

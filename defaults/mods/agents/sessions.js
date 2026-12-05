@@ -30,9 +30,11 @@ const onMachine = (on, name) => (on ? `${on}/${name}` : name);
 const offline = (on) => machines().find((m) => m.name === on)?.layout === "unavailable";
 const leftBehind = (t) => (t.state === "live" && t.program?.shell ? [LABEL, TOTAL].filter((label) => t.labels?.[label]) : []);
 
-function hasRow(term, all) {
-  for (let t = term; t; t = all.find((x) => x.address === t.parent)) {
-    if (agents().some((a) => a.address === t.address)) return true;
+function hasRow(term, byAddr, agentAddrs) {
+  const visited = new Set();
+  for (let t = term; t && !visited.has(t.address); t = t.parent ? byAddr.get(t.parent) : null) {
+    visited.add(t.address);
+    if (agentAddrs.has(t.address)) return true;
   }
   return false;
 }
@@ -61,16 +63,18 @@ export class Sessions {
   tick(cx) {
     this.startPass(null, cx);
     const all = terminals();
-    const wanted = all.filter((t) => machineOf(t.address) && (this.follows(t, all) || (!this.only && leftBehind(t).length)));
+    const byAddr = new Map(all.map((x) => [x.address, x]));
+    const agentAddrs = new Set(agents().map((a) => a.address));
+    const wanted = all.filter((t) => machineOf(t.address) && (this.follows(t, byAddr, agentAddrs) || (!this.only && leftBehind(t).length)));
     for (const on of new Set(wanted.map((t) => machineOf(t.address)))) {
       if (!offline(on) && due(this.last, on, EVERY_ADDED)) this.startPass(on, cx);
     }
   }
 
-  follows(t, all) {
+  follows(t, byAddr, agentAddrs) {
     if (t.state !== "live" || !hasSession(t)) return false;
     if (this.only) return t.address === this.only;
-    return !machineOf(t.address) || hasRow(t, all);
+    return !machineOf(t.address) || hasRow(t, byAddr, agentAddrs);
   }
 
   shown(address) {
@@ -97,8 +101,10 @@ export class Sessions {
     this.reading.set(on, pass);
     cx.spawn(async (cx) => {
       const all = terminals();
+      const byAddr = new Map(all.map((x) => [x.address, x]));
+      const agentAddrs = new Set(agents().map((a) => a.address));
       const here = all.filter((t) => machineOf(t.address) === on);
-      const listed = here.filter((t) => this.follows(t, all));
+      const listed = here.filter((t) => this.follows(t, byAddr, agentAddrs));
       for (const a of this.live.keys()) if (machineOf(a) === on && !listed.some((t) => t.address === a)) this.live.delete(a);
       if (!this.only) await this.tidy(here);
       const needsMachine = listed.some((term) => {

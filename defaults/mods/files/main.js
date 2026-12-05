@@ -4,10 +4,10 @@
 // "files.open": a file a terminal or agent named.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, InputState, Input } from "gpui-base";
-import { spaces, panes, focused, terminals, exec, readTextFile, watchFolder, theme, window, props, run, notify, openOverlay, nextCommand, shared, setShared } from "herdr";
+import { spaces, panes, focused, terminals, exec, readTextFile, watchFolder, theme, window, props, run, notify, openOverlay, nextCommand, shared, setShared, layout } from "herdr";
 import * as fs from "fs/promises";
 import { look, MONO } from "./look.js";
-import { fileIcon, folderIcon } from "./filetypes.js";
+import { fileIcon, folderIcon } from "./file-icons.js";
 import { panelHeader } from "./panel.js";
 import { baseName, parentOf, native, quoted, badName, create, move, trash, reveal, cd, WASTE } from "./ops.js";
 import { isMarkdown, isAbsolute, forwardSlashes, tidy, linkTarget } from "./markdown.js";
@@ -20,6 +20,7 @@ function location() {
   return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
 }
 const key = () => JSON.stringify(location());
+const findNode = (node, id) => { if (!node || typeof node !== "object") return null; if (node.id === id) return node; for (const child of node.children ?? []) { const hit = findNode(child, id); if (hit) return hit; } return null; };
 const PER_FOLDER = 500, TOTAL = 5000;
 // No watching another machine's folders: an open file there is read this often.
 const RECHECK_REMOTE = 10000;
@@ -68,13 +69,26 @@ export default class Files extends View {
     });
   }
 
+  shown() {
+    if (this.pinned || props()?.overlay || panes().some(p => p.mod === "files")) return true;
+    if (typeof layout !== "function") return true;
+    const root = layout(), panel = findNode(root, "panel"), body = findNode(root, "panel-body");
+    return !panel || (!panel.hidden && body?.active === "files");
+  }
+
   watch(root, cx) {
     if (this.on || this.watched === root) return;
     this.watched = root;
     const context = this.context;
     cx.spawn(async cx => {
-      try { while (this.context === context) { await watchFolder(root); if (this.current(context)) this.refresh(cx); } }
-      catch { if (this.context === context) this.watched = null; }
+      try {
+        while (this.context === context) {
+          await watchFolder(root);
+          if (!this.current(context)) continue;
+          if (this.shown()) this.refresh(cx);
+          else this.behind = true;
+        }
+      } catch { if (this.context === context) this.watched = null; }
     });
   }
 
@@ -104,16 +118,26 @@ export default class Files extends View {
       if (saved?.shown.file) this.reopen(saved.shown, cx);
     }
     if (!cwd || this.loading) return;
+    if (!this.pinned && !this.shown()) { this.behind = true; return; }
+    this.behind = false;
     const context = this.context;
     this.loading = true;
     this.limited = false;
     cx.spawn(async cx => {
       try {
-        for (const path of ["", ...this.folders]) {
-          if (!this.current(context)) return;
-          await this.loadFolder(path, context);
+        const paths = ["", ...this.folders];
+        const [listed, top] = await Promise.all([
+          Promise.all(paths.map(path => directory(path ? `${cwd}/${path}` : cwd, on))),
+          exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null),
+        ]);
+        if (!this.current(context)) return;
+        for (let i = 0; i < paths.length; i++) {
+          const path = paths[i], entries = listed[i];
+          if (path && !this.folders.has(path)) continue;
+          const used = [...this.entries.entries()].filter(([p]) => p !== path && (!p || this.folders.has(p))).reduce((n, [, e]) => n + e.length, 0);
+          this.entries.set(path, entries.slice(0, Math.max(0, Math.min(PER_FOLDER, TOTAL - used))).sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name)));
+          if (entries.length > PER_FOLDER || used + entries.length > TOTAL) this.limited = true;
         }
-        const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on }).catch(() => null);
         const marks = {};
         if (top?.code === 0) {
           // Writes nothing under .git (index lock, fsmonitor cookie): the folder watch would refresh again.
@@ -465,7 +489,7 @@ export default class Files extends View {
 
   // The panel draws no card of its own: it sits on the layout's surface.
   render(cx) {
-    if (!this.pinned && key() !== this.context?.key) this.refresh(cx);
+    if (!this.pinned && (key() !== this.context?.key || (this.behind && this.shown()))) this.refresh(cx);
     const ask = this.pinned ? null : shared("files.open");
     if (ask?.file) this.openAsked(ask, cx);
     const t = look(theme());

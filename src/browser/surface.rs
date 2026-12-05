@@ -14,6 +14,8 @@ struct LabelCache {
     color: Option<Hsla>,
     hover: Option<(String, ShapedLine)>,
     pins: HashMap<u64, ShapedLine>,
+    ruler_size_bits: u32,
+    ruler_ticks: HashMap<u32, ShapedLine>,
 }
 
 impl LabelCache {
@@ -23,6 +25,20 @@ impl LabelCache {
             self.hover = None;
             self.pins.clear();
         }
+    }
+
+    fn ruler_tick(&mut self, css: u32, font_size: Pixels, color: Hsla, window: &Window) -> &ShapedLine {
+        let bits = f32::from(font_size).to_bits();
+        if self.ruler_size_bits != bits {
+            self.ruler_size_bits = bits;
+            self.ruler_ticks.clear();
+        }
+        if self.ruler_ticks.len() >= 128 && !self.ruler_ticks.contains_key(&css) {
+            self.ruler_ticks.clear();
+        }
+        self.ruler_ticks
+            .entry(css)
+            .or_insert_with(|| colored_label_line(css.to_string(), font_size, color, window))
     }
 
     fn hover_line(&mut self, text: &str, color: Hsla, window: &Window) -> &ShapedLine {
@@ -643,8 +659,8 @@ impl Surface {
         if self.dock || self.session.region.load(Relaxed) || !clip.contains(&position) {
             return false;
         }
-        let emulation = self.session.emulation.lock().unwrap();
-        if emulation["enabled"] != true || emulation["rulers"] != true {
+        let emulation = *self.session.emulation_state.lock().unwrap();
+        if !emulation.enabled || !emulation.rulers {
             return false;
         }
         let css = ruler_point(position, page, clip, viewport, self.ruler_scale());
@@ -713,25 +729,20 @@ impl Render for Surface {
         let paint_session = session.clone();
         let dock = self.dock;
         let emulation = if dock {
-            Value::Null
+            super::EmulationState::default()
         } else {
-            self.session.emulation.lock().unwrap().clone()
+            *self.session.emulation_state.lock().unwrap()
         };
-        let device_size = if emulation["enabled"] == true {
-            emulation["width"].as_u64().zip(emulation["height"].as_u64())
-                .map(|(w, h)| (w as u32, h as u32))
-        } else {
-            None
-        };
+        let device_size = emulation.size;
         if self.device_size != device_size {
             self.device_size = device_size;
             self.drag = None;
             self.inspect_press = None;
             self.pin_press = PinPress::default();
         }
-        let device_zoom = emulation["scale"].as_f64().map(|value| value as f32);
-        let rulers = device_size.is_some() && emulation["rulers"] == true;
-        let touch = device_size.is_some() && emulation["touch"] == true;
+        let device_zoom = emulation.scale;
+        let rulers = emulation.rulers;
+        let touch = emulation.touch;
         let frame = self.frame.as_ref().filter(|frame| match device_size {
             Some(size) => frame.emulated && frame.css_size == size,
             None => !frame.emulated,
@@ -1105,7 +1116,7 @@ impl Render for Surface {
                             );
                             if rulers {
                                 let guides = paint_session.ruler_guides.lock().unwrap();
-                                paint_rulers(fit, clip, viewport, frame.visual_scale, &guides, ink.region, window, cx);
+                                paint_rulers(fit, clip, viewport, frame.visual_scale, &guides, ink.region, &mut labels.borrow_mut(), window, cx);
                             }
                         }
                         if let Some(rect) = region {
@@ -1312,6 +1323,7 @@ fn paint_rulers(
     visual_scale: f32,
     guides: &RulerGuides,
     guide_color: Hsla,
+    cache: &mut LabelCache,
     window: &mut Window,
     cx: &mut App,
 ) {
@@ -1340,7 +1352,7 @@ fn paint_rulers(
             paint_filled(Bounds::new(origin + offset, tick_size), ink, window);
             if major && horizontal {
                 let font_size = px((8. * zoom).max(3.));
-                let label = colored_label_line(css.to_string(), font_size, text.into(), window);
+                let label = cache.ruler_tick(css, font_size, text.into(), window);
                 let inset = point(at + px(2. * zoom), px(2. * zoom));
                 let _ = label.paint(origin + inset, font_size, TextAlign::Left, None, window, cx);
             } else if major {
