@@ -368,7 +368,7 @@ async function capture(page, rect) {
   return page.screenshot({ type: 'png', scale: 'css', timeout: 2500, caret: 'initial', ...(clip ? { clip } : {}) })
 }
 
-async function captureDisplayBase64(page, cdp, viewport, scale) {
+async function captureDisplayBase64(page, cdp, viewport, scale, launchScale = 1) {
   if (scale === 1) return (await capture(page)).toString('base64')
   // Match Playwright's viewport crop, but let Chromium render a denser
   // compositor surface for this capture only. Leave the page's DPR, media
@@ -379,7 +379,7 @@ async function captureDisplayBase64(page, cdp, viewport, scale) {
     clip: {
       x: visual.pageX, y: visual.pageY,
       width: viewport.width / visual.scale, height: viewport.height / visual.scale,
-      scale: scale * visual.scale,
+      scale: scale * visual.scale / launchScale,
     },
   })
   let { data } = await shot(true)
@@ -990,7 +990,7 @@ export class PageContext {
         if (this.#inputFrameDelay(stream) > 1) { stream.dirty = true; return null }
         if (stream) stream.capturing = true
         try {
-          return { pngBase64: await captureDisplayBase64(this.#page, this.#cdp, viewport, scale) }
+          return { pngBase64: await captureDisplayBase64(this.#page, this.#cdp, viewport, scale, this.#launchScale) }
         } finally {
           if (stream) {
             stream.capturing = false

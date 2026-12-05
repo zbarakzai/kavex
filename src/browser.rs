@@ -14,7 +14,9 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering::Relaxed};
+#[cfg(target_os = "windows")]
+use std::sync::atomic::AtomicU8;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -309,6 +311,7 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
         state: Mutex::new(Value::Null),
         highlight: Mutex::new(surface::Highlight::default()),
         region: AtomicBool::new(false),
+        #[cfg(target_os = "windows")]
         native_cursor: AtomicU8::new(0),
     });
     sessions.push(session.clone());
@@ -578,6 +581,7 @@ struct Session {
     dock: Dock,
     highlight: Mutex<surface::Highlight>,
     region: AtomicBool,
+    #[cfg(target_os = "windows")]
     native_cursor: AtomicU8,
 }
 

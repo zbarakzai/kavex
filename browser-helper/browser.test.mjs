@@ -824,9 +824,11 @@ test('clipboard copy, cut, and paste work in inputs, textareas, and contentedita
     await child.call('pointer', { kind: 'click', x: r.x + 12, y: r.y + 12 })
   }
 
+  const selectAllMod = process.platform === 'darwin' ? 'meta' : 'control'
+
   // Copy from <input>
   await focusEl('#inp')
-  await child.call('key', { kind: 'press', key: 'a', modifiers: ['control'] })
+  await child.call('key', { kind: 'press', key: 'a', modifiers: [selectAllMod] })
   const copied = await child.call('clipboard', { action: 'copy' })
   assert.equal(copied.text, 'HelloCopy')
 
@@ -836,7 +838,7 @@ test('clipboard copy, cut, and paste work in inputs, textareas, and contentedita
 
   // Cut from <textarea>
   await focusEl('#area')
-  await child.call('key', { kind: 'press', key: 'a', modifiers: ['control'] })
+  await child.call('key', { kind: 'press', key: 'a', modifiers: [selectAllMod] })
   const cut = await child.call('clipboard', { action: 'cut' })
   assert.equal(cut.text, 'CutThisValue')
   assert.equal((await child.call('snapshot')).elements.find(e => e.selector === '#area').value, '')
