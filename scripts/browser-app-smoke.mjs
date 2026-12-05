@@ -119,7 +119,7 @@ async function smoke(kavex, hc) {
       await mkdir(dir, { recursive: true })
     }
     await writeFile(join(env.XDG_CONFIG_HOME, 'herdr-core/config.toml'), 'notes = false\n')
-    await writeFile(join(home, 'settings.json'), JSON.stringify({ core: hc, telemetry: false, appearance: 'light' }))
+    await writeFile(join(home, 'settings.json'), JSON.stringify({ core: hc, telemetry: false }))
     await writeFile(join(home, 'shared.json'), JSON.stringify({
       layout: 'main', 'frame.welcomed': 'skipped', 'usage.enabled': false, 'skills.checks': false,
     }))
@@ -158,8 +158,11 @@ async function smoke(kavex, hc) {
       'the fixture colors must not already be in the window')
 
     const firstOwner = await json('do', 'space.new', JSON.stringify({ name: 'Browser ownership', folder: root, argv: codexFixture() }))
-    await until('rounded Codex message and input in the native window', async () => assertRoundedPromptBars(await captureWindow()))
-    console.log('Verified rounded Codex message and input pixels')
+    for (const appearance of ['light', 'dark']) {
+      await writeFile(join(home, 'settings.json'), JSON.stringify({ core: hc, telemetry: false, appearance }))
+      await until('rounded prompt bars in ' + appearance, async () => assertRoundedPromptBars(await captureWindow(), appearance))
+    }
+    console.log('Verified rounded submitted messages and input pixels in light and dark')
     console.log(`Opening ${url} in Kavex`)
     assert.equal((await json('do', 'browser.open', '--url', url)).slot, 'browser')
     const preview = await until('a visible Browser preview with the fixture title', async () => {
