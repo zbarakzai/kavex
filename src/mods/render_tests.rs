@@ -662,6 +662,20 @@ export default class Fixture extends Monitor {
     assert!(first.contains("Samples: 2"), "{first}");
     assert!(first.contains("50%"), "expected live CPU reading: {first}");
     assert!(first.contains("75%"), "expected live Memory reading: {first}");
+
+    // Windows release builds used to show the percentages with empty paths for both charts.
+    for (metric, min_reading_dots) in [("CPU", 4), ("Memory", 6)] {
+        let (_, chart) = first.split_once(&format!("history-{metric}")).expect("history chart");
+        let mut paths = chart.lines().skip(1).take_while(|line| line.trim_start().starts_with("path fill"));
+        let mut dot_count = || {
+            let path = paths.next().expect("chart must paint its grid and readings");
+            let dots = path.matches("move_to[").count();
+            assert_eq!(path.matches("line_to[").count(), dots * 7, "{metric} dot outlines");
+            dots
+        };
+        assert_eq!(dot_count(), 36 * 8, "{metric} grid");
+        assert!(dot_count() >= min_reading_dots, "{metric} sampled column");
+    }
     assert!(calls.borrow().unexpected.is_empty(), "native snapshot must not call exec: {:?}", calls.borrow().unexpected);
 
     // Trigger close(), which saves recent readings into shared storage.
