@@ -119,9 +119,13 @@ function powerShellPi(fixture) {
     FIXTURE_AGENT: receiver, FIXTURE_OUTPUT: output } };
 }
 
+// A CLI call takes well under a second, but a busy Windows CI runner has stalled
+// one past 5 seconds. The limit only catches hangs.
+const cliTimeout = 30_000;
+
 function syncCli(fixture, args, options = {}) {
   const result = spawnSync(process.execPath, [runtime, ...args], {
-    cwd: fixture.cwd, env: childEnv(fixture), encoding: 'utf8', timeout: 5000, ...options,
+    cwd: fixture.cwd, env: childEnv(fixture), encoding: 'utf8', timeout: cliTimeout, ...options,
   });
   assert.ifError(result.error);
   assert(result.stdout, result.stderr);
@@ -1128,7 +1132,7 @@ test('managed Pi replay uses the shell-selected launcher outside PATH and probes
       }
       assert.equal(syncCli(f, ['policy', owner.coreId, 'auto', '0']).output.ok, true);
       if (updated) writeFileSync(selected.program, readFileSync(selected.program, 'utf8').replace('1.7.0', '1.8.0'));
-      const replay = spawnSync(process.execPath, cli('recover', recordId), { cwd: f.cwd, env, encoding: 'utf8', timeout: 8000 });
+      const replay = spawnSync(process.execPath, cli('recover', recordId), { cwd: f.cwd, env, encoding: 'utf8', timeout: cliTimeout });
       assert.ifError(replay.error);
       assert.equal(existsSync(competitor), false);
       if (updated) {
