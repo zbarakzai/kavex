@@ -1217,7 +1217,10 @@ export default class Browser extends View {
           if (filing.current && !filing.current()) throw new Error("The preview changed before the note could be sent. The draft was kept.");
           notes = [filed];
         }
-        await submitBrowserNotes(recipient, notes);
+        const wait = typeof cx?.timer?.after === "function"
+          ? (ms) => new Promise((resolve) => cx.timer.after(ms, () => resolve()))
+          : undefined;
+        await submitBrowserNotes(recipient, notes, wait ? { wait } : undefined);
         if (queued.length) {
           const left = this.storedPins(id).filter((note) => !queued.includes(note));
           this.writePins(id, left);

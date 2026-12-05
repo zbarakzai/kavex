@@ -334,3 +334,33 @@ test("never presses Enter on a changed shell or still-idle agent after started f
   await expect(submitStuck(stuck.target, notes)).rejects.toThrow(/could not confirm/i);
   expect(stuck.calls.filter(([command]) => command === "keys")).toHaveLength(1);
 });
+
+test("assists swallowed Enter while hc send is still waiting on Codex so it confirms without timing out", async () => {
+  const { target, host, live, calls } = setup("codex");
+  live.labels = {};
+  (live as { turn?: number }).turn = 0;
+  let resolveSend!: (value: { code: number; stdout: string; stderr: string }) => void;
+  let pasted = "";
+  let reads = 0;
+  host.hc = async (args) => {
+    calls.push(args);
+    if (args[0] === "get") return { code: 0, stdout: JSON.stringify(live), stderr: "" };
+    if (args[0] === "send") {
+      pasted = args.at(-1) ?? "";
+      return new Promise((resolve) => { resolveSend = resolve; });
+    }
+    if (args[0] === "read") {
+      // Fresh session (turn 0) skips baseline read and reads directly after the quiet pause
+      const text = ++reads === 1 ? pasted.replaceAll(" ", "\n") : "";
+      return { code: 0, stdout: text, stderr: "" };
+    }
+    if (args[0] === "keys" && args.includes("enter")) {
+      resolveSend({ code: 0, stdout: JSON.stringify({ started: true, status: "idle", turn: 0 }), stderr: "" });
+      return { code: 0, stdout: "{}", stderr: "" };
+    }
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+  const submit = createBrowserNoteDelivery(host, { wait: () => new Promise((r) => setTimeout(r, 1)) });
+  await expect(submit(target, notes)).resolves.toEqual({ screenshots: "files" });
+  expect(calls.filter(([command]) => command === "keys")).toEqual([["keys", "--json", "t7", "enter"]]);
+});
