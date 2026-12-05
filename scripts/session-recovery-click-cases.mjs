@@ -127,7 +127,15 @@ for (const agent of ['claude', 'codex', 'antigravity']) {
       })();
       await Promise.race([ready, result.then(reply => assert.fail(JSON.stringify(reply)))]);
       assert.deepEqual(JSON.parse(readFileSync(launch.output)), expected);
-      assert.deepEqual(f.store.resumeResult(ticket), { ok: true, state: 'opened' });
+      // The launcher records the spawn in its own write after the child starts, so
+      // the receiver can report first; poll as the recovery UI does.
+      const opened = Date.now() + 10000;
+      let state = f.store.resumeResult(ticket);
+      while (state.state === 'starting' && Date.now() < opened) {
+        await delay(50);
+        state = f.store.resumeResult(ticket);
+      }
+      assert.deepEqual(state, { ok: true, state: 'opened' });
       const live = f.store.status(core, 'new-tab').invocations[0];
       assert.equal(live.phase, 'unconfirmed');
       assert.equal(live.ownerAlive, true);
