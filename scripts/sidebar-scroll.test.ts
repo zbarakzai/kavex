@@ -132,10 +132,10 @@ test("the rail shows workspace and agent avatars with names in right-side toolti
   expect(label(side)).toEqual(["W"]);
   expect(label(agents)).toEqual([]);
   expect(byId(agents, "agent-rail-rule")).toBeDefined();
-  // The shown space's letter is solid; the focused agent's logo sits on the pill grey.
+  // The shown space's letter is solid; the focused agent uses the same tile.
   const letter = byId(side, "space-s0"), logo = byId(agents, "ag-a0");
-  expect([arg(letter, "size"), arg(letter, "rounded"), arg(letter, "bg"), arg(letter, "text_color")]).toEqual([30, 10, colors.solid, colors.solid_foreground]);
-  expect([arg(logo, "size"), arg(logo, "bg")]).toEqual([32, colors.pill]);
+  expect([arg(letter, "size"), arg(letter, "rounded"), arg(letter, "bg"), arg(letter, "text_color")]).toEqual([32, 10, colors.solid, colors.solid_foreground]);
+  expect([arg(logo, "size"), arg(logo, "rounded"), arg(logo, "bg")]).toEqual([32, 10, colors.solid]);
   const ring = logo.kids[0].el;
   const glyph = ring.kids.at(-1).el;
   expect([arg(ring, "size"), arg(glyph, "size")]).toEqual([24, 16]);

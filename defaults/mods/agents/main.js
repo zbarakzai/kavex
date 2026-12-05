@@ -454,13 +454,13 @@ export default class Agents extends View {
     const glyph = a.program?.icon && !a.program.tint
       ? image(a.program.icon).size(iconSize).flex_none()
       : agentLogo(a.program, iconSize, k);
-    const button = h_flex().id(`ag-${a.address}`).size(32).flex_none().relative().items_center().justify_center().rounded(16)
+    const button = h_flex().id(`ag-${a.address}`).size(32).flex_none().relative().items_center().justify_center().rounded(10)
       .accessibility_label(label).cursor_pointer()
-      .when(a.focused, (el) => el.bg(k.pill))
-      .hover((el) => el.bg(k.hover_strong))
+      .when(a.focused, (el) => el.bg(k.solid))
+      .when(!a.focused, (el) => el.hover((s) => s.bg(k.hover_strong)))
       .on_click(() => run("pane.focus", { pane: a.pane }))
       .child(agentRing(k, glyph, { working: status === "working", size: 24 }))
-      .when(LOUD.has(status), (el) => el.child(div().absolute().right(0).bottom(0).size(8).rounded(4).bg(k.status[status].dot)));
+      .when(LOUD.has(status), (el) => el.child(div().absolute().right(0).bottom(0).size(10).rounded(5).border_2().border_color(k.canvas).bg(k.status[status].dot)));
     return railTooltip(`agent-${a.address}`, label, button, k);
   }
 
