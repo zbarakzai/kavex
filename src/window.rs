@@ -4851,7 +4851,7 @@ impl AppWindow {
         }
     }
 
-    fn render_overlays(&mut self, viewport: Size<Pixels>, cx: &mut Context<Self>) -> Vec<AnyElement> {
+    fn render_overlays(&mut self, viewport: Size<Pixels>, caption_height: Pixels, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let mut out = Vec::new();
         let mut toast_y = 16.0;
         // Drawn last, so it stays clickable over an open dialog.
@@ -4882,7 +4882,8 @@ impl AppWindow {
             let id = o.id.clone();
             // Up to 1: a share of the window (terminals in overlays want room, not px).
             let span = |v: f32, full: Pixels| if v <= 1.0 { full * v } else { settings::z(v) };
-            let (w, h) = (span(o.size.width, viewport.width), span(o.size.height, viewport.height));
+            let available_height = if o.kind == OverlayKind::Dialog { viewport.height - caption_height } else { viewport.height };
+            let (w, h) = (span(o.size.width, viewport.width), span(o.size.height, available_height));
             let sized = |v: f32| v > 0.0 || o.kind != OverlayKind::Window;
             // A popup centered at the top (the picker, the palette) is drawn as a dialog.
             let large = matches!(o.kind, OverlayKind::Dialog | OverlayKind::Window) || o.top.is_some();
@@ -4922,6 +4923,7 @@ impl AppWindow {
                     div()
                         .absolute()
                         .inset_0()
+                        .top(caption_height)
                         .bg(hsla(0.0, 0.0, 0.0, SCRIM_OPACITY))
                         .occlude()
                         .flex()
@@ -5519,7 +5521,9 @@ impl Render for AppWindow {
         let focused = self.focused_path();
         let tree = self.render_node(&self.chrome, &focused, None, cx);
         let tree = self.window_frame(tree, window, cx);
-        let overlays = self.render_overlays(window.viewport_size(), cx);
+        let caption = self.dialog_caption(window, cx);
+        let caption_height = caption.as_ref().map_or(px(0.0), |(height, _)| *height);
+        let overlays = self.render_overlays(window.viewport_size(), caption_height, cx);
         let tracker = self.float_tracker(cx);
         let win_tracker = self.window_tracker(cx);
         let pane_drag = self.pane_drag_layer(cx);
@@ -5581,6 +5585,7 @@ impl Render for AppWindow {
             .children(tracker)
             .children(win_tracker)
             .child(pane_drag)
+            .children(caption.map(|(_, strip)| strip))
             .child(crate::bench::frame_end())
     }
 }

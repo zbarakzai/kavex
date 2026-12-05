@@ -126,6 +126,43 @@ impl AppWindow {
         }
     }
 
+    /// Keep the window controls above dialog scrims. With server decorations the
+    /// compositor already owns a title bar outside the application's viewport.
+    pub(super) fn dialog_caption(&self, window: &Window, cx: &mut Context<Self>) -> Option<(Pixels, AnyElement)> {
+        if window.is_fullscreen() || !self.overlays.iter().any(|o| o.kind == OverlayKind::Dialog) {
+            return None;
+        }
+        #[cfg(windows)]
+        let (height, strip) = (settings::z(WIN_STRIP), win::strip(window.is_maximized(), cx));
+        #[cfg(target_os = "macos")]
+        let (height, strip) = {
+            let y = self.chrome.traffic_lights.unwrap_or(MAC_LIGHTS)[1];
+            let height = px(MAC_STRIP.max(y + 20.0));
+            (height, self.window_drag(div().h(height).w_full(), cx).into_any_element())
+        };
+        #[cfg(not(any(target_os = "macos", windows)))]
+        let (height, strip) = {
+            if !matches!(window.window_decorations(), Decorations::Client { .. }) { return None; }
+            let height = settings::z(32.0);
+            let controls = window.window_controls();
+            let button = |command: &'static str, label: &'static str, icon: &'static str, cx: &mut Context<Self>| {
+                div().id(command).aria_label(label).w(settings::z(36.0)).h_full().flex()
+                    .items_center().justify_center().cursor_pointer().hover(|s| s.bg(c("card")))
+                    .child(svg().path(icon).size(settings::z(16.0)).text_color(c("foreground")))
+                    .on_click(cx.listener(move |this, _, w, cx| { this.window_command(command, w, cx); }))
+            };
+            let maximize = if window.is_maximized() { "mods/workspace-chrome/icons/win-restore.svg" } else { "mods/workspace-chrome/icons/win-maximize.svg" };
+            let strip = div().flex().w_full().h(height)
+                .child(self.window_drag(div().flex_1().h_full(), cx))
+                .when(controls.minimize, |d| d.child(button("window.minimize", "Minimize", "mods/workspace-chrome/icons/win-minimize.svg", cx)))
+                .when(controls.maximize, |d| d.child(button("window.maximize", "Maximize or restore", maximize, cx)))
+                .child(button("window.close", "Close window", "mods/workspace-chrome/icons/close.svg", cx));
+            (height, strip.into_any_element())
+        };
+        Some((height, div().absolute().top_0().left_0().right_0().h(height)
+            .bg(c("canvas")).occlude().child(strip).into_any_element()))
+    }
+
     /// Wraps the layout in what the window itself needs: on macOS a strip for the
     /// window buttons (system title bar), on Linux resize edges (client decorations).
     pub(super) fn window_frame(&self, tree: AnyElement, window: &Window, cx: &mut Context<Self>) -> AnyElement {
