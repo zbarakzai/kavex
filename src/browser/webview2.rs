@@ -21,6 +21,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
+use super::native_common::{
+    CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_EW, CURSOR_HAND, CURSOR_IBEAM, CURSOR_MOVE,
+    CURSOR_NESW, CURSOR_NOT_ALLOWED, CURSOR_NS, CURSOR_NWSE, CURSOR_WAIT, LOCAL_ERROR,
+    MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, STYLE_FIELDS, crop_and_save_png, normalize_url,
+    now_ms, origin_rect, rect_key,
+};
+pub(crate) use super::native_common::CapturedSurface;
 use super::webview2_com::{
     self, AcceleratorKeyEvent, BOUNDS_MODE_USE_RAW_PIXELS, ComPtr, CoreWebView2Color,
     KEY_EVENT_KEY_DOWN, KEY_EVENT_KEY_UP, KEY_EVENT_SYSTEM_KEY_DOWN, KEY_EVENT_SYSTEM_KEY_UP,
@@ -29,45 +36,8 @@ use super::webview2_com::{
 };
 use super::{FrameUpdate, Session, Viewport, local_address};
 
-const READ_PAGE_JS: &str = include_str!("read_page.js");
-const MAX_RECORDS: usize = 150;
-const MAX_ANNOTATIONS: usize = 64;
 const NAV_TIMEOUT: Duration = Duration::from_secs(12);
 const POPUP_TIMEOUT: Duration = Duration::from_secs(5);
-const LOCAL_ERROR: &str =
-    "Browser agent actions are limited to visible loopback pages (localhost, 127.0.0.1 or [::1]).";
-
-const STYLE_FIELDS: &[&str] = &[
-    "display",
-    "position",
-    "color",
-    "background-color",
-    "font-family",
-    "font-size",
-    "font-weight",
-    "line-height",
-    "text-align",
-    "padding",
-    "margin",
-    "border-radius",
-    "outline-color",
-    "outline-style",
-    "outline-width",
-    "outline-offset",
-];
-
-// Cursor code indices packed into Session::native_cursor (AtomicU8)
-pub(super) const CURSOR_DEFAULT: u8 = 0;
-pub(super) const CURSOR_IBEAM: u8 = 1;
-pub(super) const CURSOR_HAND: u8 = 2;
-pub(super) const CURSOR_CROSSHAIR: u8 = 3;
-pub(super) const CURSOR_EW: u8 = 4;
-pub(super) const CURSOR_NS: u8 = 5;
-pub(super) const CURSOR_NWSE: u8 = 6;
-pub(super) const CURSOR_NESW: u8 = 7;
-pub(super) const CURSOR_MOVE: u8 = 8;
-pub(super) const CURSOR_NOT_ALLOWED: u8 = 9;
-pub(super) const CURSOR_WAIT: u8 = 10;
 
 fn map_system_cursor_id(id: u32) -> u8 {
     match id {
@@ -82,22 +52,6 @@ fn map_system_cursor_id(id: u32) -> u8 {
         32648 => CURSOR_NOT_ALLOWED,
         32514 | 32650 => CURSOR_WAIT,
         _ => CURSOR_DEFAULT,
-    }
-}
-
-pub(super) fn cursor_style_from_code(code: u8) -> gpui::CursorStyle {
-    use gpui::CursorStyle;
-    match code {
-        CURSOR_IBEAM => CursorStyle::IBeam,
-        CURSOR_HAND => CursorStyle::PointingHand,
-        CURSOR_CROSSHAIR => CursorStyle::Crosshair,
-        CURSOR_EW => CursorStyle::ResizeLeftRight,
-        CURSOR_NS => CursorStyle::ResizeUpDown,
-        CURSOR_NWSE => CursorStyle::ResizeUpLeftDownRight,
-        CURSOR_NESW => CursorStyle::ResizeUpRightDownLeft,
-        CURSOR_MOVE => CursorStyle::OpenHand,
-        CURSOR_NOT_ALLOWED => CursorStyle::OperationNotAllowed,
-        _ => CursorStyle::Arrow,
     }
 }
 
@@ -135,12 +89,6 @@ struct SurfaceLayout {
     scale: f32,
     win_origin: (f32, f32),
     focused: bool,
-}
-
-pub(crate) struct CapturedSurface {
-    pub(crate) fit_phys: (i32, i32, i32, i32),
-    pub(crate) clip_phys: (i32, i32, i32, i32),
-    pub(crate) png: Vec<u8>,
 }
 
 #[derive(Clone)]
@@ -731,69 +679,6 @@ pub(crate) async fn capture_visible_surfaces() -> Vec<CapturedSurface> {
         return Vec::new();
     }
     reply_rx.recv().await.unwrap_or_default()
-}
-
-pub(crate) fn composite_surfaces(
-    mut gpui_image: image::RgbaImage,
-    surfaces: Vec<CapturedSurface>,
-) -> image::RgbaImage {
-    let img_w = gpui_image.width() as i32;
-    let img_h = gpui_image.height() as i32;
-    for surf in surfaces {
-        let Ok(decoded) =
-            image::load_from_memory_with_format(&surf.png, image::ImageFormat::Png)
-        else {
-            continue;
-        };
-        let (fit_x, fit_y, fit_w, fit_h) = surf.fit_phys;
-        if fit_w <= 0 || fit_h <= 0 || decoded.width() == 0 || decoded.height() == 0 {
-            continue;
-        }
-        let near_1to1 = (decoded.width() as i32 - fit_w).abs() <= 2
-            && (decoded.height() as i32 - fit_h).abs() <= 2;
-        let wv_rgba = if near_1to1 {
-            decoded.to_rgba8()
-        } else {
-            image::imageops::resize(
-                &decoded.to_rgba8(),
-                fit_w as u32,
-                fit_h as u32,
-                image::imageops::FilterType::Triangle,
-            )
-        };
-        let wv_max_x = wv_rgba.width().saturating_sub(1);
-        let wv_max_y = wv_rgba.height().saturating_sub(1);
-        let (clip_l, clip_t, clip_r, clip_b) = surf.clip_phys;
-        let x0 = clip_l.max(fit_x).max(0);
-        let y0 = clip_t.max(fit_y).max(0);
-        let x1 = clip_r.min(fit_x + fit_w).min(img_w);
-        let y1 = clip_b.min(fit_y + fit_h).min(img_h);
-        for py in y0..y1 {
-            let sy = ((py - fit_y) as u32).min(wv_max_y);
-            for px in x0..x1 {
-                let sx = ((px - fit_x) as u32).min(wv_max_x);
-                let gp = gpui_image.get_pixel_mut(px as u32, py as u32);
-                let a = gp[3] as u32;
-                if a == 255 {
-                    continue;
-                }
-                let wv = wv_rgba.get_pixel(sx, sy);
-                if a == 0 {
-                    gp[0] = wv[0];
-                    gp[1] = wv[1];
-                    gp[2] = wv[2];
-                    gp[3] = 255;
-                } else {
-                    let inv = 255 - a;
-                    gp[0] = (gp[0] as u32 + (wv[0] as u32 * inv + 127) / 255).min(255) as u8;
-                    gp[1] = (gp[1] as u32 + (wv[1] as u32 * inv + 127) / 255).min(255) as u8;
-                    gp[2] = (gp[2] as u32 + (wv[2] as u32 * inv + 127) / 255).min(255) as u8;
-                    gp[3] = 255;
-                }
-            }
-        }
-    }
-    gpui_image
 }
 
 // ---------------------------------------------------------------------------
@@ -2339,72 +2224,6 @@ async fn capture_preview_png_async(wv: &WebView2) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn crop_png_to_css_rect(
-    full_png: &[u8],
-    vp: Viewport,
-    clip: (f64, f64, f64, f64),
-) -> Result<(Vec<u8>, u32, u32), String> {
-    let decoded = image::load_from_memory_with_format(full_png, image::ImageFormat::Png)
-        .map_err(|e| format!("decode screenshot png: {e}"))?;
-    let rgba = decoded.to_rgba8();
-    let img_w = rgba.width();
-    let img_h = rgba.height();
-    if img_w == 0 || img_h == 0 {
-        return Err("screenshot image is empty".into());
-    }
-    let sx = img_w as f64 / vp.width.max(1) as f64;
-    let sy = img_h as f64 / vp.height.max(1) as f64;
-    let (left, top, width, height) = clip;
-    let x0 = (left * sx).floor().clamp(0.0, img_w.saturating_sub(1) as f64) as u32;
-    let y0 = (top * sy).floor().clamp(0.0, img_h.saturating_sub(1) as f64) as u32;
-    let x1 = ((left + width) * sx).ceil().clamp((x0 + 1) as f64, img_w as f64) as u32;
-    let y1 = ((top + height) * sy).ceil().clamp((y0 + 1) as f64, img_h as f64) as u32;
-    let crop_w = x1 - x0;
-    let crop_h = y1 - y0;
-    let cropped = image::imageops::crop_imm(&rgba, x0, y0, crop_w, crop_h).to_image();
-    let mut out = Vec::new();
-    {
-        let mut enc = png::Encoder::new(&mut out, crop_w, crop_h);
-        enc.set_color(png::ColorType::Rgba);
-        enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fast);
-        enc.write_header()
-            .map_err(|e| format!("png header: {e}"))?
-            .write_image_data(cropped.as_raw())
-            .map_err(|e| format!("png encode: {e}"))?;
-    }
-    Ok((out, crop_w, crop_h))
-}
-
-async fn crop_and_save_png(
-    full_png: Vec<u8>,
-    vp: Viewport,
-    clip: Option<(f64, f64, f64, f64)>,
-    evidence_dir: PathBuf,
-    file_name: String,
-) -> Result<(PathBuf, u32, u32), String> {
-    let (tx, rx) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        let res = (|| -> Result<(PathBuf, u32, u32), String> {
-            let (bytes, w, h) = match clip {
-                Some(rect) => crop_png_to_css_rect(&full_png, vp, rect)?,
-                None => {
-                    let (w, h) = png_dimensions(&full_png).unwrap_or((vp.width, vp.height));
-                    (full_png, w, h)
-                }
-            };
-            std::fs::create_dir_all(&evidence_dir).map_err(|e| format!("evidence dir: {e}"))?;
-            let path = evidence_dir.join(file_name);
-            std::fs::write(&path, &bytes).map_err(|e| format!("write screenshot: {e}"))?;
-            Ok((path, w, h))
-        })();
-        let _ = tx.try_send(res);
-    });
-    rx.recv()
-        .await
-        .map_err(|_| "screenshot crop worker cancelled".to_owned())?
-}
-
 async fn capture_screenshot(
     tab: &Rc<RefCell<WebViewTab>>,
     rect: Option<Value>,
@@ -2527,7 +2346,7 @@ async fn capture_screenshot(
         std::process::id(),
         NEXT_UUID.fetch_add(1, Relaxed)
     );
-    let (path, width, height) = crop_and_save_png(full_png, vp, clip, evidence_dir, file_name).await?;
+    let (path, width, height) = crop_and_save_png(full_png, vp, clip, false, evidence_dir, file_name).await?;
     if let (Some(key), Some(origin)) = (rkey, origin) {
         let mut t = tab.borrow_mut();
         if t.document_epoch == doc_epoch {
@@ -3893,103 +3712,9 @@ async fn handle_request(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Utility Helpers
-// ---------------------------------------------------------------------------
-
-pub(crate) fn normalize_url(input: &str) -> Result<String, String> {
-    if input.len() > 8192 {
-        return Err("A valid browser URL is required.".into());
-    }
-    let trimmed = input.trim();
-    if trimmed.is_empty() || trimmed == "about:blank" {
-        return Ok("about:blank".to_owned());
-    }
-    let has_scheme = trimmed.find(':').is_some_and(|i| {
-        let prefix = &trimmed[..i];
-        let rest = &trimmed[i + 1..];
-        !prefix.is_empty()
-            && prefix.as_bytes()[0].is_ascii_alphabetic()
-            && prefix
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-'))
-            && !(rest.starts_with(|c: char| c.is_ascii_digit())
-                && !rest.starts_with("//"))
-    });
-    let lower = trimmed.to_ascii_lowercase();
-    let is_local = lower.starts_with("localhost")
-        || lower.starts_with("127.")
-        || lower.starts_with("[::1]");
-    let candidate = if has_scheme {
-        trimmed.to_owned()
-    } else if is_local {
-        format!("http://{trimmed}")
-    } else {
-        format!("https://{trimmed}")
-    };
-    let Some((scheme, rest)) = candidate.split_once("://") else {
-        return Err("Enter a valid HTTP or HTTPS URL.".into());
-    };
-    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
-        return Err("Enter a valid HTTP or HTTPS URL.".into());
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.is_empty() || authority.contains(['@', '\\']) {
-        return Err("Enter a valid HTTP or HTTPS URL.".into());
-    }
-    Ok(candidate)
-}
-
-fn origin_rect(rect: &Value, vp: Viewport) -> Result<(f64, f64, f64, f64), String> {
-    let x = rect["x"].as_f64().ok_or("Invalid screenshot x")?;
-    let y = rect["y"].as_f64().ok_or("Invalid screenshot y")?;
-    let w = rect["width"].as_f64().ok_or("Invalid screenshot width")?;
-    let h = rect["height"].as_f64().ok_or("Invalid screenshot height")?;
-    if ![x, y, w, h].iter().all(|v| v.is_finite()) {
-        return Err("Non-finite screenshot rect".into());
-    }
-    let left = x.floor().max(0.0);
-    let top = y.floor().max(0.0);
-    let right = (x + w).ceil().min(vp.width as f64);
-    let bottom = (y + h).ceil().min(vp.height as f64);
-    if right <= left || bottom <= top {
-        return Err("The screenshot rectangle is outside the page viewport.".into());
-    }
-    Ok((left, top, right - left, bottom - top))
-}
-
-fn rect_key(rect: &Value) -> Option<String> {
-    let vals = [
-        rect["x"].as_f64()?,
-        rect["y"].as_f64()?,
-        rect["width"].as_f64()?,
-        rect["height"].as_f64()?,
-    ];
-    if vals.iter().all(|v| v.is_finite()) && vals[2] > 0.0 && vals[3] > 0.0 {
-        Some(json!(vals).to_string())
-    } else {
-        None
-    }
-}
-
-fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" {
-        return None;
-    }
-    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    Some((w, h))
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
+    use super::super::native_common::{composite_surfaces, crop_png_to_css_rect};
     use super::*;
 
     #[test]
@@ -4076,7 +3801,8 @@ mod tests {
             enc.write_header().unwrap().write_image_data(full.as_raw()).unwrap();
         }
         let vp = Viewport { width: 100, height: 100, scale: 1.5 };
-        let (cropped_png, w, h) = crop_png_to_css_rect(&png, vp, (20.0, 10.0, 40.0, 20.0)).unwrap();
+        let (cropped_png, w, h) =
+            crop_png_to_css_rect(&png, vp, (20.0, 10.0, 40.0, 20.0), false).unwrap();
         assert_eq!((w, h), (60, 30));
         let decoded = image::load_from_memory_with_format(&cropped_png, image::ImageFormat::Png)
             .unwrap()
