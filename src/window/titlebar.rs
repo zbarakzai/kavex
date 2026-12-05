@@ -251,7 +251,7 @@ mod win {
     /// The `system` title bar: a strip in the theme, Windows' buttons on the
     /// right. Windows itself handles the areas (drag, snap layouts, double-click).
     pub(super) fn strip(maximized: bool, _cx: &mut Context<AppWindow>) -> AnyElement {
-        let button = |id: &'static str, icon: &'static [u8], area: WindowControlArea, hover: Hsla, hover_text: Hsla| {
+        let button = |id: &'static str, icon: &'static str, area: WindowControlArea, hover: Hsla, hover_text: Hsla| {
             div()
                 .id(id)
                 .group(id)
@@ -262,7 +262,7 @@ mod win {
                 .items_center()
                 .justify_center()
                 .hover(move |s| s.bg(hover))
-                .child(svg().data(icon).size(settings::z(16.0)).text_color(c("dim"))
+                .child(svg().path(icon).size(settings::z(16.0)).text_color(c("dim"))
                     .group_hover(id, move |s| s.text_color(hover_text)))
         };
         let red: Hsla = rgb(0xc42b1c).into();
@@ -272,9 +272,9 @@ mod win {
             .w_full()
             .flex()
             .child(div().flex_1().h_full().window_control_area(WindowControlArea::Drag))
-            .child(button("win-min", include_bytes!("../../defaults/mods/workspace-chrome/icons/win-minimize.svg"), WindowControlArea::Min, c("raised"), c("foreground")))
-            .child(button("win-max", if maximized { include_bytes!("../../defaults/mods/workspace-chrome/icons/win-restore.svg") } else { include_bytes!("../../defaults/mods/workspace-chrome/icons/win-maximize.svg") }, WindowControlArea::Max, c("raised"), c("foreground")))
-            .child(button("win-close", include_bytes!("../../defaults/mods/workspace-chrome/icons/win-close.svg"), WindowControlArea::Close, red, gpui::white()))
+            .child(button("win-min", "mods/workspace-chrome/icons/win-minimize.svg", WindowControlArea::Min, c("raised"), c("foreground")))
+            .child(button("win-max", if maximized { "mods/workspace-chrome/icons/win-restore.svg" } else { "mods/workspace-chrome/icons/win-maximize.svg" }, WindowControlArea::Max, c("raised"), c("foreground")))
+            .child(button("win-close", "mods/workspace-chrome/icons/win-close.svg", WindowControlArea::Close, red, gpui::white()))
             .into_any_element()
     }
 }

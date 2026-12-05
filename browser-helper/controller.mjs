@@ -2,7 +2,8 @@ import { chromium } from 'playwright-core'
 import { randomUUID } from 'node:crypto'
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
-import { devToolsTarget, openDevTools } from './devtools.mjs'
+import { bootModulePaths, devToolsTarget, openDevTools } from './devtools.mjs'
+import { bundledFrontend } from './devtools-assets.mjs'
 import { PageContext, deviceScale, emulationSettings, viewportSize } from './page-context.mjs'
 
 const defaultViewport = { width: 1000, height: 700 }
@@ -118,6 +119,7 @@ export class BrowserController {
   #dockQueues = new Map()
   #saved = new Map()
   #context
+  #sparePage
   #starting
   #loading
   #writing = Promise.resolve()
@@ -169,26 +171,34 @@ export class BrowserController {
     if (this.#context) return this.#context
     if (!this.#starting) this.#starting = (async () => {
       await mkdir(this.#profile, { recursive: true, mode: 0o700 })
-      // The Browser mod cannot see the app's executable or environment. Leave
-      // it the runtime actually selected for this helper, including a bundled
-      // Node or KAVEX_BROWSER_NODE, without involving the page or Chromium.
+      // Write runtime.json in parallel with launching Chromium instead of
+      // adding serial disk latency ahead of the cold browser launch.
       const runtime = join(this.#profile, 'runtime.json')
       const staging = `${runtime}.${process.pid}.tmp`
-      try {
-        await writeFile(staging, JSON.stringify({ node: process.execPath }), { mode: 0o600 })
-        await rename(staging, runtime)
-      } catch {
-        await rm(staging, { force: true }).catch(() => {})
+      const writeRuntime = writeFile(staging, JSON.stringify({ node: process.execPath }), { mode: 0o600 })
+        .then(() => rename(staging, runtime))
+        .catch(() => rm(staging, { force: true }).catch(() => {}))
+      const [context] = await Promise.all([
+        chromium.launchPersistentContext(join(this.#profile, 'chromium'), {
+          headless: true,
+          chromiumSandbox: true,
+          ...(this.#executable ? { executablePath: this.#executable } : {}),
+          viewport: defaultViewport,
+          acceptDownloads: false,
+          timeout: navigationTimeout,
+        }),
+        writeRuntime,
+      ])
+      // Keep the initial about:blank tab to reuse for the first page instead
+      // of closing it and immediately spawning another tab.
+      const initialPages = context.pages()
+      if (initialPages.length > 0 && initialPages[0].url() === 'about:blank') {
+        this.#sparePage = initialPages[0]
+        this.#ownedPages.add(this.#sparePage)
+        for (const extra of initialPages.slice(1)) await extra.close()
+      } else {
+        for (const page of initialPages) await page.close()
       }
-      const context = await chromium.launchPersistentContext(join(this.#profile, 'chromium'), {
-        headless: true,
-        chromiumSandbox: true,
-        ...(this.#executable ? { executablePath: this.#executable } : {}),
-        viewport: defaultViewport,
-        acceptDownloads: false,
-        timeout: navigationTimeout,
-      })
-      for (const page of context.pages()) await page.close()
       context.on('page', page => {
         // Also reap Chromium-created pages with no reported opener. Give
         // newPage() and popup events time to claim their own pages first.
@@ -196,17 +206,38 @@ export class BrowserController {
           if (!page.isClosed() && !this.#ownedPages.has(page)) void page.close({ runBeforeUnload: false }).catch(() => {})
         }, popupTimeout).unref()
       })
-      context.once('close', () => { if (this.#context === context) this.#context = undefined })
+      context.once('close', () => {
+        if (this.#context === context) {
+          this.#context = undefined
+          this.#sparePage = undefined
+        }
+      })
       this.#context = context
+      // Pre-warm the DevTools .pak index and critical encoded boot modules in
+      // small idle slices once the preview is up so cold DevTools open is fast.
+      setTimeout(() => {
+        void bundledFrontend(this.#executable).then(assets => {
+          const list = ['core/i18n/locales/en-US.json', 'application_tokens.css', 'design_system_tokens.css', ...bootModulePaths]
+          let index = 0
+          const step = () => {
+            if (this.#closing || index >= list.length) return
+            const end = Math.min(list.length, index + 8)
+            for (; index < end; ++index) assets.encoded(list[index])
+            if (index < list.length) setTimeout(step, 8).unref()
+          }
+          step()
+        }).catch(() => {})
+      }, 250).unref()
       return context
     })()
     try { return await this.#starting } finally { this.#starting = undefined }
   }
 
   async #create(id, initialUrl, options = {}) {
-    await this.#readSaved()
-    const context = await this.#start()
-    const page = await context.newPage()
+    const [, context] = await Promise.all([this.#readSaved(), this.#start()])
+    let page = this.#sparePage
+    this.#sparePage = undefined
+    if (!page || page.isClosed()) page = await context.newPage()
     const tab = await this.#mount(id, context, page, options)
     const target = initialUrl ?? this.#saved.get(id)
     if (target && target !== 'about:blank') await this.#navigation(tab, () => page.goto(target, this.#navigateOptions()), target)
@@ -612,11 +643,7 @@ export class BrowserController {
         return this.#state(tab)
       case 'resize': return tab.view.resize(params.width, params.height, params.scale)
       case 'pointer': return tab.view.pointer(params)
-      case 'key': {
-        const result = await tab.view.key(params)
-        this.#changed(tab)
-        return result
-      }
+      case 'key': return tab.view.key(params)
       case 'text': return tab.view.text(params.text)
       case 'inspect': {
         if (typeof params.enabled !== 'boolean') throw new Error('Inspection mode requires an enabled flag.')

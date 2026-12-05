@@ -77,19 +77,45 @@ export default class Spaces extends View {
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => this.refreshMachines(cx));
     // `git status` walks the whole tree, on another machine a process there:
-    // only when its answer could have changed (see `due`).
-    cx.timer.every(250, (cx) => this.checkNew(cx));
+    // react to model changes in render(), plus a slow fallback timer for outside edits
+    // instead of polling 4 times a second while idle.
+    this.checkScheduled = false;
+    this.birthTimer = false;
+    cx.timer?.after?.(0, (cx) => this.checkNew(cx));
+    cx.timer.every(15000, (cx) => this.checkNew(cx));
   }
 
-  checkNew(cx) {
+  scheduleCheck(cx) {
+    if (!cx?.timer?.after || this.checkScheduled) return;
+    this.checkScheduled = true;
+    cx.timer.after(0, (cx) => {
+      this.checkScheduled = false;
+      this.checkNew(cx);
+    });
+  }
+
+  checkNew(cx, sp = spaces(), ps = panes()) {
     const now = Date.now();
-    const sp = spaces();
-    const ps = panes();
     this.remember(sp, ps);
-    for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
+    let unborn = false;
+    for (const s of sp) {
+      if (!this.shown.has(s.id)) {
+        this.born[s.id] ??= now;
+        unborn = true;
+      }
+    }
     const due = this.due(now, sp, ps);
     if (due.size) this.refreshGit(due, cx);
-    if (sp.some((s) => !this.shown.has(s.id))) cx.notify();
+    if (unborn) {
+      cx.notify();
+      if (!this.birthTimer && cx?.timer?.after) {
+        this.birthTimer = true;
+        cx.timer.after(250, (cx) => {
+          this.birthTimer = false;
+          this.checkNew(cx);
+        });
+      }
+    }
   }
 
   projects(sp, ps) {
@@ -152,8 +178,18 @@ export default class Spaces extends View {
 
   refreshMachines(cx) {
     cx.spawn(async cx => {
-      try { const r = await hc(["machine", "ls", "--json"]); if (r.code === 0) this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary); } catch {}
-      cx.notify();
+      try {
+        const r = await hc(["machine", "ls", "--json"]);
+        if (r.code === 0) {
+          const next = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary);
+          const encoded = JSON.stringify(next);
+          if (encoded !== this.machinesJson) {
+            this.machinesJson = encoded;
+            this.machines = next;
+            cx.notify();
+          }
+        }
+      } catch {}
     });
   }
 
@@ -166,7 +202,7 @@ export default class Spaces extends View {
       while (this.pending.size) {
         const keys = [...this.pending];
         this.pending.clear();
-        for (const key of keys) await this.check(key, cx);
+        await Promise.all(keys.map((key) => this.check(key, cx)));
       }
       const used = new Set(Object.values(this.git).filter(Boolean).map((g) => JSON.parse(g.repo)).filter(([on]) => !on).map(([, repo]) => repo));
       for (const repo of this.watching) if (!used.has(repo)) this.watching.delete(repo);
@@ -191,11 +227,10 @@ export default class Spaces extends View {
         return;
       }
       // The repo's own .git folder names it; a worktree's top differs from it.
-      const top = await exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
-      const common = await exec("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd, on });
-      const repo = common.stdout.trim();
+      const parsed = await exec("git", ["rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], { cwd, on });
+      const [topDir = "", repo = ""] = parsed.stdout.trim().split(/\r?\n/);
       const name = repo.endsWith("/.git") ? base(repo.slice(0, -5)) : base(repo).replace(/\.git$/, "");
-      const info = { name, branch: null, ahead: 0, behind: 0, repo: JSON.stringify([on, repo]), linked: repo !== `${top.stdout.trim()}/.git` };
+      const info = { name, branch: null, ahead: 0, behind: 0, repo: JSON.stringify([on, repo]), linked: repo !== `${topDir}/.git` };
       for (const line of r.stdout.split("\n")) {
         if (line.startsWith("# branch.head ")) info.branch = line.slice(14);
         else if (line.startsWith("# branch.ab ")) {
@@ -240,8 +275,7 @@ export default class Spaces extends View {
 
   // Spaces in order, each worktree space moved under its main checkout's. `tree`: where a
   // worktree sits in its checkout's block ({ first, last }), null for any other space.
-  ordered(ps) {
-    const sp = spaces();
+  ordered(ps, sp = spaces()) {
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null })).filter((r) => this.shown.has(r.w.id));
@@ -261,16 +295,15 @@ export default class Spaces extends View {
   }
 
   // The rows, under a header per machine once one isn't this computer.
-  grouped(k, collapsed) {
-    const ps = panes();
-    const rows = this.ordered(ps);
+  grouped(k, collapsed, sp = spaces(), ps = panes()) {
+    const rows = this.ordered(ps, sp);
     if (collapsed) return rows.filter(({ w }) => !this.folded.has(w.machine ?? null)).map((r) => this.compact(r, k, rollup(r.w, ps)));
     const draw = (r) => this.row(r, k, rollup(r.w, ps));
     const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name)])].sort();
     const loading = m => {
       const layout = machines().find((x) => x.name === m)?.layout;
       return layout === "loading" || (!layout && this.machines.some((x) => x.name === m && x.state === "connected"))
-        || spaces().some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
+        || sp.some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
     // Where a row's name starts: its 8 px, the 20 px tile, the 10 px gap.
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().pl(38).items_center()
@@ -393,15 +426,17 @@ export default class Spaces extends View {
     return railTooltip(id, name, button, k);
   }
 
-  render() {
-    if (this.recentMenu) return drawRecentSpaces(() => this.projects(spaces(), panes()), this.home);
+  render(cx) {
+    const sp = spaces(), ps = panes();
+    if (this.recentMenu) return drawRecentSpaces(() => this.projects(sp, ps), this.home);
+    if (cx) this.scheduleCheck(cx);
     const t = theme(), k = look(t);
     const collapsed = narrow();
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
-    const sp = spaces();
     const ids = new Set(sp.map(p => p.id));
-    const kept = Object.fromEntries(Object.entries(shared("space.colors") ?? {}).filter(([id]) => ids.has(id)));
-    let changed = Object.keys(kept).length !== Object.keys(shared("space.colors") ?? {}).length;
+    const savedColors = shared("space.colors") ?? {};
+    const kept = Object.fromEntries(Object.entries(savedColors).filter(([id]) => ids.has(id)));
+    let changed = Object.keys(kept).length !== Object.keys(savedColors).length;
     for (const p of sp) {
       if (kept[p.id] || p.name === "~") continue;
       const uses = c => Object.values(kept).filter(v => v === c).length;
@@ -412,8 +447,8 @@ export default class Spaces extends View {
     const newSpace = () => run("space.new");
     // On the rail, "+" ends the letters; beside "Spaces" both buttons say what they do on hover.
     const rows = collapsed
-      ? [...this.grouped(k, true), railTooltip("space-new", "New space", iconButton(k, "space-new", ICON("heroicons/plus"), { size: 30, label: "New space", onClick: newSpace }), k)]
-      : this.grouped(k, false);
+      ? [...this.grouped(k, true, sp, ps), railTooltip("space-new", "New space", iconButton(k, "space-new", ICON("heroicons/plus"), { size: 30, label: "New space", onClick: newSpace }), k)]
+      : this.grouped(k, false, sp, ps);
     const header = h_flex().h(28).flex_none().gap(1).items_center()
       .child(div().flex_1().min_w(0).px(9).child(sectionLabel(k, "Spaces")))
       .child(iconButton(k, "space-recent", ICON("heroicons/folder-open"), { size: 26, tooltip: RECENT_LABEL, onClick: () => this.openRecent() }))

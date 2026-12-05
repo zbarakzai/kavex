@@ -104,11 +104,18 @@ function entries() {
 }
 
 // The key bound to an entry: `name` or `name:value` in keys.json.
-function keyOf(e, bound) {
+function buildKeyMap(bound) {
+  const map = new Map();
+  for (const b of bound) {
+    if (b.section === "global" && !map.has(b.action)) map.set(b.action, b.keys);
+  }
+  return map;
+}
+
+function keyOf(e, boundMap) {
   const v = Object.values(e.args)[0];
   const want = v === undefined ? e.name : `${e.name}:${v}`;
-  const k = bound.find((b) => b.section === "global" && b.action === want);
-  return k ? k.keys : null;
+  return boundMap.get(want) ?? null;
 }
 
 // "ctrl-shift-p" -> ["ctrl", "shift", "p"]; "ctrl--" -> ["ctrl", "-"].
@@ -173,12 +180,14 @@ export default class Palette extends View {
 
   // The rows to show: grouped when empty, ranked while typing.
   rows() {
-    const all = entries();
+    const all = (this.allEntries ??= entries());
     const q = this.query.trim().toLowerCase().replace(/\s+/g, "");
     if (!q) {
-      const recent = this.recent.map((id) => all.find((e) => e.id === id)).filter(Boolean).slice(0, 5);
-      const rest = GROUPS.slice(1).flatMap((g) => all.filter((e) => e.group === g && !recent.includes(e)));
-      const others = all.filter((e) => !GROUPS.includes(e.group) && !recent.includes(e));
+      const byId = new Map(all.map((e) => [e.id, e]));
+      const recent = this.recent.map((id) => byId.get(id)).filter(Boolean).slice(0, 5);
+      const recentSet = new Set(recent);
+      const rest = GROUPS.slice(1).flatMap((g) => all.filter((e) => e.group === g && !recentSet.has(e)));
+      const others = all.filter((e) => !GROUPS.includes(e.group) && !recentSet.has(e));
       return [...recent.map((e) => ({ e, head: "Recent" })), ...[...rest, ...others].map((e) => ({ e, head: e.group }))];
     }
     const rank = (e) => this.recent.indexOf(e.id);
@@ -215,7 +224,7 @@ export default class Palette extends View {
   render() {
     const k = look(theme());
     const rows = this.rows();
-    const bound = keys();
+    const bound = (this.boundMap ??= buildKeyMap(keys()));
     this.at = Math.min(this.at, Math.max(0, rows.length - 1));
     // One continuous strip: each row (and the group title before it) at a
     // fixed y. Scrolling moves the strip in pixels, only as far as it takes to

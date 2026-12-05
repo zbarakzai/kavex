@@ -4,7 +4,7 @@
 use anyhow::{Context as _, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -187,34 +187,43 @@ struct Routes {
 impl Routes {
     /// One frame from the core. Returns a channel whose reader is gone without
     /// detaching (a pane replaced while it attached): the core must close it.
+    #[cfg(test)]
     fn route(&mut self, channel: u32, kind: u8, payload: Vec<u8>) -> Option<u32> {
         if channel == 0 {
             let msg = serde_json::from_slice::<Value>(&payload).ok()?;
-            let waiting = self.replies.remove(&msg.get("id").and_then(Value::as_u64)?)?;
-            let reply = match msg.get("error") {
-                Some(e) => Err(e.clone()),
-                None => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
-            };
-            if let (Some(tx), Ok(result)) = (waiting.stream, &reply)
-                && let Some(opened) = result.get("channel").and_then(Value::as_u64)
-            {
-                let opened = opened as u32;
-                for item in self.early.remove(&opened).unwrap_or_default() {
-                    let _ = tx.try_send(item);
-                }
-                self.streams.insert(opened, tx);
-            }
-            if !self.opening() {
-                self.early.clear();
-            }
-            let _ = waiting.reply.send(reply);
-            return None;
+            return self.route_rpc(msg);
         }
         let item = match kind {
             DATA => Stream::Data(payload),
             CLOSE => Stream::Closed(serde_json::from_slice(&payload).unwrap_or(Value::Null)),
             _ => return None,
         };
+        self.route_stream(channel, item)
+    }
+
+    fn route_rpc(&mut self, mut msg: Value) -> Option<u32> {
+        let waiting = self.replies.remove(&msg.get("id").and_then(Value::as_u64)?)?;
+        let reply = match msg.get_mut("error") {
+            Some(e) => Err(e.take()),
+            None => Ok(msg.get_mut("result").map(Value::take).unwrap_or(Value::Null)),
+        };
+        if let (Some(tx), Ok(result)) = (waiting.stream, &reply)
+            && let Some(opened) = result.get("channel").and_then(Value::as_u64)
+        {
+            let opened = opened as u32;
+            for item in self.early.remove(&opened).unwrap_or_default() {
+                let _ = tx.try_send(item);
+            }
+            self.streams.insert(opened, tx);
+        }
+        if !self.opening() {
+            self.early.clear();
+        }
+        let _ = waiting.reply.send(reply);
+        None
+    }
+
+    fn route_stream(&mut self, channel: u32, item: Stream) -> Option<u32> {
         let closing = matches!(item, Stream::Closed(_));
         let Some(tx) = self.streams.get(&channel) else {
             if self.opening() {
@@ -335,7 +344,11 @@ fn read_frame(r: &mut impl Read) -> Option<(u32, u8, Vec<u8>)> {
 impl Core {
     /// Connects to the user's core (starting it if needed) and switches to framed mode.
     pub fn connect() -> Result<Arc<Core>> {
-        let mut child = crate::spawn::command(crate::core_bin::path())
+        Self::connect_with(&crate::core_bin::path())
+    }
+
+    pub fn connect_with(bin: &std::path::Path) -> Result<Arc<Core>> {
+        let mut child = crate::spawn::command(bin)
             .arg("connect")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -343,7 +356,7 @@ impl Core {
             .spawn()
             .context("cannot run `hc connect`: is herdr-core installed?")?;
         let mut stdin = child.stdin.take().unwrap();
-        let mut reader = BufReader::new(child.stdout.take().unwrap());
+        let mut reader = BufReader::with_capacity(256 * 1024, child.stdout.take().unwrap());
         stdin.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"hello\",\"params\":{\"framed\":true}}\n")?;
         let mut line = String::new();
         reader.read_line(&mut line)?;
@@ -354,8 +367,17 @@ impl Core {
 
         let (writer, frames) = mpsc::channel::<Vec<u8>>();
         std::thread::Builder::new().name("hc-writer".into()).spawn(move || {
+            let mut stdin = BufWriter::with_capacity(64 * 1024, stdin);
             while let Ok(frame) = frames.recv() {
                 if stdin.write_all(&frame).is_err() {
+                    break;
+                }
+                while let Ok(more) = frames.try_recv() {
+                    if stdin.write_all(&more).is_err() {
+                        return;
+                    }
+                }
+                if stdin.flush().is_err() {
                     break;
                 }
             }
@@ -375,7 +397,20 @@ impl Core {
         std::thread::Builder::new().name("hc-reader".into()).spawn(move || {
             let _lost_tx = lost_tx;
             while let Some((channel, kind, payload)) = read_frame(&mut reader) {
-                let unread = routes.lock().unwrap().route(channel, kind, payload);
+                // Parse JSON payloads outside the routes mutex so heavy RPCs never
+                // stall terminal stream dispatch or concurrent requests.
+                let unread = if channel == 0 {
+                    serde_json::from_slice::<Value>(&payload)
+                        .ok()
+                        .and_then(|msg| routes.lock().unwrap().route_rpc(msg))
+                } else {
+                    let item = match kind {
+                        DATA => Some(Stream::Data(payload)),
+                        CLOSE => Some(Stream::Closed(serde_json::from_slice(&payload).unwrap_or(Value::Null))),
+                        _ => None,
+                    };
+                    item.and_then(|item| routes.lock().unwrap().route_stream(channel, item))
+                };
                 if let Some(channel) = unread {
                     let _ = to_core.send(encode(channel, CLOSE, &[]));
                 }

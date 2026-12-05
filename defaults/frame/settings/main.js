@@ -76,13 +76,34 @@ export default class Settings extends View {
     this.machineNotice = null;
     this.handle = cx.focus_handle();
     this.handle.focus();
+    this.fontNames = null;
+    this.machineListJson = null;
+    this.watchingUpdates = false;
+    this.watchingMachines = false;
     this.recoveryPage = null;
     if (this.section === "recovery") this.openRecovery(cx);
+    if (this.section === "machines") this.watchMachines(cx);
     cx.spawn(async (cx) => {
       await this.load();
       if (this.section === "machines") await this.loadMachines();
       cx.notify();
     });
+  }
+
+  watchMachines(cx) {
+    if (this.watchingMachines) return;
+    this.watchingMachines = true;
+    cx.timer.every(3000, (cx) => {
+      if (this.section !== "machines") return;
+      cx.spawn(async (cx) => {
+        if (await this.loadMachines()) cx.notify();
+      });
+    });
+  }
+
+  watchUpdates(cx) {
+    if (this.watchingUpdates) return;
+    this.watchingUpdates = true;
     // After "Check now": follow the look (the answer comes from the app), then
     // "Up to date" for a moment.
     cx.timer.every(300, (cx) => {
@@ -90,13 +111,6 @@ export default class Settings extends View {
       if (updates().checking) this.asked = Date.now();
       else if (Date.now() - this.asked >= 3000) this.asked = null;
       cx.notify();
-    });
-    cx.timer.every(3000, (cx) => {
-      if (this.section !== "machines") return;
-      cx.spawn(async (cx) => {
-        await this.loadMachines();
-        cx.notify();
-      });
     });
   }
 
@@ -108,15 +122,19 @@ export default class Settings extends View {
   loadPreviews(names, cx) {
     this.previewsOf = names.join("\n");
     cx.spawn(async (cx) => {
-      const found = {};
-      for (const name of names) {
+      const entries = await Promise.all(names.map(async (name) => {
         try {
           const preview = JSON.parse((await readTextFile(`${appHome()}/layouts/${name}.json`)) ?? "{}").preview;
-          if (typeof preview === "string" && preview) found[name] = preview;
-        } catch {}
+          return typeof preview === "string" && preview ? [name, preview] : null;
+        } catch {
+          return null;
+        }
+      }));
+      const found = Object.fromEntries(entries.filter(Boolean));
+      if (JSON.stringify(found) !== JSON.stringify(this.previews)) {
+        this.previews = found;
+        cx.notify();
       }
-      this.previews = found;
-      cx.notify();
     });
   }
 
@@ -164,7 +182,10 @@ export default class Settings extends View {
     this.picking = null;
     this.machineEdit = null;
     this.handle.focus();
-    if (id === "machines") cx.spawn(async (cx) => { await this.loadMachines(); cx.notify(); });
+    if (id === "machines") {
+      this.watchMachines(cx);
+      cx.spawn(async (cx) => { if (await this.loadMachines()) cx.notify(); });
+    }
     if (id === "recovery") this.openRecovery(cx);
     cx.notify();
   }
@@ -301,7 +322,8 @@ export default class Settings extends View {
   // Search, then the default and up to 200 fonts, each in itself; the person's pick has the check.
   fontList(t, which, def) {
     const q = this.filter.toLowerCase();
-    const matches = fonts().filter((f) => f.toLowerCase().includes(q)).slice(0, 200);
+    this.fontNames ??= fonts();
+    const matches = this.fontNames.filter((f) => f.toLowerCase().includes(q)).slice(0, 200);
     const mine = this.person[which] ?? null;
     const choose = (name, cx) => {
       this.change((p) => {
@@ -364,17 +386,25 @@ export default class Settings extends View {
   // Machines -------------------------------------------------------------
 
   async loadMachines() {
-    if (this.machineLoading) return;
+    if (this.machineLoading) return false;
     this.machineLoading = true;
     try {
       const r = await hc(["machine", "ls", "--json"]);
       if (r.code !== 0) throw new Error(r.stderr || r.stdout || "Couldn't read machines.");
       const list = JSON.parse(r.stdout).machines;
       if (!Array.isArray(list)) throw new Error("Couldn't read machines.");
-      this.machineList = list.filter((m) => !m.temporary);
+      const next = list.filter((m) => !m.temporary);
+      const encoded = JSON.stringify(next);
+      const changed = encoded !== this.machineListJson || this.machineError !== null;
+      this.machineListJson = encoded;
+      this.machineList = next;
       this.machineError = null;
+      return changed;
     } catch (e) {
-      this.machineError = String(e);
+      const err = String(e);
+      const changed = err !== this.machineError;
+      this.machineError = err;
+      return changed;
     } finally {
       this.machineLoading = false;
     }
@@ -551,6 +581,7 @@ export default class Settings extends View {
             ? button(t, id, "✓ Up to date", "secondary", { disabled: true })
             : button(t, id, "Check now", "secondary", { onClick: (_e, cx) => {
                 this.asked = Date.now();
+                this.watchUpdates(cx);
                 run("app.check_updates");
                 cx.notify();
               } });

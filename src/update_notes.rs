@@ -114,14 +114,21 @@ fn save(record: &Record) {
     if let Err(e) = result { tracing::warn!("update notes state: {e}"); }
 }
 
+pub fn changed_generation() -> u64 {
+    CHANGED.load(Ordering::Relaxed)
+}
+
 /// Called once the live window has connected and synchronized successfully.
 pub fn started(first_install: bool) {
     let mut launch = LAUNCH.lock().unwrap();
     if launch.is_some() { return; }
     let record = std::fs::read(path("update-notes.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
     let state = Launch::new(record, env!("CARGO_PKG_VERSION"), first_install);
-    save(&state.record);
+    if state.previous.as_deref() != Some(env!("CARGO_PKG_VERSION")) {
+        save(&state.record);
+    }
     *launch = Some(state);
+    CHANGED.fetch_add(1, Ordering::SeqCst);
     std::thread::spawn(|| fetch_media(&all()));
 }
 
@@ -236,10 +243,15 @@ fn with_media() -> Vec<Note> {
 }
 
 pub fn spotlights() -> Vec<Note> {
-    let notes = notes(None);
-    let launch = LAUNCH.lock().unwrap();
-    let Some(l) = launch.as_ref().filter(|l| l.changed) else { return Vec::new() };
-    notes.into_iter().filter(|n| n.spotlight && !l.record.presented.contains(&n.version)).collect()
+    let (changed, presented) = {
+        let launch = LAUNCH.lock().unwrap();
+        let Some(l) = launch.as_ref().filter(|l| l.changed) else { return Vec::new() };
+        (l.changed, l.record.presented.clone())
+    };
+    if !changed {
+        return Vec::new();
+    }
+    notes(None).into_iter().filter(|n| n.spotlight && !presented.contains(&n.version)).collect()
 }
 
 pub fn changed() -> bool {

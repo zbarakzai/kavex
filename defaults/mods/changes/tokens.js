@@ -81,17 +81,32 @@ function scan(line, lang, state) {
       at = stop;
       continue;
     }
-    const ahead = line.startsWith.bind(line);
-    if (lang.line?.some((mark) => ahead(mark, at))) { push(line.slice(at), "comment"); break; }
-    if (lang.block && ahead(lang.block[0], at)) { state.until = lang.block[1]; push(lang.block[0], "comment"); at += lang.block[0].length; continue; }
-    const long = lang.long?.find((quote) => ahead(quote, at));
-    if (long) { state.until = long; state.string = true; push(long, "string"); at += long.length; continue; }
-    const quote = lang.quotes?.find((q) => ahead(q, at));
-    if (quote) {
-      const end = closing(line, at + 1, quote);
-      if (end < 0) { push(line[at], null); at++; continue; }
-      push(line.slice(at, end), "string"); at = end;
-      continue;
+    if (lang.line) {
+      let commented = false;
+      for (let i = 0; i < lang.line.length; i++) {
+        if (line.startsWith(lang.line[i], at)) { commented = true; break; }
+      }
+      if (commented) { push(line.slice(at), "comment"); break; }
+    }
+    if (lang.block && line.startsWith(lang.block[0], at)) { state.until = lang.block[1]; push(lang.block[0], "comment"); at += lang.block[0].length; continue; }
+    if (lang.long) {
+      let long = null;
+      for (let i = 0; i < lang.long.length; i++) {
+        if (line.startsWith(lang.long[i], at)) { long = lang.long[i]; break; }
+      }
+      if (long) { state.until = long; state.string = true; push(long, "string"); at += long.length; continue; }
+    }
+    if (lang.quotes) {
+      let quote = null;
+      for (let i = 0; i < lang.quotes.length; i++) {
+        if (line.startsWith(lang.quotes[i], at)) { quote = lang.quotes[i]; break; }
+      }
+      if (quote) {
+        const end = closing(line, at + 1, quote);
+        if (end < 0) { push(line[at], null); at++; continue; }
+        push(line.slice(at, end), "string"); at = end;
+        continue;
+      }
     }
     if (lang.variables) {
       const variable = match(VARIABLE, line, at);

@@ -105,7 +105,7 @@ pub(crate) mod watch;
 
 pub use anyhow;
 pub use value::set_pixel_scale;
-pub use assets::AppAssets;
+pub use assets::{AppAssets, invalidate_asset_cache};
 pub use capability::{Capabilities, ExecuteGrant, HttpRequestGrant, NetworkGrant};
 pub use component::ComponentArgs;
 #[cfg(test)]

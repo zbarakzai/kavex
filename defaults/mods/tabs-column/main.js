@@ -56,7 +56,9 @@ export default class TabsColumn extends View {
     this.over = null; // the row under the pointer
     this.cursor = null; // the stop the keyboard is on, while it's here
     this.keys = cx.focus_handle();
-    cx.timer.every(30000, (cx) => cx.notify());
+    cx.timer.every(30000, (cx) => {
+      if (shared("tabs.placement") === "right" && window()?.active !== false) cx.notify();
+    });
     cx.spawn(async (cx) => {
       for (;;) {
         this.command(await nextCommand(), cx);

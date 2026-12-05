@@ -268,7 +268,7 @@ impl AppWindow {
         }
         drop(bounds);
         if mods::publish_floats(self.float_placements()) {
-            self.refresh_mods(cx);
+            self.refresh_readers(mods::part::FLOATS, cx);
         }
         cx.notify();
     }
@@ -299,7 +299,7 @@ impl AppWindow {
         }
         self.save();
         if mods::publish_floats(self.float_placements()) {
-            self.refresh_mods(cx);
+            self.refresh_readers(mods::part::FLOATS, cx);
         }
         cx.notify();
         true
@@ -357,7 +357,7 @@ impl AppWindow {
             let _ = this.update(cx, |this, cx| {
                 if this.float_leave.get(&id) == Some(&mine) && this.float_hover.remove(&id) {
                     if mods::publish_floats(this.float_placements()) {
-                        this.refresh_mods(cx);
+                        this.refresh_readers(mods::part::FLOATS, cx);
                     }
                     cx.notify();
                 }

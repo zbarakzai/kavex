@@ -73,7 +73,9 @@ impl AppWindow {
     }
 
     fn pane_hover(&mut self, at: Point<Pixels>, cx: &mut Context<Self>) {
-        let hovered = self.model.active_tab().and_then(|tab| {
+        // Fast path: single-pane or zoomed tabs have no pane grip, so avoid
+        // walking and allocating layout trees on every mouse-move pixel.
+        let hovered = self.model.active_tab().filter(|tab| tab.zoomed.is_none() && tab.root.panes().len() >= 2).and_then(|tab| {
             let bounds = self.bounds.borrow();
             let rows = self.pane_grip_rows.borrow();
             tab.shown().visible_blocks().into_iter().find_map(|n| {

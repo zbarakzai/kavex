@@ -21,6 +21,9 @@ struct DirectXAtlasTextures {
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+    // HERDR: pool unreferenced Polychrome textures so streaming browser frames
+    // reuse D3D11 textures instead of recreating them every frame.
+    recycled_polychrome: Vec<DirectXAtlasTexture>,
 }
 
 struct DirectXAtlasTexture {
@@ -40,6 +43,7 @@ impl DirectXAtlas {
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             subpixel_textures: Default::default(),
+            recycled_polychrome: Vec::new(),
         })))
     }
 
@@ -68,6 +72,7 @@ impl DirectXAtlas {
             textures.monochrome_textures = AtlasTextureList::default();
             textures.polychrome_textures = AtlasTextureList::default();
             textures.subpixel_textures = AtlasTextureList::default();
+            textures.recycled_polychrome.clear();
         });
     }
 }
@@ -123,6 +128,13 @@ impl AtlasBackend for DirectXAtlasTextures {
             texture.decrement_ref_count();
             if texture.is_unreferenced() {
                 textures.free_list.push(texture.id.index as usize);
+                // HERDR: retain up to 4 unreferenced Polychrome textures for reuse.
+                if id.kind == AtlasTextureKind::Polychrome {
+                    if self.recycled_polychrome.len() >= 4 {
+                        self.recycled_polychrome.remove(0);
+                    }
+                    self.recycled_polychrome.push(texture);
+                }
             } else {
                 *texture_slot = Some(texture);
             }
@@ -172,6 +184,31 @@ impl DirectXAtlasTextures {
             height: DevicePixels(16384),
         };
         let size = min_size.min(&MAX_ATLAS_SIZE).max(&DEFAULT_ATLAS_SIZE);
+        // HERDR: reuse a pooled Polychrome texture of the exact same size if available.
+        if kind == AtlasTextureKind::Polychrome {
+            let target_size = device_size_to_etagere(size);
+            if let Some(pos) = self
+                .recycled_polychrome
+                .iter()
+                .position(|t| t.allocator.size() == target_size)
+            {
+                let mut atlas_texture = self.recycled_polychrome.swap_remove(pos);
+                let index = self.polychrome_textures.free_list.pop();
+                atlas_texture.id = AtlasTextureId {
+                    index: index.unwrap_or(self.polychrome_textures.textures.len()) as u32,
+                    kind,
+                };
+                atlas_texture.allocator.clear();
+                atlas_texture.live_atlas_keys = 0;
+                return if let Some(ix) = index {
+                    self.polychrome_textures.textures[ix] = Some(atlas_texture);
+                    self.polychrome_textures.textures.get_mut(ix).unwrap().as_mut()
+                } else {
+                    self.polychrome_textures.textures.push(Some(atlas_texture));
+                    self.polychrome_textures.textures.last_mut().unwrap().as_mut()
+                };
+            }
+        }
         let pixel_format;
         let bind_flag;
         let bytes_per_pixel;

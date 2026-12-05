@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { closeOverlay, openOverlay, props, run, setShared, shared, theme } from "herdr";
-import { checking, NEAR, POPOVER_HEIGHT, POPOVER_WIDTH, subscriptions } from "./checks.js";
+import { checking, NEAR, POPOVER_HEIGHT, POPOVER_WIDTH, subscriptions } from "./usage-meta.js";
 import { agentLogo, look, MONO } from "./look.js";
 import { loader } from "./loader.js";
 

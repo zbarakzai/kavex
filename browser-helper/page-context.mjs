@@ -3,6 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { deviceUserAgent, userAgentProfile } from './device.mjs'
 
+const binaryFrames = process.env.KAVEX_BINARY_FRAMES === '1'
 const viewMax = { width: 1600, height: 1000 }
 const maxFrameSide = 4096 // Same raster bound as src/browser.rs.
 // Base64 expands by 4/3. Reserve room for the frame's JSON and session ID
@@ -16,7 +17,7 @@ const streamRetryInterval = 16
 const streamStartupTimeout = 1800
 const streamMinInterval = 1000 / 60
 const streamBytesPerMs = 32 * 1024 * 1024 / 1000
-const denseVerificationInterval = 1200
+const denseVerificationInterval = 350
 const denseInputFrameInterval = 180
 const denseInteractiveWindow = 160
 const denseSettleInterval = 90
@@ -281,6 +282,17 @@ function dimensions(buffer) {
   return { width: buffer.readUInt32BE(16), height: buffer.readUInt32BE(20) }
 }
 
+function dimensionsBase64(b64) {
+  return dimensions(Buffer.from(b64.slice(0, 32), 'base64'))
+}
+
+function base64ByteLength(b64) {
+  const len = b64.length
+  if (len === 0) return 0
+  const pad = b64.charCodeAt(len - 1) === 61 ? (b64.charCodeAt(len - 2) === 61 ? 2 : 1) : 0
+  return (len * 3 >> 2) - pad
+}
+
 function coordinate(value, label) {
   if (!Number.isFinite(value)) throw new Error(`A finite ${label} is required.`)
   return value
@@ -356,8 +368,8 @@ async function capture(page, rect) {
   return page.screenshot({ type: 'png', scale: 'css', timeout: 2500, caret: 'initial', ...(clip ? { clip } : {}) })
 }
 
-async function captureDisplay(page, cdp, viewport, scale) {
-  if (scale === 1) return capture(page)
+async function captureDisplayBase64(page, cdp, viewport, scale) {
+  if (scale === 1) return (await capture(page)).toString('base64')
   // Match Playwright's viewport crop, but let Chromium render a denser
   // compositor surface for this capture only. Leave the page's DPR, media
   // queries, pointer coordinates and CSS evidence capture untouched.
@@ -374,10 +386,10 @@ async function captureDisplay(page, cdp, viewport, scale) {
   // Prefer fast lossless compression for live updates, but keep the original
   // resolution if stronger compression can still fit the transport budget.
   if (data.length > maxFramePngBytes * 4 / 3) ({ data } = await shot(false))
-  return Buffer.from(data, 'base64')
+  return data
 }
 
-async function captureDevice(cdp, clip, scale, dpr) {
+async function captureDeviceBase64(cdp, clip, scale, dpr) {
   const { cssVisualViewport: visual } = await cdp.send('Page.getLayoutMetrics')
   const { data } = await cdp.send('Page.captureScreenshot', {
     format: 'png', fromSurface: true, captureBeyondViewport: false,
@@ -387,7 +399,7 @@ async function captureDevice(cdp, clip, scale, dpr) {
       scale: scale * visual.scale / dpr,
     },
   })
-  return { png: Buffer.from(data, 'base64'), visualScale: visual.scale }
+  return { pngBase64: data, visualScale: visual.scale }
 }
 
 export class PageContext {
@@ -538,20 +550,23 @@ export class PageContext {
     this.#lastInputAt = performance.now()
     if (!sharp) {
       ++this.#queuedActiveInputs
-      this.#lastActiveInputAt = performance.now()
+      this.#lastActiveInputAt = this.#lastInputAt
+    }
+    if (this.#stream) {
+      this.#stream.verified = false
+      this.#stream.hadActivity = true
     }
     return () => {
       --this.#queuedInputs
       this.#lastInputAt = performance.now()
       if (!sharp) {
         --this.#queuedActiveInputs
-        this.#lastActiveInputAt = performance.now()
+        this.#lastActiveInputAt = this.#lastInputAt
       }
       if (this.#queuedInputs <= 1 && this.#stream?.dirty) {
-        if (this.#stream.dense && this.#stream.hasSharp && this.#queuedInputs === 0) {
-          if (sharp) this.#scheduleFrame(0)
-          else this.#scheduleDenseRefine(this.#stream)
-        } else if (this.#queuedInputs === 1) {
+        if (this.#stream.dense && this.#stream.hasSharp && this.#queuedInputs === 0 && (!sharp || this.#progressiveFirstFrame)) {
+          this.#scheduleDenseRefine(this.#stream)
+        } else {
           clearTimeout(this.#timer)
           this.#timer = undefined
           this.#scheduleFrame(0)
@@ -689,7 +704,8 @@ export class PageContext {
     const previous = this.#page.viewportSize()
     const layoutChanged = previous?.width !== viewport.width || previous?.height !== viewport.height
     scale = deviceScale(scale)
-    if (layoutChanged || metricsChanged || overlayChanged || scale !== this.#displayScale) {
+    const scaleChanged = scale !== this.#displayScale
+    if (layoutChanged || metricsChanged || overlayChanged || scaleChanged) {
       this.#displayScale = scale
       this.#rasterScaleLimit = Infinity
       ++this.#frameEpoch
@@ -812,7 +828,14 @@ export class PageContext {
   async #startStream(epoch, viewport) {
     await this.#withRaster(async () => {
       if (!this.#visible || this.#frameEpoch !== epoch) return
-      const stream = { viewport, dense: this.#displayScale !== 1, captureAgain: performance.now() + denseInputFrameInterval }
+      const dense = this.#displayScale !== 1
+      const jpegPreview = binaryFrames && dense
+      const stream = {
+        viewport, dense, jpegPreview,
+        verified: false,
+        hadActivity: false,
+        captureAgain: performance.now() + denseInputFrameInterval,
+      }
       this.#stream = stream
       try {
         if (this.#stream !== stream) return
@@ -823,7 +846,10 @@ export class PageContext {
         stream.cdp = cdp
         cdp.on('Page.screencastFrame', frame => this.#streamFrame(stream, frame))
         await cdp.send('Page.startScreencast', {
-          format: 'png', maxFramesInFlight: 1, sendLastFrame: true,
+          format: jpegPreview ? 'jpeg' : 'png',
+          ...(jpegPreview ? { quality: 90 } : {}),
+          maxFramesInFlight: jpegPreview ? 2 : 1,
+          sendLastFrame: true,
         })
       } catch {
         this.#fallbackFromStream(stream)
@@ -838,13 +864,21 @@ export class PageContext {
   #streamFrame(stream, { sessionId, data, metadata }) {
     if (this.#stream !== stream) return
     void stream.cdp.send('Page.screencastFrameAck', { sessionId }).catch(() => {})
-    // CDP already returns base64. Read just the PNG header for dimensions
-    // instead of decoding and re-encoding the entire compositor image.
     if (data.length < 32) return
     const viewport = stream.viewport
-    const pixels = dimensions(Buffer.from(data.slice(0, 32), 'base64'))
-    if (stream.dense ? metadata?.deviceWidth !== viewport.width || metadata?.deviceHeight !== viewport.height :
-        pixels.width !== viewport.width || pixels.height !== viewport.height) return
+    let pixels
+    if (stream.jpegPreview) {
+      if (metadata?.deviceWidth !== viewport.width || metadata?.deviceHeight !== viewport.height) return
+      pixels = { width: viewport.width, height: viewport.height }
+    } else {
+      // CDP already returns base64. Read just the PNG header for dimensions
+      // instead of decoding and re-encoding the entire compositor image.
+      pixels = dimensionsBase64(data)
+      if (stream.dense ? metadata?.deviceWidth !== viewport.width || metadata?.deviceHeight !== viewport.height :
+          pixels.width !== viewport.width || pixels.height !== viewport.height) {
+        return
+      }
+    }
     // The transient clipped capture and the restored surface may finish
     // encoding in reverse order. Never replace newer compositor pixels.
     const timestamp = metadata?.monotonicTimestamp ?? metadata?.timestamp
@@ -861,15 +895,20 @@ export class PageContext {
       if (stream.damage !== data) {
         stream.damage = data
         stream.dirty = true
-        const interacting = this.#queuedActiveInputs > 0 || (performance.now() - this.#lastActiveInputAt) < denseInteractiveWindow
-        const allowPreview = stream.hasSharp ? interacting : this.#progressiveFirstFrame
+        stream.verified = false
+        stream.hadActivity = true
+        const activeInput = this.#queuedActiveInputs > 0 || (performance.now() - this.#lastActiveInputAt) < denseInteractiveWindow
+        const allowPreview = this.#progressiveFirstFrame || (stream.hasSharp && activeInput)
         if (allowPreview &&
             pixels.width === viewport.width && pixels.height === viewport.height &&
             data.length <= maxFramePngBytes * 4 / 3) {
-          // Stream live CSS-resolution compositor frames immediately during
-          // active input (or first DevTools paint) so scrolling, Console typing,
-          // and HiDPI DevTools open stay responsive, then refine to HiDPI.
-          this.#queueStreamFrame(stream, { ...pixels, viewport, png: data })
+          // Stream live compositor frames immediately during active input
+          // (scroll/type/drag) or on the DevTools dock, then refine to crisp
+          // lossless HiDPI once motion settles.
+          const payload = stream.jpegPreview
+            ? { ...pixels, viewport, format: 'jpeg', jpeg: data }
+            : { ...pixels, viewport, png: data }
+          this.#queueStreamFrame(stream, payload)
           this.#scheduleDenseRefine(stream, stream.hasSharp ? denseSettleInterval : 40)
           this.#triggerInspectRefresh()
         } else {
@@ -890,7 +929,8 @@ export class PageContext {
   #queueStreamFrame(stream, frame) {
     // The native surface only displays the latest image. Keep the newest
     // unsent image on a busy pipe, even when Chromium never paints again.
-    stream.pending = frame.png === stream.last ? undefined : frame
+    const key = frame.jpeg ?? frame.png
+    stream.pending = key === stream.last ? undefined : frame
     if (!stream.retry) this.#publishStreamFrame(stream)
   }
 
@@ -907,18 +947,21 @@ export class PageContext {
       stream.retry = setTimeout(() => this.#publishStreamFrame(stream), streamRetryInterval)
       return
     }
-    stream.last = frame.png
+    stream.last = frame.jpeg ?? frame.png
     stream.pending = undefined
-    // Large PNGs can occupy the same output pipe as input replies. Leave time
-    // for the other surface and request replies, retaining the final paint.
-    stream.next = performance.now() + Math.max(streamMinInterval, Math.min(60, frame.png.length / streamBytesPerMs))
+    stream.next = performance.now() + streamMinInterval
   }
 
   #verifyDenseFrame(stream, wait = denseVerificationInterval) {
     clearTimeout(stream.verify)
+    if (stream.verified || !stream.hadActivity) return
     // Sub-CSS-pixel changes can survive only in the dense raster, so check
-    // occasionally even if the low-density damage image didn't change.
+    // once after activity settles rather than polling forever while idle.
     stream.verify = setTimeout(() => {
+      stream.verify = undefined
+      if (this.#stream !== stream) return
+      stream.verified = true
+      stream.hadActivity = false
       stream.dirty = true
       this.#scheduleFrame(0)
     }, wait)
@@ -942,14 +985,14 @@ export class PageContext {
       const current = () => this.#visible && epoch === this.#frameEpoch
       const image = await this.#withRaster(async () => {
         if (current() && this.#emulation.enabled) {
-          return captureDevice(this.#cdp, { x: 0, y: 0, ...viewport }, scale, this.#emulation.dpr || this.#nativeDpr || 1)
+          return captureDeviceBase64(this.#cdp, { x: 0, y: 0, ...viewport }, scale, this.#emulation.dpr || this.#nativeDpr || 1)
         }
         if (current() && scale !== 1) await this.#applyDisplayMetrics(viewport)
         if (!current()) return null
         if (this.#inputFrameDelay(stream) > 1) { stream.dirty = true; return null }
         if (stream) stream.capturing = true
         try {
-          return { png: await captureDisplay(this.#page, this.#cdp, viewport, scale) }
+          return { pngBase64: await captureDisplayBase64(this.#page, this.#cdp, viewport, scale) }
         } finally {
           if (stream) {
             stream.capturing = false
@@ -959,26 +1002,30 @@ export class PageContext {
         }
       })
       if (!image || !current()) return
-      const { png, visualScale } = image
-      const pixels = dimensions(png)
-      if (png.length > maxFramePngBytes || Math.max(pixels.width, pixels.height) > maxFrameSide) {
+      const { pngBase64, visualScale } = image
+      const pngBytes = base64ByteLength(pngBase64)
+      const pixels = dimensionsBase64(pngBase64)
+      if (pngBytes > maxFramePngBytes || Math.max(pixels.width, pixels.height) > maxFrameSide) {
         // Busy photos/noise can exceed the pipe budget even at a legal size.
         // Back off for this document instead of silently dropping every frame.
-        this.#rasterScaleLimit = Math.max(0.1, scale * Math.min(0.9, Math.sqrt(maxFramePngBytes / png.length) * 0.9))
+        this.#rasterScaleLimit = Math.max(0.1, scale * Math.min(0.9, Math.sqrt(maxFramePngBytes / pngBytes) * 0.9))
         if (stream) stream.dirty = true
         return
       }
       if (stream) {
+        const changed = stream.last !== pngBase64
         stream.hasSharp = true
         clearTimeout(stream.refine)
         stream.refine = undefined
-        this.#queueStreamFrame(stream, { ...pixels, viewport, png: png.toString('base64') })
-        this.#verifyDenseFrame(stream)
-      } else if ((!this.#lastFrame?.equals(png) || this.#lastVisualScale !== visualScale) && this.#out('frame', {
+        if (changed) {
+          this.#queueStreamFrame(stream, { ...pixels, viewport, png: pngBase64 })
+        }
+        if (changed && !stream.verified) this.#verifyDenseFrame(stream)
+      } else if ((this.#lastFrame !== pngBase64 || this.#lastVisualScale !== visualScale) && this.#out('frame', {
         ...pixels, viewport, ...(this.#emulation.enabled ? { emulated: true, visualScale } : {}),
-        png: png.toString('base64'),
+        png: pngBase64,
       })) {
-        this.#lastFrame = png
+        this.#lastFrame = pngBase64
         this.#lastVisualScale = visualScale
         this.#emulatedIdleCount = 0
       } else if (this.#emulation.enabled) {
@@ -987,7 +1034,11 @@ export class PageContext {
       await this.#refreshInFrame()
     } catch {
       // A closing, crashed or navigating page may not have a paintable frame yet.
-      if (stream?.dense && this.#stream === stream) this.#verifyDenseFrame(stream, frameInterval)
+      if (stream?.dense && this.#stream === stream) {
+        stream.verified = false
+        stream.hadActivity = true
+        this.#verifyDenseFrame(stream, frameInterval)
+      }
     } finally {
       this.#inFlight = false
       const nextWait = epoch !== this.#frameEpoch ? 0
@@ -1017,9 +1068,9 @@ export class PageContext {
       if (outline) await this.#syncOutline('suspend')
       try {
         const viewport = this.#page.viewportSize()
-        const { png } = await captureDevice(this.#cdp, originRect(rect, viewport) ?? { x: 0, y: 0, ...viewport },
+        const { pngBase64 } = await captureDeviceBase64(this.#cdp, originRect(rect, viewport) ?? { x: 0, y: 0, ...viewport },
           1, this.#emulation.dpr || this.#nativeDpr || 1)
-        return png
+        return Buffer.from(pngBase64, 'base64')
       } finally {
         if (outline && document === this.#documentEpoch) await this.#syncOutline()
       }
@@ -1312,13 +1363,18 @@ export class PageContext {
     await this.#cdp.send('Input.dispatchTouchEvent', { type: 'touchCancel', touchPoints: [] }).catch(() => {})
   }
 
-  async #touch(kind, x, y, modifiers) {
+  #modifierMask(modifiers) {
     const held = new Set(this.#pressed)
     for (const value of Array.isArray(modifiers) ? modifiers : []) {
-      held.add(inputModifiers.get(String(value).toLowerCase()))
+      const key = inputModifiers.get(String(value).toLowerCase())
+      if (key) held.add(key)
     }
-    const mask = (held.has('Alt') ? 1 : 0) | (held.has('Control') ? 2 : 0) |
+    return (held.has('Alt') ? 1 : 0) | (held.has('Control') ? 2 : 0) |
       (held.has('Meta') ? 4 : 0) | (held.has('Shift') ? 8 : 0)
+  }
+
+  async #touch(kind, x, y, modifiers) {
+    const mask = this.#modifierMask(modifiers)
     const send = (type, touchPoints) => this.#cdp.send('Input.dispatchTouchEvent', { type, touchPoints, modifiers: mask })
     if (kind === 'click' || kind === 'down') {
       await this.#cancelTouch()
@@ -1380,14 +1436,22 @@ export class PageContext {
       return null
     }
     if (this.#stream?.capturing) this.#stream.dirty = true
+    if (this.#stream) {
+      this.#stream.verified = false
+      this.#stream.hadActivity = true
+    }
     this.#lastInputAt = performance.now()
     return this.#withRaster(async () => {
       let scale = 1
       if (this.#emulation.enabled) {
         // Input CDP applies Chromium's page scale itself. Undo it here so
         // a mobile page without a viewport meta tag still hits the raster.
-        const { cssVisualViewport: visual } = await this.#cdp.send('Page.getLayoutMetrics')
-        scale = visual.scale
+        if (Number.isFinite(this.#lastVisualScale) && this.#lastVisualScale > 0) {
+          scale = this.#lastVisualScale
+        } else {
+          const { cssVisualViewport: visual } = await this.#cdp.send('Page.getLayoutMetrics')
+          scale = visual.scale
+        }
       }
       const result = await this.#dispatchPointer(kind, x / scale, y / scale, button, modifiers, deltaX / scale, deltaY / scale)
       if (kind === 'wheel' && this.#inspecting) this.#triggerInspectRefresh()

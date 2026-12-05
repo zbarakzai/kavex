@@ -1412,6 +1412,9 @@ pub struct ShellRuntime {
     /// (see [`ReusableApp`]). Each holds a `Persistent` class, so this drops
     /// before `context` too.
     reusable_apps: RefCell<Vec<ReusableApp>>,
+    /// HERDR: application roots whose type declarations were already refreshed
+    /// by this runtime, avoiding repeated disk walks on overlay reopens.
+    written_typings: RefCell<HashSet<std::path::PathBuf>>,
     /// A runtime whose opaque QuickJS job queue could not reach an ownership
     /// boundary safely is never entered again. QuickJS exposes no selective
     /// pending-job removal, so terminal quarantine is the only way to prevent
@@ -1727,6 +1730,7 @@ impl ShellRuntime {
             next_nested_view_token: Cell::new(0),
             panel_scripts: RefCell::new(HashMap::new()),
             reusable_apps: RefCell::new(Vec::new()),
+            written_typings: RefCell::new(HashSet::new()),
             active_context: Cell::new(None),
             terminal_job_error: RefCell::new(None),
             metrics: Metrics::default(),
@@ -2169,13 +2173,6 @@ impl ShellRuntime {
     /// the first half of the sandbox's module policy (design doc §19.1).
     pub(crate) fn load_app(self: &Rc<Self>, dir: &Path, entry: &str) -> Result<ViewType> {
         let root = crate::runtime::resolve_app_root(dir, entry)?;
-        if let Err(error) = self.write_type_declarations(&root) {
-            tracing::debug!(
-                "could not update declarations in {}: {error}",
-                root.display()
-            );
-        }
-
         let dependencies = if root.join(crate::plugin::MANIFEST_FILE).is_file() {
             let manifest = crate::plugin::PluginManifest::read(&root)?;
             let dependencies = self.dependency_store.materialize_all(&manifest)?;
@@ -2209,6 +2206,7 @@ impl ShellRuntime {
         // more is served from that load's modules, under a new application
         // generation: QuickJS cannot free a module, so a fresh one per load
         // (every overlay open) was a leak. A changed file still loads fresh.
+        // Checked before writing declarations so overlay reopens do zero typings I/O.
         {
             let mut reusable = self.reusable_apps.borrow_mut();
             reusable.retain(|app| {
@@ -2227,6 +2225,23 @@ impl ShellRuntime {
                     module_lease: Some(module_lease),
                     application: Some(application),
                 });
+            }
+        }
+
+        // HERDR: refresh declarations once per root per runtime (unless removed).
+        let needs_typings = !self.written_typings.borrow().contains(&root)
+            || !root.join(crate::typings::FILE_NAME).exists();
+        if needs_typings {
+            match self.write_type_declarations(&root) {
+                Ok(_) => {
+                    self.written_typings.borrow_mut().insert(root.clone());
+                }
+                Err(error) => {
+                    tracing::debug!(
+                        "could not update declarations in {}: {error}",
+                        root.display()
+                    );
+                }
             }
         }
 
@@ -8131,20 +8146,42 @@ impl ShellRuntime {
         id: SpecId,
         points: &TypedArray<'_, f64>,
     ) -> JsResult<()> {
-        let number = |bytes: &[u8]| {
-            f64::from_ne_bytes(bytes.try_into().expect("chunked to eight bytes"))
-        };
-        let Some(bytes) = points.as_bytes() else {
-            return Err(Exception::throw_type(ctx, "path points were detached"));
-        };
-        for point in bytes.chunks_exact(3 * size_of::<f64>()) {
-            let (kind, position) = point.split_at(size_of::<f64>());
-            let (x, y) = position.split_at(size_of::<f64>());
-            let name = if number(kind) == 0.0 { "move_to" } else { "line_to" };
-            let args = smallvec::smallvec![Bridged::Number(number(x)), Bridged::Number(number(y))];
-            self.push_op_checked(ctx, self.push_op(id, SpecOp::Method(name, args)))?;
+        // HERDR: quickjs-jit-sys's prebuilt x86_64-pc-windows-msvc bindings define
+        // `size_t = c_ulong` (32-bit) while C's `JS_GetTypedArrayBuffer` writes 64-bit
+        // `size_t` out-params, clobbering `len` to 0 in Windows release builds.
+        // Read elements through safe indexed property access on Windows instead.
+        #[cfg(target_os = "windows")]
+        {
+            let obj = points.as_object();
+            let count = points.len() / 3;
+            for i in 0..count {
+                let base = (i * 3) as u32;
+                let kind: f64 = obj.get(base)?;
+                let x: f64 = obj.get(base + 1)?;
+                let y: f64 = obj.get(base + 2)?;
+                let name = if kind == 0.0 { "move_to" } else { "line_to" };
+                let args = smallvec::smallvec![Bridged::Number(x), Bridged::Number(y)];
+                self.push_op_checked(ctx, self.push_op(id, SpecOp::Method(name, args)))?;
+            }
+            Ok(())
         }
-        Ok(())
+        #[cfg(not(target_os = "windows"))]
+        {
+            let number = |bytes: &[u8]| {
+                f64::from_ne_bytes(bytes.try_into().expect("chunked to eight bytes"))
+            };
+            let Some(bytes) = points.as_bytes() else {
+                return Err(Exception::throw_type(ctx, "path points were detached"));
+            };
+            for point in bytes.chunks_exact(3 * size_of::<f64>()) {
+                let (kind, position) = point.split_at(size_of::<f64>());
+                let (x, y) = position.split_at(size_of::<f64>());
+                let name = if number(kind) == 0.0 { "move_to" } else { "line_to" };
+                let args = smallvec::smallvec![Bridged::Number(number(x)), Bridged::Number(number(y))];
+                self.push_op_checked(ctx, self.push_op(id, SpecOp::Method(name, args)))?;
+            }
+            Ok(())
+        }
     }
 
     fn apply(&self, ctx: &Ctx<'_>, id: SpecId, method: &str, args: Arguments) -> JsResult<()> {

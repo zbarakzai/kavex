@@ -35,13 +35,20 @@ pub fn home() -> PathBuf {
 /// The fonts on this machine (`fonts()`): read when the window opens and
 /// again when the home brings new ones.
 static FONTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+static FONTS_HOST: std::sync::Mutex<Option<HostValue>> = std::sync::Mutex::new(None);
 
 pub fn note_fonts(cx: &gpui::App) {
+    note_fonts_from(cx.text_system().all_font_names());
+}
+
+pub fn note_fonts_from(all: Vec<String>) {
     // Names starting with "." are the system's private UI fonts (macOS).
-    let mut names: Vec<String> = cx.text_system().all_font_names().into_iter().filter(|n| !n.starts_with('.')).collect();
+    let mut names: Vec<String> = all.into_iter().filter(|n| !n.starts_with('.')).collect();
     names.sort_by_key(|n| n.to_lowercase());
     names.dedup();
+    let host = HostValue::Array(names.iter().map(|s| HostValue::Str(s.clone())).collect());
     *FONTS.lock().unwrap() = names;
+    *FONTS_HOST.lock().unwrap() = Some(host);
 }
 
 /// The app's home: `$HERDR_APP_HOME` (tests, experiments), else
@@ -74,8 +81,8 @@ pub fn write_workspace(dir: &Path) -> std::io::Result<()> {
     write_if_changed(&dir.join("gpui-kit.d.ts"), &types)?;
     let stamps_path = dir.join("installed-stamps.json");
     let mut stamps: Stamps = serde_json::from_str(&std::fs::read_to_string(&stamps_path).unwrap_or_default()).unwrap_or_default();
-    sync_frame(&dir.join("frame"), FRAME_MODS, &mut stamps)?;
-    let result = sync_defaults(&mods, &dir.join("installed.json"), DEFAULT_MODS, &mut stamps);
+    sync_frame_hashed(&dir.join("frame"), FRAME_MODS_HASHED, FRAME_MODS_HASH, &mut stamps)?;
+    let result = sync_defaults_hashed(&mods, &dir.join("installed.json"), DEFAULT_MODS_HASHED, &mut stamps);
     write_if_changed(&stamps_path, serde_json::to_string(&stamps).unwrap() + "\n")?;
     result
 }
@@ -143,12 +150,20 @@ fn files_fingerprint(files: &Files) -> String {
 
 /// The frame's mods, exactly as shipped: left alone when they already are,
 /// else written again whole.
+#[cfg(test)]
 fn sync_frame(frame: &Path, shipped: &[(&str, &[u8])], stamps: &mut Stamps) -> std::io::Result<()> {
-    let now = SystemTime::now();
-    let files: Files = shipped.iter().map(|(p, bytes)| ((*p).to_owned(), fingerprint(bytes))).collect();
+    let hashes: Vec<String> = shipped.iter().map(|(_, b)| fingerprint(b)).collect();
+    let hashed: Vec<(&str, &str, &[u8])> = shipped.iter().zip(&hashes).map(|((p, b), h)| (*p, h.as_str(), *b)).collect();
+    let files: Files = hashed.iter().map(|(p, h, _)| ((*p).to_owned(), (*h).to_owned())).collect();
     let of = files_fingerprint(&files);
+    sync_frame_hashed(frame, &hashed, &of, stamps)
+}
+
+fn sync_frame_hashed(frame: &Path, shipped: &[(&str, &str, &[u8])], of: &str, stamps: &mut Stamps) -> std::io::Result<()> {
+    let now = SystemTime::now();
+    let shipped_paths: std::collections::HashSet<&str> = shipped.iter().map(|(p, _, _)| *p).collect();
     // gpui-shell writes its editor helpers into each mod it loads.
-    let helper = |rel: &str| matches!(rel.split_once('/'), Some((_, "gpui-kit.d.ts" | "jsconfig.json"))) && !files.contains_key(rel);
+    let helper = |rel: &str| matches!(rel.split_once('/'), Some((_, "gpui-kit.d.ts" | "jsconfig.json"))) && !shipped_paths.contains(rel);
     // Looked at before any read: an edit after this is the next start's to see.
     let seen = look(frame, &helper);
     let known = stamps.remove("frame").filter(|s| s.of == of);
@@ -159,15 +174,16 @@ fn sync_frame(frame: &Path, shipped: &[(&str, &[u8])], stamps: &mut Stamps) -> s
         }
     }
     let as_shipped = seen.as_ref().is_some_and(|seen| seen.len() == shipped.len()
-        && shipped.iter().all(|(p, bytes)| seen.contains_key(*p) && std::fs::read(frame.join(p)).is_ok_and(|b| b == *bytes)));
+        && shipped.iter().all(|(p, _, bytes)| seen.contains_key(*p) && std::fs::read(frame.join(p)).is_ok_and(|b| b == *bytes)));
     if as_shipped {
         if let Some(files) = settled(seen, now) {
-            stamps.insert("frame".into(), Stamp { of, files });
+            stamps.insert("frame".into(), Stamp { of: of.to_owned(), files });
         }
         return Ok(());
     }
     let _ = std::fs::remove_dir_all(frame);
-    write_files(frame, shipped)
+    let raw: Vec<(&str, &[u8])> = shipped.iter().map(|(p, _, b)| (*p, *b)).collect();
+    write_files(frame, &raw)
 }
 
 static SYNC_NOTES: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -185,15 +201,28 @@ fn edited_name(parent: &Path, name: &str, suffix: &str) -> String {
         .find(|n| !parent.join(format!("{n}{suffix}")).exists()).unwrap()
 }
 
+#[cfg(test)]
 fn sync_defaults(mods: &Path, installed_path: &Path, shipped_mods: &[(&str, &[u8])], stamps: &mut Stamps) -> std::io::Result<()> {
+    let hashes: Vec<String> = shipped_mods.iter().map(|(_, b)| fingerprint(b)).collect();
+    let hashed: Vec<(&str, &str, &[u8])> = shipped_mods.iter().zip(&hashes).map(|((p, b), h)| (*p, h.as_str(), *b)).collect();
+    sync_defaults_hashed(mods, installed_path, &hashed, stamps)
+}
+
+fn sync_defaults_hashed(mods: &Path, installed_path: &Path, shipped_mods: &[(&str, &str, &[u8])], stamps: &mut Stamps) -> std::io::Result<()> {
     let now = SystemTime::now();
     // Only what this start finds again is kept.
     let (mut known, others): (Stamps, Stamps) = std::mem::take(stamps).into_iter().partition(|(k, _)| k.starts_with("mods/"));
     *stamps = others;
     let text = std::fs::read_to_string(installed_path).unwrap_or_default();
     let mut installed: Installed = serde_json::from_str(&text).unwrap_or_default();
-    let names: std::collections::BTreeSet<&str> = shipped_mods.iter().filter_map(|(p, _)| p.split('/').next()).collect();
-    let dropped: Vec<String> = installed.keys().filter(|n| !n.starts_with("layout:") && !names.contains(n.as_str())).cloned().collect();
+    let mut grouped: std::collections::BTreeMap<&str, (Files, Vec<(&str, &[u8])>)> = std::collections::BTreeMap::new();
+    for &(path, hash, bytes) in shipped_mods {
+        let Some((name, rel)) = path.split_once('/') else { continue };
+        let entry = grouped.entry(name).or_default();
+        entry.0.insert(rel.to_owned(), hash.to_owned());
+        entry.1.push((path, bytes));
+    }
+    let dropped: Vec<String> = installed.keys().filter(|n| !n.starts_with("layout:") && !grouped.contains_key(n.as_str())).cloned().collect();
     for name in dropped {
         let target = mods.join(&name);
         if installed.get(&name).is_some_and(|was| target.exists() && as_shipped(&target, was)) {
@@ -201,27 +230,81 @@ fn sync_defaults(mods: &Path, installed_path: &Path, shipped_mods: &[(&str, &[u8
         }
         installed.remove(&name);
     }
-    for name in names {
-        let target = mods.join(name);
-        let shipped: Files = shipped_mods.iter()
-            .filter_map(|(p, bytes)| Some((p.strip_prefix(&format!("{name}/"))?.to_owned(), fingerprint(bytes))))
-            .collect();
-        if installed.get(name) == Some(&shipped) {
+
+    // Fast path for a completely empty mods directory (fresh install): write all
+    // shipped files in one parallel batch so small mods don't serialize on Windows.
+    let empty_fresh = installed.is_empty()
+        && std::fs::read_dir(mods).ok().is_some_and(|mut it| it.next().is_none());
+    if empty_fresh {
+        let all: Vec<(&str, &[u8])> = shipped_mods.iter().map(|&(p, _, b)| (p, b)).collect();
+        write_files(mods, &all)?;
+        for (name, (shipped, _)) in grouped {
+            installed.insert(name.to_owned(), shipped);
+        }
+        return write_if_changed(installed_path, serde_json::to_string_pretty(&installed).unwrap() + "\n");
+    }
+
+    // Parallel verification of already-installed mods on warm starts.
+    let mut unchanged_candidates: Vec<(&str, &Files, Option<Stamp>)> = Vec::new();
+    for (&name, (shipped, _)) in &grouped {
+        if installed.get(name) == Some(shipped) {
             let key = format!("mods/{name}");
-            let of = files_fingerprint(&shipped);
-            // Looked at before any read: an edit after this is the next start's to see.
-            let seen = look(&target, &|rel| matches!(rel, "gpui-kit.d.ts" | "jsconfig.json") && !shipped.contains_key(rel));
-            if let Some(stamp) = known.remove(&key).filter(|s| s.of == of && Some(&s.files) == seen.as_ref()) {
-                stamps.insert(key, stamp);
-                continue;
-            }
-            if target.exists() && as_shipped(&target, &shipped) {
-                if let Some(files) = settled(seen, now) {
-                    stamps.insert(key, Stamp { of, files });
-                }
-                continue;
+            unchanged_candidates.push((name, shipped, known.remove(&key)));
+        }
+    }
+    let mut verified: std::collections::HashMap<&str, Option<Stamp>> = std::collections::HashMap::with_capacity(unchanged_candidates.len());
+    if unchanged_candidates.len() >= 4 {
+        let results: Vec<(&str, bool, Option<Stamp>)> = std::thread::scope(|s| {
+            let chunk_size = unchanged_candidates.len().div_ceil(4);
+            let handles: Vec<_> = unchanged_candidates
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut out = Vec::with_capacity(chunk.len());
+                        for &(name, shipped, ref prev) in chunk {
+                            let target = mods.join(name);
+                            let of = files_fingerprint(shipped);
+                            let seen = look(&target, &|rel| matches!(rel, "gpui-kit.d.ts" | "jsconfig.json") && !shipped.contains_key(rel));
+                            if let Some(stamp) = prev.as_ref().filter(|st| st.of == of && Some(&st.files) == seen.as_ref()) {
+                                out.push((name, true, Some(stamp.clone())));
+                            } else if target.exists() && as_shipped(&target, shipped) {
+                                out.push((name, true, settled(seen, now).map(|files| Stamp { of, files })));
+                            } else {
+                                out.push((name, false, None));
+                            }
+                        }
+                        out
+                    })
+                })
+                .collect();
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+        });
+        for (name, ok, stamp) in results {
+            if ok {
+                verified.insert(name, stamp);
             }
         }
+    } else {
+        for (name, shipped, prev) in unchanged_candidates {
+            let target = mods.join(name);
+            let of = files_fingerprint(shipped);
+            let seen = look(&target, &|rel| matches!(rel, "gpui-kit.d.ts" | "jsconfig.json") && !shipped.contains_key(rel));
+            if let Some(stamp) = prev.filter(|st| st.of == of && Some(&st.files) == seen.as_ref()) {
+                verified.insert(name, Some(stamp));
+            } else if target.exists() && as_shipped(&target, shipped) {
+                verified.insert(name, settled(seen, now).map(|files| Stamp { of, files }));
+            }
+        }
+    }
+
+    for (name, (shipped, own)) in grouped {
+        if let Some(stamp) = verified.remove(name) {
+            if let Some(stamp) = stamp {
+                stamps.insert(format!("mods/{name}"), stamp);
+            }
+            continue;
+        }
+        let target = mods.join(name);
         if target.exists() {
             if !as_shipped(&target, installed.get(name).unwrap_or(&shipped)) {
                 let clone = edited_name(mods, name, "");
@@ -232,7 +315,6 @@ fn sync_defaults(mods: &Path, installed_path: &Path, shipped_mods: &[(&str, &[u8
             }
         }
         // One mod at a time: a failed write leaves every later mod as it was.
-        let own: Vec<(&str, &[u8])> = shipped_mods.iter().filter(|(p, _)| p.starts_with(&format!("{name}/"))).copied().collect();
         write_files(mods, &own)?;
         installed.insert(name.to_owned(), shipped);
     }
@@ -243,18 +325,26 @@ fn sync_defaults(mods: &Path, installed_path: &Path, shipped_mods: &[(&str, &[u8
 /// Windows creating a file is slow (the virus scan), and a first start
 /// writes hundreds. Returns once every one is written or has failed.
 fn write_files(root: &Path, files: &[(&str, &[u8])]) -> std::io::Result<()> {
+    let mut parents: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for (path, _) in files {
+        if let Some((parent, _)) = path.rsplit_once('/') {
+            parents.insert(parent);
+        }
+    }
+    for parent in parents {
+        std::fs::create_dir_all(root.join(parent))?;
+    }
     let write = |part: &[(&str, &[u8])]| -> std::io::Result<()> {
         for (path, bytes) in part {
-            let file = root.join(path);
-            std::fs::create_dir_all(file.parent().unwrap())?;
-            std::fs::write(&file, bytes)?;
+            std::fs::write(root.join(path), bytes)?;
         }
         Ok(())
     };
     if files.len() < 16 {
         return write(files);
     }
-    let per_thread = files.len().div_ceil(4);
+    let threads = if cfg!(windows) { 8 } else { 4 };
+    let per_thread = files.len().div_ceil(threads);
     std::thread::scope(|s| {
         let parts: Vec<_> = files.chunks(per_thread).map(|part| s.spawn(move || write(part))).collect();
         parts.into_iter().map(|p| p.join().unwrap_or_else(|_| Err(std::io::Error::other("a write stopped")))).collect()
@@ -283,14 +373,20 @@ pub fn sync_layouts(home: &Path, layouts: &[(&str, &str)]) -> std::io::Result<()
         let hash = layout_fingerprint(text);
         let path = dir.join(format!("{name}.json"));
         if path.exists() {
-            let current = layout_fingerprint(&std::fs::read_to_string(&path)?);
+            let existing = std::fs::read_to_string(&path)?;
+            if existing == *text && installed.get(&key).and_then(|f| f.get("json")) == Some(&hash) {
+                continue;
+            }
+            let current = if existing == *text { hash.clone() } else { layout_fingerprint(&existing) };
             let Some(was) = installed.get(&key).and_then(|f| f.get("json")) else {
                 // From 0.1.x, which recorded no layouts: whether it was edited is
                 // unknowable, so no rescue copy and no toast; kept aside, quietly.
                 if current != hash {
                     std::fs::rename(&path, dir.join(format!("{name}.json.before-{}", env!("CARGO_PKG_VERSION"))))?;
                 }
-                std::fs::write(&path, text)?;
+                if existing != *text {
+                    std::fs::write(&path, text)?;
+                }
                 installed.insert(key, [("json".into(), hash)].into());
                 continue;
             };
@@ -299,6 +395,9 @@ pub fn sync_layouts(home: &Path, layouts: &[(&str, &str)]) -> std::io::Result<()
                 copy_layout_state(home, name, &clone)?;
                 std::fs::rename(&path, dir.join(format!("{clone}.json")))?;
                 edited_note(&clone);
+            } else if existing == *text {
+                installed.insert(key, [("json".into(), hash)].into());
+                continue;
             }
         }
         std::fs::write(&path, text)?;
@@ -550,7 +649,7 @@ pub enum Request {
     OpenOverlay { id: String, spec: Value },
     RevealTerminalNote { terminal: String, anchor: Option<String>, text: String, reply: async_channel::Sender<bool> },
     CloseOverlay { id: String },
-    Refresh,
+    Refresh(Option<String>),
     /// From `kavex do` / `kavex status` (control.rs); answer on `reply`.
     Control { cmd: Value, reply: std::sync::mpsc::Sender<Value> },
 }
@@ -593,10 +692,10 @@ pub fn shared(key: &str) -> Option<Value> {
     with_shared(|s| s.values.get(key).cloned())
 }
 
-/// Sets a value every mod can read (persisted in shared.json); mods re-render.
+/// Sets a value every mod can read (persisted in shared.json); mods that read `key` re-render.
 pub fn set_shared(key: String, value: Value) {
-    if with_shared(|s| s.set(key, value)) {
-        request(Request::Refresh);
+    if with_shared(|s| s.set(key.clone(), value)) {
+        request(Request::Refresh(Some(key)));
     }
 }
 
@@ -617,7 +716,7 @@ struct SharedStore {
     values: serde_json::Map<String, Value>,
     path: PathBuf,
     writable: bool,
-    writer: Option<(std::sync::mpsc::Sender<String>, std::thread::JoinHandle<()>)>,
+    writer: Option<(std::sync::mpsc::Sender<(String, Value)>, std::thread::JoinHandle<()>)>,
 }
 
 impl SharedStore {
@@ -653,10 +752,13 @@ impl SharedStore {
         if self.values.get(&key) == Some(&value) {
             return false;
         }
+        let persisted = self.writable.then(|| (key.clone(), value.clone()));
         self.values.insert(key, value);
-        if self.writable {
-            let (writer, _) = self.writer.get_or_insert_with(|| shared_writer(self.path.clone()));
-            if let Err(error) = writer.send(serde_json::to_string(&self.values).expect("shared values encode as JSON")) {
+        if let Some(update) = persisted {
+            let initial = &self.values;
+            let path = &self.path;
+            let (writer, _) = self.writer.get_or_insert_with(|| shared_writer(path.clone(), initial.clone()));
+            if let Err(error) = writer.send(update) {
                 tracing::warn!("shared writer stopped: {error}");
             }
         }
@@ -673,14 +775,16 @@ impl SharedStore {
     }
 }
 
-fn shared_writer(path: PathBuf) -> (std::sync::mpsc::Sender<String>, std::thread::JoinHandle<()>) {
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+fn shared_writer(path: PathBuf, mut values: serde_json::Map<String, Value>) -> (std::sync::mpsc::Sender<(String, Value)>, std::thread::JoinHandle<()>) {
+    let (tx, rx) = std::sync::mpsc::channel::<(String, Value)>();
     let worker = std::thread::spawn(move || {
-        while let Ok(mut text) = rx.recv() {
+        while let Ok((k, v)) = rx.recv() {
+            values.insert(k, v);
             // A burst needs only its newest snapshot. Never let an older write land last.
-            for newer in rx.try_iter() {
-                text = newer;
+            for (k, v) in rx.try_iter() {
+                values.insert(k, v);
             }
+            let text = serde_json::to_string(&values).expect("shared values encode as JSON");
             if let Err(error) = crate::persist::write_atomic(&path, text) {
                 tracing::warn!("cannot write {}: {error}", path.display());
             }
@@ -736,33 +840,37 @@ impl Default for Snapshot {
     }
 }
 
-/// Replaces one part of the snapshot; returns whether it changed.
-pub fn publish(set: impl FnOnce(&mut Snapshot) -> (Value, Value)) -> bool {
+/// Replaces one part of the snapshot only if it changed, without cloning.
+fn publish_field(select: impl FnOnce(&mut Snapshot) -> &mut Value, v: Value) -> bool {
     SNAPSHOT.with(|s| {
         let mut s = s.borrow_mut();
-        let (old, new) = set(&mut s);
-        old != new
+        let field = select(&mut s);
+        if *field == v {
+            return false;
+        }
+        *field = v;
+        true
     })
 }
 
 pub fn publish_layout(layout: &Node) -> bool {
     let v = serde_json::to_value(layout).unwrap_or(Value::Null);
-    publish(|s| (std::mem::replace(&mut s.layout, v.clone()), v))
+    publish_field(|s| &mut s.layout, v)
 }
 pub fn publish_machines(v: Value) -> bool {
-    publish(|s| (std::mem::replace(&mut s.machines, v.clone()), v))
+    publish_field(|s| &mut s.machines, v)
 }
 pub fn publish_spaces(v: Value) -> bool {
-    publish(|s| (std::mem::replace(&mut s.spaces, v.clone()), v))
+    publish_field(|s| &mut s.spaces, v)
 }
 pub fn publish_agents(v: Value) -> bool {
-    publish(|s| (std::mem::replace(&mut s.agents, v.clone()), v))
+    publish_field(|s| &mut s.agents, v)
 }
 pub fn publish_panes(v: Value) -> bool {
-    publish(|s| (std::mem::replace(&mut s.panes, v.clone()), v))
+    publish_field(|s| &mut s.panes, v)
 }
 pub fn publish_terminals(v: Value) -> bool {
-    publish(|s| (std::mem::replace(&mut s.terminals, v.clone()), v))
+    publish_field(|s| &mut s.terminals, v)
 }
 pub fn terminal_address(word: &str, source: &str) -> Option<String> {
     SNAPSHOT.with(|s| {
@@ -773,13 +881,13 @@ pub fn terminal_address(word: &str, source: &str) -> Option<String> {
 }
 
 pub fn publish_floats(v: Value) -> bool {
-    publish(|s| (std::mem::replace(&mut s.floats, v.clone()), v))
+    publish_field(|s| &mut s.floats, v)
 }
 pub fn publish_window(v: Value) -> bool {
-    publish(|s| (std::mem::replace(&mut s.window, v.clone()), v))
+    publish_field(|s| &mut s.window, v)
 }
 pub fn publish_focused(v: Value) -> bool {
-    publish(|s| (std::mem::replace(&mut s.focused, v.clone()), v))
+    publish_field(|s| &mut s.focused, v)
 }
 
 /// Parts of the snapshot, as bits: what changed in a publish, and what a copy
@@ -800,6 +908,11 @@ thread_local! {
     /// The parts each copy has ever read, by copy number (`prepare_load`).
     /// Kept once read: a copy that read agents in a timer still sees each change.
     static READS: RefCell<std::collections::HashMap<u64, u16>> = RefCell::new(std::collections::HashMap::new());
+    /// The `shared(key)` keys each copy has ever read, so `setShared(k, v)`
+    /// refreshes only the mods that depend on `k`.
+    static SHARED_READS: RefCell<std::collections::HashMap<u64, std::collections::HashSet<String>>> = RefCell::new(std::collections::HashMap::new());
+    /// Revision-cached HostValue conversions for `theme()` and `settings()`.
+    static SETTINGS_HOST_CACHE: RefCell<(u64, HostValue, HostValue)> = RefCell::new((0, HostValue::Null, HostValue::Null));
 }
 
 fn read(copy: u64, part: u16, f: impl FnOnce(&Snapshot) -> &Value) -> HostValue {
@@ -812,9 +925,15 @@ pub fn reads(copy: u64, parts: u16) -> bool {
     READS.with(|r| r.borrow().get(&copy).is_some_and(|read| read & parts != 0))
 }
 
+/// Whether copy `copy` has read shared key `key`.
+pub fn reads_shared(copy: u64, key: &str) -> bool {
+    SHARED_READS.with(|r| r.borrow().get(&copy).is_some_and(|keys| keys.contains(key)))
+}
+
 /// A copy that closed reads nothing more.
 pub fn forget_reads(copy: u64) {
     READS.with(|r| r.borrow_mut().remove(&copy));
+    SHARED_READS.with(|r| r.borrow_mut().remove(&copy));
 }
 
 /// Delivers `command` to every shown copy of `mod`. Returns whether any listens.
@@ -923,6 +1042,7 @@ fn run_blocking(command: &str, args: &[String], cwd: Option<String>) -> Result<(
     let out = drain(Box::new(child.stdout.take().unwrap()));
     let err = drain(Box::new(child.stderr.take().unwrap()));
     let start = std::time::Instant::now();
+    let mut poll_ms = 1u64;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -931,7 +1051,10 @@ fn run_blocking(command: &str, args: &[String], cwd: Option<String>) -> Result<(
                 let _ = child.wait();
                 return Err(format!("{command} took longer than 30 s and was stopped"));
             }
-            Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(poll_ms));
+                poll_ms = (poll_ms * 2).min(10);
+            }
             Err(e) => return Err(e.to_string()),
         }
     };
@@ -1041,6 +1164,7 @@ fn system_snapshot_future() -> impl std::future::Future<Output = Result<HostValu
 
 fn module(inst: Instance, copy: u64) -> HostModule {
     let props = inst.props.clone();
+    let props_host = to_host(&props);
     let feedback_frame = inst.name == "frame-feedback";
     let notes_picker = inst.name == "agents" && inst.props["notes"] == "browse";
     let feedback_from = inst.props.get("from").and_then(Value::as_str).unwrap_or("person").to_owned();
@@ -1081,7 +1205,13 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .async_function("systemSnapshot", |_| Ok(system_snapshot_future()))
         .function("home", |_| Ok(home().to_string_lossy().into_owned().into()))
         .function("appHome", |_| Ok(app_dir().to_string_lossy().into_owned().into()))
-        .function("fonts", |_| Ok(to_host(&json!(*FONTS.lock().unwrap()))))
+        .function("fonts", |_| {
+            Ok(FONTS_HOST
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_else(|| HostValue::Array(FONTS.lock().unwrap().iter().map(|s| HostValue::Str(s.clone())).collect())))
+        })
         .function("updates", |_| Ok(to_host(&crate::update::status())))
         .function("presentUpdateNotes", |a| {
             crate::update_notes::presented(&strings(a.get(0)));
@@ -1191,18 +1321,44 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         .function("layout", move |_| Ok(read(copy, part::LAYOUT, |s| &s.layout)))
         .function("layouts", |_| Ok(to_host(&json!(crate::window::layout_names()))))
         .function("commands", |_| {
-            let list: Vec<Value> = crate::commands::COMMANDS
-                .iter()
-                .map(|c| {
-                    let args: Vec<Value> = c.args.iter().map(|a| json!({ "name": a.name, "required": a.required })).collect();
-                    json!({ "name": c.name, "args": args, "about": c.about })
-                })
-                .collect();
-            Ok(to_host(&Value::Array(list)))
+            static COMMANDS_HOST: OnceLock<HostValue> = OnceLock::new();
+            let v = COMMANDS_HOST.get_or_init(|| {
+                let list: Vec<Value> = crate::commands::COMMANDS
+                    .iter()
+                    .map(|c| {
+                        let args: Vec<Value> = c.args.iter().map(|a| json!({ "name": a.name, "required": a.required })).collect();
+                        json!({ "name": c.name, "args": args, "about": c.about })
+                    })
+                    .collect();
+                to_host(&Value::Array(list))
+            });
+            Ok(v.clone())
         })
         .function("window", move |_| Ok(read(copy, part::WINDOW, |s| &s.window)))
-        .function("theme", |_| Ok(to_host(&serde_json::to_value(&*crate::settings::theme()).unwrap_or(Value::Null))))
-        .function("settings", |_| Ok(to_host(&serde_json::to_value(&*crate::settings::get()).unwrap_or(Value::Null))))
+        .function("theme", |_| {
+            let rev = crate::settings::revision();
+            Ok(SETTINGS_HOST_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.0 != rev {
+                    cache.0 = rev;
+                    cache.1 = to_host(&serde_json::to_value(&*crate::settings::theme()).unwrap_or(Value::Null));
+                    cache.2 = to_host(&serde_json::to_value(&*crate::settings::get()).unwrap_or(Value::Null));
+                }
+                cache.1.clone()
+            }))
+        })
+        .function("settings", |_| {
+            let rev = crate::settings::revision();
+            Ok(SETTINGS_HOST_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.0 != rev {
+                    cache.0 = rev;
+                    cache.1 = to_host(&serde_json::to_value(&*crate::settings::theme()).unwrap_or(Value::Null));
+                    cache.2 = to_host(&serde_json::to_value(&*crate::settings::get()).unwrap_or(Value::Null));
+                }
+                cache.2.clone()
+            }))
+        })
         .function("keys", |_| {
             let list: Vec<Value> = crate::keys::listing().into_iter().map(|(s, k, a)| json!({ "section": s, "keys": k, "action": a })).collect();
             Ok(to_host(&Value::Array(list)))
@@ -1235,12 +1391,19 @@ fn module(inst: Instance, copy: u64) -> HostModule {
             let float = props.get("float").and_then(Value::as_str).map(str::to_owned);
             move |_| Ok(float.as_ref().map_or(HostValue::Null, |id| read(copy, part::FLOATS, |s| s.floats.get(id).unwrap_or(&Value::Null))))
         })
-        .function("props", move |_| Ok(to_host(&props)))
+        .function("props", move |_| Ok(props_host.clone()))
         .function("shared", move |a| {
             let k = a.string(0)?;
             if k == "browser.open" {
                 return Ok(crate::browser::opening(copy).as_ref().map(to_host).unwrap_or(HostValue::Null));
             }
+            SHARED_READS.with(|r| {
+                let mut map = r.borrow_mut();
+                let entry = map.entry(copy).or_default();
+                if !entry.contains(k) {
+                    entry.insert(k.to_owned());
+                }
+            });
             Ok(with_shared(|s| s.values.get(k).map(to_host).unwrap_or(HostValue::Null)))
         })
         .function("setShared", |a| {
@@ -1328,7 +1491,6 @@ pub fn prepare_load(inst: &Instance) -> u64 {
         s.get()
     });
     let dir = app_dir().join("data").join(&inst.name);
-    let _ = std::fs::create_dir_all(&dir);
     let file = if inst.props.is_null() {
         "store.json".to_owned()
     } else {

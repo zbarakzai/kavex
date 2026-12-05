@@ -10,7 +10,8 @@ use serde_json::json;
 use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::OnceLock;
 use crate::links;
 mod selection;
 use std::path::PathBuf;
@@ -66,6 +67,8 @@ struct Grid {
     vt_cell: (u32, u32),
     /// The display facts (colors, cell in device pixels) the core was last told.
     told: Option<serde_json::Value>,
+    /// `(settings::revision(), dev)` key matching `told`, so unchanged frames skip building JSON.
+    told_key: Option<(u64, (u32, u32))>,
     /// Top-left of the cell grid in window coordinates, from the last paint.
     origin: Point<Pixels>,
     buttons_down: Vec<MouseButton>,
@@ -83,9 +86,78 @@ struct Grid {
     /// input method puts its candidate window.
     cursor_at: Option<Bounds<Pixels>>,
     /// Each row's drawing by position, kept while the row is the same (`Rc`).
-    painted: Vec<(Rc<Vec<vt::Cell>>, Vec<RowOp>)>,
-    /// The font size, cell size, font and fonts loaded the drawings were built with.
-    painted_with: (u32, Size<Pixels>, String, u64),
+    painted: Vec<(Rc<Vec<vt::Cell>>, Rc<Vec<RowOp>>)>,
+    /// Content-hashed row drawings kept across full-scroll frames (`frame.all`)
+    /// so scrolled rows reuse DirectWrite-shaped lines instead of reshaping.
+    row_cache: RowCache,
+    /// Cached block-cursor glyph so steady frames don't reshape the cell under the cursor.
+    cursor_glyph: Option<(vt::CellText, bool, bool, Rgb, u64, u64, ShapedLine)>,
+    /// `(settings::revision(), cell, fonts_added)` the cached drawings were built with.
+    painted_with: (u64, Size<Pixels>, u64),
+}
+
+const ROW_CACHE_MAX: usize = 512;
+
+#[derive(Default)]
+struct RowCache {
+    entries: HashMap<u64, (Rc<Vec<vt::Cell>>, Rc<Vec<RowOp>>)>,
+    order: VecDeque<u64>,
+}
+
+impl RowCache {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    fn get(&self, hash: u64, row: &[vt::Cell]) -> Option<Rc<Vec<RowOp>>> {
+        let (cached, ops) = self.entries.get(&hash)?;
+        (cached.as_slice() == row).then(|| ops.clone())
+    }
+
+    fn insert(&mut self, hash: u64, row: Rc<Vec<vt::Cell>>, ops: Rc<Vec<RowOp>>) {
+        if !self.entries.contains_key(&hash) {
+            if self.order.len() >= ROW_CACHE_MAX
+                && let Some(old) = self.order.pop_front()
+            {
+                self.entries.remove(&old);
+            }
+            self.order.push_back(hash);
+        }
+        self.entries.insert(hash, (row, ops));
+    }
+}
+
+fn hash_row(row: &[vt::Cell]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x100000001b3);
+    };
+    mix(&mut h, row.len() as u64);
+    for c in row {
+        let bg = c.bg.map_or(0u32, |b| (1u32 << 24) | ((b.0 as u32) << 16) | ((b.1 as u32) << 8) | b.2 as u32);
+        let flags = (c.bar as u8)
+            | ((c.bold as u8) << 1)
+            | ((c.italic as u8) << 2)
+            | ((c.faint as u8) << 3)
+            | ((c.underline as u8) << 4)
+            | ((c.strike as u8) << 5)
+            | ((c.wide as u8) << 6);
+        let packed = (c.fg.0 as u64)
+            | ((c.fg.1 as u64) << 8)
+            | ((c.fg.2 as u64) << 16)
+            | ((flags as u64) << 24)
+            | ((bg as u64) << 32);
+        mix(&mut h, packed);
+        let bytes = c.text.as_bytes();
+        mix(&mut h, bytes.len() as u64);
+        for &b in bytes {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
 }
 
 pub struct TerminalView {
@@ -104,6 +176,8 @@ pub struct TerminalView {
     pub cwd: Option<PathBuf>,
     /// The link under the pointer while the link modifier is held.
     link: Option<LinkTarget>,
+    /// Last hovered cell while the link modifier was held, to avoid redundant re-renders.
+    link_cell: Option<(u16, u16)>,
     /// Right-clicks go to the program when it takes the mouse (Shift: the menu).
     pub right_click_to_program: bool,
     /// An agent runs here.
@@ -181,6 +255,7 @@ impl TerminalView {
             selection_click: None,
             cwd: None,
             link: None,
+            link_cell: None,
             right_click_to_program: false,
             agent: false,
             grid: Rc::new(RefCell::new(Grid {
@@ -192,6 +267,7 @@ impl TerminalView {
                 scale: 1.0,
                 vt_cell: (9, 18),
                 told: None,
+                told_key: None,
                 origin: Point::default(),
                 buttons_down: Vec::new(),
                 images: HashMap::new(),
@@ -201,7 +277,9 @@ impl TerminalView {
                 marked: None,
                 cursor_at: None,
                 painted: Vec::new(),
-                painted_with: (0, Size::default(), String::new(), 0),
+                row_cache: RowCache::default(),
+                cursor_glyph: None,
+                painted_with: (u64::MAX, Size::default(), u64::MAX),
             })),
             focus: cx.focus_handle(),
             was_focused: false,
@@ -244,6 +322,7 @@ impl TerminalView {
             g.vt.resize(cols, rows, cell.0, cell.1);
             g.vt_cell = cell;
             g.told = Some(display_facts(cell));
+            g.told_key = Some((crate::settings::revision(), cell));
             g.core = core.clone();
             g.channel = None;
             (cols, rows, cell)
@@ -345,34 +424,44 @@ impl TerminalView {
     fn ingest(&mut self, batch: Vec<Stream>, cx: &mut Context<Self>) -> bool {
         let _span = crate::bench::span("ui:ingest");
         let mut open = true;
+        let allow_clipboard = crate::settings::get().clipboard_write;
         let title = {
             let mut g = self.grid.borrow_mut();
+            g.vt.allow_clipboard_write(allow_clipboard);
+            let mut credit_bytes: usize = 0;
+            let mut last_clipboard: [Option<String>; 2] = [None, None];
+            let mut replies = Vec::new();
             for item in batch {
                 match item {
                     Stream::Data(bytes) => {
-                        g.vt.allow_clipboard_write(crate::settings::get().clipboard_write);
                         {
                             let _timed = crate::bench::output(g.channel, bytes.len());
                             g.vt.write(&bytes);
                         }
                         let [clipboard, primary] = g.vt.take_clipboard();
-                        if let Some(text) = clipboard {
-                            cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        if clipboard.is_some() {
+                            last_clipboard[0] = clipboard;
                         }
-                        #[cfg(target_os = "linux")]
-                        if let Some(text) = primary {
-                            cx.write_to_primary(ClipboardItem::new_string(text));
+                        if primary.is_some() {
+                            last_clipboard[1] = primary;
                         }
-                        #[cfg(not(target_os = "linux"))]
-                        let _ = primary;
-                        if let Some(ch) = g.channel {
-                            g.core.credit(ch, bytes.len());
-                            // What the core leaves to viewers (e.g. kitty graphics replies).
-                            let replies = g.vt.take_replies();
-                            g.core.input(ch, &replies);
+                        credit_bytes += bytes.len();
+                        let chunk_replies = g.vt.take_replies();
+                        if !chunk_replies.is_empty() {
+                            replies.extend_from_slice(&chunk_replies);
                         }
                     }
                     Stream::Closed(why) => {
+                        if let Some(ch) = g.channel {
+                            if credit_bytes > 0 {
+                                g.core.credit(ch, credit_bytes);
+                                credit_bytes = 0;
+                            }
+                            if !replies.is_empty() {
+                                g.core.input(ch, &replies);
+                                replies.clear();
+                            }
+                        }
                         open = false;
                         g.channel = None;
                         self.ended = Some(why.get("reason").and_then(|r| r.as_str()).unwrap_or("ended").to_owned());
@@ -385,6 +474,24 @@ impl TerminalView {
                     }
                 }
             }
+            if let Some(ch) = g.channel {
+                if credit_bytes > 0 {
+                    g.core.credit(ch, credit_bytes);
+                }
+                if !replies.is_empty() {
+                    g.core.input(ch, &replies);
+                }
+            }
+            let [clipboard, primary] = last_clipboard;
+            if let Some(text) = clipboard {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(text) = primary {
+                cx.write_to_primary(ClipboardItem::new_string(text));
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = primary;
             g.vt.take_title()
         };
         if let Some(title) = title {
@@ -899,6 +1006,7 @@ fn mouse_at(g: &Grid, p: Point<Pixels>) -> ((f32, f32), (u32, u32, f32, f32)) {
 
 /// An icon's glyph in the bundled symbols font, with its outline's bounds in
 /// font units (y up).
+#[derive(Clone, Copy)]
 struct IconGlyph {
     id: u32,
     units_per_em: f32,
@@ -914,18 +1022,46 @@ struct IconGlyph {
 fn icon_glyph(c: char) -> Option<IconGlyph> {
     thread_local! {
         static FACE: Option<ttf_parser::Face<'static>> = ttf_parser::Face::parse(crate::settings::SYMBOLS_FONT_FILE, 0).ok();
+        static CACHE: RefCell<HashMap<char, Option<IconGlyph>>> = RefCell::new(HashMap::new());
     }
-    FACE.with(|face| {
-        let face = face.as_ref()?;
-        let id = face.glyph_index(c)?;
-        let b = face.glyph_bounding_box(id)?;
-        Some(IconGlyph { id: id.0 as u32, units_per_em: face.units_per_em() as f32, x0: b.x_min as f32, y0: b.y_min as f32, x1: b.x_max as f32, y1: b.y_max as f32 })
+    CACHE.with(|cache| {
+        if let Some(&hit) = cache.borrow().get(&c) {
+            return hit;
+        }
+        let glyph = FACE.with(|face| {
+            let face = face.as_ref()?;
+            let id = face.glyph_index(c)?;
+            let b = face.glyph_bounding_box(id)?;
+            Some(IconGlyph { id: id.0 as u32, units_per_em: face.units_per_em() as f32, x0: b.x_min as f32, y0: b.y_min as f32, x1: b.x_max as f32, y1: b.y_max as f32 })
+        });
+        cache.borrow_mut().insert(c, glyph);
+        glyph
     })
+}
+
+fn symbols_font_id(window: &Window) -> FontId {
+    thread_local! {
+        static CACHED: Cell<Option<(u64, FontId)>> = const { Cell::new(None) };
+    }
+    let added = crate::settings::fonts_added();
+    if let Some((k, id)) = CACHED.get()
+        && k == added
+    {
+        return id;
+    }
+    let id = window.text_system().resolve_font(&font(crate::settings::SYMBOLS_FONT));
+    CACHED.set(Some((added, id)));
+    id
 }
 
 /// A Nerd Font icon (Unicode private use areas). Drawn from the bundled
 /// symbols font and fitted to the cell, whatever the terminal font.
+#[inline]
 fn is_icon(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.is_empty() || bytes[0] < 0x80 {
+        return false;
+    }
     let mut chars = text.chars();
     matches!((chars.next(), chars.next()), (Some(c), None) if matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0x10FFFD))
 }
@@ -1047,16 +1183,52 @@ fn map_key(key: &str) -> Option<(GhosttyKey, bool, Option<char>)> {
     Some((code, shifted, Some(base)))
 }
 
-fn cell_font(bold: bool, italic: bool) -> Font {
-    let mut f = font(crate::settings::terminal_font());
+fn no_ligatures() -> FontFeatures {
+    static FEATURES: OnceLock<FontFeatures> = OnceLock::new();
     // Ligatures merge several cells into one glyph, which breaks the grid.
-    f.features = FontFeatures(std::sync::Arc::new(vec![("calt".into(), 0), ("liga".into(), 0), ("dlig".into(), 0)]));
-    f.weight = if bold { FontWeight::BOLD } else { FontWeight::MEDIUM };
-    f.style = if italic { FontStyle::Italic } else { FontStyle::Normal };
-    f
+    FEATURES.get_or_init(|| FontFeatures(Arc::new(vec![("calt".into(), 0), ("liga".into(), 0), ("dlig".into(), 0)]))).clone()
+}
+
+fn cell_font(bold: bool, italic: bool) -> Font {
+    thread_local! {
+        static CACHED: RefCell<Option<(u64, [Font; 4])>> = const { RefCell::new(None) };
+    }
+    let rev = crate::settings::revision();
+    let idx = (usize::from(bold) << 1) | usize::from(italic);
+    CACHED.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if let Some((r, fonts)) = slot.as_ref()
+            && *r == rev
+        {
+            return fonts[idx].clone();
+        }
+        let family = crate::settings::terminal_font();
+        let features = no_ligatures();
+        let make = |b: bool, i: bool| {
+            let mut f = font(family.clone());
+            f.features = features.clone();
+            f.weight = if b { FontWeight::BOLD } else { FontWeight::MEDIUM };
+            f.style = if i { FontStyle::Italic } else { FontStyle::Normal };
+            f
+        };
+        let fonts = [make(false, false), make(false, true), make(true, false), make(true, true)];
+        let out = fonts[idx].clone();
+        *slot = Some((rev, fonts));
+        out
+    })
 }
 
 pub fn cell_size(window: &Window) -> Size<Pixels> {
+    thread_local! {
+        static CACHED: Cell<Option<(u64, u64, u32, Size<Pixels>)>> = const { Cell::new(None) };
+    }
+    let scale = window.scale_factor();
+    let key = (crate::settings::revision(), crate::settings::fonts_added(), scale.to_bits());
+    if let Some((r, a, s, sz)) = CACHED.get()
+        && (r, a, s) == key
+    {
+        return sz;
+    }
     let ts = window.text_system();
     let f = cell_font(false, false);
     let id = ts.resolve_font(&f);
@@ -1066,14 +1238,15 @@ pub fn cell_size(window: &Window) -> Size<Pixels> {
     // The width stays the font's own advance: GPUI only moves a glyph onto the
     // grid once it drifts over 1px, so a rounded width made text wobble.
     // Boxes snap their edges instead (`snap_box`).
-    let scale = window.scale_factor();
-    size(w, px((f32::from(h) * 1.15 * scale).ceil() / scale))
+    let out = size(w, px((f32::from(h) * 1.15 * scale).ceil() / scale));
+    CACHED.set(Some((key.0, key.1, key.2, out)));
+    out
 }
 
 /// One piece of a row's drawing, in cells from the row's start.
 enum RowOp {
     Bg { from: usize, to: usize, color: Hsla },
-    Sprite { x: usize, text: String, color: Hsla },
+    Sprite { x: usize, text: vt::CellText, color: Hsla },
     Icon { x: usize, offset: Point<Pixels>, font: FontId, glyph: GlyphId, size: Pixels, color: Hsla },
     Text { x: usize, line: ShapedLine },
 }
@@ -1132,6 +1305,7 @@ fn agent_bars(rows: &[Rc<Vec<vt::Cell>>], cursor: Option<usize>) -> Vec<Bar> {
 /// text in runs of one style (wide characters, sprites and icons on their own).
 fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, window: &mut Window) -> Vec<RowOp> {
     crate::bench::count(&crate::bench::ROWS);
+    let font_size = px(crate::settings::font_size());
     let mut ops = Vec::new();
     let mut x = 0;
     while x < row.len() {
@@ -1177,12 +1351,13 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, window: &mut Window) -> Vec<Row
             let cw = f32::from(cell.width);
             let left = ((cw - gw * scale) / 2.0).max(0.0) - icon.x0 * scale;
             let baseline = (h - gh * scale) / 2.0 + icon.y1 * scale;
-            let font = window.text_system().resolve_font(&font(crate::settings::SYMBOLS_FONT));
+            let font = symbols_font_id(window);
             let size = px(scale * icon.units_per_em);
             ops.push(RowOp::Icon { x: start, offset: point(px(left), px(baseline)), font, glyph: GlyphId(icon.id), size, color });
             continue;
         }
-        let mut text = if c.text.is_empty() { " ".to_owned() } else { c.text.clone() };
+        let mut text = String::with_capacity(row.len().saturating_sub(start).min(64).max(c.text.len()));
+        text.push_str(if c.text.is_empty() { " " } else { c.text.as_str() });
         if !c.wide {
             while x < row.len() {
                 let d = &row[x];
@@ -1197,7 +1372,7 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, window: &mut Window) -> Vec<Row
                 if !same || (d.text.is_empty() && !d.underline && !d.strike) || crate::sprites::is_sprite(&d.text) || is_icon(&d.text) {
                     break;
                 }
-                text.push_str(if d.text.is_empty() { " " } else { &d.text });
+                text.push_str(if d.text.is_empty() { " " } else { d.text.as_str() });
                 x += 1;
             }
         }
@@ -1213,7 +1388,7 @@ fn row_ops(row: &[vt::Cell], cell: Size<Pixels>, window: &mut Window) -> Vec<Row
             strikethrough: c.strike.then(|| StrikethroughStyle { thickness: px(1.0), color: Some(color) }),
         };
         let force = (!c.wide).then_some(cell.width);
-        let line = window.text_system().shape_line(text.into(), px(crate::settings::font_size()), &[run], force);
+        let line = window.text_system().shape_line(text.into(), font_size, &[run], force);
         ops.push(RowOp::Text { x: start, line });
     }
     ops
@@ -1270,7 +1445,13 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
     let marked = g.marked.clone();
     drop(g);
 
-    window.paint_quad(fill(bounds, hsla(frame.bg).opacity(crate::settings::get().terminal_opacity)));
+    let settings_rev = crate::settings::revision();
+    let fonts_added = crate::settings::fonts_added();
+    let font_size = px(crate::settings::font_size());
+    let theme = vt::theme();
+    let terminal_opacity = crate::settings::get().terminal_opacity;
+
+    window.paint_quad(fill(bounds, hsla(frame.bg).opacity(terminal_opacity)));
     let at = |x: usize, y: usize| origin + point(cell.width * x as f32, cell.height * y as f32);
     // Edges round to device pixels, so cells side by side meet without seams.
     let snap_box = |b: Bounds<Pixels>| {
@@ -1288,13 +1469,21 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
     paint_images(true, window);
 
     // Each row's drawing is built once and painted again while the row is the
-    // same (`Vt::frame` keeps a row libghostty didn't change): an agent's spinner
-    // line rebuilds one row, not the whole screen.
-    let with = (crate::settings::font_size().to_bits(), cell, crate::settings::terminal_font(), crate::settings::fonts_added());
-    // When every row changed (output scrolling), nothing is kept: the next
-    // frame would find none of them the same.
-    let mut painted = std::mem::take(&mut grid.borrow_mut().painted);
-    if grid.borrow().painted_with != with || frame.all {
+    // same (`Vt::frame` keeps a row libghostty didn't change), and scrolled rows
+    // (`frame.all`) reuse content-hashed drawings across viewport positions.
+    let with = (settings_rev, cell, fonts_added);
+    let (mut painted, mut row_cache, mut cursor_glyph) = {
+        let mut g = grid.borrow_mut();
+        let p = std::mem::take(&mut g.painted);
+        let rc = std::mem::take(&mut g.row_cache);
+        let cg = g.cursor_glyph.take();
+        (p, rc, cg)
+    };
+    if grid.borrow().painted_with != with {
+        painted.clear();
+        row_cache.clear();
+        cursor_glyph = None;
+    } else if frame.all {
         painted.clear();
     }
     painted.truncate(frame.rows.len());
@@ -1305,22 +1494,25 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
         window.paint_quad(fill(snap_box(b), hsla(bar.color)).corner_radii(px(BAR_RADIUS)));
     }
     for (y, row) in frame.rows.iter().enumerate() {
-        let fresh;
-        let ops = if frame.all {
-            fresh = row_ops(row, cell, window);
-            &fresh
-        } else {
-            if painted.get(y).is_none_or(|(r, _)| !Rc::ptr_eq(r, row)) {
-                let ops = row_ops(row, cell, window);
-                if y < painted.len() {
-                    painted[y] = (row.clone(), ops);
-                } else {
-                    painted.push((row.clone(), ops));
+        let hit_pos = painted.get(y).is_some_and(|(r, _)| Rc::ptr_eq(r, row));
+        if !hit_pos {
+            let h = hash_row(row);
+            let ops = match row_cache.get(h, row) {
+                Some(cached) => cached,
+                None => {
+                    let built = Rc::new(row_ops(row, cell, window));
+                    row_cache.insert(h, row.clone(), built.clone());
+                    built
                 }
+            };
+            if y < painted.len() {
+                painted[y] = (row.clone(), ops);
+            } else {
+                painted.push((row.clone(), ops));
             }
-            &painted[y].1
-        };
-        for op in ops {
+        }
+        let ops = &painted[y].1;
+        for op in ops.iter() {
             match op {
                 RowOp::Bg { from, to, color } => {
                     let b = Bounds::new(at(*from, y), size(cell.width * (to - from) as f32, cell.height));
@@ -1336,18 +1528,15 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
             }
         }
     }
-    {
-        let mut g = grid.borrow_mut();
-        (g.painted, g.painted_with) = (painted, with);
-    }
 
     // Markdown file links: always underlined, in their own color at 55%. The link under the pointer
     // while Ctrl is held: underlined in the palette's blue, as links are drawn everywhere else.
-    let link_blue = hsla(vt::theme().palette16[4]);
+    let link_blue = hsla(theme.palette16[4]);
+    let theme_fg = hsla(theme.fg);
     for (spans, opacity, own) in [(&markdown_spans, 0.55, true), (&link_spans, 1.0, false)] {
         for &(y, x0, x1) in spans {
             let Some(row) = frame.rows.get(y as usize) else { continue };
-            let color = if own { row.get(x0 as usize).map_or(hsla(vt::theme().fg), |c| hsla(c.fg)) } else { link_blue }.opacity(opacity);
+            let color = if own { row.get(x0 as usize).map_or(theme_fg, |c| hsla(c.fg)) } else { link_blue }.opacity(opacity);
             let (x0, x1) = (x0 as usize, (x1 as usize + 1).min(row.len()));
             let line = Bounds::new(at(x0, y as usize) + point(px(0.0), cell.height - px(2.0)), size(cell.width * (x1 - x0) as f32, px(1.0)));
             window.paint_quad(fill(snap_box(line), color));
@@ -1366,16 +1555,24 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
             (true, CursorShape::Block) => {
                 window.paint_quad(fill(snap_box(Bounds::new(p, size(w, cell.height))), color));
                 if let Some(c) = frame.rows.get(y).and_then(|r| r.get(x)).filter(|c| !c.text.is_empty()) {
-                    let run = TextRun {
-                        len: c.text.len(),
-                        font: cell_font(c.bold, c.italic),
-                        color: hsla(frame.bg),
-                        background_color: None,
-                        underline: None,
-                        strikethrough: None,
-                    };
-                    let line = window.text_system().shape_line(c.text.clone().into(), px(crate::settings::font_size()), &[run], None);
-                    let _ = line.paint(p, cell.height, TextAlign::Left, None, window, cx);
+                    let same = cursor_glyph.as_ref().is_some_and(|(t, b, i, bg, r, a, _)| {
+                        *t == c.text && *b == c.bold && *i == c.italic && *bg == frame.bg && *r == settings_rev && *a == fonts_added
+                    });
+                    if !same {
+                        let run = TextRun {
+                            len: c.text.len(),
+                            font: cell_font(c.bold, c.italic),
+                            color: hsla(frame.bg),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        };
+                        let line = window.text_system().shape_line(c.text.as_str().to_owned().into(), font_size, &[run], None);
+                        cursor_glyph = Some((c.text.clone(), c.bold, c.italic, frame.bg, settings_rev, fonts_added, line));
+                    }
+                    if let Some((_, _, _, _, _, _, line)) = &cursor_glyph {
+                        let _ = line.paint(p, cell.height, TextAlign::Left, None, window, cx);
+                    }
                 }
             }
             (true, CursorShape::Bar) => window.paint_quad(fill(snap_box(Bounds::new(p, size(px(2.0), cell.height))), color)),
@@ -1391,20 +1588,26 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
     // show through.
     if let (Some((cx_, cy_)), Some(text)) = (frame.cursor_cell, marked.filter(|t| !t.is_empty())) {
         let p = at(cx_ as usize, cy_ as usize);
-        let fg = hsla(vt::theme().fg);
         let run = TextRun {
             len: text.len(),
             font: cell_font(false, false),
-            color: fg,
+            color: theme_fg,
             background_color: None,
-            underline: Some(UnderlineStyle { thickness: px(1.0), color: Some(fg), wavy: false }),
+            underline: Some(UnderlineStyle { thickness: px(1.0), color: Some(theme_fg), wavy: false }),
             strikethrough: None,
         };
-        let line = window.text_system().shape_line(text.into(), px(crate::settings::font_size()), &[run], None);
+        let line = window.text_system().shape_line(text.into(), font_size, &[run], None);
         window.paint_quad(fill(snap_box(Bounds::new(p, size(line.width, cell.height))), hsla(frame.bg)));
         let _ = line.paint(p, cell.height, TextAlign::Left, None, window, cx);
     }
-    grid.borrow_mut().cursor_at = frame.cursor_cell.map(|(x, y)| Bounds::new(at(x as usize, y as usize), cell));
+    {
+        let mut g = grid.borrow_mut();
+        g.painted = painted;
+        g.row_cache = row_cache;
+        g.cursor_glyph = cursor_glyph;
+        g.painted_with = with;
+        g.cursor_at = frame.cursor_cell.map(|(x, y)| Bounds::new(at(x as usize, y as usize), cell));
+    }
     ask_markdown
 }
 
@@ -1511,6 +1714,7 @@ impl Render for TerminalView {
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if !hovered {
                     this.grid.borrow_mut().hover = None;
+                    this.link_cell = None;
                     if this.link.is_some() {
                         cx.notify();
                     }
@@ -1554,8 +1758,19 @@ impl Render for TerminalView {
                 }
             }))
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
-                this.grid.borrow_mut().hover = Some(ev.position);
-                if link_mods(&ev.modifiers) || this.link.is_some() {
+                let cell = {
+                    let mut g = this.grid.borrow_mut();
+                    g.hover = Some(ev.position);
+                    let (x, y) = local(&g, ev.position);
+                    ((x / f32::from(g.cell.width)) as u16, (y / f32::from(g.cell.height)) as u16)
+                };
+                if link_mods(&ev.modifiers) {
+                    if this.link_cell != Some(cell) {
+                        this.link_cell = Some(cell);
+                        cx.notify();
+                    }
+                } else if this.link.is_some() || this.link_cell.is_some() {
+                    this.link_cell = None;
                     cx.notify();
                 }
                 if !this.selecting && ev.pressed_button.is_none() {
@@ -1573,12 +1788,16 @@ impl Render for TerminalView {
                         let dev = device_cell(cell, g.scale);
                         // Before the size, so a program woken by it asks for the new cell. A new
                         // appearance is news too: agents ask for the colors to draw their input.
-                        let facts = display_facts(dev);
+                        let facts_key = (crate::settings::revision(), dev);
                         if let Some(chan) = g.channel
-                            && g.told.as_ref() != Some(&facts)
+                            && g.told_key != Some(facts_key)
                         {
-                            g.core.facts(chan, &facts);
-                            g.told = Some(facts);
+                            let facts = display_facts(dev);
+                            if g.told.as_ref() != Some(&facts) {
+                                g.core.facts(chan, &facts);
+                                g.told = Some(facts);
+                            }
+                            g.told_key = Some(facts_key);
                         }
                         let (px_, py_) = pad();
                         let cols = ((f32::from(bounds.size.width) - 2.0 * px_) / f32::from(cell.width)).floor().max(2.0) as u16;
@@ -1697,7 +1916,7 @@ mod tests {
         let row = |text: &str| Rc::new(text.chars().map(|c| vt::Cell {
             bar: matches!(c, '#' | 'x'),
             bg: (c != ' ').then_some(color),
-            text: if c == 'x' { "x".to_owned() } else { String::new() },
+            text: if c == 'x' { "x".into() } else { vt::CellText::default() },
             ..Default::default()
         }).collect::<Vec<_>>());
         let shape = |from, to, top, bottom| Bar { from, to, top, bottom, color };
@@ -1767,7 +1986,7 @@ mod tests {
                 for (underline, strike) in [(false, false), (true, false), (false, true), (true, true)] {
                     for text in [format!("{missing}a\u{f10d}"), format!("\u{f10d}{missing}a"), format!("a\u{f10d}{missing}")] {
                         let row: Vec<_> = text.chars().map(|c| crate::vt::Cell {
-                            text: c.to_string(), underline, strike, ..Default::default()
+                            text: c.into(), underline, strike, ..Default::default()
                         }).collect();
                         let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), window);
                         let rendered: String = ops.iter().filter_map(|op| match op {
@@ -1795,7 +2014,7 @@ mod tests {
             for code in (0xe000..=0xf8ff).chain(0xf0000..=0xf0fff) {
                 let text = char::from_u32(code).unwrap().to_string();
                 for decorated in [false, true] {
-                    let row = [crate::vt::Cell { text: text.clone(), underline: decorated, strike: decorated, ..Default::default() }];
+                    let row = [crate::vt::Cell { text: text.as_str().into(), underline: decorated, strike: decorated, ..Default::default() }];
                     let ops = super::row_ops(&row, gpui::size(gpui::px(8.0), gpui::px(16.0)), window);
                     assert_eq!(ops.len(), 1, "U+{code:X}");
                     match &ops[0] {

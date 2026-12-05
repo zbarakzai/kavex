@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::Duration;
 
@@ -107,6 +107,17 @@ static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 /// The checker runs (a release, or pointed at a test server), and is looking right now.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static CHECKING: AtomicBool = AtomicBool::new(false);
+static STATUS_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn bump_status() {
+    STATUS_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// Monotonic generation for `status()`: lets `poll()` skip serializing JSON
+/// every 400 ms when nothing in the updater or release notes has changed.
+pub fn status_generation() -> u64 {
+    STATUS_GEN.load(Ordering::Acquire).wrapping_add(crate::update_notes::changed_generation().rotate_left(32))
+}
 
 pub fn core() -> CoreInfo {
     CORE.lock().unwrap().clone()
@@ -122,6 +133,7 @@ pub fn set_core(version: Option<String>, managed: Option<String>) {
     }
     c.version = version;
     c.managed = managed;
+    bump_status();
 }
 
 fn checks_app() -> Option<PathBuf> {
@@ -148,6 +160,7 @@ pub fn status() -> serde_json::Value {
 pub fn check_now() {
     if RUNNING.load(Ordering::Relaxed) {
         CHECKING.store(true, Ordering::Relaxed);
+        bump_status();
     }
     *WAKE.0.lock().unwrap() = true;
     WAKE.1.notify_all();
@@ -168,16 +181,19 @@ pub fn start() {
         return;
     }
     RUNNING.store(true, Ordering::Relaxed);
+    bump_status();
     std::thread::spawn(move || {
         sleep(Duration::from_secs(10));
         loop {
             CHECKING.store(true, Ordering::Relaxed);
+            bump_status();
             let mut wait = EVERY;
             if let Some(root) = &app {
                 match check(root) {
                     Ok(found) => {
                         if found.is_some() {
                             *READY.lock().unwrap() = found;
+                            bump_status();
                         }
                     }
                     Err(e) => {
@@ -194,6 +210,7 @@ pub fn start() {
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             *CHECKED.lock().unwrap() = Some(now);
             CHECKING.store(false, Ordering::Relaxed);
+            bump_status();
             sleep(wait);
         }
     });
@@ -212,6 +229,7 @@ fn check_core() -> Result<(), String> {
     let latest = latest_core()?;
     let same = latest.generation == Some(crate::hc::GENERATION);
     CORE.lock().unwrap().ready = (same && newer(&latest.version, &have)).then_some(latest.version);
+    bump_status();
     Ok(())
 }
 
@@ -245,6 +263,7 @@ pub fn update_core() {
         }
         c.updating = true;
         c.error = None;
+        bump_status();
     }
     std::thread::spawn(|| {
         let result = crate::core_bin::update();
@@ -261,6 +280,7 @@ pub fn update_core() {
                 crate::telemetry::count("core_update_failed");
             }
         }
+        bump_status();
     });
 }
 
