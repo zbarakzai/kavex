@@ -10,6 +10,7 @@ let readersMod = null;
 const loadReaders = () => (readersMod ??= import("./provider-readers.js"));
 let ownerMod = null;
 const loadOwner = () => (ownerMod ??= import("./provider-owner.js"));
+export const warmProbes = () => Promise.all([loadReaders(), loadOwner()]);
 
 export { checking, EVERY, NEAR, nearLimit, POPOVER_HEIGHT, POPOVER_WIDTH, subscriptions, timeText, usageOff };
 

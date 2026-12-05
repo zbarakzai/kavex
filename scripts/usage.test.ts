@@ -148,6 +148,10 @@ const { default: Usage } = await import("../defaults/mods/usage/main.js");
 const { default: Settings } = await import("../defaults/frame/settings/main.js");
 const { default: WorkspaceStatus } = await import("../defaults/mods/workspace-status/main.js");
 const { subscriptions } = await import("../defaults/mods/usage/checks.js");
+// Warm the lazily imported probe modules before any test runs so the first
+// check resolves in microtasks like subsequent checks, matching `settle()`.
+const { warmProbes } = await import("../defaults/mods/workspace-chrome/checks.js");
+await warmProbes();
 
 // A mod copy's context. Its timers run as `wait` moves the clock, and stop when the copy closes.
 type Copy = { closed: boolean; notified: number; every: number[] };
