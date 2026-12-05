@@ -26,9 +26,7 @@ export default class Toast extends View {
       .py(12)
       .gap(12)
       .items_center()
-      .rounded(14)
       .cursor_pointer()
-      .hover((s) => s.bg(k.hover))
       .on_click((_event, cx) => {
         if (p.details) cx.write_to_clipboard(p.details);
         if (p.action?.name) run(p.action.name, p.action.args ?? {});
@@ -46,6 +44,9 @@ export default class Toast extends View {
           .child(div().truncate().font_semibold().text_size(13).text_color(k.foreground).child(p.title ?? ""))
           .when(Boolean(p.body), (el) => el.child(div().truncate().text_size(12).text_color(k.muted).child(p.body ?? ""))),
       )
-      .when(Boolean(p.details), (el) => el.child(div().flex_none().text_size(12).text_color(k.text_secondary).child("Copy")));
+      .when(Boolean(p.details), (el) => el.child(
+        div().id("toast-copy").flex_none().text_size(12).text_color(k.text_secondary)
+          .hover((s) => s.text_color(k.foreground)).child("Copy"),
+      ));
   }
 }
