@@ -262,6 +262,19 @@ struct WebViewTab {
     dock: Option<DockInstance>,
 }
 
+struct QueuedRequest {
+    session: Arc<Session>,
+    method: String,
+    params: Value,
+    reply: async_channel::Sender<Result<Value, String>>,
+}
+
+#[derive(Default)]
+struct TabQueue {
+    running: bool,
+    items: VecDeque<QueuedRequest>,
+}
+
 struct WebView2Host {
     default_hwnd: isize,
     env: Option<WebView2Environment>,
@@ -269,6 +282,8 @@ struct WebView2Host {
     env_waiters: Vec<async_channel::Sender<Result<WebView2Environment, String>>>,
     tabs: HashMap<String, Rc<RefCell<WebViewTab>>>,
     pending_layouts: HashMap<(String, bool), SurfaceLayout>,
+    queues: HashMap<String, TabQueue>,
+    dock_queues: HashMap<String, TabQueue>,
     popups: HashMap<String, PendingPopup>,
     saved_urls: HashMap<String, String>,
     saved_loaded: bool,
@@ -287,6 +302,8 @@ impl WebView2Host {
             env_waiters: Vec::new(),
             tabs: HashMap::new(),
             pending_layouts: HashMap::new(),
+            queues: HashMap::new(),
+            dock_queues: HashMap::new(),
             popups: HashMap::new(),
             saved_urls: HashMap::new(),
             saved_loaded: false,
@@ -430,11 +447,7 @@ pub(crate) fn attach_window(window: &Window, cx: &mut App) {
                         reply,
                     } => {
                         let _ = cx.update(|cx| {
-                            cx.spawn(async move |_| {
-                                let res = handle_request(session, &method, params).await;
-                                let _ = reply.try_send(res);
-                            })
-                            .detach();
+                            enqueue_request(session, method, params, reply, cx);
                         });
                     }
                     UiMsg::Visibility { key, visible } => {
@@ -462,6 +475,187 @@ pub(crate) fn attach_window(window: &Window, cx: &mut App) {
         .detach();
     }
     HOST_READY.store(true, Relaxed);
+}
+
+fn is_dock_method(method: &str) -> bool {
+    matches!(
+        method,
+        "devtoolsOpen"
+            | "devtoolsClose"
+            | "devtoolsInspect"
+            | "devtoolsPointer"
+            | "devtoolsKey"
+            | "devtoolsText"
+            | "devtoolsClipboard"
+    )
+}
+
+fn modifiers_key(value: Option<&Value>) -> String {
+    let Some(arr) = value.and_then(Value::as_array) else {
+        return String::new();
+    };
+    let mut mods: Vec<String> = arr
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_ascii_lowercase)
+        .collect();
+    mods.sort();
+    mods.dedup();
+    mods.join(",")
+}
+
+fn viewport_key(value: Option<&Value>) -> (Option<u64>, Option<u64>) {
+    let Some(obj) = value.and_then(Value::as_object) else {
+        return (None, None);
+    };
+    (
+        obj.get("width").and_then(Value::as_u64),
+        obj.get("height").and_then(Value::as_u64),
+    )
+}
+
+/// Coalesce redundant queued requests (e.g. bursty pointer moves, wheel scrolls,
+/// annotation refreshes) just like `browser-helper/controller.mjs` so heavy pages
+/// never back up and clicks are never dropped or raced by mouse jitter.
+fn try_coalesce_queued(
+    prev_method: &str,
+    prev_params: &Value,
+    method: &str,
+    params: &Value,
+) -> Option<Value> {
+    if prev_method != method
+        || prev_params["localOnly"] == true
+        || params["localOnly"] == true
+        || prev_params["localStartup"] == true
+        || params["localStartup"] == true
+    {
+        return None;
+    }
+    if matches!(method, "pointer" | "devtoolsPointer") {
+        let prev_kind = prev_params["kind"].as_str();
+        let next_kind = params["kind"].as_str();
+        if prev_kind == Some("move")
+            && next_kind == Some("move")
+            && prev_params["button"].as_str().unwrap_or("left")
+                == params["button"].as_str().unwrap_or("left")
+            && prev_params["x"].as_f64().is_some_and(f64::is_finite)
+            && prev_params["y"].as_f64().is_some_and(f64::is_finite)
+            && params["x"].as_f64().is_some_and(f64::is_finite)
+            && params["y"].as_f64().is_some_and(f64::is_finite)
+            && modifiers_key(prev_params.get("modifiers")) == modifiers_key(params.get("modifiers"))
+            && viewport_key(prev_params.get("viewport")) == viewport_key(params.get("viewport"))
+        {
+            return Some(params.clone());
+        }
+        if prev_kind == Some("wheel")
+            && next_kind == Some("wheel")
+            && prev_params["x"].as_f64().is_some_and(f64::is_finite)
+            && prev_params["y"].as_f64().is_some_and(f64::is_finite)
+            && params["x"].as_f64().is_some_and(f64::is_finite)
+            && params["y"].as_f64().is_some_and(f64::is_finite)
+            && modifiers_key(prev_params.get("modifiers")) == modifiers_key(params.get("modifiers"))
+            && viewport_key(prev_params.get("viewport")) == viewport_key(params.get("viewport"))
+        {
+            let dx = prev_params["deltaX"].as_f64().unwrap_or(0.0)
+                + params["deltaX"].as_f64().unwrap_or(0.0);
+            let dy = prev_params["deltaY"].as_f64().unwrap_or(0.0)
+                + params["deltaY"].as_f64().unwrap_or(0.0);
+            if dx.is_finite() && dy.is_finite() {
+                let mut merged = params.clone();
+                merged["deltaX"] = json!(dx);
+                merged["deltaY"] = json!(dy);
+                return Some(merged);
+            }
+        }
+    }
+    if matches!(method, "annotations" | "__refreshGeometry") {
+        return Some(params.clone());
+    }
+    None
+}
+
+fn enqueue_request(
+    session: Arc<Session>,
+    method: String,
+    params: Value,
+    reply: async_channel::Sender<Result<Value, String>>,
+    cx: &mut App,
+) {
+    // Stop and close bypass the per-tab queue so they can interrupt a long navigation immediately.
+    if matches!(method.as_str(), "stop" | "close") {
+        cx.spawn(async move |_| {
+            let res = handle_request(session, &method, params).await;
+            let _ = reply.try_send(res);
+        })
+        .detach();
+        return;
+    }
+
+    let key = session.key.clone();
+    let is_dock = is_dock_method(&method);
+    let should_spawn = HOST.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let Some(host) = borrow.as_mut() else {
+            let _ = reply.try_send(Err("WebView2 host closed".to_owned()));
+            return false;
+        };
+        let queues = if is_dock {
+            &mut host.dock_queues
+        } else {
+            &mut host.queues
+        };
+        let queue = queues.entry(key.clone()).or_default();
+        if let Some(last) = queue.items.back_mut()
+            && let Some(merged) = try_coalesce_queued(&last.method, &last.params, &method, &params)
+        {
+            let _ = last.reply.try_send(Ok(Value::Null));
+            last.params = merged;
+            last.reply = reply;
+            return false;
+        }
+        queue.items.push_back(QueuedRequest {
+            session,
+            method,
+            params,
+            reply,
+        });
+        if queue.running {
+            false
+        } else {
+            queue.running = true;
+            true
+        }
+    });
+
+    if should_spawn {
+        cx.spawn(async move |_| {
+            loop {
+                let next = HOST.with(|slot| {
+                    let mut borrow = slot.borrow_mut();
+                    let host = borrow.as_mut()?;
+                    let queues = if is_dock {
+                        &mut host.dock_queues
+                    } else {
+                        &mut host.queues
+                    };
+                    let queue = queues.get_mut(&key)?;
+                    if let Some(item) = queue.items.pop_front() {
+                        Some(item)
+                    } else {
+                        queue.running = false;
+                        queues.remove(&key);
+                        None
+                    }
+                });
+                let Some(item) = next else {
+                    break;
+                };
+                let res = handle_request(item.session, &item.method, item.params).await;
+                let _ = item.reply.try_send(res);
+            }
+        })
+        .detach();
+    }
 }
 
 pub(crate) async fn request(
@@ -913,6 +1107,13 @@ fn close_session_ui(key: &str) {
         };
         host.pending_layouts.remove(&(key.to_owned(), false));
         host.pending_layouts.remove(&(key.to_owned(), true));
+        for map in [&mut host.queues, &mut host.dock_queues] {
+            if let Some(mut q) = map.remove(key) {
+                while let Some(item) = q.items.pop_front() {
+                    let _ = item.reply.try_send(Err("the browser preview closed".to_owned()));
+                }
+            }
+        }
         host.popups.retain(|_, p| {
             if p.opener_key == key {
                 p.args.set_handled(true);
@@ -941,6 +1142,13 @@ fn shutdown_ui() {
         let Some(mut host) = borrow.take() else {
             return;
         };
+        for map in [&mut host.queues, &mut host.dock_queues] {
+            for (_, mut q) in map.drain() {
+                while let Some(item) = q.items.pop_front() {
+                    let _ = item.reply.try_send(Err("WebView2 host closed".to_owned()));
+                }
+            }
+        }
         for (_, popup) in host.popups.drain() {
             popup.args.set_handled(true);
             popup.deferral.complete();
@@ -2116,10 +2324,92 @@ async fn read_framework(tab: &Rc<RefCell<WebViewTab>>, target: &Value) -> Option
     result
 }
 
+async fn capture_preview_png_async(wv: &WebView2) -> Result<Vec<u8>, String> {
+    let (tx, rx) = async_channel::bounded(1);
+    wv.capture_preview_png(move |res| {
+        let _ = tx.try_send(res);
+    })?;
+    let bytes = rx
+        .recv()
+        .await
+        .map_err(|_| "CapturePreview cancelled".to_owned())??;
+    if bytes.is_empty() {
+        return Err("CapturePreview returned empty PNG".into());
+    }
+    Ok(bytes)
+}
+
+fn crop_png_to_css_rect(
+    full_png: &[u8],
+    vp: Viewport,
+    clip: (f64, f64, f64, f64),
+) -> Result<(Vec<u8>, u32, u32), String> {
+    let decoded = image::load_from_memory_with_format(full_png, image::ImageFormat::Png)
+        .map_err(|e| format!("decode screenshot png: {e}"))?;
+    let rgba = decoded.to_rgba8();
+    let img_w = rgba.width();
+    let img_h = rgba.height();
+    if img_w == 0 || img_h == 0 {
+        return Err("screenshot image is empty".into());
+    }
+    let sx = img_w as f64 / vp.width.max(1) as f64;
+    let sy = img_h as f64 / vp.height.max(1) as f64;
+    let (left, top, width, height) = clip;
+    let x0 = (left * sx).floor().clamp(0.0, img_w.saturating_sub(1) as f64) as u32;
+    let y0 = (top * sy).floor().clamp(0.0, img_h.saturating_sub(1) as f64) as u32;
+    let x1 = ((left + width) * sx).ceil().clamp((x0 + 1) as f64, img_w as f64) as u32;
+    let y1 = ((top + height) * sy).ceil().clamp((y0 + 1) as f64, img_h as f64) as u32;
+    let crop_w = x1 - x0;
+    let crop_h = y1 - y0;
+    let cropped = image::imageops::crop_imm(&rgba, x0, y0, crop_w, crop_h).to_image();
+    let mut out = Vec::new();
+    {
+        let mut enc = png::Encoder::new(&mut out, crop_w, crop_h);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.set_compression(png::Compression::Fast);
+        enc.write_header()
+            .map_err(|e| format!("png header: {e}"))?
+            .write_image_data(cropped.as_raw())
+            .map_err(|e| format!("png encode: {e}"))?;
+    }
+    Ok((out, crop_w, crop_h))
+}
+
+async fn crop_and_save_png(
+    full_png: Vec<u8>,
+    vp: Viewport,
+    clip: Option<(f64, f64, f64, f64)>,
+    evidence_dir: PathBuf,
+    file_name: String,
+) -> Result<(PathBuf, u32, u32), String> {
+    let (tx, rx) = async_channel::bounded(1);
+    std::thread::spawn(move || {
+        let res = (|| -> Result<(PathBuf, u32, u32), String> {
+            let (bytes, w, h) = match clip {
+                Some(rect) => crop_png_to_css_rect(&full_png, vp, rect)?,
+                None => {
+                    let (w, h) = png_dimensions(&full_png).unwrap_or((vp.width, vp.height));
+                    (full_png, w, h)
+                }
+            };
+            std::fs::create_dir_all(&evidence_dir).map_err(|e| format!("evidence dir: {e}"))?;
+            let path = evidence_dir.join(file_name);
+            std::fs::write(&path, &bytes).map_err(|e| format!("write screenshot: {e}"))?;
+            Ok((path, w, h))
+        })();
+        let _ = tx.try_send(res);
+    });
+    rx.recv()
+        .await
+        .map_err(|_| "screenshot crop worker cancelled".to_owned())?
+}
+
 async fn capture_screenshot(
     tab: &Rc<RefCell<WebViewTab>>,
     rect: Option<Value>,
     remember_region: bool,
+    pre_captured: Option<async_channel::Receiver<Result<Vec<u8>, String>>>,
 ) -> Result<Value, String> {
     let (wv, vp, inspecting, visible, doc_epoch, xray, evidence_dir) = {
         let t = tab.borrow();
@@ -2139,6 +2429,10 @@ async fn capture_screenshot(
             dir,
         )
     };
+    let clip = match rect.as_ref() {
+        Some(r) => Some(origin_rect(r, vp)?),
+        None => None,
+    };
     let rkey = if remember_region && inspecting && visible {
         rect.as_ref().and_then(rect_key)
     } else {
@@ -2151,56 +2445,89 @@ async fn capture_screenshot(
     } else {
         None
     };
-    if xray {
-        let _ = read_page(
-            tab,
-            Value::Null,
-            json!("device-outline"),
-            Value::Null,
-            json!("suspend"),
-            None,
-        )
-        .await;
-    }
-    let mut cdp_params = json!({ "format": "png" });
-    if let Some(r) = rect.as_ref() {
-        let clip = origin_rect(r, vp)?;
-        cdp_params["clip"] = json!({
-            "x": clip.0,
-            "y": clip.1,
-            "width": clip.2,
-            "height": clip.3,
-            "scale": 1,
-        });
-    }
-    let shot_res = cdp_call(&wv, "Page.captureScreenshot", &cdp_params).await;
-    if xray && tab.borrow().document_epoch == doc_epoch {
-        let _ = read_page(
-            tab,
-            Value::Null,
-            json!("device-outline"),
-            Value::Null,
-            json!("on"),
-            None,
-        )
-        .await;
-    }
-    let resp = shot_res?;
-    let b64 = resp["data"]
-        .as_str()
-        .ok_or("Page.captureScreenshot returned no image data")?;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(b64)
-        .map_err(|e| format!("Invalid screenshot base64: {e}"))?;
-    let (width, height) = png_dimensions(&bytes).unwrap_or((vp.width, vp.height));
-    std::fs::create_dir_all(&evidence_dir).map_err(|e| format!("evidence dir: {e}"))?;
+
+    // Never pass `clip` to CDP `Page.captureScreenshot` on a live CompositionController:
+    // Chromium temporarily shrinks the live renderer viewport to the clip rect, blanking
+    // the rest of the DirectComposition visual to solid white for 150-400ms.
+    // Instead capture straight from the live GPU compositor via CapturePreview (zero flash)
+    // and crop the requested CSS rectangle off the UI thread.
+    let full_png = if let Some(rx) = pre_captured
+        && !xray
+        && let Ok(Ok(bytes)) = rx.recv().await
+        && !bytes.is_empty()
+    {
+        bytes
+    } else {
+        if xray {
+            let _ = read_page(
+                tab,
+                Value::Null,
+                json!("device-outline"),
+                Value::Null,
+                json!("suspend"),
+                None,
+            )
+            .await;
+            if visible {
+                let _ = cdp_call(
+                    &wv,
+                    "Runtime.evaluate",
+                    &json!({
+                        "expression": "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))",
+                        "awaitPromise": true,
+                    }),
+                )
+                .await;
+            }
+        }
+        let captured = if visible {
+            match capture_preview_png_async(&wv).await {
+                Ok(bytes) => Ok(bytes),
+                Err(_) => {
+                    cdp_call(&wv, "Page.captureScreenshot", &json!({ "format": "png" }))
+                        .await
+                        .and_then(|resp| {
+                            let b64 = resp["data"]
+                                .as_str()
+                                .ok_or_else(|| "Page.captureScreenshot returned no image data".to_owned())?;
+                            base64::engine::general_purpose::STANDARD
+                                .decode(b64)
+                                .map_err(|e| format!("Invalid screenshot base64: {e}"))
+                        })
+                }
+            }
+        } else {
+            cdp_call(&wv, "Page.captureScreenshot", &json!({ "format": "png" }))
+                .await
+                .and_then(|resp| {
+                    let b64 = resp["data"]
+                        .as_str()
+                        .ok_or_else(|| "Page.captureScreenshot returned no image data".to_owned())?;
+                    base64::engine::general_purpose::STANDARD
+                        .decode(b64)
+                        .map_err(|e| format!("Invalid screenshot base64: {e}"))
+                })
+        };
+        if xray && tab.borrow().document_epoch == doc_epoch {
+            let _ = read_page(
+                tab,
+                Value::Null,
+                json!("device-outline"),
+                Value::Null,
+                json!("on"),
+                None,
+            )
+            .await;
+        }
+        captured?
+    };
+
     let file_name = format!(
         "shot-{}-{}.png",
         std::process::id(),
         NEXT_UUID.fetch_add(1, Relaxed)
     );
-    let path = evidence_dir.join(file_name);
-    std::fs::write(&path, &bytes).map_err(|e| format!("write screenshot: {e}"))?;
+    let (path, width, height) = crop_and_save_png(full_png, vp, clip, evidence_dir, file_name).await?;
     if let (Some(key), Some(origin)) = (rkey, origin) {
         let mut t = tab.borrow_mut();
         if t.document_epoch == doc_epoch {
@@ -2380,12 +2707,52 @@ async fn pick_element(
     )
     .await?;
     if !target.is_object() || tab.borrow().inspector_epoch != epoch {
+        if !target.is_object() {
+            let clear_hover = {
+                let mut t = tab.borrow_mut();
+                if t.inspector_epoch == epoch && t.inspecting && t.selected.is_empty() && !t.hover_key.is_empty() {
+                    t.hover_point = None;
+                    t.hover_key.clear();
+                    Some(t.session.clone())
+                } else {
+                    None
+                }
+            };
+            if let Some(session) = clear_hover {
+                session.event("selection", json!({ "kind": "leave" }));
+            }
+        }
         return Ok(json!({ "kind": "pick", "element": Value::Null, "screenshot": Value::Null }));
     }
-    let screenshot = capture_screenshot(tab, Some(target["element"]["rect"].clone()), false)
-        .await
-        .ok();
+    // Kick off CapturePreview on Edge's GPU compositor immediately so it runs in parallel
+    // with `read_framework`'s renderer CDP round-trips.
+    let pre_captured = {
+        let t = tab.borrow();
+        if t.visible && !(t.emulation.enabled && t.emulation.xray) {
+            let (tx, rx) = async_channel::bounded(1);
+            if t.webview
+                .capture_preview_png(move |res| {
+                    let _ = tx.try_send(res);
+                })
+                .is_ok()
+            {
+                Some(rx)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
     let framework = read_framework(tab, &target).await;
+    let screenshot = capture_screenshot(
+        tab,
+        Some(target["element"]["rect"].clone()),
+        false,
+        pre_captured,
+    )
+    .await
+    .ok();
     if let Some(fw) = framework {
         target["element"]["framework"] = fw;
     }
@@ -2668,13 +3035,29 @@ async fn cdp_dispatch_pointer(tab: &Rc<RefCell<WebViewTab>>, params: &Value) -> 
         let additive = (mods & 9) != 0;
         match kind {
             "move" => {
-                {
+                let suppressed_by_press = {
                     let mut t = tab.borrow_mut();
-                    t.inspector_epoch += 1;
-                    t.hover_point = Some((x, y, additive));
-                    t.hover_walked = false;
+                    if let Some((px, py, _)) = t.inspect_press {
+                        if (x - px).hypot(y - py) > 5.0 {
+                            t.inspect_press = None;
+                            t.inspector_epoch += 1;
+                            t.hover_point = Some((x, y, additive));
+                            t.hover_walked = false;
+                            false
+                        } else {
+                            // Keep the pending click crisp during <=5px hand jitter between down and up.
+                            true
+                        }
+                    } else {
+                        t.inspector_epoch += 1;
+                        t.hover_point = Some((x, y, additive));
+                        t.hover_walked = false;
+                        false
+                    }
+                };
+                if !suppressed_by_press {
+                    hover_inspect(tab, "hover", Value::Null).await;
                 }
-                hover_inspect(tab, "hover", Value::Null).await;
             }
             "down" if button == "left" => {
                 tab.borrow_mut().inspect_press = Some((x, y, pick_mods));
@@ -3224,12 +3607,15 @@ async fn handle_request(
             {
                 let mut t = tab.borrow_mut();
                 t.inspecting = enabled;
+                t.inspector_epoch += 1;
+                t.inspect_press = None;
+                t.space_held = false;
+                t.hover_point = None;
+                t.hover_walked = false;
+                t.hover_key.clear();
                 if enabled {
                     return_focus_to_host(t.hwnd);
                 } else {
-                    t.space_held = false;
-                    t.hover_point = None;
-                    t.hover_key.clear();
                     t.selected.clear();
                     t.pins.clear();
                     t.annotation_key.clear();
@@ -3280,11 +3666,12 @@ async fn handle_request(
                     &tab,
                     Some(json!({ "x": l, "y": t, "width": r - l, "height": b - t })),
                     false,
+                    None,
                 )
                 .await
             } else {
                 let rect = params.get("rect").filter(|v| v.is_object()).cloned();
-                capture_screenshot(&tab, rect, true).await
+                capture_screenshot(&tab, rect, true, None).await
             }
         }
         "annotations" => {
@@ -3669,5 +4056,58 @@ mod tests {
         assert_eq!(blended[3], 255);
         // Opaque GPUI overlay over WebView2: stays GPUI
         assert_eq!(*out.get_pixel(1, 2), image::Rgba([10, 20, 30, 255]));
+    }
+
+    #[test]
+    fn crop_png_to_css_rect_maps_hidpi_coordinates_accurately() {
+        // 150x150 physical capture of a 100x100 CSS viewport (1.5x HiDPI).
+        let mut full = image::RgbaImage::from_pixel(150, 150, image::Rgba([10, 14, 22, 255]));
+        // Paint target element at CSS (20..60, 10..30) -> physical (30..90, 15..45)
+        for y in 15..45 {
+            for x in 30..90 {
+                full.put_pixel(x, y, image::Rgba([124, 140, 255, 255]));
+            }
+        }
+        let mut png = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png, 150, 150);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.write_header().unwrap().write_image_data(full.as_raw()).unwrap();
+        }
+        let vp = Viewport { width: 100, height: 100, scale: 1.5 };
+        let (cropped_png, w, h) = crop_png_to_css_rect(&png, vp, (20.0, 10.0, 40.0, 20.0)).unwrap();
+        assert_eq!((w, h), (60, 30));
+        let decoded = image::load_from_memory_with_format(&cropped_png, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgba8();
+        assert_eq!(decoded.dimensions(), (60, 30));
+        assert_eq!(*decoded.get_pixel(0, 0), image::Rgba([124, 140, 255, 255]));
+        assert_eq!(*decoded.get_pixel(59, 29), image::Rgba([124, 140, 255, 255]));
+    }
+
+    #[test]
+    fn coalesce_queued_merges_moves_and_wheels_but_preserves_clicks() {
+        let m1 = json!({"kind": "move", "x": 10.0, "y": 20.0, "viewport": {"width": 800, "height": 600}});
+        let m2 = json!({"kind": "move", "x": 15.0, "y": 25.0, "viewport": {"width": 800, "height": 600}});
+        let merged = try_coalesce_queued("pointer", &m1, "pointer", &m2).unwrap();
+        assert_eq!(merged["x"], 15.0);
+        assert_eq!(merged["y"], 25.0);
+
+        let down = json!({"kind": "down", "x": 15.0, "y": 25.0, "button": "left"});
+        let up = json!({"kind": "up", "x": 15.0, "y": 25.0, "button": "left"});
+        assert!(try_coalesce_queued("pointer", &m2, "pointer", &down).is_none());
+        assert!(try_coalesce_queued("pointer", &down, "pointer", &up).is_none());
+        assert!(try_coalesce_queued("pointer", &up, "pointer", &m2).is_none());
+
+        let w1 = json!({"kind": "wheel", "x": 10.0, "y": 10.0, "deltaX": 0.0, "deltaY": 120.0});
+        let w2 = json!({"kind": "wheel", "x": 10.0, "y": 10.0, "deltaX": 5.0, "deltaY": 60.0});
+        let wmerged = try_coalesce_queued("pointer", &w1, "pointer", &w2).unwrap();
+        assert_eq!(wmerged["deltaX"], 5.0);
+        assert_eq!(wmerged["deltaY"], 180.0);
+
+        // Local-only agent requests must never be coalesced.
+        let local = json!({"kind": "move", "x": 20.0, "y": 30.0, "localOnly": true});
+        assert!(try_coalesce_queued("pointer", &m1, "pointer", &local).is_none());
     }
 }
