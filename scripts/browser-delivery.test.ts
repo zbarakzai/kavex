@@ -264,3 +264,73 @@ test("a positive no-dispatch result can fall back once after checking the same p
   await expect(submit(target, notes)).resolves.toEqual({ screenshots: "files" });
   expect(calls.map(([command]) => command)).toEqual(["get", "node", "get", "send"]);
 });
+
+test("recovers when hc send pastes to a fresh Codex prompt but Enter is swallowed into the draft", async () => {
+  const { target, host, live, calls } = setup("codex");
+  live.labels = {};
+  (live as { turn?: number }).turn = 0;
+  let state = "idle";
+  host.hc = async (args) => {
+    calls.push(args);
+    if (args[0] === "get") return { code: 0, stdout: JSON.stringify({ ...live, status: { state }, report: { app: "codex", state } }), stderr: "" };
+    if (args[0] === "send") return { code: 0, stdout: JSON.stringify({ started: false, status: "idle", turn: 0 }), stderr: "" };
+    if (args[0] === "keys" && args.includes("enter")) {
+      state = "working";
+      return { code: 0, stdout: "{}", stderr: "" };
+    }
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+  const submit = createBrowserNoteDelivery(host, { wait: async () => {} });
+  await expect(submit(target, notes)).resolves.toEqual({ screenshots: "files" });
+  expect(calls.map(([command]) => command)).toEqual(["get", "send", "get", "keys", "get"]);
+  expect(calls[3]).toEqual(["keys", "--json", "t7", "enter"]);
+});
+
+test("skips extra Enter if the agent already began working after hc send reported started false", async () => {
+  const { target, host, live, calls } = setup("codex");
+  live.labels = {};
+  let gets = 0;
+  host.hc = async (args) => {
+    calls.push(args);
+    if (args[0] === "get") {
+      const state = ++gets === 1 ? "idle" : "working";
+      return { code: 0, stdout: JSON.stringify({ ...live, status: { state }, report: { app: "codex", state } }), stderr: "" };
+    }
+    if (args[0] === "send") return { code: 0, stdout: JSON.stringify({ started: false, status: "idle", turn: 0 }), stderr: "" };
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+  const submit = createBrowserNoteDelivery(host, { wait: async () => {} });
+  await expect(submit(target, notes)).resolves.toEqual({ screenshots: "files" });
+  expect(calls.map(([command]) => command)).toEqual(["get", "send", "get"]);
+});
+
+test("never presses Enter on a changed shell or still-idle agent after started false", async () => {
+  const { target, host, live, calls } = setup("codex");
+  live.labels = {};
+  let gets = 0;
+  host.hc = async (args) => {
+    calls.push(args);
+    if (args[0] === "get") {
+      const fg = ++gets === 1 ? live.foreground : { pid: 999, name: "pwsh.exe", argv: ["pwsh.exe"] };
+      return { code: 0, stdout: JSON.stringify({ ...live, foreground: fg }), stderr: "" };
+    }
+    if (args[0] === "send") return { code: 0, stdout: JSON.stringify({ started: false, status: "idle", turn: 0 }), stderr: "" };
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+  const submitShell = createBrowserNoteDelivery(host, { wait: async () => {} });
+  await expect(submitShell(target, notes)).rejects.toThrow(/could not confirm/i);
+  expect(calls.filter(([command]) => command === "keys")).toEqual([]);
+
+  // Same agent stays idle even after standalone Enter -> still reports uncertain.
+  const stuck = setup("codex");
+  stuck.live.labels = {};
+  stuck.host.hc = async (args) => {
+    stuck.calls.push(args);
+    if (args[0] === "get") return { code: 0, stdout: JSON.stringify(stuck.live), stderr: "" };
+    if (args[0] === "send") return { code: 0, stdout: JSON.stringify({ started: false, status: "idle", turn: 0 }), stderr: "" };
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+  const submitStuck = createBrowserNoteDelivery(stuck.host, { wait: async () => {} });
+  await expect(submitStuck(stuck.target, notes)).rejects.toThrow(/could not confirm/i);
+  expect(stuck.calls.filter(([command]) => command === "keys")).toHaveLength(1);
+});

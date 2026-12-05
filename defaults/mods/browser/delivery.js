@@ -109,7 +109,40 @@ async function runCodexHelper(host, runtime, request, payload) {
   return { code: 0, stdout: '{"status":"unavailable"}' };
 }
 
-export function createBrowserNoteDelivery(host) {
+const pause = (ms) => typeof setTimeout === "function"
+  ? new Promise((resolve) => setTimeout(resolve, ms))
+  : Promise.resolve();
+
+// On Windows ConPTY, Codex's paste-burst detector can swallow `hc send`'s
+// trailing Enter as a newline inside a multi-line paste, leaving the draft
+// sitting unsubmitted at an idle prompt (`started: false`). Re-verify the exact
+// same live idle agent before sending one standalone Enter and confirm it starts.
+async function confirmSwallowedEnter(host, bound, key, expected, beforeLive, sendAnswer, wait) {
+  if (sendAnswer?.status !== "idle") return false;
+  const beforeTurn = Number.isSafeInteger(beforeLive?.turn) ? beforeLive.turn : null;
+  const started = (record) => ["working", "done"].includes(status(record))
+    || (beforeTurn !== null && Number.isSafeInteger(record?.turn) && record.turn > beforeTurn);
+  if (beforeTurn !== null && Number.isSafeInteger(sendAnswer?.turn) && sendAnswer.turn > beforeTurn) return true;
+  const probe = await host.hc(["get", "--json", bound.address]);
+  const live = decode(probe);
+  if (probe.code !== 0 || live?.address !== bound.address || !activeAgent(host, bound)
+    || !livePrompt(live, key) || !sameRun(expected, snapshot(live))) return false;
+  if (started(live)) return true;
+  if (status(live) !== "idle") return false;
+  const pressed = await host.hc(["keys", "--json", bound.address, "enter"]);
+  if (pressed.code !== 0) return false;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    if (attempt > 0) await wait(200);
+    const check = await host.hc(["get", "--json", bound.address]);
+    const current = decode(check);
+    if (check.code !== 0 || current?.address !== bound.address || !sameRun(expected, snapshot(current))) return false;
+    if (started(current)) return true;
+    if (status(current) !== "idle") return false;
+  }
+  return false;
+}
+
+export function createBrowserNoteDelivery(host, { wait = pause } = {}) {
   const inFlight = new Set();
   const recorded = new Map(), uncertain = new Set();
   function remember(batch, outcome) {
@@ -179,7 +212,11 @@ export function createBrowserNoteDelivery(host) {
         }
         throw new Error(UNCERTAIN);
       }
-      if (decode(reply)?.started === false) throw new Error(UNCERTAIN);
+      const sendAnswer = decode(reply);
+      if (sendAnswer?.started === false
+        && !await confirmSwallowedEnter(host, bound, key, expected, live, sendAnswer, wait)) {
+        throw new Error(UNCERTAIN);
+      }
       const outcome = { screenshots: images.length ? "files" : "none" };
       remember(batch, outcome);
       return outcome;
