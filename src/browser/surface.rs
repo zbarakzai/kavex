@@ -89,9 +89,11 @@ pub(super) struct Surface {
     was_inspecting: bool,
     #[cfg(target_os = "windows")]
     native_hwnd: isize,
-    #[cfg(target_os = "windows")]
+    #[cfg(target_os = "macos")]
+    native_host_view: usize,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     had_native_focus: bool,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     blur_hooked: bool,
     #[cfg(target_os = "windows")]
     wheel_lines: f32,
@@ -475,9 +477,11 @@ impl Surface {
             was_inspecting: false,
             #[cfg(target_os = "windows")]
             native_hwnd: 0,
-            #[cfg(target_os = "windows")]
+            #[cfg(target_os = "macos")]
+            native_host_view: 0,
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             had_native_focus: false,
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "macos"))]
             blur_hooked: false,
             #[cfg(target_os = "windows")]
             wheel_lines: super::webview2::wheel_scroll_lines(),
@@ -489,6 +493,11 @@ impl Surface {
         if self.had_native_focus {
             self.had_native_focus = false;
             super::webview2::return_focus_to_host(self.native_hwnd);
+        }
+        #[cfg(target_os = "macos")]
+        if self.had_native_focus {
+            self.had_native_focus = false;
+            super::webkit_macos::return_focus_to_host(self.native_host_view);
         }
         if let Some(frame) = self.frame.take() {
             let _ = window.drop_image(frame.image);
@@ -504,6 +513,10 @@ impl Surface {
         if super::webview2::is_enabled() && (self.dock || (!self.session.inspecting() && !self.session.region.load(Relaxed))) {
             super::webview2::focus_surface(&self.session.key, self.dock);
         }
+        #[cfg(target_os = "macos")]
+        if super::webkit_macos::is_enabled() && (self.dock || (!self.session.inspecting() && !self.session.region.load(Relaxed))) {
+            super::webkit_macos::focus_surface(&self.session.key, self.dock);
+        }
         cx.notify();
     }
 
@@ -514,6 +527,14 @@ impl Surface {
         #[cfg(target_os = "windows")]
         if super::webview2::is_enabled() {
             return super::webview2::surface_ready(&self.session.key, self.dock);
+        }
+        #[cfg(target_os = "macos")]
+        if super::webkit_macos::is_enabled() {
+            return super::webkit_macos::surface_ready(&self.session.key, self.dock);
+        }
+        #[cfg(target_os = "linux")]
+        if super::cef_linux::is_enabled() {
+            return super::cef_linux::surface_ready(&self.session.key, self.dock);
         }
         false
     }
@@ -763,6 +784,18 @@ impl Surface {
                     return;
                 }
             }
+        }
+        #[cfg(target_os = "macos")]
+        if super::webkit_macos::is_enabled()
+            && (self.dock || !self.session.inspecting() || self.browsing)
+            && super::webkit_macos::forward_pointer_or_wheel(
+                &self.session.key,
+                self.dock,
+                kind,
+                button,
+            )
+        {
+            return;
         }
         let point = surface_point(position, bounds, viewport);
         if kind == "move" {
@@ -1014,8 +1047,38 @@ impl Render for Surface {
         let inspecting = !dock && self.session.inspecting();
         #[cfg(target_os = "windows")]
         let native_mode = super::webview2::is_enabled();
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
+        let native_mode = super::webkit_macos::is_enabled();
+        #[cfg(target_os = "linux")]
+        let native_mode = super::cef_linux::is_enabled();
+        #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let native_mode = false;
+        #[cfg(target_os = "macos")]
+        let native_host_view = {
+            if let Some(h) = super::webkit_macos::window_host_view(window) {
+                self.native_host_view = h;
+            }
+            if !self.blur_hooked {
+                self.blur_hooked = true;
+                cx.on_blur(&self.focus, window, |this, _, _| {
+                    this.had_native_focus = false;
+                    super::webkit_macos::return_focus_to_host(this.native_host_view);
+                })
+                .detach();
+            }
+            let native_focused = native_mode
+                && focused
+                && !inspecting
+                && !selecting_region
+                && window.is_window_active();
+            if self.had_native_focus && !native_focused {
+                super::webkit_macos::return_focus_to_host(self.native_host_view);
+            } else if !self.had_native_focus && native_focused {
+                super::webkit_macos::focus_surface(&self.session.key, self.dock);
+            }
+            self.had_native_focus = native_focused;
+            self.native_host_view
+        };
         #[cfg(target_os = "windows")]
         let native_hwnd = {
             if let Some(h) = super::webview2::window_hwnd(window) {
@@ -1172,6 +1235,19 @@ impl Render for Surface {
                     cx.stop_propagation();
                     return;
                 }
+                #[cfg(target_os = "macos")]
+                if super::webkit_macos::is_enabled()
+                    && (this.dock || !this.session.inspecting() || this.browsing)
+                    && super::webkit_macos::forward_pointer_or_wheel(
+                        &this.session.key,
+                        this.dock,
+                        "wheel",
+                        None,
+                    )
+                {
+                    cx.stop_propagation();
+                    return;
+                }
                 let delta = match ev.delta {
                     ScrollDelta::Pixels(p) => (-f32::from(p.x), -f32::from(p.y)),
                     ScrollDelta::Lines(p) => (-p.x * 40., -p.y * 40.),
@@ -1280,10 +1356,10 @@ impl Render for Surface {
                 CursorStyle::Crosshair
             });
         } else if native_mode {
-            #[cfg(target_os = "windows")]
+            #[cfg(any(target_os = "windows", target_os = "linux"))]
             {
                 let code = self.session.native_cursor.load(Relaxed);
-                view.style().mouse_cursor = Some(super::webview2::cursor_style_from_code(code));
+                view.style().mouse_cursor = Some(super::native_common::cursor_style_from_code(code));
             }
         }
         view = view.on_mouse_up_out(
@@ -1447,6 +1523,43 @@ impl Render for Surface {
                             );
                             if super::webview2::surface_ready(&paint_session.key, dock) {
                                 window.paint_native_surface(clip);
+                                has_surface_content = true;
+                                if rulers {
+                                    let guides = paint_session.ruler_guides.lock().unwrap();
+                                    paint_rulers(fit, clip, viewport, 1., &guides, ink.region, &mut labels.borrow_mut(), window, cx);
+                                }
+                            }
+                        }
+                        #[cfg(target_os = "macos")]
+                        if native_mode {
+                            super::webkit_macos::sync_surface_layout(
+                                &paint_session.key,
+                                dock,
+                                native_host_view,
+                                fit,
+                                clip,
+                                viewport,
+                                window.scale_factor(),
+                            );
+                            if super::webkit_macos::surface_ready(&paint_session.key, dock) {
+                                window.paint_native_surface(clip);
+                                has_surface_content = true;
+                                if rulers {
+                                    let guides = paint_session.ruler_guides.lock().unwrap();
+                                    paint_rulers(fit, clip, viewport, 1., &guides, ink.region, &mut labels.borrow_mut(), window, cx);
+                                }
+                            }
+                        }
+                        #[cfg(target_os = "linux")]
+                        if native_mode {
+                            super::cef_linux::sync_surface_layout(
+                                &paint_session.key,
+                                dock,
+                                viewport,
+                                window.scale_factor(),
+                            );
+                            if let Some(surface_id) = super::cef_linux::surface_id(&paint_session.key, dock) {
+                                window.paint_native_surface_texture(surface_id, fit);
                                 has_surface_content = true;
                                 if rulers {
                                     let guides = paint_session.ruler_guides.lock().unwrap();

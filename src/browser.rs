@@ -1,6 +1,7 @@
 //! The app's Browser surface and its private helper transport. Browser policy,
 //! navigation chrome, notes and agent handoff stay in the Browser mod.
 
+mod native_common;
 mod surface;
 #[cfg(test)]
 mod tabs_tests;
@@ -8,13 +9,19 @@ mod tabs_tests;
 mod webview2;
 #[cfg(target_os = "windows")]
 mod webview2_com;
+#[cfg(target_os = "macos")]
+mod webkit_macos;
+#[cfg(target_os = "linux")]
+mod cef_ffi;
+#[cfg(target_os = "linux")]
+mod cef_linux;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex};
@@ -73,8 +80,17 @@ pub(super) fn note_display_scale(scale: f32) {
 pub fn attach_window(window: &Window, cx: &mut App) {
     #[cfg(target_os = "windows")]
     webview2::attach_window(window, cx);
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    webkit_macos::attach_window(window, cx);
+    #[cfg(target_os = "linux")]
+    cef_linux::attach_window(window, cx);
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     let _ = (window, cx);
+}
+
+#[cfg(target_os = "linux")]
+pub fn maybe_run_cef_helper(args: &[String]) -> Option<i32> {
+    cef_linux::maybe_run_cef_helper(args)
 }
 
 pub fn has_native_surfaces() -> bool {
@@ -82,23 +98,34 @@ pub fn has_native_surfaces() -> bool {
     {
         webview2::has_visible_surfaces()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(target_os = "macos")]
+    {
+        webkit_macos::has_visible_surfaces()
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
         false
     }
 }
 
-#[cfg(target_os = "windows")]
-pub async fn capture_native_surfaces() -> Vec<webview2::CapturedSurface> {
-    webview2::capture_visible_surfaces().await
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+pub async fn capture_native_surfaces() -> Vec<native_common::CapturedSurface> {
+    #[cfg(target_os = "windows")]
+    {
+        webview2::capture_visible_surfaces().await
+    }
+    #[cfg(target_os = "macos")]
+    {
+        webkit_macos::capture_visible_surfaces().await
+    }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub fn composite_native_surfaces(
     gpui_image: image::RgbaImage,
-    surfaces: Vec<webview2::CapturedSurface>,
+    surfaces: Vec<native_common::CapturedSurface>,
 ) -> image::RgbaImage {
-    webview2::composite_surfaces(gpui_image, surfaces)
+    native_common::composite_surfaces(gpui_image, surfaces)
 }
 
 thread_local! {
@@ -311,7 +338,7 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
         state: Mutex::new(Value::Null),
         highlight: Mutex::new(surface::Highlight::default()),
         region: AtomicBool::new(false),
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         native_cursor: AtomicU8::new(0),
     });
     sessions.push(session.clone());
@@ -362,6 +389,14 @@ fn release(session: &Session) {
     if webview2::is_enabled() {
         webview2::close_session(&session.key);
     }
+    #[cfg(target_os = "macos")]
+    if webkit_macos::is_enabled() {
+        webkit_macos::close_session(&session.key);
+    }
+    #[cfg(target_os = "linux")]
+    if cef_linux::is_enabled() {
+        cef_linux::close_session(&session.key);
+    }
     if let Some(service) = session.connected() {
         let _ = service.send_control(&session.key, "visibility", json!({"visible":false}));
         let _ = service.send_control(&session.key, "close", Value::Null);
@@ -407,6 +442,14 @@ pub fn shutdown() {
     #[cfg(target_os = "windows")]
     if webview2::is_enabled() {
         webview2::shutdown();
+    }
+    #[cfg(target_os = "macos")]
+    if webkit_macos::is_enabled() {
+        webkit_macos::shutdown();
+    }
+    #[cfg(target_os = "linux")]
+    if cef_linux::is_enabled() {
+        cef_linux::shutdown();
     }
     if let Some(service) = SERVICE.lock().unwrap().take() {
         service.write.close();
@@ -581,7 +624,7 @@ struct Session {
     dock: Dock,
     highlight: Mutex<surface::Highlight>,
     region: AtomicBool,
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     native_cursor: AtomicU8,
 }
 
@@ -620,6 +663,56 @@ impl Session {
                 }
             }
             let reply = webview2::request(self.clone(), method, params).await;
+            if method == "close" {
+                *self.state.lock().unwrap() = Value::Null;
+                self.clear_highlight();
+                let _ = self.frames.0.force_send(FrameUpdate::Clear);
+            }
+            return reply;
+        }
+        #[cfg(target_os = "macos")]
+        if webkit_macos::is_enabled() {
+            {
+                let retired = self.retired.lock().unwrap();
+                if *retired {
+                    return Err("the browser preview closed".into());
+                }
+                if params["localOnly"] == true && !self.shown.load(Relaxed) {
+                    return Err(
+                        "agent browser commands are limited to visible localhost previews".into(),
+                    );
+                }
+                self.generation.store(u64::MAX, Relaxed);
+                if method == "navigate" {
+                    self.touched();
+                }
+            }
+            let reply = webkit_macos::request(self.clone(), method, params).await;
+            if method == "close" {
+                *self.state.lock().unwrap() = Value::Null;
+                self.clear_highlight();
+                let _ = self.frames.0.force_send(FrameUpdate::Clear);
+            }
+            return reply;
+        }
+        #[cfg(target_os = "linux")]
+        if cef_linux::is_enabled() {
+            {
+                let retired = self.retired.lock().unwrap();
+                if *retired {
+                    return Err("the browser preview closed".into());
+                }
+                if params["localOnly"] == true && !self.shown.load(Relaxed) {
+                    return Err(
+                        "agent browser commands are limited to visible localhost previews".into(),
+                    );
+                }
+                self.generation.store(u64::MAX, Relaxed);
+                if method == "navigate" {
+                    self.touched();
+                }
+            }
+            let reply = cef_linux::request(self.clone(), method, params).await;
             if method == "close" {
                 *self.state.lock().unwrap() = Value::Null;
                 self.clear_highlight();
@@ -712,6 +805,22 @@ impl Session {
             }
             return;
         }
+        #[cfg(target_os = "macos")]
+        if webkit_macos::is_enabled() {
+            drop(retired);
+            if let Some(session) = find(&self.key) {
+                webkit_macos::fire_request(session, method, params);
+            }
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        if cef_linux::is_enabled() {
+            drop(retired);
+            if let Some(session) = find(&self.key) {
+                cef_linux::fire_request(session, method, params);
+            }
+            return;
+        }
         if let Some(service) = self.connected() {
             let _ = service.send(&self.key, method, params, None);
         }
@@ -762,6 +871,34 @@ impl Session {
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
         }
+        #[cfg(target_os = "macos")]
+        if webkit_macos::is_enabled() {
+            let retired = self.retired.lock().unwrap();
+            if *retired || !self.shown.load(Relaxed) {
+                return None;
+            }
+            drop(retired);
+            let session = find(&self.key)?;
+            let value = webkit_macos::request(session, method, params).await.ok()?;
+            return value["text"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        #[cfg(target_os = "linux")]
+        if cef_linux::is_enabled() {
+            let retired = self.retired.lock().unwrap();
+            if *retired || !self.shown.load(Relaxed) {
+                return None;
+            }
+            drop(retired);
+            let session = find(&self.key)?;
+            let value = cef_linux::request(session, method, params).await.ok()?;
+            return value["text"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
         let (recv, _) = {
             let retired = self.retired.lock().unwrap();
             if *retired || !self.shown.load(Relaxed) {
@@ -790,6 +927,16 @@ impl Session {
             #[cfg(target_os = "windows")]
             if webview2::is_enabled() {
                 webview2::set_visibility(&self.key, shown);
+                return;
+            }
+            #[cfg(target_os = "macos")]
+            if webkit_macos::is_enabled() {
+                webkit_macos::set_visibility(&self.key, shown);
+                return;
+            }
+            #[cfg(target_os = "linux")]
+            if cef_linux::is_enabled() {
+                cef_linux::set_visibility(&self.key, shown);
                 return;
             }
             if let Some(service) = self.connected() {

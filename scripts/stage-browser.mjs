@@ -55,6 +55,12 @@ function verify(dir, target) {
     const { revision } = builds.find(browser => browser.name === 'winldd')
     checkedFile(join(dir, 'browsers', `winldd-${revision}`, 'PrintDeps.exe'))
   }
+  const cefDir = join(dir, 'cef')
+  if (existsSync(cefDir)) {
+    for (const name of ['libcef.so', 'icudtl.dat', 'v8_context_snapshot.bin', 'resources.pak', 'locales/en-US.pak', 'LICENSE.txt']) {
+      checkedFile(join(cefDir, name))
+    }
+  }
   return { node: version, playwright: locked.version, chromium: shell.browserVersion }
 }
 
@@ -63,7 +69,17 @@ function run(program, args, cwd, env = process.env) {
   if (result.error || result.status !== 0) throw result.error ?? new Error(`${basename(program)} ${args[0]} exited ${result.status ?? result.signal}`)
 }
 
-function stage(destination, target, nodeHome, targetNodeHome) {
+function copyDirRecursive(src, dst) {
+  mkdirSync(dst, { recursive: true })
+  for (const entry of readdirSync(src, { withFileTypes: true })) {
+    const s = join(src, entry.name)
+    const d = join(dst, entry.name)
+    if (entry.isDirectory()) copyDirRecursive(s, d)
+    else copyFileSync(s, d)
+  }
+}
+
+function stage(destination, target, nodeHome, targetNodeHome, cefStage) {
   if (process.version !== pin(target)) throw new Error(`the staging runtime must be Node ${pin(target)}`)
   const parent = dirname(destination)
   mkdirSync(parent, { recursive: true })
@@ -104,10 +120,16 @@ function stage(destination, target, nodeHome, targetNodeHome) {
         rmSync(join(browsers, name, 'DEPENDENCIES_VALIDATED'), { force: true })
       }
     }
+    let hasCef = false
+    if (cefStage && existsSync(cefStage)) {
+      copyDirRecursive(cefStage, join(dir, 'cef'))
+      hasCef = true
+    }
     writeFileSync(join(dir, 'BROWSER-NOTICES.txt'), `Kavex Browser helper\n\n` +
       `Node.js: NODE-LICENSE\n` +
       `Playwright: node_modules/playwright-core/{LICENSE,NOTICE,ThirdPartyNotices.txt}\n` +
       `Chromium: browsers/chromium_headless_shell-*/chrome-headless-shell-*/LICENSE.headless_shell\n` +
+      (hasCef ? `CEF (Chromium Embedded Framework): cef/LICENSE.txt\n` : '') +
       (target.startsWith('linux-') ? `\nLinux requires glibc, Chromium's system libraries, and a working sandbox.\n` +
         `On Debian/Ubuntu, use the bundled runtime to check or install the matching dependencies:\n` +
         `  ./node node_modules/playwright-core/cli.js install-deps --dry-run chromium\n` +
@@ -154,9 +176,9 @@ async function smoke(dir, target, profile) {
 }
 
 try {
-  const [command, directory, target, location, targetNodeHome = location] = process.argv.slice(2)
+  const [command, directory, target, location, targetNodeHome = location, cefStage] = process.argv.slice(2)
   if (!directory || !target) throw new Error('usage: stage-browser.mjs stage|verify|smoke directory target [node-home|profile]')
-  if (command === 'stage') stage(resolve(directory), target, resolve(location), resolve(targetNodeHome))
+  if (command === 'stage') stage(resolve(directory), target, resolve(location), resolve(targetNodeHome), cefStage ? resolve(cefStage) : undefined)
   else if (command === 'verify') console.log('Verified packaged browser:', verify(resolve(directory), target))
   else if (command === 'smoke') await smoke(resolve(directory), target, resolve(location))
   else throw new Error(`unknown command ${command}`)

@@ -1360,3 +1360,13 @@ fn fs_surface(input: SurfaceVarying) -> @location(0) vec4<f32> {
 
     return ycbcr_to_RGB * y_cb_cr;
 }
+
+@fragment
+fn fs_surface_bgra(input: SurfaceVarying) -> @location(0) vec4<f32> {
+    if (any(input.clip_distances < vec4<f32>(0.0))) {
+        return vec4<f32>(0.0);
+    }
+
+    let color = textureSampleLevel(t_y, s_surface, input.texture_position, 0.0);
+    return vec4<f32>(color.rgb, 1.0);
+}
