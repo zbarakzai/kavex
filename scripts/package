@@ -4,11 +4,11 @@
 #   scripts/package            -> dist/kavex-<os>-<arch>.tar.gz
 #   scripts/package <triple>   -> select a Rust target (Linux can cross-build x64/arm64)
 #
-# All packages carry the Browser helper and its runtime beside the app.
-# Linux: a folder holding kavex and the icon.
-# macOS: Kavex.app, signed with APPLE_CERTIFICATE_P12 when available,
+# Release packages use each platform's native GPU browser engine:
+# Linux: a folder holding kavex, the icon, and the bundled CEF runtime (`cef/`).
+# macOS: Kavex.app using system WKWebView, signed with APPLE_CERTIFICATE_P12 when available,
 # otherwise ad hoc. The notarized DMG is a separate, non-blocking CI job.
-# Windows (Git Bash): a folder holding kavex.exe and the icon.
+# Windows (Git Bash): a folder holding kavex.exe and the icon (uses system Edge WebView2).
 # Windows has curl and tar too, so the app updates the same way.
 # No core inside: the installer and the app install the core's own release
 # (distribution/core-version is the oldest core this app works with).
@@ -68,7 +68,9 @@ if [[ $os == linux || $os == windows ]]; then
   if [[ $os == windows ]]; then cp "$bin/kavex.exe" "$dir/"; else cp "$bin/kavex" "$dir/"; fi
   cp assets/icons/kavex-ui-icon-clean.svg "$dir/kavex.svg"
   cp LICENSE NOTICE THIRD-PARTY-NOTICES "$dir/"
-  bash scripts/provision-browser "$dir/browser-helper" "$target"
+  if [[ $os == linux ]]; then
+    bash scripts/provision-browser --cef-only "$dir/cef" "$target"
+  fi
   notices_path=kavex/THIRD-PARTY-NOTICES
   tar -czf "$out" -C "$work" kavex
 else
@@ -77,7 +79,6 @@ else
   cp "$bin/kavex" "$app/Contents/MacOS/Kavex"
   cp assets/icons/Kavex.icns "$app/Contents/Resources/Kavex.icns"
   cp LICENSE NOTICE THIRD-PARTY-NOTICES "$app/Contents/Resources/"
-  bash scripts/provision-browser "$app/Contents/Resources/browser-helper" "$target"
   notices_path=Kavex.app/Contents/Resources/THIRD-PARTY-NOTICES
   cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

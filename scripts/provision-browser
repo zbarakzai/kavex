@@ -1,8 +1,15 @@
 #!/bin/bash
-# Stage a private, relocatable runtime. No global npm install or browser cache.
+# Stage a private, relocatable browser runtime.
+#   provision-browser [--cef-only] destination [target]
+# --cef-only stages only Linux's native CEF 156 runtime (no Node or Playwright).
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
-destination=${1:?usage: provision-browser destination [target]}
+cef_only=0
+if [[ ${1:-} == --cef-only ]]; then
+  cef_only=1
+  shift
+fi
+destination=${1:?usage: provision-browser [--cef-only] destination [target]}
 case $(uname -s) in
   Linux) os=linux ;;
   Darwin) os=macos ;;
@@ -20,6 +27,10 @@ if [[ $target != "$native" && !( $os == linux && $target == linux-* ) ]]; then
   echo "provision-browser: build the $target browser runtime on its native platform (this is $native)" >&2
   exit 1
 fi
+if [[ $cef_only == 1 && $target != linux-* ]]; then
+  echo "provision-browser: --cef-only is only used for Linux targets (got $target)" >&2
+  exit 1
+fi
 if [[ $os == windows ]]; then
   powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$(cygpath -aw "$root/scripts/provision-browser.ps1")" -Destination "$(cygpath -aw "$destination")"
   exit
@@ -27,6 +38,71 @@ fi
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+
+cef_archive() {
+  local archive want actual encoded extracted stage
+  if ! read -r archive want < <(awk -v target="$1" '$1 == target { print $2, $3 }' "$root/distribution/browser-cef.tsv"); then
+    echo "provision-browser: unsupported CEF target $1" >&2; return 1
+  fi
+  encoded=${archive//+/%2B}
+  curl -fsSL --http1.1 --retry 5 --retry-all-errors "https://cef-builds.spotifycdn.com/$encoded" -o "$work/$archive" || return
+  if command -v sha256sum >/dev/null; then
+    actual=$(sha256sum "$work/$archive") || return
+  else
+    actual=$(shasum -a 256 "$work/$archive") || return
+  fi
+  [[ ${actual%% *} == "$want" ]] || { echo "provision-browser: CEF checksum mismatch ($archive)" >&2; return 1; }
+  mkdir -p "$work/cef-raw" "$work/cef-stage/locales"
+  tar -xf "$work/$archive" -C "$work/cef-raw" || return
+  extracted=("$work/cef-raw"/*)
+  stage="$work/cef-stage"
+  for f in libcef.so libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1 vk_swiftshader_icd.json v8_context_snapshot.bin snapshot_blob.bin; do
+    if [[ -f "${extracted[0]}/Release/$f" ]]; then cp "${extracted[0]}/Release/$f" "$stage/$f"; fi
+  done
+  for f in chrome_100_percent.pak chrome_200_percent.pak resources.pak icudtl.dat; do
+    if [[ -f "${extracted[0]}/Resources/$f" ]]; then cp "${extracted[0]}/Resources/$f" "$stage/$f"; fi
+  done
+  cp "${extracted[0]}/Resources/locales/en-US.pak" "$stage/locales/en-US.pak"
+  cp "${extracted[0]}/LICENSE.txt" "$stage/LICENSE.txt"
+  if [[ $1 == "$native" ]] && command -v strip >/dev/null; then
+    strip --strip-unneeded "$stage/libcef.so" || true
+  elif command -v llvm-strip >/dev/null; then
+    llvm-strip --strip-unneeded "$stage/libcef.so" || true
+  fi
+  echo "$stage"
+}
+
+if [[ $cef_only == 1 ]]; then
+  cef_stage=$(cef_archive "$target")
+  for req in libcef.so icudtl.dat v8_context_snapshot.bin resources.pak locales/en-US.pak LICENSE.txt; do
+    [[ -s "$cef_stage/$req" ]] || { echo "provision-browser: missing or empty CEF file $req" >&2; exit 1; }
+  done
+  cat > "$cef_stage/BROWSER-NOTICES.txt" <<'EOF'
+Kavex native Linux Browser runtime
+
+CEF (Chromium Embedded Framework): LICENSE.txt
+
+Linux requires glibc and Chromium's system libraries (e.g. libnss3, libnspr4,
+libatk1.0-0, libatk-bridge2.0-0, libcups2, libdrm2, libxkbcommon0,
+libxcomposite1, libxdamage1, libxfixes3, libxrandr2, libgbm1, libasound2).
+EOF
+  parent=$(dirname "$destination")
+  mkdir -p "$parent"
+  dest_work=$(mktemp -d "$parent/.cef-stage-XXXXXX")
+  stage_dir="$dest_work/cef"
+  prev_dir="$dest_work/previous"
+  cp -a "$cef_stage" "$stage_dir"
+  if [[ -e $destination ]]; then mv "$destination" "$prev_dir"; fi
+  if ! mv "$stage_dir" "$destination"; then
+    if [[ -e $prev_dir ]]; then mv "$prev_dir" "$destination" || true; fi
+    rm -rf "$dest_work"
+    exit 1
+  fi
+  rm -rf "$dest_work"
+  echo "Staged CEF runtime for $target in $destination"
+  exit 0
+fi
+
 node_archive() {
   local archive want version actual
   if ! read -r archive want < <(awk -v target="$1" '$1 == target { print $2, $3 }' "$root/distribution/browser-node.tsv"); then
@@ -50,38 +126,6 @@ if [[ $target != "$native" ]]; then target_node_home=$(node_archive "$target"); 
 
 cef_stage=""
 if [[ $target == linux-* && -f "$root/distribution/browser-cef.tsv" && ${KAVEX_SKIP_CEF:-0} != 1 ]]; then
-  cef_archive() {
-    local archive want actual encoded extracted stage
-    if ! read -r archive want < <(awk -v target="$1" '$1 == target { print $2, $3 }' "$root/distribution/browser-cef.tsv"); then
-      echo "provision-browser: unsupported CEF target $1" >&2; return 1
-    fi
-    encoded=${archive//+/%2B}
-    curl -fsSL --http1.1 --retry 5 --retry-all-errors "https://cef-builds.spotifycdn.com/$encoded" -o "$work/$archive" || return
-    if command -v sha256sum >/dev/null; then
-      actual=$(sha256sum "$work/$archive") || return
-    else
-      actual=$(shasum -a 256 "$work/$archive") || return
-    fi
-    [[ ${actual%% *} == "$want" ]] || { echo "provision-browser: CEF checksum mismatch ($archive)" >&2; return 1; }
-    mkdir -p "$work/cef-raw" "$work/cef-stage/locales"
-    tar -xf "$work/$archive" -C "$work/cef-raw" || return
-    extracted=("$work/cef-raw"/*)
-    stage="$work/cef-stage"
-    for f in libcef.so libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1 vk_swiftshader_icd.json v8_context_snapshot.bin snapshot_blob.bin; do
-      if [[ -f "${extracted[0]}/Release/$f" ]]; then cp "${extracted[0]}/Release/$f" "$stage/$f"; fi
-    done
-    for f in chrome_100_percent.pak chrome_200_percent.pak resources.pak icudtl.dat; do
-      if [[ -f "${extracted[0]}/Resources/$f" ]]; then cp "${extracted[0]}/Resources/$f" "$stage/$f"; fi
-    done
-    cp "${extracted[0]}/Resources/locales/en-US.pak" "$stage/locales/en-US.pak"
-    cp "${extracted[0]}/LICENSE.txt" "$stage/LICENSE.txt"
-    if [[ $1 == "$native" ]] && command -v strip >/dev/null; then
-      strip --strip-unneeded "$stage/libcef.so" || true
-    elif command -v llvm-strip >/dev/null; then
-      llvm-strip --strip-unneeded "$stage/libcef.so" || true
-    fi
-    echo "$stage"
-  }
   cef_stage=$(cef_archive "$target")
 fi
 

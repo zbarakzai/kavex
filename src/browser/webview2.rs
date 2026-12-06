@@ -59,6 +59,7 @@ static HOST_READY: AtomicBool = AtomicBool::new(false);
 static VISIBLE_SURFACE_COUNT: AtomicU64 = AtomicU64::new(0);
 static NEXT_UUID: AtomicU64 = AtomicU64::new(1);
 static UI_TX: Mutex<Option<async_channel::Sender<UiMsg>>> = Mutex::new(None);
+static UNAVAILABLE_REASON: Mutex<Option<String>> = Mutex::new(None);
 
 enum UiMsg {
     Request {
@@ -334,14 +335,33 @@ thread_local! {
     static HOST: RefCell<Option<WebView2Host>> = const { RefCell::new(None) };
 }
 
-fn backend_forced_helper() -> bool {
+fn env_forces_helper() -> bool {
     std::env::var("KAVEX_BROWSER_BACKEND")
         .is_ok_and(|v| v.eq_ignore_ascii_case("helper") || v.eq_ignore_ascii_case("playwright"))
-        || std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION").is_ok()
+}
+
+fn backend_forced_helper() -> bool {
+    env_forces_helper() || std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION").is_ok()
 }
 
 pub(crate) fn is_enabled() -> bool {
     !backend_forced_helper() && HOST_READY.load(Relaxed)
+}
+
+pub(crate) fn unavailable_reason() -> Option<String> {
+    if env_forces_helper() {
+        return Some("Browser helper is not installed (KAVEX_BROWSER_BACKEND=helper is set).".into());
+    }
+    if std::env::var("GPUI_DISABLE_DIRECT_COMPOSITION").is_ok() {
+        return Some("Native browser unavailable: Windows DirectComposition is disabled (GPUI_DISABLE_DIRECT_COMPOSITION is set).".into());
+    }
+    if let Some(reason) = UNAVAILABLE_REASON.lock().unwrap().clone() {
+        return Some(reason);
+    }
+    if !HOST_READY.load(Relaxed) && webview2_com::find_runtime_dll().is_none() {
+        return Some("Native browser unavailable: Microsoft Edge WebView2 Runtime is not installed.".into());
+    }
+    None
 }
 
 pub(crate) fn has_visible_surfaces() -> bool {
@@ -361,17 +381,24 @@ pub(crate) fn attach_window(window: &Window, cx: &mut App) {
         return;
     }
     let Some(hwnd) = window_hwnd(window) else {
+        *UNAVAILABLE_REASON.lock().unwrap() =
+            Some("Native browser unavailable: could not attach WebView2 to this window.".into());
         return;
     };
     if webview2_com::find_runtime_dll().is_none() {
-        tracing::info!("Edge WebView2 Runtime not found; using helper browser backend");
+        tracing::info!("Edge WebView2 Runtime not found; native WebView2 browser unavailable");
+        *UNAVAILABLE_REASON.lock().unwrap() =
+            Some("Native browser unavailable: Microsoft Edge WebView2 Runtime is not installed.".into());
         return;
     }
     // Verify DirectComposition host exists for this HWND before enabling.
     if gpui_windows::CompositionSurface::new(hwnd).is_none() {
-        tracing::info!("DirectComposition unavailable for HWND; using helper browser backend");
+        tracing::info!("DirectComposition unavailable for HWND; native WebView2 browser unavailable");
+        *UNAVAILABLE_REASON.lock().unwrap() =
+            Some("Native browser unavailable: Windows DirectComposition is unavailable on this graphics driver or display.".into());
         return;
     }
+    *UNAVAILABLE_REASON.lock().unwrap() = None;
     HOST.with(|slot| {
         let mut slot = slot.borrow_mut();
         if let Some(host) = slot.as_mut() {

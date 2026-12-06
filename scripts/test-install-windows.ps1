@@ -31,6 +31,14 @@ try {
     Assert (-not (Test-Path -LiteralPath "$destination\browser-helper\old-file")) "Replacement kept obsolete helper files"
     Assert ((Get-ChildItem (Split-Path $destination)).Count -eq 1) "Replacement left temporary files"
 
+    # Native-only install (no bundled browser-helper) drops the old helper cleanly.
+    Set-Content -LiteralPath $binary -Value "native build"
+    Install-KavexAppFiles $binary $icon $destination
+    Assert ((Get-Content "$destination\kavex.exe") -eq "native build") "Native replacement lost the binary"
+    Assert (-not (Test-Path -LiteralPath "$destination\browser-helper")) "Native replacement kept obsolete browser-helper"
+    Set-Content -LiteralPath $binary -Value "new build"
+    Install-KavexAppFiles $binary $icon $destination $browser
+
     # Fail the promotion, then the rollback too, using real moves otherwise.
     function Rename-Item {
         param($LiteralPath, $NewName)

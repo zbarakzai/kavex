@@ -108,6 +108,8 @@ static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static CHECKING: AtomicBool = AtomicBool::new(false);
 static STATUS_GEN: AtomicU64 = AtomicU64::new(1);
+/// A Windows post-exit swap helper is already waiting for this process to exit.
+static DEFERRED_SWAP: AtomicBool = AtomicBool::new(false);
 
 fn bump_status() {
     STATUS_GEN.fetch_add(1, Ordering::Release);
@@ -459,6 +461,21 @@ fn startup_target<'a>(running: &str, staged: Option<&'a str>, relaunched: Option
     staged.filter(|version| newer(version, running))
 }
 
+/// How a restart-to-update request applied the staged build.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApplyOutcome {
+    /// The install folder has already been swapped; caller should relaunch and quit.
+    Swapped,
+    /// A detached helper is waiting for this process to exit, then will swap and relaunch.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    Deferred,
+}
+
+fn verified_ready(root: &Path) -> Option<String> {
+    let staged = staged_version(root)?;
+    (ready().as_deref() == Some(staged.as_str()) && newer(&staged, env!("CARGO_PKG_VERSION"))).then_some(staged)
+}
+
 /// Recover a staged hotfix even when the previous window never quit cleanly.
 /// The inherited expected version allows only one automatic relaunch.
 pub fn apply_on_startup() -> bool {
@@ -475,47 +492,188 @@ pub fn apply_on_startup() -> bool {
     let Some(root) = checks_app() else { return false };
     let staged = staged_version(&root);
     let Some(version) = startup_target(env!("CARGO_PKG_VERSION"), staged.as_deref(), expected.as_deref()) else { return false };
-    if !swap(&root) {
-        return false;
+    if swap(&root).is_ok() {
+        return relaunch_expected(Some(version));
     }
-    relaunch_expected(Some(version))
+    #[cfg(windows)]
+    if spawn_windows_post_exit_swap(&root, Some(version), true).is_ok() {
+        return true;
+    }
+    false
 }
 
-/// Puts the downloaded version in place of this one. The running app keeps
-/// its files open, so it can go on until it quits. True if it swapped.
-/// Windows lets a running program's folder be renamed, not deleted: the old
-/// one goes on the next start (`after_update`).
-pub fn apply() -> bool {
-    let Some(root) = root() else { return false };
-    let staged = staged_version(&root);
-    if ready().as_deref() != staged.as_deref() || !staged.as_deref().is_some_and(|version| newer(version, env!("CARGO_PKG_VERSION"))) {
-        return false;
+/// Applies a verified staged update for `app.update` ("Restart to update").
+/// Shuts down active browser helper processes synchronously first so Windows
+/// releases directory handles inside the install folder; if Windows still holds
+/// a handle while this process is alive, hands the swap + relaunch off to a
+/// post-exit helper that waits for this PID before moving folders.
+pub fn apply_for_restart() -> Result<ApplyOutcome, String> {
+    let Some(root) = root() else {
+        return Err("no update is ready yet".into());
+    };
+    if verified_ready(&root).is_none() {
+        return Err("no update is ready yet".into());
     }
-    swap(&root)
+    crate::browser::shutdown_sync(Duration::from_millis(1500));
+    match swap(&root) {
+        Ok(()) => Ok(ApplyOutcome::Swapped),
+        Err(swap_err) => {
+            #[cfg(windows)]
+            {
+                spawn_windows_post_exit_swap(&root, None, true)
+                    .map_err(|helper_err| format!("{swap_err}; {helper_err}"))?;
+                DEFERRED_SWAP.store(true, Ordering::Release);
+                *READY.lock().unwrap() = None;
+                Ok(ApplyOutcome::Deferred)
+            }
+            #[cfg(not(windows))]
+            {
+                Err(swap_err)
+            }
+        }
+    }
 }
 
-fn swap(root: &Path) -> bool {
+/// Applies a verified staged update during normal app quit without relaunching.
+pub fn apply_on_quit() {
+    if DEFERRED_SWAP.load(Ordering::Acquire) {
+        return;
+    }
+    let Some(root) = root() else { return };
+    if verified_ready(&root).is_none() {
+        return;
+    }
+    crate::browser::shutdown_sync(Duration::from_millis(1000));
+    if let Err(err) = swap(&root) {
+        #[cfg(windows)]
+        {
+            if let Err(helper_err) = spawn_windows_post_exit_swap(&root, None, false) {
+                tracing::warn!("update on quit: {err}; {helper_err}");
+            } else {
+                DEFERRED_SWAP.store(true, Ordering::Release);
+                *READY.lock().unwrap() = None;
+            }
+        }
+        #[cfg(not(windows))]
+        tracing::warn!("update on quit: {err}");
+    }
+}
+
+fn swap(root: &Path) -> Result<(), String> {
     let staged = beside(root, ".new");
-    let old = beside(root, ".old");
-    let _ = std::fs::remove_dir_all(&old);
+    let mut old = beside(root, ".old");
+    if old.exists() {
+        let _ = std::fs::remove_dir_all(&old);
+    }
+    if old.exists() {
+        // A leftover `.old` locked by an earlier process should not block newer updates.
+        old = beside(root, &format!(".old-{}", std::process::id()));
+        if old.exists() {
+            let _ = std::fs::remove_dir_all(&old);
+        }
+    }
     if let Err(e) = std::fs::rename(root, &old) {
         tracing::warn!("update: cannot move {} aside: {e}", root.display());
-        return false;
+        return Err(format!("cannot move {} aside: {e}", root.display()));
     }
     if let Err(e) = std::fs::rename(&staged, root) {
         tracing::warn!("update: cannot put the new version in place: {e}");
         if let Err(rollback) = std::fs::rename(&old, root) {
             tracing::error!("update: cannot restore the previous version: {rollback}");
         }
-        return false;
+        return Err(format!("cannot put the new version in place: {e}"));
     }
     let _ = std::fs::remove_file(beside(root, ".new.json"));
     *READY.lock().unwrap() = None;
     let _ = std::fs::write(marker(), "");
-    true
+    Ok(())
 }
 
-/// Opens the app again once this process has exited (after `apply`).
+/// Removes Windows' `\\?\` extended-length prefix from `canonicalize()` paths
+/// before handing them to PowerShell / `ShellExecute`.
+#[cfg(any(windows, test))]
+fn strip_windows_verbatim(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    }
+}
+
+#[cfg(any(windows, test))]
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// PowerShell script that waits for `pid` to exit (releasing every file and
+/// subdirectory handle under `root`), swaps `<root>.new` into `root` with
+/// rollback on failure, writes the `.updated` marker, and optionally relaunches.
+#[cfg(any(windows, test))]
+fn windows_swap_script(pid: u32, root: &Path, marker: &Path, relaunch: bool) -> String {
+    let root_clean = strip_windows_verbatim(root);
+    let root_trimmed = root_clean.trim_end_matches(['\\', '/']);
+    let root_s = ps_quote(root_trimmed);
+    let staged_s = ps_quote(&format!("{root_trimmed}.new"));
+    let old_s = ps_quote(&format!("{root_trimmed}.old"));
+    let receipt_s = ps_quote(&format!("{root_trimmed}.new.json"));
+    let marker_s = ps_quote(&strip_windows_verbatim(marker));
+    let exe_s = ps_quote(&format!(r"{root_trimmed}\kavex.exe"));
+    let relaunch_flag = if relaunch { "$true" } else { "$false" };
+    format!(
+        "$ErrorActionPreference = 'Stop'; \
+Wait-Process -Id {pid} -ErrorAction SilentlyContinue; \
+$root = {root_s}; $staged = {staged_s}; $old = {old_s}; $receipt = {receipt_s}; $marker = {marker_s}; $exe = {exe_s}; \
+for ($i = 0; $i -lt 50; $i++) {{ \
+  try {{ \
+    if (-not (Test-Path -LiteralPath $staged)) {{ break }} \
+    $backup = $old; \
+    if (Test-Path -LiteralPath $backup) {{ \
+      Remove-Item -LiteralPath $backup -Recurse -Force -ErrorAction SilentlyContinue \
+    }} \
+    if (Test-Path -LiteralPath $backup) {{ \
+      $backup = \"$old-$([guid]::NewGuid().ToString('N').Substring(0,8))\" \
+    }} \
+    if (Test-Path -LiteralPath $root) {{ [System.IO.Directory]::Move($root, $backup) }} \
+    try {{ [System.IO.Directory]::Move($staged, $root) }} catch {{ \
+      if ((Test-Path -LiteralPath $backup) -and -not (Test-Path -LiteralPath $root)) {{ \
+        [System.IO.Directory]::Move($backup, $root) \
+      }} \
+      throw \
+    }} \
+    Remove-Item -LiteralPath $receipt -Force -ErrorAction SilentlyContinue; \
+    $markerDir = Split-Path -Parent $marker; \
+    if ($markerDir) {{ New-Item -ItemType Directory -Path $markerDir -Force | Out-Null }} \
+    Set-Content -LiteralPath $marker -Value '' -NoNewline -ErrorAction SilentlyContinue; \
+    break \
+  }} catch {{ Start-Sleep -Milliseconds 150 }} \
+}}; \
+if ({relaunch_flag} -and (Test-Path -LiteralPath $exe)) {{ \
+  Start-Process -FilePath $exe -WorkingDirectory $env:USERPROFILE \
+}}"
+    )
+}
+
+#[cfg(windows)]
+fn spawn_windows_post_exit_swap(root: &Path, expected: Option<&str>, relaunch: bool) -> Result<(), String> {
+    let script = windows_swap_script(std::process::id(), root, &marker(), relaunch);
+    let mut command = crate::spawn::command("powershell");
+    if let Some(expected) = expected {
+        command.env("HERDR_APP_UPDATE_EXPECTED", expected);
+    }
+    command
+        .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("cannot start updater helper: {e}"))
+}
+
+/// Opens the app again once this process has exited (after `apply_for_restart`).
 pub fn relaunch() {
     relaunch_expected(None);
 }
@@ -523,8 +681,11 @@ pub fn relaunch() {
 #[cfg(windows)]
 fn relaunch_expected(expected: Option<&str>) -> bool {
     let Some(root) = root() else { return false };
-    let exe = exe_in(&root).to_string_lossy().replace('\'', "''");
-    let script = format!("Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Process '{exe}'", std::process::id());
+    let exe = ps_quote(&strip_windows_verbatim(&exe_in(&root)));
+    let script = format!(
+        "Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Process -FilePath {exe} -WorkingDirectory $env:USERPROFILE",
+        std::process::id()
+    );
     let mut command = crate::spawn::command("powershell");
     if let Some(expected) = expected {
         command.env("HERDR_APP_UPDATE_EXPECTED", expected);
@@ -581,9 +742,24 @@ fn relaunch_expected(expected: Option<&str>) -> bool {
     }
 }
 
-/// Left by `apply`: the next start brings the core up to date too.
+/// Left by `swap`: the next start brings the core up to date too.
 fn marker() -> PathBuf {
     crate::mods::app_dir().join(".updated")
+}
+
+/// Removes `<root>.old` and any fallback `<root>.old-*` directories left beside `root`.
+fn cleanup_old_installs(root: &Path) {
+    let _ = std::fs::remove_dir_all(beside(root, ".old"));
+    let Some(parent) = root.parent() else { return };
+    let mut prefix = root.file_name().unwrap_or_default().to_os_string();
+    prefix.push(".old-");
+    let prefix = prefix.to_string_lossy().into_owned();
+    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with(&prefix) {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
 }
 
 /// The first start after an app update brings the core to the latest release
@@ -606,7 +782,7 @@ pub fn after_update() {
         match result {
             Ok(now) => {
                 if let Some(root) = root() {
-                    let _ = std::fs::remove_dir_all(beside(&root, ".old"));
+                    cleanup_old_installs(&root);
                 }
                 tracing::info!("herdr-core is {now}");
                 core.version = Some(now.trim_start_matches("hc ").to_owned());
@@ -773,5 +949,96 @@ mod tests {
     #[test]
     fn sha256_is_hex() {
         assert_eq!(sha256(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    #[test]
+    fn windows_verbatim_paths_are_stripped_and_quoted_for_powershell() {
+        assert_eq!(strip_windows_verbatim(Path::new(r"\\?\C:\Users\Zaki\Programs\kavex")), r"C:\Users\Zaki\Programs\kavex");
+        assert_eq!(strip_windows_verbatim(Path::new(r"\\?\UNC\server\share\kavex")), r"\\server\share\kavex");
+        assert_eq!(strip_windows_verbatim(Path::new(r"C:\Users\O'Brien\kavex")), r"C:\Users\O'Brien\kavex");
+        let script = windows_swap_script(
+            4242,
+            Path::new(r"\\?\C:\Users\O'Brien\Programs\kavex"),
+            Path::new(r"\\?\C:\Users\O'Brien\.config\kavex\.updated"),
+            true,
+        );
+        assert!(script.contains("Wait-Process -Id 4242"));
+        assert!(script.contains(r"'C:\Users\O''Brien\Programs\kavex'"));
+        assert!(script.contains(r"'C:\Users\O''Brien\Programs\kavex.new'"));
+        assert!(script.contains(r"'C:\Users\O''Brien\Programs\kavex.new.json'"));
+        assert!(script.contains("$true -and (Test-Path -LiteralPath $exe)"));
+    }
+
+    #[test]
+    fn swap_reports_error_when_target_cannot_be_moved() {
+        let work = std::env::temp_dir().join(format!("kavex-swap-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let root = work.join("kavex");
+        let err = swap(&root).unwrap_err();
+        assert!(err.contains("cannot move"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn cleanup_old_installs_removes_old_and_fallback_backups() {
+        let work = std::env::temp_dir().join(format!("kavex-cleanup-old-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let root = work.join("kavex");
+        std::fs::create_dir_all(&root).unwrap();
+        let old = beside(&root, ".old");
+        let old_pid = beside(&root, ".old-12345");
+        let keep = work.join("kavex-other");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&old_pid).unwrap();
+        std::fs::create_dir_all(&keep).unwrap();
+        cleanup_old_installs(&root);
+        assert!(!old.exists());
+        assert!(!old_pid.exists());
+        assert!(root.exists());
+        assert!(keep.exists());
+        let _ = std::fs::remove_dir_all(&work);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_post_exit_swap_script_swaps_staged_folder_and_writes_marker() {
+        let work = std::env::temp_dir().join(format!("kavex-ps-swap-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&work);
+        let root = work.join("kavex");
+        let staged = beside(&root, ".new");
+        let receipt = beside(&root, ".new.json");
+        let old = beside(&root, ".old");
+        let marker = work.join("home").join(".updated");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(root.join("version.txt"), "0.9.1").unwrap();
+        std::fs::write(staged.join("version.txt"), "0.9.2").unwrap();
+        std::fs::write(&receipt, r#"{"version":"0.9.2"}"#).unwrap();
+
+        // Spawn a short-lived process so Wait-Process exercises real waiting.
+        let mut child = crate::spawn::command("cmd")
+            .args(["/C", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let pid = child.id();
+        let script = windows_swap_script(pid, &root, &marker, false);
+        let status = crate::spawn::command("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .unwrap();
+        let _ = child.wait();
+        assert!(status.success(), "PowerShell swap helper exited {status}");
+        assert_eq!(std::fs::read_to_string(root.join("version.txt")).unwrap(), "0.9.2");
+        assert!(!staged.exists());
+        assert!(!receipt.exists());
+        assert!(marker.is_file());
+        assert_eq!(std::fs::read_to_string(old.join("version.txt")).unwrap(), "0.9.1");
+        let _ = std::fs::remove_dir_all(&work);
     }
 }

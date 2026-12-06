@@ -1,7 +1,9 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
+import * as herdr from "herdr";
 import { BrowserSurface, browserActivate, browserRelease, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, terminals, panes, focused, spaces, window, layout, props, shared, run, theme, notify } from "herdr";
 import { addressFor, cleanText, eligibleRecipients, errorHint, evidenceRect, filingScreenshot, makePin, makeRegionPin, MAX_PINS, noteMessage, withFilingScreenshot } from "./state.js";
+import { describeRuntimeError } from "./runtime-setup.js";
 import { noteAnchor } from "./note-anchor.js";
 import { insertChip, readComment, removeChip, seedComment } from "./note-runs.js";
 import { submitBrowserNotes } from "./delivery.js";
@@ -32,8 +34,6 @@ const chipWidth = label => Math.min(120, Math.max(24, 14 + [...label].length * 6
 const NOTE_WIDTH = 380, NOTE_CONTROLS = 138, NOTE_CHAR = 6.6, NOTE_ROWS = 4;
 // The comment's line, and the buttons beside it: one line sits on their center line.
 const NOTE_LINE = 20, NOTE_BUTTON = 28;
-// Helper failures arrive as page errors. They get the setup row, not "Couldn't open this page".
-const helperError = error => /^(?:cannot start )?browser (?:helper|needs|dependencies)/i.test(error ?? "");
 const NOTE_CONTEXT = "KavexBrowserNote";
 const SEND_NOTE = "kavex-browser-send-note";
 const tokenKey = (tokens) => tokens.map(span => span.token.id).join("\0");
@@ -235,6 +235,7 @@ export default class Browser extends View {
     this.region = false;
     this.addressFocused = false;
     this.pinId = 0;
+    this.setupCopied = null;
     this.addressInput = InputState.new({ value: this.tab.address, placeholder: "Type a URL" });
     this.addressInput.on("change", (_e, cx) => {
       this.tab.address = this.addressInput.value();
@@ -2137,14 +2138,103 @@ export default class Browser extends View {
             .child(entry.text))))));
   }
 
-  // Couldn't open the page: why, the error itself, and Try again. A helper failure says what to set
-  // up instead.
+  copySetupText(key, value, cx) {
+    cx.write_to_clipboard(value);
+    this.setupCopied = key;
+    cx.notify();
+    cx.timer.after(1800, cx => {
+      if (this.setupCopied === key) {
+        this.setupCopied = null;
+        cx.notify();
+      }
+    });
+  }
+
+  openSetupLink(url, cx) {
+    if (!/^https:\/\//i.test(url)) return;
+    const platform = window()?.platform ?? "windows";
+    const [cmd, args] = platform === "windows"
+      ? ["rundll32.exe", ["url.dll,FileProtocolHandler", url]]
+      : platform === "macos"
+        ? ["open", [url]]
+        : ["xdg-open", [url]];
+    if (typeof herdr.exec !== "function") {
+      this.copySetupText("link", url, cx);
+      return;
+    }
+    cx.spawn(async cx => {
+      try {
+        const res = await herdr.exec(cmd, args);
+        if (res && res.code !== 0) this.copySetupText("link", url, cx);
+      } catch {
+        this.copySetupText("link", url, cx);
+      }
+    });
+  }
+
+  // Missing native runtime / setup guidance card drawn in Kavex's design tokens.
+  runtimeSetupCard(k, setup) {
+    const copiedCmd = this.setupCopied === "command";
+    const copiedDetail = this.setupCopied === "detail";
+    const copiedLink = this.setupCopied === "link";
+    return v_flex().id("browser-runtime-setup").size_full().min_h(0).overflow_y_scrollbar().px(22).py(24)
+      .child(h_flex().w_full().justify_center()
+        .child(v_flex().id("browser-runtime-card").w_full().max_w(480).p(18).gap(14)
+          .rounded(16).bg(k.card).border_1().border_color(k.card_border)
+          .child(h_flex().w_full().gap(12).items_start()
+            .child(h_flex().size(36).flex_none().items_center().justify_center().rounded(12)
+              .bg(k.status.blocked.bg).text_color(k.status.blocked.fg)
+              .child(icon(kx("warn"))))
+            .child(v_flex().flex_1().min_w(0).gap(4)
+              .child(h_flex().gap(6).items_center()
+                .child(h_flex().h(18).px(7).gap(5).flex_none().items_center().rounded(9)
+                  .bg(k.status.blocked.bg).text_color(k.status.blocked.fg)
+                  .font_family(MONO).text_size(10).font_medium()
+                  .child(div().size(5).flex_none().rounded(3).bg(k.status.blocked.dot))
+                  .child(setup.badge)))
+              .child(div().text_size(15).font_semibold().text_color(k.foreground).child(setup.title))
+              .child(div().text_size(12.5).line_height("18px").text_color(k.text_secondary).child(setup.summary))))
+          .when(Boolean(setup.missing), el => el.child(h_flex().w_full().px(12).py(9).gap(10).items_center().rounded(10).bg(k.well)
+            .child(div().flex_none().text_size(12).text_color(k.muted).child("Missing"))
+            .child(div().flex_1().min_w(0).truncate().font_family(MONO).text_size(12).font_medium().text_color(k.foreground)
+              .tooltip(setup.missing).child(setup.missing))))
+          .child(v_flex().w_full().p(12).gap(10).rounded(12).bg(k.well)
+            .child(div().text_size(12).font_semibold().text_color(k.label).child("How to add it"))
+            .child(v_flex().w_full().gap(7).children(setup.steps.map((step, i) =>
+              h_flex().w_full().gap(8).items_start()
+                .child(h_flex().size(18).mt(1).flex_none().items_center().justify_center().rounded(6)
+                  .bg(k.accent_text_soft).text_color(k.accent_text)
+                  .font_family(MONO).font_semibold().text_size(10.5).child(String(i + 1)))
+                .child(div().flex_1().min_w(0).text_size(12.5).line_height("18px").text_color(k.text_secondary).child(step)))))
+            .when(Boolean(setup.command), el => el.child(v_flex().w_full().gap(5)
+              .when(Boolean(setup.commandLabel), box => box.child(div().text_size(11.5).text_color(k.muted).child(setup.commandLabel)))
+              .child(h_flex().w_full().pl(10).pr(6).py(7).gap(8).items_center().rounded(9)
+                .bg(k.panel).border_1().border_color(k.border)
+                .child(div().flex_1().min_w(0).font_family(MONO).text_size(11.5).line_height("17px")
+                  .text_color(k.foreground).child(setup.command))
+                .child(textButton(k, "browser-setup-copy", copiedCmd ? "Copied" : "Copy",
+                  cx => this.copySetupText("command", setup.command, cx),
+                  { kind: "secondary", path: copiedCmd ? kx("check") : undefined })))))
+            .when(Boolean(setup.altNote), el => el.child(div().text_size(11.5).line_height("17px").text_color(k.muted).child(setup.altNote))))
+          .child(h_flex().w_full().gap(8).items_center().flex_wrap()
+            .child(textButton(k, "browser-retry", "Try again", cx => this.retry(cx), { kind: "primary", large: true }))
+            .when(Boolean(setup.downloadUrl), row => row.child(textButton(k, "browser-setup-download",
+              copiedLink ? "Link copied" : (setup.downloadLabel ?? "Download"),
+              cx => this.openSetupLink(setup.downloadUrl, cx),
+              { kind: "secondary", large: true, path: copiedLink ? kx("check") : undefined })))
+            .child(textButton(k, "browser-setup-copy-error", copiedDetail ? "Copied details" : "Copy details",
+              cx => this.copySetupText("detail", setup.detail, cx),
+              { kind: "ghost", large: true, path: copiedDetail ? kx("check") : undefined })))
+          .child(div().w_full().pt(8).border_t_1().border_color(k.border)
+            .font_family(MONO).text_size(11).line_height("16px").text_color(k.muted).child(setup.detail))));
+  }
+
+  // Couldn't open the page: why, the error itself, and Try again. A missing native runtime or
+  // helper failure gets a guided setup card in Kavex's design tokens.
   pageError(k, error) {
+    const setup = describeRuntimeError(error, window()?.platform ?? "windows");
+    if (setup) return this.runtimeSetupCard(k, setup);
     const retry = h_flex().child(textButton(k, "browser-retry", "Try again", cx => this.retry(cx), { kind: "primary", large: true }));
-    if (helperError(error)) return v_flex().gap(12).pt(26).px(22).pb(30)
-      .child(h_flex().gap(10).px(12).py(10).items_center().rounded(10).bg(k.status.failed.bg).text_color(k.failed_text)
-        .child(icon(kx("warn"))).child(div().flex_1().min_w(0).child(error)))
-      .child(retry);
     const hint = errorHint(error);
     return v_flex().gap(8).pt(26).px(22).pb(30)
       .child(div().text_size(15).font_semibold().child("Couldn't open this page"))

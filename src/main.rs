@@ -233,7 +233,7 @@ fn main() {
                 }
                 mods::finish_shared();
                 telemetry::quit();
-                update::apply();
+                update::apply_on_quit();
                 async {}
             })
             .detach();

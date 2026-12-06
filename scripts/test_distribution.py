@@ -254,16 +254,16 @@ printf 'dev PATH added' >> "$3"''')
             destination.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(ROOT / path, destination)
         sign = checkout / "scripts/mac-sign"
-        sign.write_text('#!/bin/sh\ntest -f "$1/Contents/Resources/browser-helper/main.mjs"\n')
+        sign.write_text('#!/bin/sh\ntest ! -e "$1/Contents/Resources/browser-helper"\n')
         sign.chmod(0o755)
         provision = checkout / "scripts/provision-browser"
         provision.write_text('''#!/bin/sh
 set -eu
-mkdir -p "$1/browsers/chromium_headless_shell-42"
-printf '%s' "$2" > "$1/main.mjs"
-runtime=node
-[ "$2" != windows-x86_64 ] || runtime=node.exe
-touch "$1/$runtime" "$1/browsers/chromium_headless_shell-42/LICENSE.headless_shell"
+[ "$1" = --cef-only ] || { echo "expected --cef-only, got $*" >&2; exit 97; }
+mkdir -p "$2/locales"
+printf '%s' "$3" > "$2/libcef.so"
+printf 'cef-license' > "$2/LICENSE.txt"
+printf 'en-us' > "$2/locales/en-US.pak"
 ''')
         provision.chmod(0o755)
         release = checkout / "target/release"
@@ -280,16 +280,21 @@ touch "$1/$runtime" "$1/browsers/chromium_headless_shell-42/LICENSE.headless_she
                 result = self.run_script(checkout / "scripts/package", os_name, arch)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 with tarfile.open(checkout / f"dist/kavex-{target}.tar.gz") as archive:
+                    names = set(archive.getnames())
                     for name in ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES"):
                         self.assertEqual(
                             archive.extractfile(f"{prefix}/{name}").read(),
                             (ROOT / name).read_bytes(),
                         )
-                    helper = f"{prefix}/browser-helper"
-                    self.assertEqual(archive.extractfile(f"{helper}/main.mjs").read(), target.encode())
-                    runtime = "node.exe" if target.startswith("windows") else "node"
-                    self.assertTrue(archive.getmember(f"{helper}/{runtime}").isfile())
-                    self.assertTrue(archive.getmember(f"{helper}/browsers/chromium_headless_shell-42/LICENSE.headless_shell").isfile())
+                    self.assertFalse(
+                        any("browser-helper" in member for member in names),
+                        f"{target} archive unexpectedly bundled browser-helper",
+                    )
+                    if target.startswith("linux-"):
+                        self.assertEqual(archive.extractfile(f"{prefix}/cef/libcef.so").read(), target.encode())
+                        self.assertTrue(archive.getmember(f"{prefix}/cef/LICENSE.txt").isfile())
+                    else:
+                        self.assertFalse(any("/cef/" in member for member in names))
         self.stub("cargo", 'echo "unexpected build" >&2; exit 97')
         for name in ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES"):
             notice = checkout / name
@@ -327,6 +332,22 @@ exit 97''')
                                 cwd=ROOT, env=env, capture_output=True, text=True)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("Node checksum mismatch", result.stderr)
+        self.assertNotIn("extracted an unverified archive", result.stderr)
+        self.assertFalse(destination.exists())
+
+    def test_cef_only_bootstrap_refuses_a_corrupt_cef_archive(self):
+        self.stub("curl", '''while [ "$#" -gt 1 ]; do
+  if [ "$1" = -o ]; then printf damaged > "$2"; exit 0; fi
+  shift
+done
+exit 97''')
+        self.stub("tar", 'echo "extracted an unverified archive" >&2; exit 97')
+        env = dict(os.environ, PATH=f"{self.bin}:{os.environ['PATH']}", TEST_OS="Linux", TEST_ARCH="x86_64")
+        destination = self.bin / "cef"
+        result = subprocess.run(["bash", str(ROOT / "scripts/provision-browser"), "--cef-only", str(destination)],
+                                cwd=ROOT, env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("CEF checksum mismatch", result.stderr)
         self.assertNotIn("extracted an unverified archive", result.stderr)
         self.assertFalse(destination.exists())
 

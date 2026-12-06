@@ -1,5 +1,5 @@
 # Builds this checkout and installs it for the current Windows user.
-function Install-KavexAppFiles($Binary, $Icon, $Destination, $BrowserHelper) {
+function Install-KavexAppFiles($Binary, $Icon, $Destination, $BrowserHelper = $null) {
     $ErrorActionPreference = "Stop"
     $Destination = [IO.Path]::GetFullPath($Destination)
     $stage = "$Destination.install-$([guid]::NewGuid().ToString('N'))"
@@ -9,7 +9,9 @@ function Install-KavexAppFiles($Binary, $Icon, $Destination, $BrowserHelper) {
         New-Item -ItemType Directory -Path $stage -Force | Out-Null
         Copy-Item -LiteralPath $Binary -Destination "$stage\kavex.exe"
         Copy-Item -LiteralPath $Icon -Destination "$stage\kavex.svg"
-        Copy-Item -LiteralPath $BrowserHelper -Destination "$stage\browser-helper" -Recurse
+        if ($BrowserHelper) {
+            Copy-Item -LiteralPath $BrowserHelper -Destination "$stage\browser-helper" -Recurse
+        }
         # Renaming the folder leaves an already running app alive.
         if (Test-Path -LiteralPath $Destination) {
             Rename-Item -LiteralPath $Destination -NewName (Split-Path $backup -Leaf)
@@ -48,10 +50,8 @@ Push-Location "$PSScriptRoot\.."
 try {
     cargo build --release --locked --target-dir target
     if ($LASTEXITCODE) { throw "Kavex build failed (exit $LASTEXITCODE)." }
-    $browser = Join-Path (Get-Location).Path "target\release\browser-helper"
-    & "$PSScriptRoot\provision-browser.ps1" -Destination $browser
     $dir = Join-Path $env:LOCALAPPDATA "Programs\kavex"
-    Install-KavexAppFiles "target\release\kavex.exe" "assets\icons\kavex-ui-icon-clean.svg" $dir $browser
+    Install-KavexAppFiles "target\release\kavex.exe" "assets\icons\kavex-ui-icon-clean.svg" $dir
 } finally {
     Pop-Location
 }
