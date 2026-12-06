@@ -113,6 +113,11 @@ fn rule(row: &[Cell]) -> Option<(usize, usize)> {
     (ruled && to - from >= 8 && 2 * (to - from) >= row.len()).then_some((from, to))
 }
 
+fn has_input_marker(row: &[Cell]) -> bool {
+    row.iter().find(|c| !c.text.trim().is_empty())
+        .is_some_and(|c| matches!(c.text.as_str(), ">" | "❯" | "›"))
+}
+
 /// Agents that put their input between two rules (Claude Code, Antigravity) get the bar the
 /// others paint. Antigravity can draw another ruled section for a running command below its input.
 /// `kept`: last frame's rows as read and as drawn, so a row that didn't change stays the same `Rc`.
@@ -124,8 +129,7 @@ fn bar_between_rules(rows: &mut [Rc<Vec<Cell>>], color: Rgb, fg: Rgb, cursor_y: 
         bottom - top >= 2 && left.abs_diff(lo) <= 1 && right.abs_diff(hi) <= 1
     }).max_by_key(|pair| {
         let (top, bottom) = (pair[0].0, pair[1].0);
-        let prompt = rows[top + 1].iter().find(|c| !c.text.trim().is_empty())
-            .is_some_and(|c| matches!(c.text.as_str(), ">" | "❯"));
+        let prompt = has_input_marker(&rows[top + 1]);
         // Prefer the live prompt. With the cursor hidden, its marker still distinguishes
         // the input from the status below. Ties keep the lowest matching pair.
         (prompt, cursor_y.is_some_and(|y| top < y && y < bottom))
@@ -345,6 +349,61 @@ pub struct Frame {
     /// own): where input methods put their candidate window.
     pub cursor_cell: Option<(u16, u16)>,
     pub bg: Rgb,
+}
+
+/// The live input and status rows that stay in place while the history above moves.
+struct AgentInput {
+    top: usize,
+    rows: Vec<Rc<Vec<Cell>>>,
+    wraps: Vec<bool>,
+    cursor: Option<Cursor>,
+    cursor_cell: Option<(u16, u16)>,
+}
+
+impl AgentInput {
+    fn from_live(mut frame: Frame, top_rule: Option<&Rc<Vec<Cell>>>) -> Option<Self> {
+        let (_, y) = frame.cursor_cell?;
+        let y = usize::from(y);
+        // Leave room to read history, even when the agent opens a tall editor.
+        let first = frame.rows.len().div_ceil(2);
+        let has_bar = |row: usize| frame.rows[row].iter().any(|cell| cell.bar);
+        let top = if (first..frame.rows.len()).contains(&y) && (has_bar(y) || frame.cursor.is_some()) {
+            let in_bar = has_bar(y);
+            (first..y).rev()
+                .take_while(|&row| (in_bar && has_bar(row)) || frame.wraps[row])
+                .last()
+                .unwrap_or(y)
+        } else {
+            // Some agents paint their own cursor and park the terminal's elsewhere.
+            // A marked prompt between rules still identifies their input.
+            let top_rule = top_rule?;
+            let top = frame.rows.iter().enumerate().skip(first)
+                .find(|(_, row)| Rc::ptr_eq(row, top_rule))?.0;
+            if !has_input_marker(frame.rows.get(top + 1)?) {
+                return None;
+            }
+            top
+        };
+        Some(Self {
+            top,
+            rows: frame.rows.split_off(top),
+            wraps: frame.wraps.split_off(top),
+            cursor: frame.cursor.filter(|c| usize::from(c.y) >= top),
+            cursor_cell: frame.cursor_cell.filter(|&(_, row)| usize::from(row) >= top),
+        })
+    }
+
+    fn pin(&self, frame: &mut Frame) {
+        // A synchronized resize can leave the previous frame in view for a moment.
+        if frame.rows.len() != self.top + self.rows.len() {
+            return;
+        }
+        frame.rows[self.top..].clone_from_slice(&self.rows);
+        frame.wraps[self.top..].copy_from_slice(&self.wraps);
+        frame.wraps[self.top - 1] = false;
+        frame.cursor = self.cursor;
+        frame.cursor_cell = self.cursor_cell;
+    }
 }
 
 /// Holds what the terminal's callbacks write into; boxed so its address is stable.
@@ -716,6 +775,8 @@ pub struct Vt {
     /// one that isn't dirty is the same row and isn't read again.
     seen: HashMap<[u64; 2], CachedRow>,
     agent: bool,
+    agent_input: Option<AgentInput>,
+    agent_input_dirty: bool,
     /// The rows an agent's ruled input took last frame, as read and as drawn (`bar_between_rules`).
     ruled: Vec<(Rc<Vec<Cell>>, Rc<Vec<Cell>>)>,
     /// The width and colors they were read with: a change reads every row.
@@ -864,6 +925,8 @@ impl Vt {
                 drawn: Default::default(),
                 seen: HashMap::new(),
                 agent: false,
+                agent_input: None,
+                agent_input_dirty: true,
                 seen_with: (0, 0),
                 ruled: Vec::new(),
                 placements_cache: RefCell::new(None),
@@ -874,11 +937,13 @@ impl Vt {
         }
     }
 
-    /// An agent runs here, so its gray bars take the theme's color.
+    /// An agent runs here, so we can theme and pin its input.
     pub fn set_agent(&mut self, agent: bool) {
         if self.agent != agent {
             self.agent = agent;
             self.seen.clear();
+            self.agent_input = None;
+            self.agent_input_dirty = true;
         }
     }
 
@@ -889,6 +954,7 @@ impl Vt {
             self.apply_theme();
             // Rows carry the theme's own colors too (the selection's).
             self.seen.clear();
+            self.agent_input_dirty = true;
         }
     }
 
@@ -1094,10 +1160,11 @@ impl Vt {
     /// Feeds one mouse step of a selection gesture (cell + pixel position in the grid).
     /// Applies the resulting selection; a plain click clears it.
     pub fn select(&mut self, step: Select, col: u16, row: u16, x: f32, y: f32, cell_w: f32, height: f32) {
+        let last_row = self.history_rows().saturating_sub(1);
         unsafe {
             let mut r = GhosttyGridRef { size: std::mem::size_of::<GhosttyGridRef>(), ..Default::default() };
             let mut p = GhosttyPoint { tag: GHOSTTY_POINT_TAG_VIEWPORT, ..Default::default() };
-            p.value.coordinate = GhosttyPointCoordinate { x: col.min(self.cols.saturating_sub(1)), y: row.min(self.rows.saturating_sub(1)) as u32 };
+            p.value.coordinate = GhosttyPointCoordinate { x: col.min(self.cols.saturating_sub(1)), y: row.min(last_row) as u32 };
             if ghostty_terminal_grid_ref(self.term, p, &mut r) != GHOSTTY_SUCCESS {
                 return;
             }
@@ -1175,7 +1242,8 @@ impl Vt {
     /// URL or path in the text. Follows lines the terminal wrapped, also into
     /// rows scrolled out of view.
     pub fn link_at(&self, col: u16, row: u16, find: impl FnOnce(&str, usize) -> Option<std::ops::Range<usize>>) -> Option<LinkHit> {
-        if col >= self.cols || row >= self.rows {
+        let history_rows = self.history_rows();
+        if col >= self.cols || row >= history_rows {
             return None;
         }
         // Screen rows count from the top of the scrollback; the viewport starts at `top`.
@@ -1261,7 +1329,7 @@ impl Vt {
         };
         let mut spans = Spans::new();
         for s in chosen {
-            let Some(vy) = s.y.checked_sub(top).filter(|vy| *vy < self.rows as u32) else { continue };
+            let Some(vy) = s.y.checked_sub(top).filter(|vy| *vy < u32::from(history_rows)) else { continue };
             let end = s.x + s.width - 1;
             match spans.last_mut() {
                 Some(last) if last.0 == vy as u16 => last.2 = end,
@@ -1277,6 +1345,7 @@ impl Vt {
 
     pub fn write(&mut self, bytes: &[u8]) {
         self.placements_cache.get_mut().take();
+        self.agent_input_dirty = true;
         self.win32.watch(bytes);
         unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) };
     }
@@ -1294,6 +1363,8 @@ impl Vt {
             return;
         }
         self.placements_cache.get_mut().take();
+        self.agent_input = None;
+        self.agent_input_dirty = true;
         self.cols = cols;
         self.rows = rows;
         unsafe { ghostty_terminal_resize(self.term, cols, rows, cell_w.max(1), cell_h.max(1)) };
@@ -1353,6 +1424,41 @@ impl Vt {
         unsafe { ghostty_terminal_scroll_viewport(self.term, s) };
     }
 
+    fn in_agent_history(&self) -> bool {
+        self.agent && !self.get_bool(GHOSTTY_TERMINAL_DATA_VIEWPORT_ACTIVE) && !self.alt_screen()
+    }
+
+    /// The rows that are still backed by the scrollback viewport, above the pinned input.
+    pub fn history_rows(&self) -> u16 {
+        self.agent_input.as_ref().filter(|_| self.in_agent_history())
+            .map_or(self.rows, |input| input.top as u16)
+    }
+
+    /// Keep reading history while editing a pinned draft. With no pinned draft,
+    /// or when submitting it, input returns the viewport to the live screen.
+    pub fn before_input(&mut self, follow_latest: bool) {
+        if follow_latest || self.history_rows() == self.rows {
+            self.scroll_to_bottom();
+        }
+    }
+
+    fn capture_agent_input(&mut self) {
+        let mut scrollbar = GhosttyTerminalScrollbar::default();
+        let result = unsafe { ghostty_terminal_get(self.term, GHOSTTY_TERMINAL_DATA_SCROLLBAR, (&mut scrollbar as *mut GhosttyTerminalScrollbar).cast()) };
+        if result != GHOSTTY_SUCCESS {
+            return;
+        }
+        // Read with the normal cell renderer, then restore the exact history position.
+        // A scroll gesture can reuse this snapshot until the agent redraws its prompt.
+        self.scroll_to_bottom();
+        let live = self.viewport_frame();
+        self.agent_input = AgentInput::from_live(live, self.ruled.first().map(|(_, row)| row));
+        self.agent_input_dirty = false;
+        let mut restore = GhosttyTerminalScrollViewport { tag: GHOSTTY_SCROLL_VIEWPORT_ROW, ..Default::default() };
+        restore.value.row = scrollbar.offset as usize;
+        unsafe { ghostty_terminal_scroll_viewport(self.term, restore) };
+    }
+
     /// Wraps pasted text the way the program asked (bracketed paste or not).
     pub fn paste_bytes(&self, text: &str) -> Vec<u8> {
         if self.mode(BRACKETED_PASTE) {
@@ -1366,7 +1472,7 @@ impl Vt {
     /// Whether output since the last frame changed what's on screen: a title,
     /// or a cursor parked where it was, needs no frame.
     pub fn shows_change(&mut self) -> bool {
-        if self.shared.held_since.is_some() {
+        if self.shared.held_since.is_some() || (self.agent_input_dirty && self.in_agent_history()) {
             return true;
         }
         unsafe {
@@ -1404,14 +1510,26 @@ impl Vt {
 
     /// Updates the render state (respecting synchronized output) and reads one frame.
     pub fn frame(&mut self) -> Frame {
+        if let Some(since) = self.shared.held_since
+            && since.elapsed() > MAX_HOLD
+        {
+            let cfg = GhosttyTerminalModeConfig { mode: SYNC_OUTPUT, value: false };
+            unsafe { ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_MODE, (&cfg as *const GhosttyTerminalModeConfig).cast()) };
+            self.shared.held_since = None;
+        }
+        let in_history = self.in_agent_history();
+        if in_history && self.agent_input_dirty && self.shared.held_since.is_none() {
+            self.capture_agent_input();
+        }
+        let mut frame = self.viewport_frame();
+        if in_history && let Some(input) = &self.agent_input {
+            input.pin(&mut frame);
+        }
+        frame
+    }
+
+    fn viewport_frame(&mut self) -> Frame {
         unsafe {
-            if let Some(since) = self.shared.held_since
-                && since.elapsed() > MAX_HOLD
-            {
-                let cfg = GhosttyTerminalModeConfig { mode: SYNC_OUTPUT, value: false };
-                ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_MODE, &cfg as *const _ as *const c_void);
-                self.shared.held_since = None;
-            }
             let state = self.shared.state;
             if self.shared.held_since.is_none() {
                 ghostty_render_state_update(state, self.term);
@@ -1976,6 +2094,70 @@ mod tests {
             assert!(frame.rows[y].iter().all(|c| c.bar && c.bg == Some(card)), "colored cells drawn as a rounded surface");
         }
         assert!(frame.rows[1].iter().all(|c| !c.bar));
+    }
+
+    #[test]
+    fn agent_scrollback_moves_history_without_moving_the_live_input() {
+        let rule = "─".repeat(24);
+        let formats = [
+            format!("{rule}\r\n> draft\r\n{rule}\r\nstatus\x1b[6;8H\x1b[?25l"),
+            "\x1b[48;2;43;43;43m› draft\x1b[0m\r\nstatus\x1b[7;8H".to_owned(),
+            "❯ draft\r\nstatus\x1b[7;8H".to_owned(),
+        ];
+        let text = |frame: &Frame, y: usize| -> String {
+            frame.rows[y].iter().map(|c| c.text.as_str()).collect()
+        };
+        for input in formats {
+            let mut vt = Vt::new(24, 8);
+            vt.set_agent(true);
+            for line in 0..20 {
+                vt.write(format!("history {line}\r\n").as_bytes());
+            }
+            vt.write(input.as_bytes());
+            let live = vt.frame();
+            let (_, y) = live.cursor_cell.unwrap();
+            let y = usize::from(y);
+            assert!(text(&live, y).contains("draft"));
+
+            vt.scroll_viewport(-6);
+            let history = vt.frame();
+            assert!(text(&history, 0).starts_with("history"));
+            assert_ne!(text(&history, 0), text(&live, 0));
+            assert_eq!(text(&history, y), text(&live, y), "live input stays in place");
+            assert_eq!(history.cursor_cell, live.cursor_cell);
+
+            vt.before_input(false);
+            vt.write(b" edited");
+            assert!(vt.shows_change());
+            let edited = vt.frame();
+            assert_eq!(text(&history, 0), text(&edited, 0), "editing doesn't move history");
+            assert!(text(&edited, y).contains("draft edited"), "the pinned input is still live");
+
+            vt.scroll_viewport(-2);
+            let older = vt.frame();
+            assert_ne!(text(&older, 0), text(&edited, 0));
+            assert_eq!(text(&older, y), text(&edited, y));
+
+            vt.before_input(true);
+            let latest = vt.frame();
+            assert_eq!(text(&latest, 0), text(&live, 0));
+            assert_eq!(text(&latest, y), text(&edited, y));
+        }
+    }
+
+    #[test]
+    fn a_ruled_prompt_with_a_software_cursor_stays_visible() {
+        let mut vt = Vt::new(24, 8);
+        vt.set_agent(true);
+        for _ in 0..20 {
+            vt.write(b"previous output\r\n");
+        }
+        let rule = "─".repeat(24);
+        vt.write(format!("{rule}\r\n> draft\x1b[7m \x1b[0m\r\n{rule}\r\nstatus\x1b[1;1H\x1b[?25l").as_bytes());
+        vt.scroll_viewport(-6);
+        let frame = vt.frame();
+        let text: String = frame.rows[5].iter().map(|cell| cell.text.as_str()).collect();
+        assert!(text.contains("> draft"), "the software cursor's input stays visible");
     }
 
     #[test]

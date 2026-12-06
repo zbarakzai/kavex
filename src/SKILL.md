@@ -6,6 +6,10 @@ what the person sees. For starting, reading, messaging, waiting on or cleaning
 up agents and programs, read `hc --skill` and use hc.
 Your terminal address is `$HC_TERMINAL_ID`; it is not a pane ID.
 
+In inline agent terminals, people can scroll through earlier output while
+editing the live input. Enter returns to the latest output. Full-screen
+agent views handle their own scrolling.
+
 ## Inspect before acting
 
 ```sh

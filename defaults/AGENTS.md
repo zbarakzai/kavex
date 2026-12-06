@@ -733,6 +733,9 @@ layout's look and a block can differ:
   `card` as one rounded bar, whichever way the agent draws them: a gray fill
   (Codex) or a rule above and below (Claude Code, Antigravity). Override
   `card` to change the bar.
+- In inline agent terminals, Kavex keeps recognized input below the scrollback
+  so you can edit while reading earlier output. Enter returns to the latest
+  output. Full-screen agent views handle their own scrolling.
 - `themes/kavex.json` and `themes/kavex-light.json` hold the halves:
   `{ "background", "foreground", "selection", "cursor"?, "ansi": [16 colors], "colors"?: {...} }`,
   all `#rrggbb`; `selection` is selected text in terminals (text fields show
