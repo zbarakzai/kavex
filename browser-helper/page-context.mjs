@@ -1541,11 +1541,68 @@ export class PageContext {
   }
 
   async clipboard({ action, text = '' }) {
-    if (!['copy', 'cut', 'paste'].includes(action)) throw new Error('A valid browser clipboard action is required.')
+    if (!['copy', 'cut', 'paste', 'selectAll'].includes(action)) throw new Error('A valid browser clipboard action is required.')
     if (typeof text !== 'string' || text.length > 256_000) throw new Error('Browser clipboard text is too large.')
     if (this.#inspecting) return { text: '' }
     if (this.#stream?.capturing) this.#stream.dirty = true
     this.#lastInputAt = performance.now()
+    if (action === 'selectAll') {
+      const selected = await this.#page.evaluate(() => {
+        let doc = document
+        let win = window
+        let el = doc.activeElement
+        while (el) {
+          if (el.shadowRoot?.activeElement) { el = el.shadowRoot.activeElement; continue }
+          if (el.tagName === 'IFRAME') {
+            try {
+              if (el.contentDocument?.activeElement) {
+                doc = el.contentDocument
+                win = el.contentWindow || win
+                el = doc.activeElement
+                continue
+              }
+            } catch {}
+          }
+          break
+        }
+        if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+          if (typeof el.select === 'function') {
+            try { el.select(); return true } catch {}
+          }
+          if (typeof el.setSelectionRange === 'function') {
+            try {
+              el.setSelectionRange(0, String(el.value || '').length)
+              return true
+            } catch {}
+          }
+        }
+        if (el?.isContentEditable) {
+          try {
+            const sel = win.getSelection?.()
+            if (sel) {
+              const range = doc.createRange()
+              range.selectNodeContents(el)
+              sel.removeAllRanges()
+              sel.addRange(range)
+              return true
+            }
+          } catch {}
+        }
+        try { if (doc.execCommand('selectAll')) return true } catch {}
+        try {
+          const sel = win.getSelection?.()
+          if (sel && doc.body) {
+            const range = doc.createRange()
+            range.selectNodeContents(doc.body)
+            sel.removeAllRanges()
+            sel.addRange(range)
+            return true
+          }
+        } catch {}
+        return false
+      }).catch(() => false)
+      return { ok: Boolean(selected) }
+    }
     if (action === 'paste') {
       if (!text) return { text: '' }
       const handled = await this.#page.evaluate(pasted => {

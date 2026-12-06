@@ -7,15 +7,15 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{App, Bounds, MouseButton, Pixels, Window};
 use gpui_macos::webview::{self, NativeWebView, WebViewEvent};
 use serde_json::{Value, json};
 
 use super::native_common::{
-    LOCAL_ERROR, MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, STYLE_FIELDS, crop_and_save_png,
-    next_evidence_filename, normalize_url, now_ms, origin_rect, rect_key,
+    LOCAL_ERROR, MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, SELECT_ALL_JS, STYLE_FIELDS,
+    crop_and_save_png, next_evidence_filename, normalize_url, now_ms, origin_rect, rect_key,
 };
 pub(crate) use super::native_common::CapturedSurface;
 use super::{FrameUpdate, Session, Viewport, local_address};
@@ -51,9 +51,11 @@ const origFetch = window.fetch;
 if (typeof origFetch === 'function') {
   window.fetch = function(input, init) {
     const method = (init && init.method) || (input && input.method) || 'GET';
-    const url = typeof input === 'string' ? input : (input && input.url) || String(input);
+    const url = typeof input === 'string'
+      ? input
+      : (input instanceof URL ? input.href : ((input && input.url) || String(input)));
     const start = Date.now();
-    return origFetch.apply(this, arguments).then(res => {
+    return origFetch.apply(window, arguments).then(res => {
       post({ kind: 'network', method: String(method).toUpperCase(), url: String(url).slice(0, 1024), status: res.status, ok: res.ok, type: 'fetch', duration: Date.now() - start, at: start });
       return res;
     }, err => {
@@ -62,17 +64,21 @@ if (typeof origFetch === 'function') {
     });
   };
 }
+const xhrMeta = new WeakMap();
 const origOpen = XMLHttpRequest.prototype.open;
 const origSend = XMLHttpRequest.prototype.send;
 XMLHttpRequest.prototype.open = function(method, url) {
-  this.__kxMethod = String(method || 'GET').toUpperCase();
-  this.__kxUrl = String(url || '').slice(0, 1024);
+  xhrMeta.set(this, {
+    method: String(method || 'GET').toUpperCase(),
+    url: String(url || '').slice(0, 1024),
+  });
   return origOpen.apply(this, arguments);
 };
 XMLHttpRequest.prototype.send = function() {
   const start = Date.now();
   const done = (failed) => {
-    post({ kind: 'network', method: this.__kxMethod || 'GET', url: this.__kxUrl || '', status: failed ? 0 : this.status, ok: !failed && this.status >= 200 && this.status < 400, type: 'xhr', duration: Date.now() - start, at: start });
+    const meta = xhrMeta.get(this) || { method: 'GET', url: '' };
+    post({ kind: 'network', method: meta.method, url: meta.url, status: failed ? 0 : this.status, ok: !failed && this.status >= 200 && this.status < 400, type: 'xhr', duration: Date.now() - start, at: start });
   };
   this.addEventListener('load', () => done(false), { once: true });
   this.addEventListener('error', () => done(true), { once: true });
@@ -95,6 +101,23 @@ window.addEventListener('hashchange', notifyNav);
 window.addEventListener('DOMContentLoaded', notifyNav);
 window.addEventListener('load', notifyNav);
 })();"#;
+
+const DOCK_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(200);
+
+fn rewrite_webkit_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return url.to_owned();
+    }
+    if let Some(after) = rest.strip_prefix("0.0.0.0")
+        && (after.is_empty() || after.starts_with([':', '/', '?', '#']))
+    {
+        return format!("{scheme}://127.0.0.1{after}");
+    }
+    url.to_owned()
+}
 
 static HOST_READY: AtomicBool = AtomicBool::new(false);
 static VISIBLE_SURFACE_COUNT: AtomicU64 = AtomicU64::new(0);
@@ -167,7 +190,10 @@ struct WebKitTab {
     dock_webview: Option<NativeWebView>,
     dock_tab_id: Option<u64>,
     visible: bool,
+    last_visible: bool,
+    last_dock_visible: bool,
     url: String,
+    pending_url: Option<String>,
     title: String,
     loading: bool,
     error: Option<String>,
@@ -187,11 +213,43 @@ struct WebKitTab {
     emulation: EmulationConfig,
     console_records: VecDeque<Value>,
     network_records: VecDeque<Value>,
+    last_dock_refresh: Option<Instant>,
     selected: Vec<Value>,
     pins: Vec<Value>,
     managed_annotations: bool,
     region_evidence: HashMap<String, Value>,
     nav_waiters: Vec<async_channel::Sender<Result<(), String>>>,
+}
+
+impl WebKitTab {
+    fn should_show(&self) -> bool {
+        self.visible && self.error.is_none() && !self.url.is_empty() && self.url != "about:blank"
+    }
+
+    fn sync_native_visibility(&mut self) {
+        let show = self.should_show();
+        if show != self.last_visible {
+            self.last_visible = show;
+            if let Some(layout) = self.layout {
+                self.webview.set_layout(layout.fit, layout.clip, show);
+            } else {
+                self.webview.set_visible(show);
+            }
+        }
+    }
+
+    fn sync_dock_visibility(&mut self) {
+        if let Some(ref dv) = self.dock_webview
+            && self.visible != self.last_dock_visible
+        {
+            self.last_dock_visible = self.visible;
+            if let Some(layout) = self.dock_layout {
+                dv.set_layout(layout.fit, layout.clip, self.visible);
+            } else {
+                dv.set_visible(self.visible);
+            }
+        }
+    }
 }
 
 struct QueuedRequest {
@@ -208,6 +266,9 @@ struct HostState {
     tab_by_id: HashMap<u64, String>,
     queues: HashMap<String, VecDeque<QueuedRequest>>,
     busy: HashMap<String, bool>,
+    pending_layouts: HashMap<(String, bool), SurfaceLayout>,
+    pending_popups: HashMap<String, String>,
+    next_popup_id: u64,
 }
 
 thread_local! {
@@ -258,7 +319,12 @@ pub(crate) fn attach_window(window: &Window, cx: &mut App) {
             let _ = event_tx.try_send(UiMsg::WebEvent(ev));
         },
         move |tab_id, url| {
-            if url.is_empty() || url == "about:blank" {
+            if url.is_empty()
+                || url == "about:blank"
+                || url == "about:srcdoc"
+                || url.starts_with("blob:")
+                || url.starts_with("data:")
+            {
                 return true;
             }
             if !url.starts_with("http://") && !url.starts_with("https://") {
@@ -285,9 +351,18 @@ pub(crate) fn attach_window(window: &Window, cx: &mut App) {
             tab_by_id: HashMap::new(),
             queues: HashMap::new(),
             busy: HashMap::new(),
+            pending_layouts: HashMap::new(),
+            pending_popups: HashMap::new(),
+            next_popup_id: 0,
         });
     });
     HOST_READY.store(true, Relaxed);
+
+    let non_persistent = std::env::var_os("HERDR_APP_HOME").is_some();
+    cx.spawn(async move |_| {
+        webview::prewarm(non_persistent);
+    })
+    .detach();
 
     cx.spawn(async move |cx| {
         while let Ok(msg) = rx.recv().await {
@@ -422,7 +497,7 @@ pub(super) fn surface_ready(key: &str, dock: bool) -> bool {
         if dock {
             tab.dock_webview.is_some()
         } else {
-            !tab.url.is_empty() && tab.url != "about:blank"
+            tab.error.is_none() && !tab.url.is_empty() && tab.url != "about:blank"
         }
     })
 }
@@ -444,10 +519,6 @@ pub(super) fn sync_surface_layout(
         if host_view != 0 && host.host_view == 0 {
             host.host_view = host_view;
         }
-        let Some(tab_rc) = host.tabs.get(key).cloned() else {
-            return;
-        };
-        let mut tab = tab_rc.borrow_mut();
         let layout = SurfaceLayout {
             fit: (
                 f32::from(fit.origin.x) as f64,
@@ -463,9 +534,15 @@ pub(super) fn sync_surface_layout(
             ),
             scale,
         };
+        let Some(tab_rc) = host.tabs.get(key).cloned() else {
+            host.pending_layouts.insert((key.to_owned(), dock), layout);
+            return;
+        };
+        let mut tab = tab_rc.borrow_mut();
         if dock {
-            if tab.dock_layout != Some(layout) {
+            if tab.dock_layout != Some(layout) || tab.last_dock_visible != tab.visible {
                 tab.dock_layout = Some(layout);
+                tab.last_dock_visible = tab.visible;
                 if let Some(ref dv) = tab.dock_webview {
                     dv.set_layout(layout.fit, layout.clip, tab.visible);
                 }
@@ -475,10 +552,11 @@ pub(super) fn sync_surface_layout(
             if !tab.emulation.enabled {
                 tab.desktop_viewport = viewport;
             }
-            if tab.layout != Some(layout) {
+            let show = tab.should_show();
+            if tab.layout != Some(layout) || tab.last_visible != show {
                 tab.layout = Some(layout);
-                let visible = tab.visible && !tab.url.is_empty() && tab.url != "about:blank";
-                tab.webview.set_layout(layout.fit, layout.clip, visible);
+                tab.last_visible = show;
+                tab.webview.set_layout(layout.fit, layout.clip, show);
             }
         }
     });
@@ -535,10 +613,7 @@ fn update_visible_count(host: &HostState) {
     let count = host
         .tabs
         .values()
-        .filter(|t| {
-            let t = t.borrow();
-            t.visible && !t.url.is_empty() && t.url != "about:blank"
-        })
+        .filter(|t| t.borrow().should_show())
         .count() as u64;
     VISIBLE_SURFACE_COUNT.store(count, Relaxed);
 }
@@ -552,19 +627,8 @@ fn handle_visibility(key: &str, visible: bool) {
         if let Some(tab_rc) = host.tabs.get(key) {
             let mut tab = tab_rc.borrow_mut();
             tab.visible = visible;
-            let show = visible && !tab.url.is_empty() && tab.url != "about:blank";
-            if let Some(layout) = tab.layout {
-                tab.webview.set_layout(layout.fit, layout.clip, show);
-            } else {
-                tab.webview.set_visible(show);
-            }
-            if let Some(ref dv) = tab.dock_webview {
-                if let Some(layout) = tab.dock_layout {
-                    dv.set_layout(layout.fit, layout.clip, visible);
-                } else {
-                    dv.set_visible(visible);
-                }
-            }
+            tab.sync_native_visibility();
+            tab.sync_dock_visibility();
             if !visible && tab.inspecting {
                 tab.selected.clear();
                 tab.pins.clear();
@@ -584,7 +648,10 @@ fn close_tab(key: &str) {
             return;
         };
         if let Some(tab_rc) = host.tabs.remove(key) {
-            let tab = tab_rc.borrow();
+            let mut tab = tab_rc.borrow_mut();
+            for w in std::mem::take(&mut tab.nav_waiters) {
+                let _ = w.try_send(Err("Browser tab closed".into()));
+            }
             host.tab_by_id.remove(&tab.tab_id);
             if let Some(dock_id) = tab.dock_tab_id {
                 host.tab_by_id.remove(&dock_id);
@@ -595,6 +662,8 @@ fn close_tab(key: &str) {
         }
         host.queues.remove(key);
         host.busy.remove(key);
+        host.pending_layouts.remove(&(key.to_owned(), false));
+        host.pending_layouts.remove(&(key.to_owned(), true));
         update_visible_count(host);
     });
 }
@@ -605,6 +674,8 @@ fn emit_tab_state(tab: &WebKitTab) {
         "title": tab.title,
         "loading": tab.loading,
         "error": tab.error,
+        "canBack": tab.can_back,
+        "canForward": tab.can_forward,
         "canGoBack": tab.can_back,
         "canGoForward": tab.can_forward,
         "inspecting": tab.inspecting,
@@ -630,9 +701,11 @@ fn handle_web_event(ev: WebViewEvent) {
             with_tab_by_id(tab_id, |tab| {
                 tab.loading = true;
                 tab.error = None;
-                if !url.is_empty() {
-                    tab.url = url;
+                if !url.is_empty() && url != "about:blank" {
+                    tab.url = url.clone();
+                    tab.pending_url = Some(url);
                 }
+                tab.sync_native_visibility();
                 emit_tab_state(tab);
             });
         }
@@ -645,6 +718,7 @@ fn handle_web_event(ev: WebViewEvent) {
         } => {
             with_tab_by_id(tab_id, |tab| {
                 tab.document_epoch = tab.document_epoch.wrapping_add(1);
+                tab.pending_url = None;
                 if !url.is_empty() {
                     tab.url = url;
                 }
@@ -655,13 +729,7 @@ fn handle_web_event(ev: WebViewEvent) {
                 tab.can_forward = can_forward;
                 tab.error = None;
                 tab.region_evidence.clear();
-                if tab.visible && !tab.url.is_empty() && tab.url != "about:blank" {
-                    if let Some(layout) = tab.layout {
-                        tab.webview.set_layout(layout.fit, layout.clip, true);
-                    } else {
-                        tab.webview.set_visible(true);
-                    }
-                }
+                tab.sync_native_visibility();
                 emit_tab_state(tab);
             });
         }
@@ -674,6 +742,7 @@ fn handle_web_event(ev: WebViewEvent) {
         } => {
             with_tab_by_id(tab_id, |tab| {
                 tab.loading = false;
+                tab.pending_url = None;
                 if !url.is_empty() {
                     tab.url = url;
                 }
@@ -683,20 +752,11 @@ fn handle_web_event(ev: WebViewEvent) {
                 tab.can_back = can_back;
                 tab.can_forward = can_forward;
                 tab.error = None;
-                if tab.title.is_empty() {
-                    tracing::warn!(tab_id, url = %tab.url, "macOS WKWebView finished with empty title");
-                }
                 let waiters = std::mem::take(&mut tab.nav_waiters);
                 for w in waiters {
                     let _ = w.try_send(Ok(()));
                 }
-                if tab.visible && !tab.url.is_empty() && tab.url != "about:blank" {
-                    if let Some(layout) = tab.layout {
-                        tab.webview.set_layout(layout.fit, layout.clip, true);
-                    } else {
-                        tab.webview.set_visible(true);
-                    }
-                }
+                tab.sync_native_visibility();
                 emit_tab_state(tab);
             });
         }
@@ -704,10 +764,17 @@ fn handle_web_event(ev: WebViewEvent) {
             tracing::warn!(tab_id, %url, %error, "macOS WKWebView navigation failed");
             with_tab_by_id(tab_id, |tab| {
                 tab.loading = false;
-                if !url.is_empty() {
-                    tab.url = url;
+                let failed_url = if !url.is_empty() && url != "about:blank" {
+                    Some(url)
+                } else {
+                    tab.pending_url.take()
+                };
+                if let Some(u) = failed_url {
+                    tab.url = u;
                 }
+                tab.pending_url = None;
                 tab.error = Some(error.clone());
+                tab.sync_native_visibility();
                 let waiters = std::mem::take(&mut tab.nav_waiters);
                 for w in waiters {
                     let _ = w.try_send(Err(error.clone()));
@@ -723,9 +790,69 @@ fn handle_web_event(ev: WebViewEvent) {
                 }
             });
         }
-        WebViewEvent::Popup { tab_id, url } => {
+        WebViewEvent::LoadingChange { tab_id, loading } => {
             with_tab_by_id(tab_id, |tab| {
-                tab.session.event("popup", json!({ "url": url }));
+                if tab.loading == loading {
+                    return;
+                }
+                tab.loading = loading;
+                if loading {
+                    tab.error = None;
+                    tab.sync_native_visibility();
+                } else {
+                    tab.can_back = tab.webview.can_go_back();
+                    tab.can_forward = tab.webview.can_go_forward();
+                    if tab.title.is_empty() {
+                        let title = tab.webview.title();
+                        if !title.is_empty() {
+                            tab.title = title;
+                        }
+                    }
+                }
+                emit_tab_state(tab);
+            });
+        }
+        WebViewEvent::Popup {
+            tab_id,
+            url,
+            activate,
+        } => {
+            HOST.with(|slot| {
+                let mut borrow = slot.borrow_mut();
+                let Some(host) = borrow.as_mut() else {
+                    return;
+                };
+                let Some(key) = host.tab_by_id.get(&tab_id).cloned() else {
+                    return;
+                };
+                let Some(tab_rc) = host.tabs.get(&key).cloned() else {
+                    return;
+                };
+                host.next_popup_id = host.next_popup_id.wrapping_add(1);
+                let token = format!("wk-popup-{}", host.next_popup_id);
+                if host.pending_popups.len() >= 64 {
+                    host.pending_popups.clear();
+                }
+                host.pending_popups.insert(token.clone(), url.clone());
+                tab_rc.borrow().session.event(
+                    "popup",
+                    json!({ "token": token, "url": url, "activate": activate }),
+                );
+            });
+        }
+        WebViewEvent::ProcessTerminated { tab_id } => {
+            tracing::warn!(tab_id, "macOS WKWebView content process terminated");
+            with_tab_by_id(tab_id, |tab| {
+                tab.loading = false;
+                tab.pending_url = None;
+                let msg = "The page process ended unexpectedly. Reload to try again.".to_owned();
+                tab.error = Some(msg.clone());
+                tab.sync_native_visibility();
+                let waiters = std::mem::take(&mut tab.nav_waiters);
+                for w in waiters {
+                    let _ = w.try_send(Err(msg.clone()));
+                }
+                emit_tab_state(tab);
             });
         }
         WebViewEvent::ScriptMessage { tab_id, body } => {
@@ -745,7 +872,7 @@ fn handle_web_event(ev: WebViewEvent) {
                         }
                         tab.console_records.push_back(rec.clone());
                         tab.session.event("console", rec);
-                        refresh_dock_html(tab);
+                        refresh_dock_html(tab, false);
                     }
                     "network" => {
                         let rec = json!({
@@ -763,7 +890,7 @@ fn handle_web_event(ev: WebViewEvent) {
                         }
                         tab.network_records.push_back(rec.clone());
                         tab.session.event("network", rec);
-                        refresh_dock_html(tab);
+                        refresh_dock_html(tab, false);
                     }
                     "nav" => {
                         if let Some(u) = msg["url"].as_str()
@@ -771,7 +898,9 @@ fn handle_web_event(ev: WebViewEvent) {
                         {
                             tab.url = u.to_owned();
                         }
-                        if let Some(t) = msg["title"].as_str() {
+                        if let Some(t) = msg["title"].as_str()
+                            && !t.is_empty()
+                        {
                             tab.title = t.to_owned();
                         }
                         tab.can_back = tab.webview.can_go_back();
@@ -817,10 +946,21 @@ fn ensure_tab(session: &Arc<Session>) -> Result<Rc<RefCell<WebKitTab>>, String> 
         let tab_id = NEXT_TAB_ID.fetch_add(1, Relaxed);
         let non_persistent = std::env::var_os("HERDR_APP_HOME").is_some();
         let webview = NativeWebView::new(tab_id, host.host_view, INIT_BRIDGE_JS, non_persistent)?;
-        let vp = Viewport {
-            width: 1000,
-            height: 700,
-            scale: 2.0,
+        let pending_layout = host.pending_layouts.remove(&(session.key.clone(), false));
+        let pending_dock_layout = host.pending_layouts.remove(&(session.key.clone(), true));
+        let vp = if let Some(layout) = pending_layout {
+            webview.set_layout(layout.fit, layout.clip, false);
+            Viewport {
+                width: (layout.fit.2.round() as u32).max(1),
+                height: (layout.fit.3.round() as u32).max(1),
+                scale: layout.scale.clamp(0.5, 4.0),
+            }
+        } else {
+            Viewport {
+                width: 1000,
+                height: 700,
+                scale: 2.0,
+            }
         };
         let visible = session.shown.load(Relaxed);
         let tab = Rc::new(RefCell::new(WebKitTab {
@@ -831,7 +971,10 @@ fn ensure_tab(session: &Arc<Session>) -> Result<Rc<RefCell<WebKitTab>>, String> 
             dock_webview: None,
             dock_tab_id: None,
             visible,
+            last_visible: false,
+            last_dock_visible: false,
             url: String::new(),
+            pending_url: None,
             title: String::new(),
             loading: false,
             error: None,
@@ -846,11 +989,12 @@ fn ensure_tab(session: &Arc<Session>) -> Result<Rc<RefCell<WebKitTab>>, String> 
             document_epoch: 1,
             viewport: vp,
             desktop_viewport: vp,
-            layout: None,
-            dock_layout: None,
+            layout: pending_layout,
+            dock_layout: pending_dock_layout,
             emulation: EmulationConfig::default(),
             console_records: VecDeque::new(),
             network_records: VecDeque::new(),
+            last_dock_refresh: None,
             selected: Vec::new(),
             pins: Vec::new(),
             managed_annotations: false,
@@ -871,15 +1015,47 @@ fn enqueue_request(
     cx: &mut gpui::AsyncApp,
 ) {
     let key = session.key.clone();
+    // Handle stop immediately out-of-band so a slow or stalled page can never
+    // trap the Stop button behind an in-flight navigation or script request.
+    if method == "stop" {
+        HOST.with(|slot| {
+            let borrow = slot.borrow();
+            if let Some(host) = borrow.as_ref()
+                && let Some(tab_rc) = host.tabs.get(&key)
+            {
+                let mut tab = tab_rc.borrow_mut();
+                tab.webview.stop();
+                tab.loading = false;
+                tab.pending_url = None;
+                for w in std::mem::take(&mut tab.nav_waiters) {
+                    let _ = w.try_send(Err("Navigation stopped".into()));
+                }
+                emit_tab_state(&tab);
+            }
+        });
+        let _ = reply.try_send(Ok(json!({ "ok": true })));
+        return;
+    }
+
     let should_start = HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else {
             return false;
         };
+        if matches!(method.as_str(), "navigate" | "adopt" | "reload" | "restart")
+            && let Some(tab_rc) = host.tabs.get(&key)
+        {
+            let mut tab = tab_rc.borrow_mut();
+            for w in std::mem::take(&mut tab.nav_waiters) {
+                let _ = w.try_send(Err("Navigation superseded".into()));
+            }
+        }
         let q = host.queues.entry(key.clone()).or_default();
+        let is_coalescible_move = method == "pointer" && params["kind"] == "move";
         if let Some(last) = q.back_mut()
             && last.method == method
-            && matches!(method.as_str(), "annotations" | "resize")
+            && (matches!(method.as_str(), "annotations" | "resize")
+                || (is_coalescible_move && last.params["kind"] == "move"))
             && params["localOnly"] != true
         {
             last.params = params;
@@ -998,8 +1174,7 @@ async fn capture_visible_impl() -> Vec<CapturedSurface> {
             if !tab.visible {
                 continue;
             }
-            if !tab.url.is_empty()
-                && tab.url != "about:blank"
+            if tab.should_show()
                 && let Some(layout) = tab.layout
             {
                 out.push((tab_rc.clone(), layout, false));
@@ -1074,6 +1249,90 @@ async fn wait_for_navigation(tab: &Rc<RefCell<WebKitTab>>) -> Result<(), String>
         .unwrap_or_else(|_| Err("Navigation cancelled".into()))
 }
 
+async fn navigate_tab(
+    tab: &Rc<RefCell<WebKitTab>>,
+    raw_url: &str,
+    local_only: bool,
+    local_startup: bool,
+) -> Result<Value, String> {
+    let url = normalize_url(raw_url)?;
+    if (local_only || local_startup) && url != "about:blank" && !local_address(&url) {
+        return Err(LOCAL_ERROR.into());
+    }
+    let effective_url = rewrite_webkit_url(&url);
+    {
+        let mut t = tab.borrow_mut();
+        t.local_only = local_only;
+        if let Some(map) = LOCAL_ONLY_TABS.lock().unwrap().as_mut() {
+            map.insert(t.tab_id, local_only);
+        }
+        for w in std::mem::take(&mut t.nav_waiters) {
+            let _ = w.try_send(Err("Navigation superseded".into()));
+        }
+        t.loading = true;
+        t.error = None;
+        t.title.clear();
+        t.url = effective_url.clone();
+        t.pending_url = Some(effective_url.clone());
+        t.sync_native_visibility();
+        emit_tab_state(&t);
+        t.webview.navigate(&effective_url);
+    }
+    HOST.with(|slot| {
+        if let Some(host) = slot.borrow().as_ref() {
+            update_visible_count(host);
+        }
+    });
+
+    // Interactive UI navigations return immediately so the tab request queue never
+    // stalls behind a slow page load; live WebView events stream state updates.
+    if !local_only {
+        return Ok(json!({ "ok": true }));
+    }
+
+    let wait_res = wait_for_navigation(tab).await;
+    let need_title = {
+        let t = tab.borrow();
+        wait_res.is_ok() && t.title.is_empty() && t.error.is_none() && !t.loading
+    };
+    if need_title
+        && let Ok(meta) = eval_json(
+            tab,
+            "JSON.stringify({title: document.title || '', url: location.href || ''})",
+        )
+        .await
+    {
+        let mut t = tab.borrow_mut();
+        if let Some(title) = meta["title"].as_str()
+            && !title.is_empty()
+        {
+            t.title = title.to_owned();
+        }
+        if let Some(u) = meta["url"].as_str()
+            && !u.is_empty()
+            && u != "about:blank"
+        {
+            t.url = u.to_owned();
+        }
+        emit_tab_state(&t);
+    }
+    let t = tab.borrow();
+    if local_only && !t.url.is_empty() && !local_address(&t.url) {
+        return Err(LOCAL_ERROR.into());
+    }
+    Ok(json!({
+        "url": t.url,
+        "title": t.title,
+        "loading": t.loading,
+        "error": t.error,
+        "canBack": t.can_back,
+        "canForward": t.can_forward,
+        "canGoBack": t.can_back,
+        "canGoForward": t.can_forward,
+        "inspecting": t.inspecting,
+    }))
+}
+
 async fn dispatch_request(
     session: Arc<Session>,
     method: &str,
@@ -1092,6 +1351,8 @@ async fn dispatch_request(
                 "title": t.title,
                 "loading": t.loading,
                 "error": t.error,
+                "canBack": t.can_back,
+                "canForward": t.can_forward,
                 "canGoBack": t.can_back,
                 "canGoForward": t.can_forward,
                 "inspecting": t.inspecting,
@@ -1102,6 +1363,54 @@ async fn dispatch_request(
             "title": "",
             "loading": false,
             "error": null,
+            "canBack": false,
+            "canForward": false,
+            "canGoBack": false,
+            "canGoForward": false,
+            "inspecting": false,
+        }));
+    }
+
+    let local_only = params["localOnly"] == true;
+    let local_startup = params["localStartup"] == true;
+
+    if method == "restart" {
+        let (prev_url, prev_layout, prev_dock_layout) = HOST.with(|slot| {
+            let borrow = slot.borrow();
+            let Some(host) = borrow.as_ref() else {
+                return (String::new(), None, None);
+            };
+            if let Some(tab_rc) = host.tabs.get(&session.key) {
+                let t = tab_rc.borrow();
+                (t.url.clone(), t.layout, t.dock_layout)
+            } else {
+                (String::new(), None, None)
+            }
+        });
+        close_tab(&session.key);
+        HOST.with(|slot| {
+            if let Some(host) = slot.borrow_mut().as_mut() {
+                if let Some(layout) = prev_layout {
+                    host.pending_layouts
+                        .insert((session.key.clone(), false), layout);
+                }
+                if let Some(layout) = prev_dock_layout {
+                    host.pending_layouts
+                        .insert((session.key.clone(), true), layout);
+                }
+            }
+        });
+        let tab = ensure_tab(&session)?;
+        if local_only && !prev_url.is_empty() && prev_url != "about:blank" {
+            return navigate_tab(&tab, &prev_url, true, false).await;
+        }
+        return Ok(json!({
+            "url": "",
+            "title": "",
+            "loading": false,
+            "error": null,
+            "canBack": false,
+            "canForward": false,
             "canGoBack": false,
             "canGoForward": false,
             "inspecting": false,
@@ -1109,7 +1418,6 @@ async fn dispatch_request(
     }
 
     let tab = ensure_tab(&session)?;
-    let local_only = params["localOnly"] == true;
     if local_only {
         let current_url = tab.borrow().url.clone();
         if method != "navigate" && !current_url.is_empty() && !local_address(&current_url) {
@@ -1122,87 +1430,90 @@ async fn dispatch_request(
             let raw_url = params["url"]
                 .as_str()
                 .ok_or_else(|| "A URL is required.".to_owned())?;
-            let url = normalize_url(raw_url)?;
-            if local_only && url != "about:blank" && !local_address(&url) {
-                return Err(LOCAL_ERROR.into());
-            }
-            {
-                let mut t = tab.borrow_mut();
-                t.local_only = local_only;
-                if let Some(map) = LOCAL_ONLY_TABS.lock().unwrap().as_mut() {
-                    map.insert(t.tab_id, local_only);
-                }
-                t.loading = true;
-                t.error = None;
-                t.title.clear();
-                t.url = url.clone();
-                emit_tab_state(&t);
-                t.webview.navigate(&url);
-            }
-            let _ = wait_for_navigation(&tab).await;
-            let need_title = {
-                let t = tab.borrow();
-                t.title.is_empty() && t.error.is_none()
-            };
-            if need_title
-                && let Ok(meta) = eval_json(
-                    &tab,
-                    "JSON.stringify({title: document.title || '', url: location.href || ''})",
-                )
-                .await
-            {
-                let mut t = tab.borrow_mut();
-                if let Some(title) = meta["title"].as_str()
-                    && !title.is_empty()
-                {
-                    t.title = title.to_owned();
-                }
-                if let Some(u) = meta["url"].as_str()
-                    && !u.is_empty()
-                    && u != "about:blank"
-                {
-                    t.url = u.to_owned();
-                }
-                t.loading = false;
-                emit_tab_state(&t);
-            }
-            let t = tab.borrow();
-            if local_only && !t.url.is_empty() && !local_address(&t.url) {
-                return Err(LOCAL_ERROR.into());
-            }
-            Ok(json!({
-                "url": t.url,
-                "title": t.title,
-                "loading": t.loading,
-                "error": t.error,
-                "canGoBack": t.can_back,
-                "canGoForward": t.can_forward,
-            }))
+            navigate_tab(&tab, raw_url, local_only, local_startup).await
+        }
+        "adopt" => {
+            let token = params["token"]
+                .as_str()
+                .ok_or_else(|| "A popup token is required.".to_owned())?;
+            let raw_url = HOST
+                .with(|slot| {
+                    slot.borrow_mut()
+                        .as_mut()
+                        .and_then(|h| h.pending_popups.remove(token))
+                })
+                .ok_or_else(|| "The popup window is no longer available.".to_owned())?;
+            navigate_tab(&tab, &raw_url, local_only, false).await
         }
         "back" => {
-            tab.borrow().webview.go_back();
+            let mut t = tab.borrow_mut();
+            if !t.webview.can_go_back() {
+                t.can_back = false;
+                t.loading = false;
+                emit_tab_state(&t);
+            } else {
+                t.loading = true;
+                t.error = None;
+                emit_tab_state(&t);
+                t.webview.go_back();
+            }
             Ok(json!({ "ok": true }))
         }
         "forward" => {
-            tab.borrow().webview.go_forward();
+            let mut t = tab.borrow_mut();
+            if !t.webview.can_go_forward() {
+                t.can_forward = false;
+                t.loading = false;
+                emit_tab_state(&t);
+            } else {
+                t.loading = true;
+                t.error = None;
+                emit_tab_state(&t);
+                t.webview.go_forward();
+            }
             Ok(json!({ "ok": true }))
         }
         "reload" => {
-            tab.borrow().webview.reload();
+            {
+                let mut t = tab.borrow_mut();
+                let had_error = t.error.is_some();
+                let wv_url = t.webview.url();
+                let target_url = t.url.clone();
+                t.error = None;
+                t.loading = true;
+                t.pending_url = if target_url.is_empty() {
+                    None
+                } else {
+                    Some(target_url.clone())
+                };
+                t.sync_native_visibility();
+                emit_tab_state(&t);
+                if (had_error || wv_url.is_empty() || wv_url == "about:blank")
+                    && !target_url.is_empty()
+                    && target_url != "about:blank"
+                {
+                    let effective = rewrite_webkit_url(&target_url);
+                    t.webview.navigate(&effective);
+                } else {
+                    t.webview.reload();
+                }
+            }
+            HOST.with(|slot| {
+                if let Some(host) = slot.borrow().as_ref() {
+                    update_visible_count(host);
+                }
+            });
             Ok(json!({ "ok": true }))
         }
         "stop" => {
-            tab.borrow().webview.stop();
             let mut t = tab.borrow_mut();
+            t.webview.stop();
             t.loading = false;
-            emit_tab_state(&t);
-            Ok(json!({ "ok": true }))
-        }
-        "restart" => {
-            let url = tab.borrow().url.clone();
-            if !url.is_empty() && url != "about:blank" {
-                tab.borrow().webview.navigate(&url);
+            t.pending_url = None;
+            for w in std::mem::take(&mut t.nav_waiters) {
+                let _ = w.try_send(Err("Navigation stopped".into()));
             }
+            emit_tab_state(&t);
             Ok(json!({ "ok": true }))
         }
         "history" => {
@@ -1558,17 +1869,21 @@ async fn handle_key(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<Value
 async fn handle_clipboard(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<Value, String> {
     let action = params["action"].as_str().unwrap_or("");
     let text = params["text"].as_str().unwrap_or("");
+    if action == "selectAll" {
+        let js = format!("JSON.stringify({{ok: {SELECT_ALL_JS}}})");
+        return eval_json(tab, &js).await;
+    }
     if action == "paste" {
         let encoded = serde_json::to_string(text).map_err(|e| e.to_string())?;
         let js = format!(
-            "(() => {{ const s = {encoded}; const el = document.activeElement; if (document.execCommand('insertText', false, s)) return JSON.stringify({{text: s}}); if (el && 'value' in el && typeof el.selectionStart === 'number') {{ el.setRangeText(s, el.selectionStart, el.selectionEnd, 'end'); el.dispatchEvent(new Event('input', {{bubbles: true}})); }} return JSON.stringify({{text: s}}); }})()"
+            "(() => {{ const s = {encoded}; let doc = document, el = doc.activeElement; while (el) {{ if (el.shadowRoot && el.shadowRoot.activeElement) {{ el = el.shadowRoot.activeElement; continue; }} if (el.tagName === 'IFRAME') {{ try {{ if (el.contentDocument && el.contentDocument.activeElement) {{ doc = el.contentDocument; el = doc.activeElement; continue; }} }} catch {{}} }} break; }} if (doc.execCommand('insertText', false, s)) return JSON.stringify({{text: s}}); if (el && 'value' in el && typeof el.selectionStart === 'number') {{ el.setRangeText(s, el.selectionStart, el.selectionEnd, 'end'); el.dispatchEvent(new Event('input', {{bubbles: true}})); }} return JSON.stringify({{text: s}}); }})()"
         );
         return eval_json(tab, &js).await;
     }
     if matches!(action, "copy" | "cut") {
         let mode = serde_json::to_string(action).map_err(|e| e.to_string())?;
         let js = format!(
-            "(() => {{ const mode = {mode}; const el = document.activeElement; let txt = ''; if (el && 'value' in el && typeof el.selectionStart === 'number') {{ txt = String(el.value || '').slice(el.selectionStart, el.selectionEnd); }} if (!txt) txt = String(window.getSelection ? window.getSelection() : ''); try {{ document.execCommand(mode); }} catch {{}} return JSON.stringify({{text: txt}}); }})()"
+            "(() => {{ const mode = {mode}; let doc = document, win = window, el = doc.activeElement; while (el) {{ if (el.shadowRoot && el.shadowRoot.activeElement) {{ el = el.shadowRoot.activeElement; continue; }} if (el.tagName === 'IFRAME') {{ try {{ if (el.contentDocument && el.contentDocument.activeElement) {{ doc = el.contentDocument; win = el.contentWindow || win; el = doc.activeElement; continue; }} }} catch {{}} }} break; }} let txt = ''; if (el && 'value' in el && typeof el.selectionStart === 'number') {{ txt = String(el.value || '').slice(el.selectionStart, el.selectionEnd); }} if (!txt) txt = String(win.getSelection ? win.getSelection() : ''); try {{ doc.execCommand(mode); }} catch {{}} return JSON.stringify({{text: txt}}); }})()"
         );
         return eval_json(tab, &js).await;
     }
@@ -1621,8 +1936,10 @@ fn open_dock(tab: &Rc<RefCell<WebKitTab>>) -> Result<(), String> {
         let dv = NativeWebView::new(dock_id, host_view, "", true)?;
         t.dock_webview = Some(dv);
         t.dock_tab_id = Some(dock_id);
+        t.last_dock_visible = false;
         t.session.dock.open.store(true, Relaxed);
-        refresh_dock_html(&t);
+        t.sync_dock_visibility();
+        refresh_dock_html(&mut t, true);
     }
     Ok(())
 }
@@ -1632,11 +1949,23 @@ fn close_dock(tab: &Rc<RefCell<WebKitTab>>) {
     t.dock_webview = None;
     t.dock_tab_id = None;
     t.dock_layout = None;
+    t.last_dock_visible = false;
     t.session.dock.open.store(false, Relaxed);
     let _ = t.session.frames.0.force_send(FrameUpdate::Redraw);
 }
 
-fn refresh_dock_html(tab: &WebKitTab) {
+fn refresh_dock_html(tab: &mut WebKitTab, force: bool) {
+    if tab.dock_webview.is_none() {
+        return;
+    }
+    let now = Instant::now();
+    if !force
+        && let Some(prev) = tab.last_dock_refresh
+        && now.duration_since(prev) < DOCK_REFRESH_MIN_INTERVAL
+    {
+        return;
+    }
+    tab.last_dock_refresh = Some(now);
     let Some(ref dv) = tab.dock_webview else {
         return;
     };
@@ -1663,6 +1992,7 @@ fn refresh_dock_html(tab: &WebKitTab) {
 
 #[cfg(test)]
 mod tests {
+    use super::rewrite_webkit_url;
     use gpui_macos::webview::is_kavex_macos_shortcut;
 
     #[test]
@@ -1673,9 +2003,32 @@ mod tests {
         assert!(!is_kavex_macos_shortcut("v", true, true, false, false));
         assert!(!is_kavex_macos_shortcut("a", true, false, false, false));
         assert!(!is_kavex_macos_shortcut("z", true, false, false, false));
+        assert!(!is_kavex_macos_shortcut("z", true, true, false, false));
         assert!(is_kavex_macos_shortcut("l", true, false, false, false));
         assert!(is_kavex_macos_shortcut("r", true, false, false, false));
         assert!(is_kavex_macos_shortcut("i", true, false, true, false));
         assert!(is_kavex_macos_shortcut("p", true, true, false, false));
+        assert!(is_kavex_macos_shortcut("d", true, true, false, false));
+    }
+
+    #[test]
+    fn webkit_rewrites_wildcard_loopback_host_only() {
+        assert_eq!(
+            rewrite_webkit_url("http://0.0.0.0:3000/"),
+            "http://127.0.0.1:3000/"
+        );
+        assert_eq!(
+            rewrite_webkit_url("https://0.0.0.0:8443/app?a=1#b"),
+            "https://127.0.0.1:8443/app?a=1#b"
+        );
+        assert_eq!(rewrite_webkit_url("http://0.0.0.0"), "http://127.0.0.1");
+        assert_eq!(
+            rewrite_webkit_url("http://0.0.0.0.example.com/"),
+            "http://0.0.0.0.example.com/"
+        );
+        assert_eq!(
+            rewrite_webkit_url("http://localhost:3000/?host=0.0.0.0"),
+            "http://localhost:3000/?host=0.0.0.0"
+        );
     }
 }

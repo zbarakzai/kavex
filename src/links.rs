@@ -205,6 +205,30 @@ pub fn markdown_file(target: &Target, remote: bool) -> Option<PathBuf> {
     is_markdown(&path).then_some(path)
 }
 
+/// An HTTP or HTTPS URL from a terminal link that Kavex's embedded Browser can open.
+pub fn web_url(target: &Target) -> Option<String> {
+    let Target::Url(url) = target else { return None };
+    let scheme = url.split_once("://").map(|(s, _)| s)?;
+    (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+        .then(|| url.clone())
+}
+
+/// A local HTML file from a terminal link that Kavex's embedded Browser can serve and open.
+pub fn html_file(target: &Target, remote: bool) -> Option<PathBuf> {
+    if remote {
+        return None;
+    }
+    let path = match target {
+        Target::File(path) => path.clone(),
+        Target::Url(url) => local_file(url)?,
+    };
+    let is_html = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm") || e.eq_ignore_ascii_case("xhtml"));
+    (is_html && path.is_file()).then_some(path)
+}
+
 fn file_url(url: &str, remote: bool) -> Option<PathBuf> {
     let (host, path) = gpui_shell::file_url(url)?;
     let path = PathBuf::from(path);
@@ -1114,5 +1138,14 @@ mod tests {
     fn a_url_goes_on_as_it_came() {
         assert_eq!(resolve("file:///C:/a/b.md", None), Some(Target::Url("file:///C:/a/b.md".into())));
         assert_eq!(resolve("https://a.com/x", None), Some(Target::Url("https://a.com/x".into())));
+    }
+
+    #[test]
+    fn web_url_matches_http_and_https_only() {
+        assert_eq!(web_url(&Target::Url("http://localhost:3000/app".into())), Some("http://localhost:3000/app".into()));
+        assert_eq!(web_url(&Target::Url("HTTPS://example.com/docs".into())), Some("HTTPS://example.com/docs".into()));
+        assert_eq!(web_url(&Target::Url("mailto:user@example.com".into())), None);
+        assert_eq!(web_url(&Target::Url("file:///tmp/index.html".into())), None);
+        assert_eq!(web_url(&Target::File(PathBuf::from("/tmp/index.html"))), None);
     }
 }

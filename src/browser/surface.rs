@@ -904,6 +904,14 @@ impl Surface {
                 }
                 false
             }
+            ClipboardAction::SelectAll => {
+                self.session.surface_input(
+                    self.dock,
+                    "clipboard",
+                    json!({"action": "selectAll"}),
+                );
+                true
+            }
             ClipboardAction::Copy | ClipboardAction::Cut => {
                 let session = self.session.clone();
                 let dock = self.dock;
@@ -959,6 +967,7 @@ enum ClipboardAction {
     Copy,
     Cut,
     Paste,
+    SelectAll,
 }
 
 fn clipboard_action(stroke: &Keystroke) -> Option<ClipboardAction> {
@@ -969,6 +978,9 @@ fn clipboard_action(stroke: &Keystroke) -> Option<ClipboardAction> {
         m.control && !m.platform && !m.alt
     };
     if primary && !m.shift {
+        if stroke.key.eq_ignore_ascii_case("a") {
+            return Some(ClipboardAction::SelectAll);
+        }
         if stroke.key.eq_ignore_ascii_case("c") {
             return Some(ClipboardAction::Copy);
         }
@@ -2447,6 +2459,10 @@ mod tests {
         );
         assert_eq!(
             super::clipboard_action(&stroke("a", primary_ctrl, false, false, primary_cmd)),
+            Some(super::ClipboardAction::SelectAll)
+        );
+        assert_eq!(
+            super::clipboard_action(&stroke("a", primary_ctrl, true, false, primary_cmd)),
             None
         );
         #[cfg(not(target_os = "macos"))]

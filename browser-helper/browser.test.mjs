@@ -847,4 +847,15 @@ test('clipboard copy, cut, and paste work in inputs, textareas, and contentedita
   await focusEl('#ce')
   await child.call('clipboard', { action: 'paste', text: 'EditablePaste' })
   assert.equal((await child.call('snapshot')).elements.find(e => e.selector === '#ce').text, 'EditablePaste')
+
+  // Select All via clipboard action highlights all text inside focused <input> and [contenteditable]
+  await focusEl('#inp')
+  await child.call('clipboard', { action: 'selectAll' })
+  const allInput = await child.call('clipboard', { action: 'copy' })
+  assert.equal(allInput.text, 'PastedInput')
+
+  await focusEl('#ce')
+  await child.call('clipboard', { action: 'selectAll' })
+  const allEditable = await child.call('clipboard', { action: 'copy' })
+  assert.equal(allEditable.text, 'EditablePaste')
 })

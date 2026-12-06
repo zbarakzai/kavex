@@ -1792,6 +1792,8 @@ impl AppWindow {
             let sub = cx.subscribe_in(&view, window, move |this, _, ev: &TerminalEvent, window, cx| match ev {
                 TerminalEvent::Peek(address) => this.peek_terminal(address, window, cx),
                 TerminalEvent::Preview(path) => this.preview_from_terminal(path.clone(), crate::mirror::machine(&addr).map(str::to_owned), window, cx),
+                TerminalEvent::OpenUrl(url) => this.run("browser.open", json!({ "url": url }), window, cx),
+                TerminalEvent::OpenHtml(path) => this.run("browser.open", json!({ "file": path }), window, cx),
                 TerminalEvent::TitleChanged => this.publish(cx),
                 TerminalEvent::Ended => this.terminal_ended(&block, window, cx),
                 TerminalEvent::ContextMenu(at) => {
@@ -3796,7 +3798,18 @@ impl AppWindow {
                 self.reply = Some(shown);
             }
             "browser.open" => {
-                let url = Self::arg(a, "url").unwrap_or_default().trim().to_owned();
+                let file = Self::arg(a, "file").unwrap_or_default().trim().to_owned();
+                let url = if !file.is_empty() {
+                    if !person {
+                        return self.fail("Opening a local HTML file in Browser is only available from Kavex UI.");
+                    }
+                    match crate::browser::serve_local_html(std::path::Path::new(&file)) {
+                        Ok(served) => served,
+                        Err(e) => return self.fail(e),
+                    }
+                } else {
+                    Self::arg(a, "url").unwrap_or_default().trim().to_owned()
+                };
                 if !person && !url.is_empty() && !crate::browser::local_address(&url) {
                     return self.fail("Use an explicit localhost HTTP(S) URL to open a Browser from a shell.");
                 }

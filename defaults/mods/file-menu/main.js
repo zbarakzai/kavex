@@ -9,7 +9,7 @@ import { look, kx, menuItem, menuSeparator } from "./look.js";
 
 const REVEAL = { macos: "Reveal in Finder", windows: "Reveal in Explorer" };
 
-function rows({ dir, root, local }) {
+function rows({ dir, root, local, html }) {
   const f = focused(), terminal = terminals().find((t) => t.address === f?.terminal), shell = terminal?.program?.shell;
   const line = (list) => list.map((row, i) => (i ? row : { ...row, line: true }));
   return [
@@ -23,6 +23,7 @@ function rows({ dir, root, local }) {
           ]),
         ]
       : [
+          ...(html && local ? [{ id: "browser", icon: "globe", label: "Open in Browser" }] : []),
           ...(f?.pane ? [{ id: "pane", icon: "splitr", label: "Open in new pane" }] : []),
           { id: "tab", icon: "plus", label: "Open in new tab" },
         ]),

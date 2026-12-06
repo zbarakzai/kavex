@@ -24,8 +24,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 use super::native_common::{
     CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_EW, CURSOR_HAND, CURSOR_IBEAM, CURSOR_MOVE,
     CURSOR_NESW, CURSOR_NOT_ALLOWED, CURSOR_NS, CURSOR_NWSE, CURSOR_WAIT, LOCAL_ERROR,
-    MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, STYLE_FIELDS, crop_and_save_png, normalize_url,
-    now_ms, origin_rect, rect_key,
+    MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, SELECT_ALL_JS, STYLE_FIELDS, crop_and_save_png,
+    normalize_url, now_ms, origin_rect, rect_key,
 };
 pub(crate) use super::native_common::CapturedSurface;
 use super::webview2_com::{
@@ -2647,6 +2647,42 @@ async fn pick_element(
 // ---------------------------------------------------------------------------
 
 async fn cdp_clipboard(wv: &WebView2, action: &str, text: &str) -> Result<Value, String> {
+    if action == "selectAll" {
+        let res = cdp_call(
+            wv,
+            "Runtime.evaluate",
+            &json!({ "expression": SELECT_ALL_JS, "returnByValue": true }),
+        )
+        .await;
+        if res.ok().and_then(|v| v["result"]["value"].as_bool()) != Some(true) {
+            let _ = cdp_call(
+                wv,
+                "Input.dispatchKeyEvent",
+                &json!({
+                    "type": "rawKeyDown",
+                    "key": "a",
+                    "code": "KeyA",
+                    "modifiers": 2,
+                    "windowsVirtualKeyCode": 65,
+                    "commands": ["selectAll"],
+                }),
+            )
+            .await;
+            let _ = cdp_call(
+                wv,
+                "Input.dispatchKeyEvent",
+                &json!({
+                    "type": "keyUp",
+                    "key": "a",
+                    "code": "KeyA",
+                    "modifiers": 2,
+                    "windowsVirtualKeyCode": 65,
+                }),
+            )
+            .await;
+        }
+        return Ok(json!({ "ok": true }));
+    }
     if action == "paste" {
         if text.is_empty() {
             return Ok(json!({ "text": "" }));
@@ -2813,6 +2849,20 @@ async fn cdp_dispatch_key(wv: &WebView2, params: &Value) -> Result<Value, String
     }
     if let Some(t) = &text {
         down["text"] = json!(t);
+    }
+    // Chromium CDP requires explicit Blink editing commands on rawKeyDown for
+    // Ctrl+A / Ctrl+Z / Ctrl+Y / Ctrl+Shift+Z to run inside inputs.
+    if (mods & 5) == 0 && (mods & 2) != 0 {
+        let shift = (mods & 8) != 0;
+        let cmd = match (shift, vk) {
+            (false, 65) => Some("selectAll"),
+            (false, 90) => Some("undo"),
+            (true, 90) | (false, 89) => Some("redo"),
+            _ => None,
+        };
+        if let Some(c) = cmd {
+            down["commands"] = json!([c]);
+        }
     }
     let mut up = json!({
         "type": "keyUp",

@@ -1,11 +1,11 @@
 // Rectangles are Chromium CSS pixels. Position the compact card in the
 // visible raster, never in its letterbox, with a docked fallback when offscreen.
-export function noteAnchor(geometry, surface, cardHeight = 39, emulationZoom) {
+export function noteAnchor(geometry, surface, cardHeight = 39, emulationZoom, cardWidth = 380) {
   const rect = geometry?.element?.rect, viewport = geometry?.viewport;
   if (!rect || !viewport || !surface) return null;
   const { width, height } = surface, { width: vw, height: vh } = viewport;
-  if (![rect.x, rect.y, rect.width, rect.height, vw, vh, width, height, cardHeight].every(Number.isFinite)
-    || Math.min(rect.width, rect.height, vw, vh, width, height, cardHeight) <= 0) return null;
+  if (![rect.x, rect.y, rect.width, rect.height, vw, vh, width, height, cardHeight, cardWidth].every(Number.isFinite)
+    || Math.min(rect.width, rect.height, vw, vh, width, height, cardHeight, cardWidth) <= 0) return null;
   const emulated = Number.isFinite(emulationZoom) && emulationZoom > 0;
   const scale = emulated ? emulationZoom : Math.min(width / vw, height / vh);
   // The native BrowserSurface reserves a 10 px gutter on each side. Oversized
@@ -16,7 +16,7 @@ export function noteAnchor(geometry, surface, cardHeight = 39, emulationZoom) {
   const x = Math.max(0, rect.x) * scale, y = Math.max(0, rect.y) * scale;
   const right = Math.min(pageWidth, (rect.x + rect.width) * scale);
   const bottom = Math.min(pageHeight, (rect.y + rect.height) * scale);
-  const gap = 7, card = Math.min(380, pageWidth - 2 * gap);
+  const gap = 7, card = Math.min(cardWidth, pageWidth - 2 * gap);
   if (right <= x || bottom <= y || card < 160 || pageHeight < cardHeight + 2 * gap) return null;
   // The element's 19 px label sits 4 px above it when it fits, else below.
   const labelAbove = y >= 23, aboveGap = labelAbove ? 26 : gap, belowGap = labelAbove ? 16 : 26;

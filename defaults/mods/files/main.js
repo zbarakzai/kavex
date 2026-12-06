@@ -20,6 +20,7 @@ function location() {
   return { cwd: pane?.cwd || f?.cwd || space?.folder, on, space: space?.id };
 }
 const key = () => JSON.stringify(location());
+const isHtml = (path) => /\.(?:html?|xhtml)$/i.test(path ?? "");
 const findNode = (node, id) => { if (!node || typeof node !== "object") return null; if (node.id === id) return node; for (const child of node.children ?? []) { const hit = findNode(child, id); if (hit) return hit; } return null; };
 const PER_FOLDER = 500, TOTAL = 5000;
 // No watching another machine's folders: an open file there is read this often.
@@ -280,7 +281,7 @@ export default class Files extends View {
 
   menu(path, dir, cx) {
     this.target = { path, dir, context: this.context, at: Date.now() };
-    openOverlay({ mod: "file-menu", kind: "popup", width: 250, height: 440, props: { from: "files", dir, root: !path, local: !this.on } });
+    openOverlay({ mod: "file-menu", kind: "popup", width: 250, height: 440, props: { from: "files", dir, root: !path, local: !this.on, html: !dir && isHtml(path) } });
     cx.notify();
   }
 
@@ -303,6 +304,7 @@ export default class Files extends View {
       case "delete": return this.ask(target);
       case "remove": return this.remove(target, cx);
       case "cd": return terminal && cd(terminal.address, full, on);
+      case "browser": return !dir && !on && isHtml(path) && run("browser.open", { file: full });
       case "tab": return dir ? run("tab.new", { space, folder: full }) : run("tab.new", { space, name: baseName(path), mod: "files", props: file });
       case "pane": return run("pane.split", { direction: "right", mod: "files", props: file });
       case "reveal": return reveal(full);
