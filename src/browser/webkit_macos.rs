@@ -92,6 +92,8 @@ for (const fn of ['pushState', 'replaceState']) {
 }
 window.addEventListener('popstate', notifyNav);
 window.addEventListener('hashchange', notifyNav);
+window.addEventListener('DOMContentLoaded', notifyNav);
+window.addEventListener('load', notifyNav);
 })();"#;
 
 static HOST_READY: AtomicBool = AtomicBool::new(false);
@@ -633,8 +635,12 @@ fn handle_web_event(ev: WebViewEvent) {
         } => {
             with_tab_by_id(tab_id, |tab| {
                 tab.document_epoch = tab.document_epoch.wrapping_add(1);
-                tab.url = url;
-                tab.title = title;
+                if !url.is_empty() {
+                    tab.url = url;
+                }
+                if !title.is_empty() {
+                    tab.title = title;
+                }
                 tab.can_back = can_back;
                 tab.can_forward = can_forward;
                 tab.error = None;
@@ -658,11 +664,18 @@ fn handle_web_event(ev: WebViewEvent) {
         } => {
             with_tab_by_id(tab_id, |tab| {
                 tab.loading = false;
-                tab.url = url;
-                tab.title = title;
+                if !url.is_empty() {
+                    tab.url = url;
+                }
+                if !title.is_empty() {
+                    tab.title = title;
+                }
                 tab.can_back = can_back;
                 tab.can_forward = can_forward;
                 tab.error = None;
+                if tab.title.is_empty() {
+                    tracing::warn!(tab_id, url = %tab.url, "macOS WKWebView finished with empty title");
+                }
                 let waiters = std::mem::take(&mut tab.nav_waiters);
                 for w in waiters {
                     let _ = w.try_send(Ok(()));
@@ -678,6 +691,7 @@ fn handle_web_event(ev: WebViewEvent) {
             });
         }
         WebViewEvent::NavFail { tab_id, url, error } => {
+            tracing::warn!(tab_id, %url, %error, "macOS WKWebView navigation failed");
             with_tab_by_id(tab_id, |tab| {
                 tab.loading = false;
                 if !url.is_empty() {
@@ -689,6 +703,14 @@ fn handle_web_event(ev: WebViewEvent) {
                     let _ = w.try_send(Err(error.clone()));
                 }
                 emit_tab_state(tab);
+            });
+        }
+        WebViewEvent::TitleChange { tab_id, title } => {
+            with_tab_by_id(tab_id, |tab| {
+                if !title.is_empty() && tab.title != title {
+                    tab.title = title;
+                    emit_tab_state(tab);
+                }
             });
         }
         WebViewEvent::Popup { tab_id, url } => {
@@ -1102,11 +1124,38 @@ async fn dispatch_request(
                 }
                 t.loading = true;
                 t.error = None;
+                t.title.clear();
                 t.url = url.clone();
                 emit_tab_state(&t);
                 t.webview.navigate(&url);
             }
             let _ = wait_for_navigation(&tab).await;
+            let need_title = {
+                let t = tab.borrow();
+                t.title.is_empty() && t.error.is_none()
+            };
+            if need_title
+                && let Ok(meta) = eval_json(
+                    &tab,
+                    "JSON.stringify({title: document.title || '', url: location.href || ''})",
+                )
+                .await
+            {
+                let mut t = tab.borrow_mut();
+                if let Some(title) = meta["title"].as_str()
+                    && !title.is_empty()
+                {
+                    t.title = title.to_owned();
+                }
+                if let Some(u) = meta["url"].as_str()
+                    && !u.is_empty()
+                    && u != "about:blank"
+                {
+                    t.url = u.to_owned();
+                }
+                t.loading = false;
+                emit_tab_state(&t);
+            }
             let t = tab.borrow();
             if local_only && !t.url.is_empty() && !local_address(&t.url) {
                 return Err(LOCAL_ERROR.into());

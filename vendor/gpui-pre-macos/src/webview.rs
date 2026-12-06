@@ -40,12 +40,15 @@ static CLASSES_INIT: Once = Once::new();
 static mut WK_WEBVIEW_SUBCLASS: *const Class = ptr::null();
 static mut WK_DELEGATE_CLASS: *const Class = ptr::null();
 
+const NS_KEY_VALUE_OBSERVING_OPTION_NEW: NSUInteger = 1;
+
 #[derive(Debug, Clone)]
 pub enum WebViewEvent {
     NavStart { tab_id: u64, url: String },
     NavCommit { tab_id: u64, url: String, title: String, can_back: bool, can_forward: bool },
     NavFinish { tab_id: u64, url: String, title: String, can_back: bool, can_forward: bool },
     NavFail { tab_id: u64, url: String, error: String },
+    TitleChange { tab_id: u64, title: String },
     Popup { tab_id: u64, url: String },
     ScriptMessage { tab_id: u64, body: String },
 }
@@ -324,6 +327,24 @@ extern "C" fn delegate_create_webview(
     }
 }
 
+extern "C" fn delegate_observe_value(
+    this: &Object,
+    _sel: Sel,
+    key_path: id,
+    object: id,
+    _change: id,
+    _context: *mut c_void,
+) {
+    unsafe {
+        let key = from_nsstring(key_path);
+        if key == "title" && !object.is_null() {
+            let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
+            let title = webview_title_string(object);
+            emit_event(WebViewEvent::TitleChange { tab_id, title });
+        }
+    }
+}
+
 extern "C" fn delegate_script_message(this: &Object, _sel: Sel, _ucc: id, message: id) {
     unsafe {
         let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
@@ -398,6 +419,10 @@ fn ensure_classes() {
         del_decl.add_method(
             sel!(userContentController:didReceiveScriptMessage:),
             delegate_script_message as extern "C" fn(&Object, Sel, id, id),
+        );
+        del_decl.add_method(
+            sel!(observeValueForKeyPath:ofObject:change:context:),
+            delegate_observe_value as extern "C" fn(&Object, Sel, id, id, id, *mut c_void),
         );
         WK_DELEGATE_CLASS = del_decl.register();
     });
@@ -480,6 +505,15 @@ impl NativeWebView {
             (*webview).set_ivar(HOST_VIEW_IVAR, host_view_ptr);
             let _: () = msg_send![webview, setNavigationDelegate: delegate];
             let _: () = msg_send![webview, setUIDelegate: delegate];
+            let title_key = nsstring("title");
+            let _: () = msg_send![
+                webview,
+                addObserver: delegate
+                forKeyPath: title_key
+                options: NS_KEY_VALUE_OBSERVING_OPTION_NEW
+                context: ptr::null_mut::<c_void>()
+            ];
+            let _: () = msg_send![title_key, release];
             let can_inspect: BOOL = msg_send![webview, respondsToSelector: sel!(setInspectable:)];
             if can_inspect == YES {
                 let _: () = msg_send![webview, setInspectable: YES];
@@ -920,6 +954,9 @@ impl Drop for NativeWebView {
                     let _: () = msg_send![handler_name, release];
                 }
             }
+            let title_key = nsstring("title");
+            let _: () = msg_send![self.webview, removeObserver: self.delegate forKeyPath: title_key];
+            let _: () = msg_send![title_key, release];
             let _: () = msg_send![self.webview, setNavigationDelegate: nil];
             let _: () = msg_send![self.webview, setUIDelegate: nil];
             let _: () = msg_send![self.webview, stopLoading];
