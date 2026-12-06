@@ -615,14 +615,13 @@ fn emit_tab_state(tab: &WebKitTab) {
 fn handle_web_event(ev: WebViewEvent) {
     match ev {
         WebViewEvent::NavStart { tab_id, url } => {
-            with_tab_by_id(tab_id, |host, tab| {
+            with_tab_by_id(tab_id, |tab| {
                 tab.loading = true;
                 tab.error = None;
                 if !url.is_empty() {
                     tab.url = url;
                 }
                 emit_tab_state(tab);
-                update_visible_count(host);
             });
         }
         WebViewEvent::NavCommit {
@@ -632,7 +631,7 @@ fn handle_web_event(ev: WebViewEvent) {
             can_back,
             can_forward,
         } => {
-            with_tab_by_id(tab_id, |host, tab| {
+            with_tab_by_id(tab_id, |tab| {
                 tab.document_epoch = tab.document_epoch.wrapping_add(1);
                 tab.url = url;
                 tab.title = title;
@@ -648,7 +647,6 @@ fn handle_web_event(ev: WebViewEvent) {
                     }
                 }
                 emit_tab_state(tab);
-                update_visible_count(host);
             });
         }
         WebViewEvent::NavFinish {
@@ -658,7 +656,7 @@ fn handle_web_event(ev: WebViewEvent) {
             can_back,
             can_forward,
         } => {
-            with_tab_by_id(tab_id, |host, tab| {
+            with_tab_by_id(tab_id, |tab| {
                 tab.loading = false;
                 tab.url = url;
                 tab.title = title;
@@ -677,11 +675,10 @@ fn handle_web_event(ev: WebViewEvent) {
                     }
                 }
                 emit_tab_state(tab);
-                update_visible_count(host);
             });
         }
         WebViewEvent::NavFail { tab_id, url, error } => {
-            with_tab_by_id(tab_id, |host, tab| {
+            with_tab_by_id(tab_id, |tab| {
                 tab.loading = false;
                 if !url.is_empty() {
                     tab.url = url;
@@ -692,11 +689,10 @@ fn handle_web_event(ev: WebViewEvent) {
                     let _ = w.try_send(Err(error.clone()));
                 }
                 emit_tab_state(tab);
-                update_visible_count(host);
             });
         }
         WebViewEvent::Popup { tab_id, url } => {
-            with_tab_by_id(tab_id, |_host, tab| {
+            with_tab_by_id(tab_id, |tab| {
                 tab.session.event("popup", json!({ "url": url }));
             });
         }
@@ -704,7 +700,7 @@ fn handle_web_event(ev: WebViewEvent) {
             let Ok(msg) = serde_json::from_str::<Value>(&body) else {
                 return;
             };
-            with_tab_by_id(tab_id, |_host, tab| {
+            with_tab_by_id(tab_id, |tab| {
                 match msg["kind"].as_str().unwrap_or("") {
                     "console" => {
                         let rec = json!({
@@ -757,7 +753,7 @@ fn handle_web_event(ev: WebViewEvent) {
     }
 }
 
-fn with_tab_by_id(tab_id: u64, f: impl FnOnce(&HostState, &mut WebKitTab)) {
+fn with_tab_by_id(tab_id: u64, f: impl FnOnce(&mut WebKitTab)) {
     HOST.with(|slot| {
         let borrow = slot.borrow();
         let Some(host) = borrow.as_ref() else {
@@ -769,8 +765,11 @@ fn with_tab_by_id(tab_id: u64, f: impl FnOnce(&HostState, &mut WebKitTab)) {
         let Some(tab_rc) = host.tabs.get(key) else {
             return;
         };
-        let mut tab = tab_rc.borrow_mut();
-        f(host, &mut tab);
+        {
+            let mut tab = tab_rc.borrow_mut();
+            f(&mut tab);
+        }
+        update_visible_count(host);
     });
 }
 
