@@ -128,6 +128,7 @@ mock.module("herdr", () => ({
   updates: () => ({ app: { ready: false, version: "0.4.0", updates: true }, core: { version: "0.1.15" }, checks: true }),
   agents: () => Array.from({ length: state.agentsShown }, () => ({})),
   terminals: () => [],
+  panes: () => [],
   focused: () => null,
   spaces: () => (state.space ? [state.space] : []),
   openOverlay: (spec: any) => (state.overlays.push(spec), `overlay-${state.overlays.length}`),
