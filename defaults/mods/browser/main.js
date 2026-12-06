@@ -235,7 +235,7 @@ export default class Browser extends View {
     this.region = false;
     this.addressFocused = false;
     this.pinId = 0;
-    this.addressInput = InputState.new({ value: this.tab.address, placeholder: "http://localhost:5173" });
+    this.addressInput = InputState.new({ value: this.tab.address, placeholder: "Type a URL" });
     this.addressInput.on("change", (_e, cx) => {
       this.tab.address = this.addressInput.value();
       this.tab.addressError = null;
@@ -397,7 +397,7 @@ export default class Browser extends View {
     });
   }
 
-  addTab(cx, activate = true, opener) {
+  addTab(cx, activate = true, opener, focus = true) {
     const owner = opener?.owner ?? this.owner, context = this.contexts.get(owner);
     const tab = makeTab(this.newTabId());
     tab.owner = owner; tab.ownerSpace = context.space;
@@ -405,12 +405,12 @@ export default class Browser extends View {
     if (opener) this.noteContext(tab, id).target = this.noteContext(opener, id).target;
     context.tabs.push(tab);
     this.watch(tab, cx);
-    if (activate && owner === this.owner) this.selectTab(tab, cx);
+    if (activate && owner === this.owner) this.selectTab(tab, cx, focus);
     else this.saveTabs(owner);
     return tab;
   }
 
-  selectTab(tab, cx) {
+  selectTab(tab, cx, focus = true) {
     if (tab.closed || tab.owner !== this.owner || tab === this.tab) return;
     this.tab.filingRevision++;
     this.cancelRegion();
@@ -426,8 +426,10 @@ export default class Browser extends View {
     this.syncAnnotations(cx, tab);
     this.addressInput.set_value(tab.address);
     this.saveTabs();
-    if (!tab.started) this.focusAddress();
-    else cx.timer.after(0, () => { if (this.tab === tab) this.focusPreview(); });
+    if (focus) {
+      if (!tab.started) this.focusAddress();
+      else cx.timer.after(0, () => { if (this.tab === tab) this.focusPreview(); });
+    }
     cx.notify();
   }
 
@@ -435,9 +437,10 @@ export default class Browser extends View {
     const index = this.tabs.indexOf(tab);
     if (index < 0) return;
     this.tabs.splice(index, 1);
+    const closingLast = !this.tabs.length;
     if (tab === this.tab) {
       if (this.tabs.length) this.selectTab(this.tabs[Math.min(index, this.tabs.length - 1)], cx);
-      else this.addTab(cx);
+      else this.addTab(cx, true, undefined, false);
     }
     tab.closed = true;
     tab.devtoolsWanted = false;
@@ -448,7 +451,8 @@ export default class Browser extends View {
     this.adoptNotes();
     browserRelease(tab.id);
     this.saveTabs();
-    cx.notify();
+    if (closingLast) this.close(cx);
+    else cx.notify();
   }
 
   readOpen(cx) {

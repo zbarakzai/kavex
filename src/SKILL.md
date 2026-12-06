@@ -150,7 +150,7 @@ address and press Enter, or use `kavex do browser.open --url http://localhost:51
 Kavex loads it on this computer. Start the server first. Use **+ New tab** inside
 Browser to open a blank address field. Click a tab to switch pages. Back and
 Forward work within each tab. Closing a tab closes its page, and closing the
-last tab leaves a fresh blank tab. Hiding the panel keeps the live tabs. Kavex
+last tab closes Browser (leaving a fresh blank tab for next time). Hiding the panel keeps the live tabs. Kavex
 remembers each context's selected address after restarting, but not the tabs or history.
 The docked Browser's tabs and visibility belong to the selected space and
 agent/terminal. Switching back restores its live pages without reloading; an
