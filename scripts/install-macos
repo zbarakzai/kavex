@@ -13,7 +13,6 @@ cleanup=true
 trap 'if $cleanup; then rm -rf "$work"; fi' EXIT
 stage="$work/Kavex.app"
 mkdir -p "$stage/Contents/MacOS" "$stage/Contents/Resources"
-bash scripts/provision-browser "$stage/Contents/Resources/browser-helper"
 cp target/release/kavex "$stage/Contents/MacOS/Kavex"
 chmod +x "$stage/Contents/MacOS/Kavex"
 cp assets/icons/Kavex.icns "$stage/Contents/Resources/Kavex.icns"

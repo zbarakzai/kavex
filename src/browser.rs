@@ -439,6 +439,16 @@ pub fn close_copy(copy: u64, window: &mut Window, cx: &mut App) {
 }
 
 pub fn shutdown() {
+    shutdown_inner(None);
+}
+
+/// Shuts down active browser backends and waits up to `timeout` for any helper
+/// process tree to exit so install-directory handles are released before swap.
+pub fn shutdown_sync(timeout: Duration) {
+    shutdown_inner(Some(timeout));
+}
+
+fn shutdown_inner(sync_timeout: Option<Duration>) {
     #[cfg(target_os = "windows")]
     if webview2::is_enabled() {
         webview2::shutdown();
@@ -449,24 +459,49 @@ pub fn shutdown() {
     }
     #[cfg(target_os = "linux")]
     if cef_linux::is_enabled() {
-        cef_linux::shutdown();
+        if let Some(timeout) = sync_timeout {
+            cef_linux::shutdown_sync(timeout);
+        } else {
+            cef_linux::shutdown();
+        }
     }
     if let Some(service) = SERVICE.lock().unwrap().take() {
         service.write.close();
         service.decoder.close();
-        std::thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(5);
+        let finish = move |timeout: Duration| {
             let mut child = service.child.lock().unwrap();
-            while Instant::now() < deadline {
-                if child.try_wait().ok().flatten().is_some() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            let _ = child.kill();
-            let _ = child.wait();
-        });
+            terminate_helper_process(&mut child, timeout);
+        };
+        if let Some(timeout) = sync_timeout {
+            finish(timeout);
+        } else {
+            std::thread::spawn(move || finish(Duration::from_secs(5)));
+        }
     }
+}
+
+fn terminate_helper_process(child: &mut Child, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if child.try_wait().ok().flatten().is_some() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    #[cfg(windows)]
+    {
+        // Terminate child Chromium processes spawned by Node.js so they release
+        // handles inside the install directory before an update swaps folders.
+        let pid = child.id().to_string();
+        let _ = crate::spawn::command(crate::update::system("taskkill"))
+            .args(["/F", "/T", "/PID", &pid])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 pub async fn agent(method: &str, params: Value) -> Reply {
@@ -1986,6 +2021,23 @@ fn decode_png_to_bgra(
     image::RgbaImage::from_raw(width, height, bgra)
 }
 
+fn native_unavailable_error() -> Option<String> {
+    #[cfg(target_os = "windows")]
+    {
+        return webview2::unavailable_reason();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return webkit_macos::unavailable_reason();
+    }
+    #[cfg(target_os = "linux")]
+    {
+        return cef_linux::unavailable_reason();
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+    None
+}
+
 fn helper_command() -> Result<Command, String> {
     let executable = std::env::current_exe().ok();
     let helper = std::env::var_os("KAVEX_BROWSER_HELPER")
@@ -1999,7 +2051,11 @@ fn helper_command() -> Result<Command, String> {
             ];
             candidates.into_iter().find(|p| p.is_file())
         })
-        .ok_or("Browser helper is not installed. See the Kavex Browser setup guide.")?;
+        .ok_or_else(|| {
+            native_unavailable_error().unwrap_or_else(|| {
+                "Browser helper is not installed. See the Kavex Browser setup guide.".to_owned()
+            })
+        })?;
     let dir = helper.parent().unwrap_or(Path::new(".")).to_owned();
     let node_name = if cfg!(windows) { "node.exe" } else { "node" };
     let packaged = dir.join(node_name);

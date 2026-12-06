@@ -77,17 +77,30 @@ pub(crate) fn find_cef_dir() -> Option<&'static PathBuf> {
 
 pub(crate) fn is_enabled() -> bool {
     *ENABLED_CACHE.get_or_init(|| {
-        if let Ok(v) = std::env::var("KAVEX_BROWSER_BACKEND") {
-            let v = v.trim();
-            if v.eq_ignore_ascii_case("helper")
-                || v.eq_ignore_ascii_case("playwright")
-                || v.eq_ignore_ascii_case("chromium")
-            {
-                return false;
-            }
+        if env_forces_helper() {
+            return false;
         }
         find_cef_dir().is_some()
     })
+}
+
+fn env_forces_helper() -> bool {
+    std::env::var("KAVEX_BROWSER_BACKEND").is_ok_and(|v| {
+        let v = v.trim();
+        v.eq_ignore_ascii_case("helper")
+            || v.eq_ignore_ascii_case("playwright")
+            || v.eq_ignore_ascii_case("chromium")
+    })
+}
+
+pub(crate) fn unavailable_reason() -> Option<String> {
+    if env_forces_helper() {
+        return Some("Browser helper is not installed (KAVEX_BROWSER_BACKEND=helper is set).".into());
+    }
+    if find_cef_dir().is_none() {
+        return Some("Native browser unavailable: CEF runtime (libcef.so) is not installed.".into());
+    }
+    None
 }
 
 pub(crate) fn attach_window(_window: &Window, _cx: &mut App) {
@@ -359,12 +372,21 @@ struct ClientInner {
     child: Mutex<Child>,
     pending: Mutex<HashMap<u64, async_channel::Sender<Result<Value, String>>>>,
     alive: AtomicBool,
+    fatal_error: Mutex<Option<String>>,
 }
 
 impl ClientInner {
+    fn disconnect_error(&self) -> String {
+        self.fatal_error
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "CEF browser helper disconnected".into())
+    }
+
     fn send_json(&self, v: &Value) -> Result<(), String> {
         if !self.alive.load(Relaxed) {
-            return Err("CEF browser helper disconnected".into());
+            return Err(self.disconnect_error());
         }
         let bytes = serde_json::to_vec(v).map_err(|e| e.to_string())?;
         let _guard = self.write_lock.lock().unwrap();
@@ -501,6 +523,7 @@ fn ensure_client(start: bool) -> Result<Option<Arc<ClientInner>>, String> {
         child: Mutex::new(child),
         pending: Mutex::new(HashMap::new()),
         alive: AtomicBool::new(true),
+        fatal_error: Mutex::new(None),
     });
     *slot = Some(client.clone());
 
@@ -610,9 +633,10 @@ fn client_reader_loop(client: Arc<ClientInner>) {
     }
 
     client.alive.store(false, Relaxed);
+    let err = client.disconnect_error();
     let pending = std::mem::take(&mut *client.pending.lock().unwrap());
     for (_, tx) in pending {
-        let _ = tx.try_send(Err("CEF browser helper disconnected".into()));
+        let _ = tx.try_send(Err(err.clone()));
     }
     for sid in shm_maps.keys().copied() {
         native_surface::remove_surface(sid);
@@ -625,6 +649,11 @@ fn handle_helper_json(
     shm_maps: &mut HashMap<u64, ShmMapping>,
 ) {
     match msg["op"].as_str() {
+        Some("fatal") => {
+            if let Some(err) = msg["error"].as_str() {
+                *client.fatal_error.lock().unwrap() = Some(err.to_owned());
+            }
+        }
         Some("reply") => {
             if let Some(id) = msg["id"].as_u64()
                 && let Some(tx) = client.pending.lock().unwrap().remove(&id)
@@ -765,13 +794,21 @@ pub(crate) fn close_session(session_key: &str) {
 }
 
 pub(crate) fn shutdown() {
+    shutdown_inner(None);
+}
+
+pub(crate) fn shutdown_sync(timeout: Duration) {
+    shutdown_inner(Some(timeout));
+}
+
+fn shutdown_inner(sync_timeout: Option<Duration>) {
     let Some(client) = CLIENT.lock().unwrap().take() else {
         return;
     };
     let _ = client.send_json(&json!({"op": "shutdown"}));
     client.alive.store(false, Relaxed);
-    std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    let finish = move |timeout: Duration| {
+        let deadline = std::time::Instant::now() + timeout;
         let mut child = client.child.lock().unwrap();
         while std::time::Instant::now() < deadline {
             if child.try_wait().ok().flatten().is_some() {
@@ -781,7 +818,12 @@ pub(crate) fn shutdown() {
         }
         let _ = child.kill();
         let _ = child.wait();
-    });
+    };
+    if let Some(timeout) = sync_timeout {
+        finish(timeout);
+    } else {
+        std::thread::spawn(move || finish(Duration::from_secs(3)));
+    }
 }
 
 fn save_bgra_evidence(
@@ -3350,6 +3392,12 @@ fn parse_flag_value(args: &[String], flag: &str) -> Option<String> {
         .map(|w| w[1].clone())
 }
 
+fn send_fatal_ipc(ipc_fd: c_int, error: &str) {
+    if let Ok(bytes) = serde_json::to_vec(&json!({ "op": "fatal", "error": error })) {
+        let _ = send_frame(ipc_fd, TAG_JSON, &bytes, None);
+    }
+}
+
 fn run_cef_browser_host(args: &[String]) -> i32 {
     let Some(cef_dir) = parse_flag_value(args, "--cef-dir").map(PathBuf::from) else {
         eprintln!("kavex --cef-helper: missing --cef-dir");
@@ -3369,6 +3417,7 @@ fn run_cef_browser_host(args: &[String]) -> i32 {
         Ok(l) => Box::leak(Box::new(l)),
         Err(err) => {
             eprintln!("kavex --cef-helper: {err}");
+            send_fatal_ipc(ipc_fd, &format!("Native browser unavailable: failed to load CEF runtime ({err})"));
             return 1;
         }
     };
@@ -3420,6 +3469,10 @@ fn run_cef_browser_host(args: &[String]) -> i32 {
     lib.clear_cef_string(&mut locales);
     if init_ok == 0 {
         eprintln!("kavex --cef-helper: cef_initialize failed");
+        send_fatal_ipc(
+            ipc_fd,
+            "Native browser unavailable: CEF failed to initialize on this display or system.",
+        );
         return 1;
     }
 

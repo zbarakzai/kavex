@@ -1,5 +1,6 @@
 import { beforeEach, expect, mock, test } from "bun:test";
 import { noteMessage, screenshotPaths } from "../defaults/mods/browser/state.js";
+import { describeRuntimeError } from "../defaults/mods/browser/runtime-setup.js";
 import { deviceGrips } from "../defaults/mods/browser/device.js";
 
 test("responsive grips use the clipped native projection for the matching viewport", () => {
@@ -27,7 +28,7 @@ let sendWait: Promise<void> | null;
 let opening: {url: string; serial: number; localStartup?: boolean} | undefined, activeSpace: string, panelProps: Record<string, unknown>;
 let focusCount: number, timers: (() => void)[];
 let hostPanel: { id: string; size: { px: number } };
-let regionMode: boolean[], copies: string[];
+let regionMode: boolean[], copies: string[], execCalls: { cmd: string; args: string[] }[];
 type ClickHandler = (event: unknown, context: typeof cx) => void;
 type SizeHandler = (size: { width: number; height: number }, context: typeof cx) => void;
 let clickHandlers: Map<string, ClickHandler>;
@@ -187,6 +188,7 @@ mock.module("herdr", () => ({
   props: () => panelProps,
   shared: () => opening,
   run: (name: string, args: unknown) => { commands.push({ name, args }); },
+  exec: async (cmd: string, args: string[] = []) => { execCalls.push({ cmd, args }); return { code: 0, stdout: "", stderr: "" }; },
   notify: () => {},
 }));
 mock.module("../defaults/mods/browser/delivery.js", () => ({
@@ -328,7 +330,7 @@ beforeEach(() => {
   focusedAddress = "t2";
   focusCount = 0; timers = [];
   hostPanel = { id: "panel", size: { px: 680 } };
-  regionMode = []; copies = [];
+  regionMode = []; copies = []; execCalls = [];
   clickHandlers = new Map();
   sizeHandlers = new Map();
   moveHandlers = new Map();
@@ -2134,4 +2136,80 @@ test("a tab's notes show only in that tab; a closed or restarted tab's notes mov
   reopened.addTab(cx);
   expect(reopened.pins()).toEqual([]);
   expect(sends).toEqual([]);
+});
+
+test("runtime setup classifies missing native runtimes across all 3 platforms and ignores ordinary page errors", () => {
+  expect(describeRuntimeError("net::ERR_CONNECTION_REFUSED", "windows")).toBeNull();
+  expect(describeRuntimeError("net::ERR_NAME_NOT_RESOLVED", "linux")).toBeNull();
+
+  const wv2 = describeRuntimeError("Native browser unavailable: Microsoft Edge WebView2 Runtime is not installed.", "windows");
+  expect(wv2).toMatchObject({
+    kind: "windows-webview2",
+    missing: "Microsoft Edge WebView2 Runtime",
+    command: "winget install Microsoft.EdgeWebView2Runtime",
+    downloadUrl: "https://developer.microsoft.com/en-us/microsoft-edge/webview2/",
+  });
+
+  const dcomp = describeRuntimeError("Native browser unavailable: Windows DirectComposition is disabled (GPUI_DISABLE_DIRECT_COMPOSITION is set).", "windows");
+  expect(dcomp).toMatchObject({ kind: "windows-dcomp", missing: "GPUI_DISABLE_DIRECT_COMPOSITION is set" });
+
+  const cefLibs = describeRuntimeError(
+    "Native browser unavailable: failed to load CEF runtime (dlopen(/opt/kavex/cef/libcef.so) failed: libnss3.so: cannot open shared object file: No such file or directory)",
+    "linux",
+  );
+  expect(cefLibs).toMatchObject({
+    kind: "linux-cef-libs",
+    missing: "libnss3.so",
+    needsRestart: false,
+  });
+  expect(cefLibs?.command).toContain("libnss3");
+
+  const cefMissing = describeRuntimeError("Native browser unavailable: CEF runtime (libcef.so) is not installed.", "linux");
+  expect(cefMissing).toMatchObject({
+    kind: "linux-cef-missing",
+    missing: "cef/libcef.so",
+    command: "bash scripts/provision-browser --cef-only target/release/cef",
+  });
+
+  const mac = describeRuntimeError("Native browser unavailable: macOS WebKit view could not attach to this window.", "macos");
+  expect(mac).toMatchObject({ kind: "macos-webkit", missing: "macOS WKWebView host" });
+
+  const forced = describeRuntimeError("Browser helper is not installed (KAVEX_BROWSER_BACKEND=helper is set).", "macos");
+  expect(forced).toMatchObject({ kind: "helper-forced", command: "just browser-helper" });
+});
+
+test("missing native WebView2 renders the guided setup card with copyable command, download link, and retry", async () => {
+  const view = open();
+  bridgeError = new Error("Native browser unavailable: Microsoft Edge WebView2 Runtime is not installed.");
+  view.addressInput.set_value("localhost:5173");
+  view.go(cx);
+  await tasks.at(-1);
+
+  const text = render(view);
+  expect(renderedIds.has("browser-runtime-setup")).toBe(true);
+  expect(renderedIds.has("browser-runtime-card")).toBe(true);
+  expect(text.has("Edge WebView2 Runtime is missing")).toBe(true);
+  expect(text.has("Microsoft Edge WebView2 Runtime")).toBe(true);
+  expect(text.has("winget install Microsoft.EdgeWebView2Runtime")).toBe(true);
+
+  click(view, "browser-setup-copy");
+  expect(copies).toEqual(["winget install Microsoft.EdgeWebView2Runtime"]);
+  expect(render(view).has("Copied")).toBe(true);
+
+  click(view, "browser-setup-download");
+  await tasks.at(-1);
+  expect(execCalls).toEqual([{
+    cmd: "rundll32.exe",
+    args: ["url.dll,FileProtocolHandler", "https://developer.microsoft.com/en-us/microsoft-edge/webview2/"],
+  }]);
+
+  click(view, "browser-setup-copy-error");
+  expect(copies.at(-1)).toBe("Native browser unavailable: Microsoft Edge WebView2 Runtime is not installed.");
+
+  bridgeError = null;
+  click(view, "browser-retry");
+  await tasks.at(-1);
+  expect(view.page).toMatchObject({ error: null, title: "Fixture" });
+  render(view);
+  expect(renderedIds.has("browser-runtime-card")).toBe(false);
 });

@@ -3924,11 +3924,14 @@ impl AppWindow {
             }
             "app.quit" => cx.quit(),
             "app.update" => {
-                if !crate::update::apply() {
-                    return self.fail("no update is ready yet");
-                }
+                let outcome = match crate::update::apply_for_restart() {
+                    Ok(outcome) => outcome,
+                    Err(e) => return self.fail(e),
+                };
                 self.drain_documents(window, cx);
-                crate::update::relaunch();
+                if matches!(outcome, crate::update::ApplyOutcome::Swapped) {
+                    crate::update::relaunch();
+                }
                 cx.quit();
             }
             "window.close" | "window.minimize" | "window.maximize" => return self.window_command(name, window, cx),

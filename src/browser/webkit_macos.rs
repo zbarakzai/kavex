@@ -221,6 +221,16 @@ pub(crate) fn is_enabled() -> bool {
     )
 }
 
+pub(crate) fn unavailable_reason() -> Option<String> {
+    if !is_enabled() {
+        return Some("Browser helper is not installed (KAVEX_BROWSER_BACKEND=helper is set).".into());
+    }
+    if !HOST_READY.load(Relaxed) {
+        return Some("Native browser unavailable: macOS WebKit view could not attach to this window.".into());
+    }
+    None
+}
+
 pub(crate) fn has_visible_surfaces() -> bool {
     is_enabled() && VISIBLE_SURFACE_COUNT.load(Relaxed) > 0
 }
