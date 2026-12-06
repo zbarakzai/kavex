@@ -1913,7 +1913,7 @@ export default class Browser extends View {
     }
 
     return v_flex().id("browser-note-expanded").size_full().flex_none()
-      .child(h_flex().w_full().flex_1().min_h(0).min_w(0).px(12).pt(10).pb(8).gap(6).items_start()
+      .child(h_flex().w_full().flex_1().min_h(0).min_w(0).px(12).pt(11).pb(8).gap(6).items_start()
         .when(draft.pin.kind === "region", row => row.child(chip("Region").flex_none().mt(1)))
         .child(editor))
       .when(Boolean(layout.status || layout.notice), col => col
@@ -1921,8 +1921,8 @@ export default class Browser extends View {
           .when(Boolean(layout.status), el => el.child(div().h(18).flex_none().truncate().text_size(12).text_color(k.muted).child(layout.status)))
           .when(Boolean(layout.notice), el => el.child(div().h(18).flex_none().truncate().text_size(12)
             .text_color(layout.notice.error ? k.failed_text : k.muted).tooltip(layout.notice.text).child(layout.notice.text)))))
-      .child(h_flex().id("browser-note-footer").w_full().h(NOTE_FOOTER).flex_none().px(8).gap(8).items_center()
-        .border_t_1().border_color(k.border).bg(soft(k.well, "66"))
+      .child(div().h(1).mx(10).flex_none().bg(k.border))
+      .child(h_flex().id("browser-note-footer").w_full().h(NOTE_FOOTER - 1).flex_none().px(10).pb(2).gap(8).items_center()
         .child(this.batchToggle(k, draft))
         .child(div().flex_1().min_w(0))
         .child(div().flex_none().font_family(MONO).text_size(10.5).text_color(k.text_faint).child("⇧↵"))
@@ -1984,7 +1984,7 @@ export default class Browser extends View {
       width: NOTE_EXPANDED_WIDTH,
       field,
       placeholderLeft,
-      height: 2 + 18 + field + statusHeight + NOTE_FOOTER,
+      height: 2 + 19 + field + statusHeight + NOTE_FOOTER,
     };
   }
 
@@ -2404,7 +2404,7 @@ export default class Browser extends View {
         .child(error ? this.pageError(k, error) : this.started ? BrowserSurface.new(this.tab.id).size_full() : this.emptyState(k))
         .when(resizeDevice, el => el.children(this.gripElements(k)))
         .when(Boolean(draft && (design || draft.editing)), el => el.child(pageOverlay(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock")).absolute()
-          .flex_none().rounded(14).bg(k.popover).border_1().border_color(k.accent).shadow_lg().overflow_hidden()
+          .flex_none().rounded(14).bg(k.popover).border_1().border_color(k.border).shadow_lg().overflow_hidden()
           .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width).h(anchor.height)
             .when(anchor.below, el => el.top(anchor.offset)).when(!anchor.below, el => el.bottom(anchor.offset)))
           .when(!anchor, el => el.right(8).bottom(8).w(layout.width).max_w("95%").h(layout.height))
