@@ -16,8 +16,8 @@ const APPEARANCES = [
 ];
 // The panels the layout offers (its "panel-body" stack), as the tab bar's buttons.
 const PANELS = [
-  { id: "files", icon: "folder", title: "Files", about: "The folder you're in as a tree. Open a file to read it, highlighted." },
-  { id: "changes", icon: "changes", title: "Changes", about: "What your agents changed: every file with its diff." },
+  { id: "files", icon: "heroicons/folder", title: "Files", about: "The folder you're in as a tree. Open a file to read it, highlighted." },
+  { id: "changes", icon: "git-branch-outline", title: "Changes", about: "What your agents changed: every file with its diff." },
 ];
 
 // The key bound to a command, as people press it: "Ctrl+Shift+P".
@@ -231,8 +231,8 @@ export default class Welcome extends View {
           .p(4)
           .rounded(14)
           .bg(k.card)
-          .child(this.machineRow(k, "this-computer", "This computer", "here", true))
-          .children(this.machines.map((m) => this.machineRow(k, "machine", m.name, m.state === "connected" ? "connected" : (m.state ?? "offline").replace(/_/g, " "), m.state === "connected")))
+          .child(this.machineRow(k, "kx/monitor", "This computer", "here", true))
+          .children(this.machines.map((m) => this.machineRow(k, "heroicons/server-stack", m.name, m.state === "connected" ? "connected" : (m.state ?? "offline").replace(/_/g, " "), m.state === "connected")))
           .child(
             h_flex()
               .id("w-add-machine")
@@ -373,7 +373,9 @@ export default class Welcome extends View {
           .pr(10)
           .gap(10)
           .items_center()
-          .child(image("frame/welcome/kavex.png").size(18).rounded(5).flex_none())
+          .child(div().relative().size(32).flex_none()
+            .child(image("mods/workspace-chrome/logo-base.svg").size_full())
+            .child(svg("mods/workspace-chrome/logo-horns.svg").absolute().inset_0().size_full().text_color(k.accent)))
           .child(div().text_size(14).font_semibold().child("Welcome to Kavex"))
           .child(div().px(7).py(1).rounded(8).bg(k.pill).text_size(11).text_color(k.muted).child("BETA"))
           .child(div().flex_1())

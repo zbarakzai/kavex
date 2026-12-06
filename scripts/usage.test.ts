@@ -99,7 +99,7 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
 
 mock.module("gpui-kit", () => ({ View: class {}, div: make, image: icon, svg: icon }));
 const input = { on: () => {}, value: () => "", focus: () => {}, set_value: () => {}, set_selected_range: () => {} };
-mock.module("gpui-base", () => ({ h_flex: make, v_flex: make, HoverCard: { new: make }, InputState: { new: () => input }, Input: { new: make } }));
+mock.module("gpui-base", () => ({ h_flex: make, v_flex: make, HoverCard: { new: make }, InputState: { new: () => input }, Input: { new: make }, Scrollbar: { vertical: make } }));
 mock.module("herdr", () => ({
   exec,
   knownAgents: async ({ on }: { on?: string | null } = {}) => {
@@ -120,6 +120,7 @@ mock.module("herdr", () => ({
   writeTextFile: async () => {},
   hc: async () => ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
   fonts: () => ["Geist"],
+  keys: () => [],
   telemetry: () => null,
   layouts: () => ["main"],
   playSound: () => {},
@@ -148,6 +149,7 @@ mock.module("herdr", () => ({
 const { default: WorkspaceChrome } = await import("../defaults/mods/workspace-chrome/main.js");
 const { default: Usage } = await import("../defaults/mods/usage/main.js");
 const { default: Settings } = await import("../defaults/frame/settings/main.js");
+const { default: Welcome } = await import("../defaults/frame/welcome/main.js");
 const { default: WorkspaceStatus } = await import("../defaults/mods/workspace-status/main.js");
 const { subscriptions } = await import("../defaults/mods/usage/checks.js");
 // Warm the lazily imported probe modules before any test runs so the first
@@ -325,15 +327,41 @@ beforeEach(() => {
 });
 afterEach(() => { setSystemTime(); });
 
+const ramBadge = (root: El) => all(root).find((el) => el.kids.some((kid) =>
+  mine(kid) && arg(kid.el, "path") === "mods/workspace-chrome/logo-horns.svg"));
+
 test("the sidebar logo recolors only its horns when the accent changes", () => {
   const view = new WorkspaceChrome();
   for (const accent of ["#5ee6ff", "#b18cff"]) {
     state.accent = accent;
-    const logo = all(view.render(cx).el).filter((el) => arg(el, "path")?.startsWith("mods/workspace-chrome/logo"));
-    expect(logo.map((el) => [arg(el, "path"), arg(el, "text_color")])).toEqual([
+    const badge = ramBadge(view.render(cx).el);
+    expect(badge && arg(badge, "size")).toBe(24);
+    expect(badge!.kids.map((kid) => [arg(kid.el, "path"), arg(kid.el, "text_color")])).toEqual([
       ["mods/workspace-chrome/logo-base.svg", undefined],
       ["mods/workspace-chrome/logo-horns.svg", accent],
     ]);
+  }
+});
+
+test("the Welcome header has a larger ram whose horns use the chosen accent", () => {
+  const view = new Welcome();
+  view.init({}, cx);
+  state.accent = "#5ee6ff";
+  const badge = ramBadge(view.render().el);
+  expect(badge && arg(badge, "size")).toBe(32);
+  expect(badge!.kids.map((kid) => [arg(kid.el, "path"), arg(kid.el, "text_color")])).toEqual([
+    ["mods/workspace-chrome/logo-base.svg", undefined],
+    ["mods/workspace-chrome/logo-horns.svg", "#5ee6ff"],
+  ]);
+});
+
+test("Welcome uses the same machine and panel outlines as the workspace", () => {
+  const view = new Welcome();
+  view.init({}, cx);
+  view.machines = [{ name: "build-box", state: "connected" }];
+  for (const [page, icons] of [[2, ["kx/monitor", "heroicons/server-stack"]], [3, ["heroicons/folder", "git-branch-outline"]]] as const) {
+    view.page = page;
+    expect(paths(view.render().el)).toEqual(expect.arrayContaining(icons.map((name) => `mods/workspace-chrome/icons/${name}.svg`)));
   }
 });
 

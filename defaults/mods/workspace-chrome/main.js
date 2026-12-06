@@ -386,7 +386,7 @@ export default class WorkspaceChrome extends View {
     }).on_mouse_down("left", (_e, cx) => cx.stop_propagation());
     if (collapsed) return h_flex().size_full().items_center().justify_center().when(!mac, (el) => el.child(railTooltip("search", "Search", search, k)));
     return h_flex().size_full().pl(mac ? 76 : 8).pr(4).gap(8).items_center()
-      .child(div().relative().size(19).flex_none()
+      .child(div().relative().size(24).flex_none()
         .child(image("mods/workspace-chrome/logo-base.svg").size_full())
         .child(svg("mods/workspace-chrome/logo-horns.svg").absolute().inset_0().size_full().text_color(k.accent)))
       .child(div().flex_1().min_w(0).truncate().text_size(14.5).font_semibold().text_color(k.foreground).child("Kavex"))
