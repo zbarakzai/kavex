@@ -1,4 +1,4 @@
-// Exercise the real terminal renderer with the two light-background encodings used by Codex.
+// Exercise the real terminal renderer with Codex's light-theme message and input tints.
 // Each colored space identifies one row in the native screenshot independently of font and scale.
 import assert from 'node:assert/strict'
 import { fileURLToPath } from 'node:url'
@@ -20,7 +20,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url) && process.argv[2] === '-
     '\x1b[' + bg + 'm› ' + text + ' \x1b[48;2;' + tag.join(';') + 'm \x1b[' + bg + 'm\x1b[K\x1b[0m'
   const screen = '\x1b[2J\x1b[H\x1b]7501;state=working:app=codex\x1b\\\r\n' +
     '❯ Plain submitted message \x1b[48;2;' + plainTag.join(';') + 'm \x1b[0m\r\n\r\n' +
-    row('48;2;245;245;245', 'Submitted message', messageTag) + '\r\n\r\nReply\r\n\r\n' +
+    // Codex 0.174 blends 2% black into the light palette's #f1f0ec for submitted messages.
+    row('48;2;236;235;231', 'Submitted message', messageTag) + '\r\n\r\nReply\r\n\r\n' +
     row('48;5;255', 'Current input', inputTag)
   process.stdout.write(screen)
   setInterval(() => {}, 60000)
