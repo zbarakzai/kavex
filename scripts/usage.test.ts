@@ -45,6 +45,7 @@ let state: {
   says: Record<string, Reply>;
   on: Record<string, Record<string, Reply>>;
   platform: string;
+  accent?: string;
   zoom?: number;
   active: boolean;
   awake?: { mode: string; active: boolean };
@@ -110,7 +111,7 @@ mock.module("herdr", () => ({
   shared: (k: string) => state.shared[k] ?? null,
   setShared: (k: string, v: any) => { state.shared[k] = v === undefined ? v : JSON.parse(JSON.stringify(v)); },
   props: () => state.props,
-  theme: () => colors,
+  theme: () => state.accent ? { ...colors, accent: state.accent } : colors,
   settings: () => ({ zoom: state.zoom ?? 1, font_family: "Geist Mono", font_size: 13, ui_font_family: "Geist", theme: "kavex" }),
   window: () => ({ platform: state.platform, active: state.active, awake: state.awake }),
   home: () => "/home/person",
@@ -323,6 +324,18 @@ beforeEach(() => {
   };
 });
 afterEach(() => { setSystemTime(); });
+
+test("the sidebar logo recolors only its horns when the accent changes", () => {
+  const view = new WorkspaceChrome();
+  for (const accent of ["#5ee6ff", "#b18cff"]) {
+    state.accent = accent;
+    const logo = all(view.render(cx).el).filter((el) => arg(el, "path")?.startsWith("mods/workspace-chrome/logo"));
+    expect(logo.map((el) => [arg(el, "path"), arg(el, "text_color")])).toEqual([
+      ["mods/workspace-chrome/logo-base.svg", undefined],
+      ["mods/workspace-chrome/logo-horns.svg", accent],
+    ]);
+  }
+});
 
 test("the footer exposes More actions and Settings, with three short menu rows", () => {
   const f = footer(), root = f.draw();
