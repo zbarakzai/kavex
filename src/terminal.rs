@@ -542,12 +542,16 @@ impl TerminalView {
     }
 
     fn send(&self, bytes: &[u8]) {
+        self.send_input(bytes, false);
+    }
+
+    fn send_input(&self, bytes: &[u8], follow_latest: bool) {
         self.typed_at.set(Some(Instant::now()));
         let mut g = self.grid.borrow_mut();
         if let Some(ch) = g.channel
             && !bytes.is_empty()
         {
-            g.vt.scroll_to_bottom();
+            g.vt.before_input(follow_latest);
             g.core.input(ch, bytes);
         } else if let Some(early) = g.early.as_mut().filter(|e| e.len() + bytes.len() <= EARLY_INPUT_MAX) {
             early.extend_from_slice(bytes);
@@ -668,7 +672,11 @@ impl TerminalView {
         }
         let bytes = key_bytes(&mut self.grid.borrow_mut().vt, ev);
         if let Some(bytes) = bytes {
-            self.send(&bytes);
+            let follow_latest = k.key == "enter" && k.modifiers == Modifiers::default();
+            self.send_input(&bytes, follow_latest);
+            if follow_latest {
+                cx.notify();
+            }
             cx.stop_propagation();
         }
     }
@@ -812,7 +820,16 @@ impl TerminalView {
         Some((target, hit.spans))
     }
 
-    fn start_selection(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    fn start_selection(&mut self, ev: &MouseDownEvent, cx: &mut Context<Self>) {
+        let pos = ev.position;
+        {
+            let g = self.grid.borrow();
+            let history = g.vt.history_rows();
+            if history < g.vt.rows && local(&g, pos).1 >= f32::from(g.cell.height) * f32::from(history) {
+                return;
+            }
+        }
+        self.selection_click = self.takes_mouse(ev.modifiers).then(|| selection::ProgramClick::new(ev.clone()));
         self.selecting = true;
         self.selection_pointer = pos;
         self.select(Select::Press, pos, cx);
@@ -1409,6 +1426,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
     let origin = point(snap(origin.x), snap(origin.y));
     g.origin = origin;
     let frame = g.vt.frame();
+    let history_rows = usize::from(g.vt.history_rows()).min(frame.rows.len());
     if crate::bench::events_on() {
         crate::bench::ink(g.channel, frame.rows.iter().filter(|r| r.iter().any(|c| !c.text.trim().is_empty())).count());
     }
@@ -1439,7 +1457,7 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
     }
     g.images.retain(|k, _| keep.contains(k));
     let link_spans = g.link_spans.clone();
-    g.markdown.read(&frame.rows, &frame.wraps);
+    g.markdown.read(&frame.rows[..history_rows], &frame.wraps[..history_rows]);
     let markdown_spans = g.markdown.spans();
     let ask_markdown = g.markdown.wants_asking();
     let marked = g.marked.clone();
@@ -1459,12 +1477,17 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
         let (y0, y1) = (snap(b.origin.y), snap(b.origin.y + b.size.height));
         Bounds::new(point(x0, y0), size(x1 - x0, y1 - y0))
     };
+    let image_clip = (history_rows < frame.rows.len()).then(|| ContentMask {
+        bounds: Bounds::new(bounds.origin, size(bounds.size.width, at(0, history_rows).y - bounds.origin.y)),
+    });
     let paint_images = |below: bool, window: &mut Window| {
-        for (image_below, b, img) in &images {
-            if *image_below == below {
-                let _ = window.paint_image(*b, *b, Corners::default(), img.clone(), 0, false);
+        window.with_content_mask(image_clip.clone(), |window| {
+            for (image_below, b, img) in &images {
+                if *image_below == below {
+                    let _ = window.paint_image(*b, *b, Corners::default(), img.clone(), 0, false);
+                }
             }
-        }
+        });
     };
     paint_images(true, window);
 
@@ -1535,6 +1558,9 @@ fn paint_grid(bounds: Bounds<Pixels>, grid: &Rc<RefCell<Grid>>, focused: bool, w
     let theme_fg = hsla(theme.fg);
     for (spans, opacity, own) in [(&markdown_spans, 0.55, true), (&link_spans, 1.0, false)] {
         for &(y, x0, x1) in spans {
+            if usize::from(y) >= history_rows {
+                continue;
+            }
             let Some(row) = frame.rows.get(y as usize) else { continue };
             let color = if own { row.get(x0 as usize).map_or(theme_fg, |c| hsla(c.fg)) } else { link_blue }.opacity(opacity);
             let (x0, x1) = (x0 as usize, (x1 as usize + 1).min(row.len()));
@@ -1735,8 +1761,7 @@ impl Render for TerminalView {
                     return;
                 }
                 if selection::selects_text(this.grid.borrow().vt.mouse_tracking(), ev.modifiers) {
-                    this.selection_click = this.takes_mouse(ev.modifiers).then(|| selection::ProgramClick::new(ev.clone()));
-                    this.start_selection(ev.position, cx);
+                    this.start_selection(ev, cx);
                 } else {
                     this.mouse(GHOSTTY_MOUSE_ACTION_PRESS, Some(ev.button), ev.position, ev.modifiers);
                 }
