@@ -24,9 +24,10 @@ Commands typed directly in a shell follow the agent's own behavior.
 `<appHome>/recovery-machines.json` records enabled state and absolute Node,
 runtime and database paths per core ID. Setup verifies Node.js 22.13 or later
 with `node:sqlite` and stages an immutable, content-addressed bundle under
-`<appHome>/recovery-runtimes/`. New launches keep using the enrolled helper
-after the shipped mod is replaced. To stage the current helper for future
-launches, choose **Disable for new launches**, then **Enable recovery**.
+`<appHome>/recovery-runtimes/` with the shipped `stage.cjs`. At start, Kavex
+compares each enabled core's bundle with the shipped helper files and stages
+the shipped ones when they differ, keeping the database and enabled setting.
+Turning **Save sessions** off and on also stages them.
 A **Resume** click whose enrolled helper predates click-to-resume also stages
 the current helper for future launches, keeping its database and enabled
 setting. Existing supervisors and replay records keep referring to their
@@ -51,7 +52,7 @@ invocation. The profiles with producers are narrower.
 | Agent and launch profile | Managed recovery capability |
 | --- | --- |
 | Pi 1.7.0 interactive TUI | A launch-local extension records the saved session file and profile. Matching saved cwd and verified session transitions qualify it for same-terminal replay with a compatible core. Switch, fork and reload fence the previous record. |
-| Claude Code 2.1.332 or later in the 2.1 series, supported interactive flags | An inline `--settings` hook captures the exact startup or explicitly resumed UUID for manual use. Claude applies its own trust policy. The hook writes no global Claude settings. Windows capture needs a direct executable. |
+| Claude Code 2.1.332 or later in the 2.1 series, supported interactive flags | An inline `--settings` hook captures the exact startup or explicitly resumed UUID for manual use, then the conversation `/clear` or an in-app `/resume` switches to. Claude applies its own trust policy. The hook writes no global Claude settings. Windows capture needs a direct executable. |
 | Codex CLI 0.172.0 with explicit `--no-daemon` and the approved Kavex hook in the effective profile | Reuses the existing `SessionStart` hook. Its managed-only callback records one exact UUID with matching cwd and rollout path for manual use. Codex still owns hook approval. |
 | Antigravity CLI (`agy`) 1.4.4 or later in the 1.x series with titles enabled and the current Kavex title bridge | Reuses the bridge that preserves the person's title command. Its managed-only callback records one exact conversation for manual use. |
 | OpenCode V1 1.19.6 private interactive TUI with the Kavex TUI plugin | The launch-local overlay observes the selected root session in the same client and records its ID for manual use. An existing TUI overlay must already include the capture plugin. Attached, shared and V2 modes decline. |
@@ -59,7 +60,9 @@ invocation. The profiles with producers are narrower.
 | Other versions, unsupported launch or profile options, and registry-only agents | Use the ordinary launch path. |
 
 Manual-only producers record a single exact reference for the invocation. It
-can become historical after a switch, fork or clear. The existing usage setup
+can become historical after a switch, fork or clear, except Claude Code's:
+each `SessionStart` hook is ordered by its start time, and a later one
+invalidates the previous conversation before recording its own. The existing usage setup
 installs and refreshes the Codex hook and Antigravity title bridge. Ordered
 lifecycle evidence is required to arm replay.
 
@@ -128,7 +131,9 @@ child keeps its session reservation. A recent interrupted replay can block
 another launch.
 
 **Resume** and **Resume all** open exact saved Claude Code, Codex and
-Antigravity references in new local tabs. Each explicit launch spends a
+Antigravity references beside their terminal while its pane is still open,
+replacing the shell a core restored there once the agent runs, else in new
+local tabs. Each explicit launch spends a
 revisioned ticket against the local database, checks competing owners again
 at spawn, and restores the recorded cwd and profile. The staying shell remains
 available after a launch failure. A live launch without recapture holds its

@@ -315,16 +315,19 @@ keeps exact session records in its own SQLite database (not the
 - **Saved references**: Claude Code 2.1.332+ in 2.1 (a direct executable on
   Windows), Codex 0.172.0 with `--no-daemon` and the approved Kavex
   `SessionStart` hook, Antigravity CLI 1.4.4+ in 1.x (titles on, current
-  title bridge), OpenCode 1.19.6's private TUI. A reference can be historical
-  after a session switch. Other agents, versions and modes, DeepSeek Harness,
+  title bridge), OpenCode 1.19.6's private TUI. Claude Code's follows `/clear`
+  and an in-app `/resume`; the others' can be historical after a session switch. Other agents, versions and modes, DeepSeek Harness,
   and a Windows CMD launch whose capture arguments would pass CMD's length
   limit use the ordinary launch.
-- **Resume** opens a saved Claude Code, Codex or Antigravity session in a new
-  local tab, even one that ended. **Resume all** reopens only sessions an
-  interruption left in a tab that is still open: a clean exit or a closed tab
-  needs its own **Resume**.
-- **Updating the helper**: after a Kavex update, turn **Save sessions** off
-  and on. Setup is verified once per Settings visit and reused for later
+- **Resume** opens a saved Claude Code, Codex or Antigravity session in its own
+  tab while that tab is open, beside its terminal (a shell the core restored
+  there closes once the agent runs), else in a new local tab, even one that
+  ended. **Resume all** reopens only sessions an interruption left in a tab
+  that is still open: a clean exit or a closed tab needs its own **Resume**.
+  A session closed with its tab reads **Tab closed**; one open again elsewhere, **Resumed**.
+- **Updating the helper**: Kavex stages the shipped helper at start when it
+  changed (agents already running keep theirs); turning **Save sessions** off
+  and on does the same. Setup is verified once per Settings visit and reused for later
   toggles while the saved runtime and database match. A **Resume** with a helper too old for it stages
   the current one by itself, keeping the database and the on/off choice.
 - **Copy command** (other agents) and **Clear attempt** appear

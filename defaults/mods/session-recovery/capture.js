@@ -119,8 +119,9 @@ export function prepareCaptureLaunch(agent, argv, { cwd, env = {}, nodePath, run
     if (!details) return decline('The launch options cannot be preserved by managed capture.');
     const script = join(bundle, 'capture-claude.mjs');
     if (nodePath.includes('${') || script.includes('${')) return decline('Claude would expand a placeholder in a capture path.');
+    // `/clear` and an in-app `/resume` switch conversations; their start reports the new one.
     injected = ['--settings', JSON.stringify({ hooks: { SessionStart: [{
-      matcher: details.source, hooks: [{ type: 'command', command: nodePath, args: [script], timeout: 8 }],
+      matcher: 'startup|resume|clear', hooks: [{ type: 'command', command: nodePath, args: [script], timeout: 8 }],
     }] } })];
   }
   if (!details) return decline('The launch options cannot be preserved by managed capture.');

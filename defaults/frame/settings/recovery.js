@@ -1,7 +1,7 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { terminals, theme, window } from "herdr";
-import { coreId, enrollment, helper, openSavedTab, resumeRuntime, setEnrollment, terminalOnCore } from "./recovery-machine.js";
+import { closeRestoredShell, coreId, enrollment, helper, openSavedTab, resumeRuntime, setEnrollment, terminalOnCore } from "./recovery-machine.js";
 import { agentLogo, look, MONO, sectionLabel, spinner } from "./look.js";
 import { button, card, note, row, section, segmented, toggle } from "./parts.js";
 import { clickAgents, copyPhases, maxManualPacketLength } from "./recovery-shared.js";
@@ -35,6 +35,8 @@ const PHASES = {
   "awaiting-capture": "Launching",
   unconfirmed: "Unconfirmed",
   failed: "Resume failed",
+  closed: "Tab closed",
+  resumed: "Resumed",
   blocked: "Resume blocked",
   skipped: "Resume skipped",
   "workspace-only": "Workspace restored",
@@ -106,8 +108,11 @@ export function copyCommand(command, windows, transport) {
   return `(cd ${quote(command.cwd)} && ${words.join(" ")})`;
 }
 
-function phaseOf(row) {
+// `open`: its terminal still exists. `running`: the resume keys of sessions open now.
+function phaseOf(row, open, running) {
   if ((row.phase === "awaiting-capture" || row.phase === "approved") && row.needsAttention) return "unconfirmed";
+  if (!row.ownerAlive && running.has(row.resumeKey)) return "resumed";
+  if (row.phase === "failed" && row.detail === "child-signal" && !open) return "closed";
   if (row.phase === "active" && !row.ownerAlive) return "lost";
   return row.phase;
 }
@@ -289,6 +294,7 @@ export default class SessionRecovery {
       let skipped = 0;
       const failed = [];
       let firstSkip;
+      let inPlace = false;
       for (const row of rows) {
         if (!canClickResume(row)) { skipped++; continue; }
         const name = AGENT_NAMES[row.agent];
@@ -303,11 +309,16 @@ export default class SessionRecovery {
           }
           if (!claim.ok) throw new Error(REASONS[claim.code] ?? "Kavex could not reserve the saved session.");
           if (!/^[a-f0-9]{64}$/.test(claim.ticket ?? "")) throw new Error("The recovery helper did not return a valid resume request.");
-          openSavedTab(runtime, claim.ticket, name, all && opened > 0);
+          const pane = openSavedTab(runtime, claim.ticket, name, all && opened > 0, row.terminalId);
+          inPlace ||= Boolean(pane);
           const deadline = Date.now() + 25_000;
           for (;;) {
             const result = await helper(runtime, "resume-result", claim.ticket);
-            if (result.state === "opened") { opened++; break; }
+            if (result.state === "opened") {
+              if (pane) closeRestoredShell(pane);
+              opened++;
+              break;
+            }
             if (!result.ok || result.state === "failed") {
               throw new Error(REASONS[result.detail ?? result.code] ?? "Check the new tab for the launch error.");
             }
@@ -320,12 +331,13 @@ export default class SessionRecovery {
       }
       const counts = `${opened} opened · ${skipped} skipped · ${failed.length} failed`;
       this.notice = all ? [counts, failed[0]].filter(Boolean).join(". ")
-        : failed[0] ?? firstSkip ?? (opened ? "Opened the saved session in a new tab." : "This saved session is unavailable.");
+        : failed[0] ?? firstSkip ?? (!opened ? "This saved session is unavailable."
+          : inPlace ? "Resumed the saved session in its tab." : "Opened the saved session in a new tab.");
     });
   }
 
-  session(t, row, terminal) {
-    const phase = phaseOf(row);
+  session(t, row, terminal, running) {
+    const phase = phaseOf(row, Boolean(terminal), running);
     const click = canClickResume(row);
     const command = clickAgents.has(row.agent) ? null : manualResume(row, this.entry);
     const hasAttempt = row.attemptId && Number.isSafeInteger(row.revision);
@@ -338,7 +350,9 @@ export default class SessionRecovery {
       : row.agent === "pi" && !row.native && row.manualCommand ? "Automatic recovery needs setup." : null;
     const details = phase === "unconfirmed" ? "Check this tab for sign-in, trust or startup prompts."
       : phase === "pending" && !row.ownerAlive ? "The process waiting to resume is gone."
-        : REASONS[row.detail] ?? row.detail;
+        : phase === "closed" ? "The agent stopped when its tab was closed."
+          : phase === "resumed" ? "This session is open in another terminal."
+            : REASONS[row.detail] ?? row.detail;
     const decide = (action, cx) => this.change(cx, async (_id, entry) => {
       // The public core read and the revisioned helper decision are separate operations.
       if (action === "resume" && !keptLiveTerminal(await terminalOnCore(row.terminalId), row)) {
@@ -394,6 +408,7 @@ export default class SessionRecovery {
     const rows = [...(this.status?.invocations ?? []), ...(this.status?.unresolvedAttempts ?? [])];
     const showSessions = rows.length || (this.status && this.entry?.enabled);
     const interrupted = resumeAllSessions(this.status?.invocations ?? [], addresses);
+    const running = new Set(rows.filter(row => row.ownerAlive && row.resumeKey).map(row => row.resumeKey));
     const ready = interrupted.length;
     const sessions = () => v_flex().w_full().gap(10)
       .child(h_flex().w_full().gap(8).items_center()
@@ -402,7 +417,7 @@ export default class SessionRecovery {
         .when(ready > 0, el => el.child(button(t, "recovery-resume-all", "Resume all", "primary",
           { small: true, disabled: this.busy || this.reading, onClick: (_e, cx) => this.resumeSaved(interrupted, true, cx) }))))
       .child(card(t, ...(rows.length
-        ? rows.map(row => this.session(t, row, addresses.get(row.terminalId)))
+        ? rows.map(row => this.session(t, row, addresses.get(row.terminalId), running))
         : [div().px(12).py(16).text_size(12.5).text_color(t.muted).child("New sessions will appear here.")])))
       .when(Boolean(this.notice), el => el.child(this.noticeLine(t)));
     // The notice goes under the sessions, or under the switch while there are none.
