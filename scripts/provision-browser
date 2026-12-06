@@ -47,4 +47,42 @@ node_archive() {
 node_home=$(node_archive "$native")
 target_node_home=$node_home
 if [[ $target != "$native" ]]; then target_node_home=$(node_archive "$target"); fi
-"$node_home/bin/node" "$root/scripts/stage-browser.mjs" stage "$destination" "$target" "$node_home" "$target_node_home"
+
+cef_stage=""
+if [[ $target == linux-* && -f "$root/distribution/browser-cef.tsv" && ${KAVEX_SKIP_CEF:-0} != 1 ]]; then
+  cef_archive() {
+    local archive want actual encoded extracted stage
+    if ! read -r archive want < <(awk -v target="$1" '$1 == target { print $2, $3 }' "$root/distribution/browser-cef.tsv"); then
+      echo "provision-browser: unsupported CEF target $1" >&2; return 1
+    fi
+    encoded=${archive//+/%2B}
+    curl -fsSL --http1.1 --retry 5 --retry-all-errors "https://cef-builds.spotifycdn.com/$encoded" -o "$work/$archive" || return
+    if command -v sha256sum >/dev/null; then
+      actual=$(sha256sum "$work/$archive") || return
+    else
+      actual=$(shasum -a 256 "$work/$archive") || return
+    fi
+    [[ ${actual%% *} == "$want" ]] || { echo "provision-browser: CEF checksum mismatch ($archive)" >&2; return 1; }
+    mkdir -p "$work/cef-raw" "$work/cef-stage/locales"
+    tar -xf "$work/$archive" -C "$work/cef-raw" || return
+    extracted=("$work/cef-raw"/*)
+    stage="$work/cef-stage"
+    for f in libcef.so libEGL.so libGLESv2.so libvk_swiftshader.so libvulkan.so.1 vk_swiftshader_icd.json v8_context_snapshot.bin snapshot_blob.bin; do
+      if [[ -f "${extracted[0]}/Release/$f" ]]; then cp "${extracted[0]}/Release/$f" "$stage/$f"; fi
+    done
+    for f in chrome_100_percent.pak chrome_200_percent.pak resources.pak icudtl.dat; do
+      if [[ -f "${extracted[0]}/Resources/$f" ]]; then cp "${extracted[0]}/Resources/$f" "$stage/$f"; fi
+    done
+    cp "${extracted[0]}/Resources/locales/en-US.pak" "$stage/locales/en-US.pak"
+    cp "${extracted[0]}/LICENSE.txt" "$stage/LICENSE.txt"
+    if [[ $1 == "$native" ]] && command -v strip >/dev/null; then
+      strip --strip-unneeded "$stage/libcef.so" || true
+    elif command -v llvm-strip >/dev/null; then
+      llvm-strip --strip-unneeded "$stage/libcef.so" || true
+    fi
+    echo "$stage"
+  }
+  cef_stage=$(cef_archive "$target")
+fi
+
+"$node_home/bin/node" "$root/scripts/stage-browser.mjs" stage "$destination" "$target" "$node_home" "$target_node_home" ${cef_stage:+"$cef_stage"}

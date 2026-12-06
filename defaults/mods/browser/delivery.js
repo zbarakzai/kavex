@@ -109,7 +109,93 @@ async function runCodexHelper(host, runtime, request, payload) {
   return { code: 0, stdout: '{"status":"unavailable"}' };
 }
 
-export function createBrowserNoteDelivery(host) {
+const pause = (ms) => typeof setTimeout === "function"
+  ? new Promise((resolve) => setTimeout(resolve, ms))
+  : Promise.resolve();
+const normalizeScreen = (text) => String(text ?? "").replace(/\s+/g, "");
+
+function countOccurrences(haystack, needle) {
+  if (!needle) return 0;
+  let count = 0, index = 0;
+  while ((index = haystack.indexOf(needle, index)) >= 0) {
+    count++;
+    index += needle.length;
+  }
+  return count;
+}
+
+function turnStarted(record, beforeTurn) {
+  return ["working", "done"].includes(status(record))
+    || (beforeTurn !== null && Number.isSafeInteger(record?.turn) && record.turn > beforeTurn);
+}
+
+// While `hc send` is in flight to Codex on Windows ConPTY, Codex's paste-burst
+// detector swallows `hc send`'s trailing Enter as a newline, leaving `hc send`
+// waiting ~3.5s before returning `started: false`. Watch for the newly pasted
+// tail on screen; once the paste burst settles while the exact same live Codex
+// process is still idle, send one standalone Enter so `hc send` finishes immediately.
+async function assistSwallowedEnter(host, bound, key, expected, beforeLive, references, isDone, wait) {
+  const needle = normalizeScreen(references).slice(-24);
+  if (needle.length < 6) return;
+  const beforeTurn = Number.isSafeInteger(beforeLive?.turn) ? beforeLive.turn : null;
+  let baseline = 0;
+  if (beforeTurn !== 0) {
+    await wait(50);
+    if (isDone()) return;
+    const initial = await host.hc(["read", bound.address]).catch(() => null);
+    if (isDone() || !initial || initial.code !== 0) return;
+    baseline = countOccurrences(normalizeScreen(initial.stdout), needle);
+  }
+  // Let `hc send` complete its ~2s quiet pause without contending on `hc` spawns.
+  await wait(beforeTurn === 0 ? 1900 : 1800);
+  for (let poll = 0; poll < 20 && !isDone(); poll++) {
+    if (poll > 0) await wait(150);
+    if (isDone()) return;
+    const screen = await host.hc(["read", bound.address]).catch(() => null);
+    if (isDone()) return;
+    if (screen?.code === 0 && countOccurrences(normalizeScreen(screen.stdout), needle) > baseline) {
+      // Wait past `hc send`'s own ~136ms Enter and Codex's paste-burst window
+      // (plus the `hc get` verification round-trip below).
+      await wait(120);
+      if (isDone()) return;
+      const probe = await host.hc(["get", "--json", bound.address]).catch(() => null);
+      if (isDone() || !probe || probe.code !== 0) return;
+      const live = decode(probe);
+      if (live?.address !== bound.address || !activeAgent(host, bound)
+        || !livePrompt(live, key) || !sameRun(expected, snapshot(live))) return;
+      if (turnStarted(live, beforeTurn) || status(live) !== "idle") return;
+      await host.hc(["keys", "--json", bound.address, "enter"]).catch(() => {});
+      return;
+    }
+  }
+}
+
+// Fallback when `hc send` already timed out with `started: false` and the exact
+// same live agent process is still sitting at an idle prompt.
+async function confirmSwallowedEnter(host, bound, key, expected, beforeLive, sendAnswer, wait) {
+  if (sendAnswer?.status !== "idle") return false;
+  const beforeTurn = Number.isSafeInteger(beforeLive?.turn) ? beforeLive.turn : null;
+  if (beforeTurn !== null && Number.isSafeInteger(sendAnswer?.turn) && sendAnswer.turn > beforeTurn) return true;
+  const probe = await host.hc(["get", "--json", bound.address]);
+  const live = decode(probe);
+  if (probe.code !== 0 || live?.address !== bound.address || !activeAgent(host, bound)
+    || !livePrompt(live, key) || !sameRun(expected, snapshot(live))) return false;
+  if (turnStarted(live, beforeTurn)) return true;
+  if (status(live) !== "idle") return false;
+  const pressed = await host.hc(["keys", "--json", bound.address, "enter"]);
+  if (pressed.code !== 0) return false;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    if (attempt > 0) await wait(200);
+    const check = await host.hc(["get", "--json", bound.address]);
+    const current = decode(check);
+    if (check.code !== 0 || current?.address !== bound.address || !sameRun(expected, snapshot(current))) return false;
+    if (turnStarted(current, beforeTurn)) return true;
+    if (status(current) !== "idle") return false;
+  }
+  return false;
+}
+
+export function createBrowserNoteDelivery(host, { wait: defaultWait = pause } = {}) {
   const inFlight = new Set();
   const recorded = new Map(), uncertain = new Set();
   function remember(batch, outcome) {
@@ -117,7 +203,8 @@ export function createBrowserNoteDelivery(host) {
     if (recorded.size > 64) recorded.delete(recorded.keys().next().value);
   }
 
-  return async function submitBrowserNotes(target, notes) {
+  return async function submitBrowserNotes(target, notes, options = {}) {
+    const wait = typeof options?.wait === "function" ? options.wait : defaultWait;
     if (!terminalId.test(target?.address ?? "")) throw new Error("Choose a local coding agent to send feedback.");
     if (!Array.isArray(notes) || !notes.length || notes.length > MAX_PINS || notes.some(note => !note || typeof note !== "object")) {
       throw new Error("Choose between one and ten browser notes to send.");
@@ -143,8 +230,10 @@ export function createBrowserNoteDelivery(host) {
     inFlight.add(bound.address);
     let dispatched = false;
     try {
-      const runtime = inline && key === "codex" ? await browserNode(host) : null;
-      let live = await checkRecipient(host, bound, key, expected);
+      let [runtime, live] = await Promise.all([
+        inline && key === "codex" ? browserNode(host) : Promise.resolve(null),
+        checkRecipient(host, bound, key, expected),
+      ]);
       const request = inline && key === "codex" ? inlineRequest(live, inline, images) : null;
       if (request) {
         request.evidenceDir = `${host.appHome()}/browser/evidence`;
@@ -170,7 +259,13 @@ export function createBrowserNoteDelivery(host) {
       // agent quits while HC holds the send for a person's draft, the shell
       // gets the text and Enter (Windows can keep the idle report then).
       dispatched = true;
-      const reply = await host.hc(["send", "--json", "--if", "idle", bound.address, references]);
+      let sendDone = false;
+      const sendPromise = host.hc(["send", "--json", "--if", "idle", bound.address, references]);
+      sendPromise.then(() => { sendDone = true; }, () => { sendDone = true; });
+      if (key === "codex") {
+        void assistSwallowedEnter(host, bound, key, expected, live, references, () => sendDone, wait);
+      }
+      const reply = await sendPromise;
       if (reply.code !== 0) {
         const failure = decode(reply)?.error;
         if (["blocked", "status_mismatch", "not_found", "finished"].includes(failure?.kind)) {
@@ -179,7 +274,11 @@ export function createBrowserNoteDelivery(host) {
         }
         throw new Error(UNCERTAIN);
       }
-      if (decode(reply)?.started === false) throw new Error(UNCERTAIN);
+      const sendAnswer = decode(reply);
+      if (sendAnswer?.started === false
+        && !await confirmSwallowedEnter(host, bound, key, expected, live, sendAnswer, wait)) {
+        throw new Error(UNCERTAIN);
+      }
       const outcome = { screenshots: images.length ? "files" : "none" };
       remember(batch, outcome);
       return outcome;

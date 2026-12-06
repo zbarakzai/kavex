@@ -899,6 +899,13 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
   return ycbcrToRGBTransform * ycbcr;
 }
 
+// HERDR: Transparent alpha=0 cutout so a native backdrop NSView (WKWebView)
+// ordered below GPUIView shows through CAMetalLayer while subsequent GPUI
+// primitives alpha-blend on top.
+fragment float4 surface_cutout_fragment(SurfaceFragmentInput input [[stage_in]]) {
+  return float4(0.0, 0.0, 0.0, 0.0);
+}
+
 float4 hsla_to_rgba(Hsla hsla) {
   float h = hsla.h * 6.0; // Now, it's an angle but scaled in [0, 6) range
   float s = hsla.s;

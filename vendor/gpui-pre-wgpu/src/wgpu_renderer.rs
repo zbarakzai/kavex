@@ -134,6 +134,8 @@ struct WgpuPipelines {
     poly_sprites: wgpu::RenderPipeline,
     #[allow(dead_code)]
     surfaces: wgpu::RenderPipeline,
+    #[cfg(target_os = "linux")]
+    bgra_surfaces: wgpu::RenderPipeline,
 }
 
 /// One frame allocation of instance data, ready to bind.
@@ -194,6 +196,18 @@ struct WgpuResources {
     path_intermediate_view: Option<wgpu::TextureView>,
     path_msaa_texture: Option<wgpu::Texture>,
     path_msaa_view: Option<wgpu::TextureView>,
+    #[cfg(target_os = "linux")]
+    native_surface_textures: FxHashMap<u64, CachedNativeSurface>,
+}
+
+#[cfg(target_os = "linux")]
+struct CachedNativeSurface {
+    texture: wgpu::Texture,
+    width: u32,
+    height: u32,
+    uploaded_generation: u64,
+    params_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
 }
 
 struct CachedTextureBindGroup {
@@ -934,6 +948,20 @@ impl WgpuRendererCore {
             &layouts.surfaces,
             None,
             wgpu::PrimitiveTopology::TriangleStrip,
+            &[Some(color_target.clone())],
+            1,
+            &shader_module,
+        );
+
+        #[cfg(target_os = "linux")]
+        let bgra_surfaces = create_pipeline(
+            "bgra_surfaces",
+            "vs_surface",
+            "fs_surface_bgra",
+            &layouts.globals,
+            &layouts.surfaces,
+            None,
+            wgpu::PrimitiveTopology::TriangleStrip,
             &[Some(color_target)],
             1,
             &shader_module,
@@ -949,6 +977,8 @@ impl WgpuRendererCore {
             subpixel_sprites,
             poly_sprites,
             surfaces,
+            #[cfg(target_os = "linux")]
+            bgra_surfaces,
         }
     }
 
@@ -1529,6 +1559,8 @@ impl WgpuRendererCore {
                 path_intermediate_view: None,
                 path_msaa_texture: None,
                 path_msaa_view: None,
+                #[cfg(target_os = "linux")]
+                native_surface_textures: FxHashMap::default(),
             },
             atlas,
             path_globals_offset,
@@ -1673,6 +1705,8 @@ impl WgpuRendererCore {
                 )
             })?;
         self.prepare_texture_bind_groups(scene);
+        #[cfg(target_os = "linux")]
+        self.prepare_native_surfaces(scene);
 
         let mut encoder =
             self.resources()
@@ -1785,8 +1819,11 @@ impl WgpuRendererCore {
                             &mut pass,
                         )?;
                     }
-                    // Surfaces are macOS-only for video playback and are not
-                    // implemented by the WGPU renderer.
+                    #[cfg(target_os = "linux")]
+                    PrimitiveBatch::Surfaces(range) => {
+                        self.draw_native_surfaces(&scene.surfaces[range], &mut pass);
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     PrimitiveBatch::Surfaces(_surfaces) => {}
                 }
             }
@@ -1905,6 +1942,202 @@ impl WgpuRendererCore {
                     bind_group,
                 },
             );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn prepare_native_surfaces(&mut self, scene: &Scene) {
+        for removed_id in crate::native_surface::take_removed_ids() {
+            if let Some(old) = self.resources.native_surface_textures.remove(&removed_id) {
+                old.texture.destroy();
+            }
+        }
+        if scene.surfaces.is_empty() {
+            return;
+        }
+        let max_side = self.max_texture_size;
+        for surface in &scene.surfaces {
+            let sid = surface.surface_id;
+            let uploaded_gen = self
+                .resources
+                .native_surface_textures
+                .get(&sid)
+                .map_or(0, |c| c.uploaded_generation);
+
+            crate::native_surface::with_surface_for_upload(
+                sid,
+                uploaded_gen,
+                |width, height, generation, full_dirty, dirty, pixels| {
+                    let w = width.min(max_side).max(1);
+                    let h = height.min(max_side).max(1);
+                    let needs_alloc = self
+                        .resources
+                        .native_surface_textures
+                        .get(&sid)
+                        .is_none_or(|c| c.width != w || c.height != h);
+
+                    if needs_alloc {
+                        if let Some(old) = self.resources.native_surface_textures.remove(&sid) {
+                            old.texture.destroy();
+                        }
+                        let texture = self.resources.device.create_texture(
+                            &wgpu::TextureDescriptor {
+                                label: Some("native_browser_surface"),
+                                size: wgpu::Extent3d {
+                                    width: w,
+                                    height: h,
+                                    depth_or_array_layers: 1,
+                                },
+                                mip_level_count: 1,
+                                sample_count: 1,
+                                dimension: wgpu::TextureDimension::D2,
+                                format: wgpu::TextureFormat::Bgra8Unorm,
+                                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                                    | wgpu::TextureUsages::COPY_DST,
+                                view_formats: &[],
+                            },
+                        );
+                        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+                        let params_buffer =
+                            self.resources.device.create_buffer(&wgpu::BufferDescriptor {
+                                label: Some("native_browser_surface_params"),
+                                size: std::mem::size_of::<SurfaceParams>() as u64,
+                                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                                mapped_at_creation: false,
+                            });
+                        let bind_group =
+                            self.resources
+                                .device
+                                .create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some("native_browser_surface_bind_group"),
+                                    layout: &self.resources.bind_group_layouts.surfaces,
+                                    entries: &[
+                                        wgpu::BindGroupEntry {
+                                            binding: 0,
+                                            resource: params_buffer.as_entire_binding(),
+                                        },
+                                        wgpu::BindGroupEntry {
+                                            binding: 1,
+                                            resource: wgpu::BindingResource::TextureView(&view),
+                                        },
+                                        wgpu::BindGroupEntry {
+                                            binding: 2,
+                                            resource: wgpu::BindingResource::TextureView(&view),
+                                        },
+                                        wgpu::BindGroupEntry {
+                                            binding: 3,
+                                            resource: wgpu::BindingResource::Sampler(
+                                                &self.resources.atlas_sampler,
+                                            ),
+                                        },
+                                    ],
+                                });
+                        self.resources.native_surface_textures.insert(
+                            sid,
+                            CachedNativeSurface {
+                                texture,
+                                width: w,
+                                height: h,
+                                uploaded_generation: 0,
+                                params_buffer,
+                                bind_group,
+                            },
+                        );
+                    }
+
+                    if let Some(cached) = self.resources.native_surface_textures.get_mut(&sid) {
+                        let stride = width.saturating_mul(4);
+                        if needs_alloc || full_dirty || dirty.is_empty() {
+                            self.resources.queue.write_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: &cached.texture,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                pixels,
+                                wgpu::TexelCopyBufferLayout {
+                                    offset: 0,
+                                    bytes_per_row: Some(stride),
+                                    rows_per_image: None,
+                                },
+                                wgpu::Extent3d {
+                                    width: w,
+                                    height: h,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                        } else {
+                            for rect in dirty {
+                                let x0 = rect.x.min(w);
+                                let y0 = rect.y.min(h);
+                                let x1 = rect.x.saturating_add(rect.width).min(w);
+                                let y1 = rect.y.saturating_add(rect.height).min(h);
+                                if x1 <= x0 || y1 <= y0 {
+                                    continue;
+                                }
+                                let byte_off =
+                                    (y0 as usize * width as usize + x0 as usize) * 4;
+                                if byte_off >= pixels.len() {
+                                    continue;
+                                }
+                                self.resources.queue.write_texture(
+                                    wgpu::TexelCopyTextureInfo {
+                                        texture: &cached.texture,
+                                        mip_level: 0,
+                                        origin: wgpu::Origin3d { x: x0, y: y0, z: 0 },
+                                        aspect: wgpu::TextureAspect::All,
+                                    },
+                                    &pixels[byte_off..],
+                                    wgpu::TexelCopyBufferLayout {
+                                        offset: 0,
+                                        bytes_per_row: Some(stride),
+                                        rows_per_image: None,
+                                    },
+                                    wgpu::Extent3d {
+                                        width: x1 - x0,
+                                        height: y1 - y0,
+                                        depth_or_array_layers: 1,
+                                    },
+                                );
+                            }
+                        }
+                        cached.uploaded_generation = generation;
+                    }
+                },
+            );
+
+            if let Some(cached) = self.resources.native_surface_textures.get(&sid) {
+                let params = SurfaceParams {
+                    bounds: surface.bounds.into(),
+                    content_mask: surface.content_mask.bounds.into(),
+                };
+                self.resources.queue.write_buffer(
+                    &cached.params_buffer,
+                    0,
+                    bytemuck::bytes_of(&params),
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn draw_native_surfaces<'a>(
+        &'a self,
+        surfaces: &[gpui::PaintSurface],
+        pass: &mut wgpu::RenderPass<'a>,
+    ) {
+        if surfaces.is_empty() {
+            return;
+        }
+        let resources = self.resources();
+        pass.set_pipeline(&resources.pipelines.bgra_surfaces);
+        pass.set_bind_group(0, &resources.globals_bind_group, &[]);
+        for surface in surfaces {
+            if let Some(cached) = resources.native_surface_textures.get(&surface.surface_id) {
+                pass.set_bind_group(1, &cached.bind_group, &[]);
+                pass.draw(0..4, 0..1);
+            }
         }
     }
 

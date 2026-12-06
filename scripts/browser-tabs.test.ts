@@ -7,7 +7,7 @@ type Call = { id: string; method: string; params?: { url?: string; token?: strin
 
 let clicks: Map<string, Click>, texts: string[], surfaces: string[];
 let active: string, released: string[], focused: string[], addressFocus: number;
-let calls: Call[], tasks: Promise<unknown>[], timers: (() => void)[];
+let calls: Call[], commands: { name: string; args?: unknown }[], tasks: Promise<unknown>[], timers: (() => void)[];
 let waiting: Map<string, (event: Event) => void>;
 let request: (call: Call) => Page | Promise<Page>;
 let contextSpace: string, contextTerminal: string;
@@ -30,9 +30,10 @@ function element() {
 
 class Field {
   v: string;
+  placeholder: string;
   handlers = new Map<string, Function>();
-  constructor({ value = "" }: { value?: string }) { this.v = value; }
-  static new(options: { value?: string }) { return new Field(options); }
+  constructor({ value = "", placeholder = "" }: { value?: string; placeholder?: string }) { this.v = value; this.placeholder = placeholder; }
+  static new(options: { value?: string; placeholder?: string }) { return new Field(options); }
   on(event: string, listener: Function) { this.handlers.set(event, listener); }
   value() { return this.v; }
   set_value(value: string) { this.v = value; this.handlers.get("change")?.({}, cx); }
@@ -60,7 +61,7 @@ mock.module("herdr", () => ({
   panes: () => retainedTerminals.map(terminal => ({ terminal })),
   focused: () => ({ terminal: contextTerminal, agent: contextAgent }), spaces: () => [{ active: true, id: contextSpace }],
   window: () => ({ platform: "windows" }), layout: () => contextLayout, props: () => hostProps, shared: () => null,
-  run: () => {}, hc: () => { throw new Error("unexpected send"); }, notify: () => {},
+  run: (name: string, args?: unknown) => { commands.push({ name, args }); }, hc: () => { throw new Error("unexpected send"); }, notify: () => {},
 }));
 const { default: Browser } = await import("../defaults/mods/browser/main.js");
 const cx = {
@@ -78,7 +79,7 @@ beforeEach(() => {
   hostProps = {};
   clicks = new Map(); texts = []; surfaces = [];
   active = ""; released = []; focused = []; addressFocus = 0;
-  calls = []; tasks = []; timers = []; waiting = new Map();
+  calls = []; commands = []; tasks = []; timers = []; waiting = new Map();
   request = ({ params }) => ({ title: "", url: params?.url ?? "about:blank" });
   for (const name of ["localStorage", "sessionStorage"]) {
     const data = new Map<string, string>();
@@ -262,6 +263,7 @@ test("the blank tab and persistent New tab control work before Chromium starts",
   const view = open();
   const opening = active;
   expect(opening).toBe("preview");
+  expect(view.addressInput.placeholder).toBe("Type a URL");
   expect(addressFocus).toBe(1);
   view.addressInput.handlers.get("submit")!({}, cx);
   expect(view.page.error).toBeNull();
@@ -322,7 +324,7 @@ test("background results update only their original tab", async () => {
   expect(view.page.title).toBe("Moved");
 });
 
-test("close retires inactive or selected sessions, with a fresh blank after the last", async () => {
+test("close retires inactive or selected sessions, and closes Browser after the last", async () => {
   const view = open(), first = active;
   await go(view, url("one"));
   click(view, "browser-new-tab");
@@ -332,14 +334,33 @@ test("close retires inactive or selected sessions, with a fresh blank after the 
   click(view, tabButton(second));
   click(view, closeButton(first));
   expect(active).toBe(second);
+  expect(commands).toEqual([]);
   click(view, closeButton(second));
   expect(active).toBe(third);
+  expect(commands).toEqual([]);
+  const focusBeforeLastClose = addressFocus;
   click(view, closeButton(third));
   expect([first, second, third]).not.toContain(active);
   expect(released).toEqual([first, second, third]);
   expect(view.addressInput.value()).toBe("");
   expect(view.page.url).toBe("");
+  expect(addressFocus).toBe(focusBeforeLastClose);
+  expect(commands).toEqual([{ name: "layout.hide", args: { id: "panel" } }]);
   expect(calls.map(({ method }) => method)).toEqual(["navigate"]);
+});
+
+test("closing the last tab closes Browser for pane, tab, and overlay hosts", () => {
+  for (const [props, expected] of [
+    [{ pane: "browser-pane" }, { name: "pane.close", args: { pane: "browser-pane" } }],
+    [{ browserTab: true }, { name: "tab.close", args: undefined }],
+    [{ overlay: "browser-overlay" }, { name: "overlay.close", args: { id: "browser-overlay" } }],
+  ] as const) {
+    commands = [];
+    hostProps = { ...props };
+    const view = open(), only = active;
+    click(view, closeButton(only));
+    expect(commands).toEqual([expected]);
+  }
 });
 
 test("closing during navigation cannot repaint or focus the replacement tab", async () => {

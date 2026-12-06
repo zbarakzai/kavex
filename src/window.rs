@@ -640,6 +640,7 @@ pub struct AppWindow {
 impl AppWindow {
     pub fn new(mut ready: CoreReady, requests: async_channel::Receiver<Request>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         cx.set_global(gpui_shell::DiagnosticPresenter(Self::report_diagnostic));
+        crate::browser::attach_window(window, cx);
         let runtime = {
             let _span = crate::bench::span("start:js_runtime");
             ShellRuntime::new(cx).map_err(|e| tracing::error!("script runtime failed, mods are off: {e:#}")).ok()
@@ -4221,6 +4222,41 @@ impl AppWindow {
                             let value = crate::browser::agent(&method, params).await.unwrap_or_else(|error| json!({"error":error}));
                             let _ = reply.send(value);
                         }).detach();
+                    } else if let Some(path) = cmd.get("shot").and_then(Value::as_str)
+                        && crate::browser::has_native_surfaces()
+                    {
+                        #[cfg(any(target_os = "windows", target_os = "macos"))]
+                        {
+                            let path = path.to_owned();
+                            let win_handle = window.window_handle();
+                            cx.spawn(async move |_, cx| {
+                                let surfaces = crate::browser::capture_native_surfaces().await;
+                                let result = win_handle
+                                    .update(cx, |_, window, _| window.render_to_image())
+                                    .and_then(|res| res)
+                                    .and_then(|img| {
+                                        let composited =
+                                            crate::browser::composite_native_surfaces(img, surfaces);
+                                        crate::control::save_rgba_png(
+                                            &composited,
+                                            std::path::Path::new(&path),
+                                        )
+                                    });
+                                let value = match result {
+                                    Ok(()) => json!({ "path": path }),
+                                    Err(error) => {
+                                        json!({ "error": format!("cannot save screenshot: {error:#}") })
+                                    }
+                                };
+                                let _ = reply.send(value);
+                            })
+                            .detach();
+                        }
+                        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+                        {
+                            let _ = path;
+                            let _ = reply.send(self.control(cmd, window, cx));
+                        }
                     } else {
                         let _ = reply.send(self.control(cmd, window, cx));
                     }

@@ -552,6 +552,13 @@ impl WindowsPlatform {
 }
 
 fn translate_accelerator(msg: &MSG) -> Option<()> {
+    // HERDR: only intercept GPUI's own windows. Child HWNDs hosted inside a
+    // GPUI window (e.g. WebView2's Chrome_WidgetWin_0) return 0 from
+    // DefWindowProcW for unknown WM_USER messages, which otherwise swallows
+    // every WM_KEYDOWN destined for the embedded browser.
+    if !is_gpui_hwnd(msg.hwnd) {
+        return None;
+    }
     DEAD_KEYS.with(|state| state.observe(msg));
     if msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN {
         return None;

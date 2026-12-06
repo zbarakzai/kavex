@@ -340,8 +340,8 @@ space's other machine, and does not use your regular browser profile.
 
 Use **+ New tab** inside Browser to start with a blank address field, and click
 a tab to switch. Each has its own page and Back and Forward history. Links can
-open new Browser tabs. Closing a tab closes its page and closing the last leaves
-a fresh blank tab. Hiding the panel keeps the live tabs. Kavex remembers the
+open new Browser tabs. Closing a tab closes its page and closing the last closes
+Browser (leaving a fresh blank tab for next time). Hiding the panel keeps the live tabs. Kavex remembers the
 selected address for each context after restart, but not the tab set or history. Reload retries
 a lost server at the same URL.
 The docked Browser's tabs and visibility belong to the selected space and

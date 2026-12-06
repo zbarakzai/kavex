@@ -1,4 +1,5 @@
 mod cosmic_text_system;
+pub mod native_surface;
 mod wgpu_atlas;
 mod wgpu_context;
 mod wgpu_renderer;

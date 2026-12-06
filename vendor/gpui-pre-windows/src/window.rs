@@ -411,6 +411,14 @@ pub(crate) struct Callbacks {
     pub(crate) appearance_changed: Cell<Option<Box<dyn FnMut()>>>,
 }
 
+thread_local! {
+    static GPUI_HWNDS: RefCell<std::collections::HashSet<isize>> = Default::default();
+}
+
+pub(crate) fn is_gpui_hwnd(hwnd: HWND) -> bool {
+    GPUI_HWNDS.with(|set| set.borrow().contains(&(hwnd.0 as isize)))
+}
+
 struct WindowCreateContext {
     inner: Option<Result<Rc<WindowsWindowInner>>>,
     handle: AnyWindowHandle,
@@ -568,6 +576,9 @@ impl WindowsWindow {
         // so check the inner result first.
         let this = context.inner.take().transpose()?;
         let hwnd = creation_result?;
+        GPUI_HWNDS.with(|set| {
+            set.borrow_mut().insert(hwnd.0 as isize);
+        });
         let this = this.unwrap();
 
         register_drag_drop(&this)?;
@@ -1481,6 +1492,9 @@ unsafe extern "system" fn window_procedure(
     };
 
     if msg == WM_NCDESTROY {
+        GPUI_HWNDS.with(|set| {
+            set.borrow_mut().remove(&(hwnd.0 as isize));
+        });
         unsafe { set_window_long(hwnd, GWLP_USERDATA, 0) };
         unsafe { drop(Box::from_raw(ptr)) };
     }

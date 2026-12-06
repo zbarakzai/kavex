@@ -166,6 +166,10 @@ fn parse_args(rest: &[String]) -> Result<Value, String> {
 /// Encode before opening the destination: GPU errors must not truncate a good shot.
 pub fn save_shot(window: &gpui::Window, path: &std::path::Path) -> anyhow::Result<()> {
     let image = window.render_to_image()?;
+    save_rgba_png(&image, path)
+}
+
+pub fn save_rgba_png(image: &image::RgbaImage, path: &std::path::Path) -> anyhow::Result<()> {
     let mut bytes = Vec::new();
     {
         let mut encoder = png::Encoder::new(&mut bytes, image.width(), image.height());

@@ -83,6 +83,10 @@ fn attach_console() {
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(target_os = "linux")]
+    if let Some(code) = browser::maybe_run_cef_helper(&args) {
+        std::process::exit(code);
+    }
     #[cfg(windows)]
     if args.len() > 1 {
         attach_console();

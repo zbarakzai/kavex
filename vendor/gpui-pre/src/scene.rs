@@ -770,7 +770,9 @@ pub struct PaintSurface {
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     #[cfg(any(target_os = "macos", target_os = "ios"))]
-    pub image_buffer: core_video::pixel_buffer::CVPixelBuffer,
+    pub image_buffer: Option<core_video::pixel_buffer::CVPixelBuffer>,
+    #[cfg(target_os = "linux")]
+    pub surface_id: u64,
 }
 
 impl From<PaintSurface> for Primitive {

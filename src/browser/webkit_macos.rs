@@ -1,0 +1,1671 @@
+//! Native macOS browser engine backed by Apple's `WKWebView` composited directly
+//! underneath GPUI's `CAMetalLayer` cutout for zero-copy 60/120 Hz GPU rendering.
+
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{App, Bounds, MouseButton, Pixels, Window};
+use gpui_macos::webview::{self, NativeWebView, WebViewEvent};
+use serde_json::{Value, json};
+
+use super::native_common::{
+    LOCAL_ERROR, MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, STYLE_FIELDS, crop_and_save_png,
+    next_evidence_filename, normalize_url, now_ms, origin_rect, rect_key,
+};
+pub(crate) use super::native_common::CapturedSurface;
+use super::{FrameUpdate, Session, Viewport, local_address};
+
+const NAV_TIMEOUT: Duration = Duration::from_secs(12);
+
+const INIT_BRIDGE_JS: &str = r#"(function(){
+if(window.__kavexBridge) return;
+window.__kavexBridge = true;
+const post = (obj) => {
+  try { window.webkit.messageHandlers.kavex.postMessage(JSON.stringify(obj)); } catch {}
+};
+for (const level of ['log','info','warn','error','debug']) {
+  const orig = console[level];
+  console[level] = function(...args) {
+    try {
+      const text = args.map(a => {
+        if (typeof a === 'string') return a;
+        try { return JSON.stringify(a); } catch { return String(a); }
+      }).join(' ').slice(0, 2000);
+      post({ kind: 'console', level, text, at: Date.now() });
+    } catch {}
+    return orig ? orig.apply(this, args) : undefined;
+  };
+}
+window.addEventListener('error', (e) => {
+  post({ kind: 'console', level: 'error', text: String(e.message || e.error || 'Error').slice(0, 2000), at: Date.now() });
+});
+window.addEventListener('unhandledrejection', (e) => {
+  post({ kind: 'console', level: 'error', text: ('Unhandled rejection: ' + String(e.reason || '')).slice(0, 2000), at: Date.now() });
+});
+const origFetch = window.fetch;
+if (typeof origFetch === 'function') {
+  window.fetch = function(input, init) {
+    const method = (init && init.method) || (input && input.method) || 'GET';
+    const url = typeof input === 'string' ? input : (input && input.url) || String(input);
+    const start = Date.now();
+    return origFetch.apply(this, arguments).then(res => {
+      post({ kind: 'network', method: String(method).toUpperCase(), url: String(url).slice(0, 1024), status: res.status, ok: res.ok, type: 'fetch', duration: Date.now() - start, at: start });
+      return res;
+    }, err => {
+      post({ kind: 'network', method: String(method).toUpperCase(), url: String(url).slice(0, 1024), status: 0, ok: false, error: String(err).slice(0, 300), type: 'fetch', duration: Date.now() - start, at: start });
+      throw err;
+    });
+  };
+}
+const origOpen = XMLHttpRequest.prototype.open;
+const origSend = XMLHttpRequest.prototype.send;
+XMLHttpRequest.prototype.open = function(method, url) {
+  this.__kxMethod = String(method || 'GET').toUpperCase();
+  this.__kxUrl = String(url || '').slice(0, 1024);
+  return origOpen.apply(this, arguments);
+};
+XMLHttpRequest.prototype.send = function() {
+  const start = Date.now();
+  const done = (failed) => {
+    post({ kind: 'network', method: this.__kxMethod || 'GET', url: this.__kxUrl || '', status: failed ? 0 : this.status, ok: !failed && this.status >= 200 && this.status < 400, type: 'xhr', duration: Date.now() - start, at: start });
+  };
+  this.addEventListener('load', () => done(false), { once: true });
+  this.addEventListener('error', () => done(true), { once: true });
+  this.addEventListener('abort', () => done(true), { once: true });
+  return origSend.apply(this, arguments);
+};
+const notifyNav = () => post({ kind: 'nav', url: location.href, title: document.title || '' });
+for (const fn of ['pushState', 'replaceState']) {
+  const orig = history[fn];
+  if (typeof orig === 'function') {
+    history[fn] = function() {
+      const r = orig.apply(this, arguments);
+      notifyNav();
+      return r;
+    };
+  }
+}
+window.addEventListener('popstate', notifyNav);
+window.addEventListener('hashchange', notifyNav);
+window.addEventListener('DOMContentLoaded', notifyNav);
+window.addEventListener('load', notifyNav);
+})();"#;
+
+static HOST_READY: AtomicBool = AtomicBool::new(false);
+static VISIBLE_SURFACE_COUNT: AtomicU64 = AtomicU64::new(0);
+static NEXT_TAB_ID: AtomicU64 = AtomicU64::new(1);
+static UI_TX: Mutex<Option<async_channel::Sender<UiMsg>>> = Mutex::new(None);
+static LOCAL_ONLY_TABS: Mutex<Option<HashMap<u64, bool>>> = Mutex::new(None);
+
+enum UiMsg {
+    Request {
+        session: Arc<Session>,
+        method: String,
+        params: Value,
+        reply: async_channel::Sender<Result<Value, String>>,
+    },
+    Visibility {
+        key: String,
+        visible: bool,
+    },
+    Close {
+        key: String,
+    },
+    CaptureVisible {
+        reply: async_channel::Sender<Vec<CapturedSurface>>,
+    },
+    WebEvent(WebViewEvent),
+    Shutdown,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct SurfaceLayout {
+    fit: (f64, f64, f64, f64),
+    clip: (f64, f64, f64, f64),
+    scale: f32,
+}
+
+#[derive(Clone)]
+struct EmulationConfig {
+    enabled: bool,
+    width: u32,
+    height: u32,
+    dpr: f64,
+    mobile: bool,
+    touch: bool,
+    xray: bool,
+    rulers: bool,
+    ua_profile: String,
+}
+
+impl Default for EmulationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            width: 0,
+            height: 0,
+            dpr: 0.0,
+            mobile: false,
+            touch: false,
+            xray: false,
+            rulers: false,
+            ua_profile: "none".into(),
+        }
+    }
+}
+
+struct WebKitTab {
+    tab_id: u64,
+    key: String,
+    session: Arc<Session>,
+    webview: NativeWebView,
+    dock_webview: Option<NativeWebView>,
+    dock_tab_id: Option<u64>,
+    visible: bool,
+    url: String,
+    title: String,
+    loading: bool,
+    error: Option<String>,
+    can_back: bool,
+    can_forward: bool,
+    local_only: bool,
+    inspecting: bool,
+    space_held: bool,
+    walked: bool,
+    point: Option<(f64, f64)>,
+    press: Option<(f64, f64, Value)>,
+    document_epoch: u64,
+    viewport: Viewport,
+    desktop_viewport: Viewport,
+    layout: Option<SurfaceLayout>,
+    dock_layout: Option<SurfaceLayout>,
+    emulation: EmulationConfig,
+    console_records: VecDeque<Value>,
+    network_records: VecDeque<Value>,
+    selected: Vec<Value>,
+    pins: Vec<Value>,
+    managed_annotations: bool,
+    region_evidence: HashMap<String, Value>,
+    nav_waiters: Vec<async_channel::Sender<Result<(), String>>>,
+}
+
+struct QueuedRequest {
+    session: Arc<Session>,
+    method: String,
+    params: Value,
+    reply: async_channel::Sender<Result<Value, String>>,
+}
+
+struct HostState {
+    host_view: usize,
+    evidence_dir: PathBuf,
+    tabs: HashMap<String, Rc<RefCell<WebKitTab>>>,
+    tab_by_id: HashMap<u64, String>,
+    queues: HashMap<String, VecDeque<QueuedRequest>>,
+    busy: HashMap<String, bool>,
+}
+
+thread_local! {
+    static HOST: RefCell<Option<HostState>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn is_enabled() -> bool {
+    !matches!(
+        std::env::var("KAVEX_BROWSER_BACKEND").ok().as_deref(),
+        Some("helper" | "playwright" | "chromium")
+    )
+}
+
+pub(crate) fn has_visible_surfaces() -> bool {
+    is_enabled() && VISIBLE_SURFACE_COUNT.load(Relaxed) > 0
+}
+
+pub(super) fn window_host_view(window: &Window) -> Option<usize> {
+    webview::host_ns_view(window)
+}
+
+pub(crate) fn attach_window(window: &Window, cx: &mut App) {
+    if !is_enabled() {
+        return;
+    }
+    let Some(host_view) = webview::host_ns_view(window) else {
+        return;
+    };
+    let evidence_dir = crate::mods::app_dir().join("browser").join("evidence");
+
+    let (tx, rx) = async_channel::unbounded::<UiMsg>();
+    *UI_TX.lock().unwrap() = Some(tx.clone());
+    *LOCAL_ONLY_TABS.lock().unwrap() = Some(HashMap::new());
+
+    let event_tx = tx.clone();
+    webview::set_callbacks(
+        move |ev| {
+            let _ = event_tx.try_send(UiMsg::WebEvent(ev));
+        },
+        move |tab_id, url| {
+            if url.is_empty() || url == "about:blank" {
+                return true;
+            }
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return false;
+            }
+            let local_only = LOCAL_ONLY_TABS
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|m| m.get(&tab_id).copied())
+                .unwrap_or(false);
+            if local_only && !local_address(url) {
+                return false;
+            }
+            true
+        },
+    );
+
+    HOST.with(|slot| {
+        *slot.borrow_mut() = Some(HostState {
+            host_view,
+            evidence_dir,
+            tabs: HashMap::new(),
+            tab_by_id: HashMap::new(),
+            queues: HashMap::new(),
+            busy: HashMap::new(),
+        });
+    });
+    HOST_READY.store(true, Relaxed);
+
+    cx.spawn(async move |cx| {
+        while let Ok(msg) = rx.recv().await {
+            match msg {
+                UiMsg::Shutdown => {
+                    HOST.with(|slot| {
+                        if let Some(mut host) = slot.borrow_mut().take() {
+                            host.tabs.clear();
+                            host.tab_by_id.clear();
+                            host.queues.clear();
+                            host.busy.clear();
+                        }
+                    });
+                    VISIBLE_SURFACE_COUNT.store(0, Relaxed);
+                    HOST_READY.store(false, Relaxed);
+                    break;
+                }
+                UiMsg::Visibility { key, visible } => {
+                    handle_visibility(&key, visible);
+                }
+                UiMsg::Close { key } => {
+                    close_tab(&key);
+                }
+                UiMsg::CaptureVisible { reply } => {
+                    cx.spawn(async move |_| {
+                        let out = capture_visible_impl().await;
+                        let _ = reply.send(out).await;
+                    })
+                    .detach();
+                }
+                UiMsg::WebEvent(ev) => {
+                    handle_web_event(ev);
+                }
+                UiMsg::Request {
+                    session,
+                    method,
+                    params,
+                    reply,
+                } => {
+                    enqueue_request(session, method, params, reply, cx);
+                }
+            }
+        }
+    })
+    .detach();
+}
+
+pub(crate) async fn request(
+    session: Arc<Session>,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    let Some(tx) = UI_TX.lock().unwrap().clone() else {
+        return Err("macOS WebKit browser engine is not initialized".into());
+    };
+    let (reply_tx, reply_rx) = async_channel::bounded(1);
+    tx.send(UiMsg::Request {
+        session,
+        method: method.to_owned(),
+        params,
+        reply: reply_tx,
+    })
+    .await
+    .map_err(|_| "macOS WebKit browser engine shut down".to_owned())?;
+    reply_rx
+        .recv()
+        .await
+        .map_err(|_| "macOS WebKit browser request cancelled".to_owned())?
+}
+
+pub(crate) fn fire_request(session: Arc<Session>, method: &str, params: Value) {
+    let Some(tx) = UI_TX.lock().unwrap().clone() else {
+        return;
+    };
+    let (reply_tx, _reply_rx) = async_channel::bounded(1);
+    let _ = tx.try_send(UiMsg::Request {
+        session,
+        method: method.to_owned(),
+        params,
+        reply: reply_tx,
+    });
+}
+
+pub(crate) fn set_visibility(key: &str, visible: bool) {
+    if let Some(tx) = UI_TX.lock().unwrap().clone() {
+        let _ = tx.try_send(UiMsg::Visibility {
+            key: key.to_owned(),
+            visible,
+        });
+    }
+}
+
+pub(crate) fn close_session(key: &str) {
+    if let Some(tx) = UI_TX.lock().unwrap().clone() {
+        let _ = tx.try_send(UiMsg::Close {
+            key: key.to_owned(),
+        });
+    }
+}
+
+pub(crate) fn shutdown() {
+    if let Some(tx) = UI_TX.lock().unwrap().take() {
+        let _ = tx.try_send(UiMsg::Shutdown);
+    }
+}
+
+pub(crate) async fn capture_visible_surfaces() -> Vec<CapturedSurface> {
+    let Some(tx) = UI_TX.lock().unwrap().clone() else {
+        return Vec::new();
+    };
+    let (reply_tx, reply_rx) = async_channel::bounded(1);
+    if tx
+        .send(UiMsg::CaptureVisible { reply: reply_tx })
+        .await
+        .is_err()
+    {
+        return Vec::new();
+    }
+    reply_rx.recv().await.unwrap_or_default()
+}
+
+pub(super) fn surface_ready(key: &str, dock: bool) -> bool {
+    HOST.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return false;
+        };
+        let Some(tab_rc) = host.tabs.get(key) else {
+            return false;
+        };
+        let tab = tab_rc.borrow();
+        if dock {
+            tab.dock_webview.is_some()
+        } else {
+            !tab.url.is_empty() && tab.url != "about:blank"
+        }
+    })
+}
+
+pub(super) fn sync_surface_layout(
+    key: &str,
+    dock: bool,
+    host_view: usize,
+    fit: Bounds<Pixels>,
+    clip: Bounds<Pixels>,
+    viewport: Viewport,
+    scale: f32,
+) {
+    HOST.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let Some(host) = borrow.as_mut() else {
+            return;
+        };
+        if host_view != 0 && host.host_view == 0 {
+            host.host_view = host_view;
+        }
+        let Some(tab_rc) = host.tabs.get(key).cloned() else {
+            return;
+        };
+        let mut tab = tab_rc.borrow_mut();
+        let layout = SurfaceLayout {
+            fit: (
+                f32::from(fit.origin.x) as f64,
+                f32::from(fit.origin.y) as f64,
+                f32::from(fit.size.width) as f64,
+                f32::from(fit.size.height) as f64,
+            ),
+            clip: (
+                f32::from(clip.origin.x) as f64,
+                f32::from(clip.origin.y) as f64,
+                f32::from(clip.size.width) as f64,
+                f32::from(clip.size.height) as f64,
+            ),
+            scale,
+        };
+        if dock {
+            if tab.dock_layout != Some(layout) {
+                tab.dock_layout = Some(layout);
+                if let Some(ref dv) = tab.dock_webview {
+                    dv.set_layout(layout.fit, layout.clip, tab.visible);
+                }
+            }
+        } else {
+            tab.viewport = viewport;
+            if !tab.emulation.enabled {
+                tab.desktop_viewport = viewport;
+            }
+            if tab.layout != Some(layout) {
+                tab.layout = Some(layout);
+                let visible = tab.visible && !tab.url.is_empty() && tab.url != "about:blank";
+                tab.webview.set_layout(layout.fit, layout.clip, visible);
+            }
+        }
+    });
+}
+
+pub(super) fn focus_surface(key: &str, dock: bool) {
+    HOST.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return;
+        };
+        let Some(tab_rc) = host.tabs.get(key) else {
+            return;
+        };
+        let tab = tab_rc.borrow();
+        if dock {
+            if let Some(ref dv) = tab.dock_webview {
+                dv.focus();
+            }
+        } else {
+            tab.webview.focus();
+        }
+    });
+}
+
+pub(super) fn return_focus_to_host(host_view: usize) {
+    webview::return_focus_to_host(host_view);
+}
+
+pub(super) fn forward_pointer_or_wheel(
+    key: &str,
+    dock: bool,
+    kind: &str,
+    button: Option<MouseButton>,
+) -> bool {
+    let tab_id = HOST.with(|slot| {
+        let borrow = slot.borrow();
+        let host = borrow.as_ref()?;
+        let tab_rc = host.tabs.get(key)?;
+        let tab = tab_rc.borrow();
+        if dock {
+            tab.dock_tab_id
+        } else {
+            Some(tab.tab_id)
+        }
+    });
+    match tab_id {
+        Some(id) => webview::forward_event_for_tab(id, kind, button),
+        None => false,
+    }
+}
+
+fn update_visible_count(host: &HostState) {
+    let count = host
+        .tabs
+        .values()
+        .filter(|t| {
+            let t = t.borrow();
+            t.visible && !t.url.is_empty() && t.url != "about:blank"
+        })
+        .count() as u64;
+    VISIBLE_SURFACE_COUNT.store(count, Relaxed);
+}
+
+fn handle_visibility(key: &str, visible: bool) {
+    HOST.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return;
+        };
+        if let Some(tab_rc) = host.tabs.get(key) {
+            let mut tab = tab_rc.borrow_mut();
+            tab.visible = visible;
+            let show = visible && !tab.url.is_empty() && tab.url != "about:blank";
+            if let Some(layout) = tab.layout {
+                tab.webview.set_layout(layout.fit, layout.clip, show);
+            } else {
+                tab.webview.set_visible(show);
+            }
+            if let Some(ref dv) = tab.dock_webview {
+                if let Some(layout) = tab.dock_layout {
+                    dv.set_layout(layout.fit, layout.clip, visible);
+                } else {
+                    dv.set_visible(visible);
+                }
+            }
+            if !visible && tab.inspecting {
+                tab.selected.clear();
+                tab.pins.clear();
+                tab.point = None;
+                tab.session.clear_highlight();
+            }
+            let _ = tab.session.frames.0.force_send(FrameUpdate::Redraw);
+        }
+        update_visible_count(host);
+    });
+}
+
+fn close_tab(key: &str) {
+    HOST.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let Some(host) = borrow.as_mut() else {
+            return;
+        };
+        if let Some(tab_rc) = host.tabs.remove(key) {
+            let tab = tab_rc.borrow();
+            host.tab_by_id.remove(&tab.tab_id);
+            if let Some(dock_id) = tab.dock_tab_id {
+                host.tab_by_id.remove(&dock_id);
+            }
+            if let Some(map) = LOCAL_ONLY_TABS.lock().unwrap().as_mut() {
+                map.remove(&tab.tab_id);
+            }
+        }
+        host.queues.remove(key);
+        host.busy.remove(key);
+        update_visible_count(host);
+    });
+}
+
+fn emit_tab_state(tab: &WebKitTab) {
+    let state = json!({
+        "url": tab.url,
+        "title": tab.title,
+        "loading": tab.loading,
+        "error": tab.error,
+        "canGoBack": tab.can_back,
+        "canGoForward": tab.can_forward,
+        "inspecting": tab.inspecting,
+        "emulation": {
+            "enabled": tab.emulation.enabled,
+            "width": tab.emulation.width,
+            "height": tab.emulation.height,
+            "dpr": tab.emulation.dpr,
+            "mobile": tab.emulation.mobile,
+            "touch": tab.emulation.touch,
+            "xray": tab.emulation.xray,
+            "rulers": tab.emulation.rulers,
+            "uaProfile": tab.emulation.ua_profile,
+        }
+    });
+    tab.session.event("state", state);
+    let _ = tab.session.frames.0.force_send(FrameUpdate::Redraw);
+}
+
+fn handle_web_event(ev: WebViewEvent) {
+    match ev {
+        WebViewEvent::NavStart { tab_id, url } => {
+            with_tab_by_id(tab_id, |tab| {
+                tab.loading = true;
+                tab.error = None;
+                if !url.is_empty() {
+                    tab.url = url;
+                }
+                emit_tab_state(tab);
+            });
+        }
+        WebViewEvent::NavCommit {
+            tab_id,
+            url,
+            title,
+            can_back,
+            can_forward,
+        } => {
+            with_tab_by_id(tab_id, |tab| {
+                tab.document_epoch = tab.document_epoch.wrapping_add(1);
+                if !url.is_empty() {
+                    tab.url = url;
+                }
+                if !title.is_empty() {
+                    tab.title = title;
+                }
+                tab.can_back = can_back;
+                tab.can_forward = can_forward;
+                tab.error = None;
+                tab.region_evidence.clear();
+                if tab.visible && !tab.url.is_empty() && tab.url != "about:blank" {
+                    if let Some(layout) = tab.layout {
+                        tab.webview.set_layout(layout.fit, layout.clip, true);
+                    } else {
+                        tab.webview.set_visible(true);
+                    }
+                }
+                emit_tab_state(tab);
+            });
+        }
+        WebViewEvent::NavFinish {
+            tab_id,
+            url,
+            title,
+            can_back,
+            can_forward,
+        } => {
+            with_tab_by_id(tab_id, |tab| {
+                tab.loading = false;
+                if !url.is_empty() {
+                    tab.url = url;
+                }
+                if !title.is_empty() {
+                    tab.title = title;
+                }
+                tab.can_back = can_back;
+                tab.can_forward = can_forward;
+                tab.error = None;
+                if tab.title.is_empty() {
+                    tracing::warn!(tab_id, url = %tab.url, "macOS WKWebView finished with empty title");
+                }
+                let waiters = std::mem::take(&mut tab.nav_waiters);
+                for w in waiters {
+                    let _ = w.try_send(Ok(()));
+                }
+                if tab.visible && !tab.url.is_empty() && tab.url != "about:blank" {
+                    if let Some(layout) = tab.layout {
+                        tab.webview.set_layout(layout.fit, layout.clip, true);
+                    } else {
+                        tab.webview.set_visible(true);
+                    }
+                }
+                emit_tab_state(tab);
+            });
+        }
+        WebViewEvent::NavFail { tab_id, url, error } => {
+            tracing::warn!(tab_id, %url, %error, "macOS WKWebView navigation failed");
+            with_tab_by_id(tab_id, |tab| {
+                tab.loading = false;
+                if !url.is_empty() {
+                    tab.url = url;
+                }
+                tab.error = Some(error.clone());
+                let waiters = std::mem::take(&mut tab.nav_waiters);
+                for w in waiters {
+                    let _ = w.try_send(Err(error.clone()));
+                }
+                emit_tab_state(tab);
+            });
+        }
+        WebViewEvent::TitleChange { tab_id, title } => {
+            with_tab_by_id(tab_id, |tab| {
+                if !title.is_empty() && tab.title != title {
+                    tab.title = title;
+                    emit_tab_state(tab);
+                }
+            });
+        }
+        WebViewEvent::Popup { tab_id, url } => {
+            with_tab_by_id(tab_id, |tab| {
+                tab.session.event("popup", json!({ "url": url }));
+            });
+        }
+        WebViewEvent::ScriptMessage { tab_id, body } => {
+            let Ok(msg) = serde_json::from_str::<Value>(&body) else {
+                return;
+            };
+            with_tab_by_id(tab_id, |tab| {
+                match msg["kind"].as_str().unwrap_or("") {
+                    "console" => {
+                        let rec = json!({
+                            "level": msg["level"].as_str().unwrap_or("log"),
+                            "text": msg["text"].as_str().unwrap_or(""),
+                            "at": msg["at"].as_u64().unwrap_or_else(now_ms),
+                        });
+                        if tab.console_records.len() >= MAX_RECORDS {
+                            tab.console_records.pop_front();
+                        }
+                        tab.console_records.push_back(rec.clone());
+                        tab.session.event("console", rec);
+                        refresh_dock_html(tab);
+                    }
+                    "network" => {
+                        let rec = json!({
+                            "method": msg["method"].as_str().unwrap_or("GET"),
+                            "url": msg["url"].as_str().unwrap_or(""),
+                            "status": msg["status"].as_u64().unwrap_or(0),
+                            "ok": msg["ok"].as_bool().unwrap_or(false),
+                            "type": msg["type"].as_str().unwrap_or("fetch"),
+                            "error": msg["error"],
+                            "duration": msg["duration"].as_u64().unwrap_or(0),
+                            "at": msg["at"].as_u64().unwrap_or_else(now_ms),
+                        });
+                        if tab.network_records.len() >= MAX_RECORDS {
+                            tab.network_records.pop_front();
+                        }
+                        tab.network_records.push_back(rec.clone());
+                        tab.session.event("network", rec);
+                        refresh_dock_html(tab);
+                    }
+                    "nav" => {
+                        if let Some(u) = msg["url"].as_str()
+                            && !u.is_empty()
+                        {
+                            tab.url = u.to_owned();
+                        }
+                        if let Some(t) = msg["title"].as_str() {
+                            tab.title = t.to_owned();
+                        }
+                        tab.can_back = tab.webview.can_go_back();
+                        tab.can_forward = tab.webview.can_go_forward();
+                        emit_tab_state(tab);
+                    }
+                    _ => {}
+                }
+            });
+        }
+    }
+}
+
+fn with_tab_by_id(tab_id: u64, f: impl FnOnce(&mut WebKitTab)) {
+    HOST.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return;
+        };
+        let Some(key) = host.tab_by_id.get(&tab_id) else {
+            return;
+        };
+        let Some(tab_rc) = host.tabs.get(key) else {
+            return;
+        };
+        {
+            let mut tab = tab_rc.borrow_mut();
+            f(&mut tab);
+        }
+        update_visible_count(host);
+    });
+}
+
+fn ensure_tab(session: &Arc<Session>) -> Result<Rc<RefCell<WebKitTab>>, String> {
+    HOST.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let host = borrow
+            .as_mut()
+            .ok_or_else(|| "macOS WebKit host is not ready".to_owned())?;
+        if let Some(existing) = host.tabs.get(&session.key) {
+            return Ok(existing.clone());
+        }
+        let tab_id = NEXT_TAB_ID.fetch_add(1, Relaxed);
+        let non_persistent = std::env::var_os("HERDR_APP_HOME").is_some();
+        let webview = NativeWebView::new(tab_id, host.host_view, INIT_BRIDGE_JS, non_persistent)?;
+        let vp = Viewport {
+            width: 1000,
+            height: 700,
+            scale: 2.0,
+        };
+        let visible = session.shown.load(Relaxed);
+        let tab = Rc::new(RefCell::new(WebKitTab {
+            tab_id,
+            key: session.key.clone(),
+            session: session.clone(),
+            webview,
+            dock_webview: None,
+            dock_tab_id: None,
+            visible,
+            url: String::new(),
+            title: String::new(),
+            loading: false,
+            error: None,
+            can_back: false,
+            can_forward: false,
+            local_only: false,
+            inspecting: false,
+            space_held: false,
+            walked: false,
+            point: None,
+            press: None,
+            document_epoch: 1,
+            viewport: vp,
+            desktop_viewport: vp,
+            layout: None,
+            dock_layout: None,
+            emulation: EmulationConfig::default(),
+            console_records: VecDeque::new(),
+            network_records: VecDeque::new(),
+            selected: Vec::new(),
+            pins: Vec::new(),
+            managed_annotations: false,
+            region_evidence: HashMap::new(),
+            nav_waiters: Vec::new(),
+        }));
+        host.tabs.insert(session.key.clone(), tab.clone());
+        host.tab_by_id.insert(tab_id, session.key.clone());
+        Ok(tab)
+    })
+}
+
+fn enqueue_request(
+    session: Arc<Session>,
+    method: String,
+    params: Value,
+    reply: async_channel::Sender<Result<Value, String>>,
+    cx: &mut gpui::AsyncApp,
+) {
+    let key = session.key.clone();
+    let should_start = HOST.with(|slot| {
+        let mut borrow = slot.borrow_mut();
+        let Some(host) = borrow.as_mut() else {
+            return false;
+        };
+        let q = host.queues.entry(key.clone()).or_default();
+        if let Some(last) = q.back_mut()
+            && last.method == method
+            && matches!(method.as_str(), "annotations" | "resize")
+            && params["localOnly"] != true
+        {
+            last.params = params;
+            return false;
+        }
+        q.push_back(QueuedRequest {
+            session,
+            method,
+            params,
+            reply,
+        });
+        let busy = host.busy.entry(key.clone()).or_insert(false);
+        if *busy {
+            false
+        } else {
+            *busy = true;
+            true
+        }
+    });
+    if should_start {
+        cx.spawn(async move |_| {
+            loop {
+                let next = HOST.with(|slot| {
+                    let mut borrow = slot.borrow_mut();
+                    let host = borrow.as_mut()?;
+                    let item = host.queues.get_mut(&key)?.pop_front();
+                    if item.is_none() {
+                        host.busy.insert(key.clone(), false);
+                    }
+                    item
+                });
+                let Some(req) = next else {
+                    break;
+                };
+                let res = dispatch_request(req.session, &req.method, req.params).await;
+                let _ = req.reply.send(res).await;
+            }
+        })
+        .detach();
+    }
+}
+
+async fn eval_json(tab: &Rc<RefCell<WebKitTab>>, js: &str) -> Result<Value, String> {
+    let (tx, rx) = async_channel::bounded(1);
+    {
+        let t = tab.borrow();
+        t.webview.eval_js_string(js, move |res| {
+            let _ = tx.try_send(res);
+        });
+    }
+    let raw = rx
+        .recv()
+        .await
+        .map_err(|_| "WKWebView JS evaluation cancelled".to_owned())??;
+    if raw.is_empty() {
+        Ok(Value::Null)
+    } else {
+        serde_json::from_str(&raw).map_err(|e| format!("invalid JS JSON response: {e}"))
+    }
+}
+
+async fn read_page(
+    tab: &Rc<RefCell<WebKitTab>>,
+    point: Value,
+    action: Value,
+    direction: Value,
+    entries: Value,
+) -> Result<Value, String> {
+    let (doc_epoch, namespace, emulated) = {
+        let t = tab.borrow();
+        (t.document_epoch, t.key.clone(), t.emulation.enabled)
+    };
+    let arg = json!({
+        "point": point,
+        "action": action,
+        "direction": direction,
+        "entries": entries,
+        "styleFields": STYLE_FIELDS,
+        "documentEpoch": doc_epoch,
+        "namespace": namespace,
+        "emulated": emulated,
+    });
+    let arg_json = serde_json::to_string(&arg).map_err(|e| e.to_string())?;
+    let script = format!(
+        "(() => {{ if (!globalThis.__kavexReadPage) {{ globalThis.__kavexReadPage = ({READ_PAGE_JS}); }} const r = globalThis.__kavexReadPage({arg_json}); return JSON.stringify(r === undefined ? null : r); }})()"
+    );
+    eval_json(tab, &script).await
+}
+
+async fn snapshot_png(
+    tab: &Rc<RefCell<WebKitTab>>,
+    rect: Option<(f64, f64, f64, f64)>,
+    width: Option<f64>,
+) -> Result<Vec<u8>, String> {
+    let (tx, rx) = async_channel::bounded(1);
+    {
+        let t = tab.borrow();
+        t.webview.take_snapshot_png(rect, width, move |res| {
+            let _ = tx.try_send(res);
+        });
+    }
+    rx.recv()
+        .await
+        .map_err(|_| "WKWebView snapshot cancelled".to_owned())?
+}
+
+async fn capture_visible_impl() -> Vec<CapturedSurface> {
+    let targets: Vec<(Rc<RefCell<WebKitTab>>, SurfaceLayout, bool)> = HOST.with(|slot| {
+        let borrow = slot.borrow();
+        let Some(host) = borrow.as_ref() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for tab_rc in host.tabs.values() {
+            let tab = tab_rc.borrow();
+            if !tab.visible {
+                continue;
+            }
+            if !tab.url.is_empty()
+                && tab.url != "about:blank"
+                && let Some(layout) = tab.layout
+            {
+                out.push((tab_rc.clone(), layout, false));
+            }
+            if tab.dock_webview.is_some()
+                && let Some(layout) = tab.dock_layout
+            {
+                out.push((tab_rc.clone(), layout, true));
+            }
+        }
+        out
+    });
+
+    let mut captured = Vec::new();
+    for (tab_rc, layout, is_dock) in targets {
+        let (tx, rx) = async_channel::bounded(1);
+        {
+            let tab = tab_rc.borrow();
+            let target_wv = if is_dock {
+                tab.dock_webview.as_ref()
+            } else {
+                Some(&tab.webview)
+            };
+            if let Some(wv) = target_wv {
+                wv.take_snapshot_png(None, None, move |res| {
+                    let _ = tx.try_send(res);
+                });
+            } else {
+                continue;
+            }
+        }
+        let Ok(Ok(png)) = rx.recv().await else {
+            continue;
+        };
+        let s = layout.scale as f64;
+        let fit_phys = (
+            (layout.fit.0 * s).round() as i32,
+            (layout.fit.1 * s).round() as i32,
+            (layout.fit.2 * s).round() as i32,
+            (layout.fit.3 * s).round() as i32,
+        );
+        let clip_phys = (
+            (layout.clip.0 * s).round() as i32,
+            (layout.clip.1 * s).round() as i32,
+            ((layout.clip.0 + layout.clip.2) * s).round() as i32,
+            ((layout.clip.1 + layout.clip.3) * s).round() as i32,
+        );
+        captured.push(CapturedSurface {
+            fit_phys,
+            clip_phys,
+            png,
+        });
+    }
+    captured
+}
+
+async fn wait_for_navigation(tab: &Rc<RefCell<WebKitTab>>) -> Result<(), String> {
+    let (tx, rx) = async_channel::bounded(1);
+    {
+        let mut t = tab.borrow_mut();
+        if !t.loading {
+            return Ok(());
+        }
+        t.nav_waiters.push(tx.clone());
+    }
+    std::thread::spawn(move || {
+        std::thread::sleep(NAV_TIMEOUT);
+        let _ = tx.try_send(Err("Timed out waiting for page load".into()));
+    });
+    rx.recv()
+        .await
+        .unwrap_or_else(|_| Err("Navigation cancelled".into()))
+}
+
+async fn dispatch_request(
+    session: Arc<Session>,
+    method: &str,
+    params: Value,
+) -> Result<Value, String> {
+    if method == "close" {
+        close_tab(&session.key);
+        return Ok(json!({ "closed": true }));
+    }
+    if method == "state" {
+        let existing = HOST.with(|s| s.borrow().as_ref().and_then(|h| h.tabs.get(&session.key).cloned()));
+        if let Some(tab) = existing {
+            let t = tab.borrow();
+            return Ok(json!({
+                "url": t.url,
+                "title": t.title,
+                "loading": t.loading,
+                "error": t.error,
+                "canGoBack": t.can_back,
+                "canGoForward": t.can_forward,
+                "inspecting": t.inspecting,
+            }));
+        }
+        return Ok(json!({
+            "url": "",
+            "title": "",
+            "loading": false,
+            "error": null,
+            "canGoBack": false,
+            "canGoForward": false,
+            "inspecting": false,
+        }));
+    }
+
+    let tab = ensure_tab(&session)?;
+    let local_only = params["localOnly"] == true;
+    if local_only {
+        let current_url = tab.borrow().url.clone();
+        if method != "navigate" && !current_url.is_empty() && !local_address(&current_url) {
+            return Err(LOCAL_ERROR.into());
+        }
+    }
+
+    match method {
+        "navigate" => {
+            let raw_url = params["url"]
+                .as_str()
+                .ok_or_else(|| "A URL is required.".to_owned())?;
+            let url = normalize_url(raw_url)?;
+            if local_only && url != "about:blank" && !local_address(&url) {
+                return Err(LOCAL_ERROR.into());
+            }
+            {
+                let mut t = tab.borrow_mut();
+                t.local_only = local_only;
+                if let Some(map) = LOCAL_ONLY_TABS.lock().unwrap().as_mut() {
+                    map.insert(t.tab_id, local_only);
+                }
+                t.loading = true;
+                t.error = None;
+                t.title.clear();
+                t.url = url.clone();
+                emit_tab_state(&t);
+                t.webview.navigate(&url);
+            }
+            let _ = wait_for_navigation(&tab).await;
+            let need_title = {
+                let t = tab.borrow();
+                t.title.is_empty() && t.error.is_none()
+            };
+            if need_title
+                && let Ok(meta) = eval_json(
+                    &tab,
+                    "JSON.stringify({title: document.title || '', url: location.href || ''})",
+                )
+                .await
+            {
+                let mut t = tab.borrow_mut();
+                if let Some(title) = meta["title"].as_str()
+                    && !title.is_empty()
+                {
+                    t.title = title.to_owned();
+                }
+                if let Some(u) = meta["url"].as_str()
+                    && !u.is_empty()
+                    && u != "about:blank"
+                {
+                    t.url = u.to_owned();
+                }
+                t.loading = false;
+                emit_tab_state(&t);
+            }
+            let t = tab.borrow();
+            if local_only && !t.url.is_empty() && !local_address(&t.url) {
+                return Err(LOCAL_ERROR.into());
+            }
+            Ok(json!({
+                "url": t.url,
+                "title": t.title,
+                "loading": t.loading,
+                "error": t.error,
+                "canGoBack": t.can_back,
+                "canGoForward": t.can_forward,
+            }))
+        }
+        "back" => {
+            tab.borrow().webview.go_back();
+            Ok(json!({ "ok": true }))
+        }
+        "forward" => {
+            tab.borrow().webview.go_forward();
+            Ok(json!({ "ok": true }))
+        }
+        "reload" => {
+            tab.borrow().webview.reload();
+            Ok(json!({ "ok": true }))
+        }
+        "stop" => {
+            tab.borrow().webview.stop();
+            let mut t = tab.borrow_mut();
+            t.loading = false;
+            emit_tab_state(&t);
+            Ok(json!({ "ok": true }))
+        }
+        "restart" => {
+            let url = tab.borrow().url.clone();
+            if !url.is_empty() && url != "about:blank" {
+                tab.borrow().webview.navigate(&url);
+            }
+            Ok(json!({ "ok": true }))
+        }
+        "history" => {
+            let (entries, index) = tab.borrow().webview.history();
+            let items: Vec<Value> = entries
+                .into_iter()
+                .map(|(url, title)| json!({ "url": url, "title": title }))
+                .collect();
+            Ok(json!({ "entries": items, "index": index }))
+        }
+        "visibility" => {
+            let visible = params["visible"].as_bool().unwrap_or(false);
+            handle_visibility(&session.key, visible);
+            Ok(json!({ "visible": visible }))
+        }
+        "resize" => {
+            let w = params["width"].as_u64().unwrap_or(1000).clamp(1, 4096) as u32;
+            let h = params["height"].as_u64().unwrap_or(700).clamp(1, 4096) as u32;
+            let scale = params["scale"].as_f64().unwrap_or(2.0).clamp(0.5, 4.0) as f32;
+            let mut t = tab.borrow_mut();
+            t.viewport = Viewport {
+                width: w,
+                height: h,
+                scale,
+            };
+            if !t.emulation.enabled {
+                t.desktop_viewport = t.viewport;
+            }
+            Ok(json!({ "width": w, "height": h }))
+        }
+        "snapshot" => {
+            let data = read_page(&tab, Value::Null, Value::Null, Value::Null, Value::Null).await?;
+            Ok(data)
+        }
+        "console" => {
+            let clear = params["clear"].as_bool().unwrap_or(false);
+            let mut t = tab.borrow_mut();
+            let entries: Vec<Value> = t.console_records.iter().cloned().collect();
+            if clear {
+                t.console_records.clear();
+            }
+            Ok(json!({ "entries": entries }))
+        }
+        "network" => {
+            let clear = params["clear"].as_bool().unwrap_or(false);
+            let mut t = tab.borrow_mut();
+            let entries: Vec<Value> = t.network_records.iter().cloned().collect();
+            if clear {
+                t.network_records.clear();
+            }
+            Ok(json!({ "entries": entries }))
+        }
+        "inspect" => {
+            let enabled = params["enabled"].as_bool().unwrap_or(false);
+            {
+                let mut t = tab.borrow_mut();
+                t.inspecting = enabled;
+                if !enabled {
+                    t.selected.clear();
+                    t.pins.clear();
+                    t.point = None;
+                    t.walked = false;
+                    t.space_held = false;
+                    t.session.clear_highlight();
+                }
+                emit_tab_state(&t);
+            }
+            Ok(json!({ "inspecting": enabled }))
+        }
+        "annotations" => {
+            let pins = params["pins"].as_array().cloned().unwrap_or_default();
+            let selected = params["selected"].as_array().cloned().unwrap_or_default();
+            let managed = params["managed"].as_bool().unwrap_or(false);
+            {
+                let mut t = tab.borrow_mut();
+                t.managed_annotations = managed;
+                t.pins = pins.into_iter().take(MAX_ANNOTATIONS).collect();
+                t.selected = selected.into_iter().take(MAX_ANNOTATIONS).collect();
+            }
+            refresh_geometry(&tab).await;
+            Ok(json!({ "ok": true }))
+        }
+        "pick" => {
+            let x = params["x"].as_f64().ok_or("pick requires finite x")?;
+            let y = params["y"].as_f64().ok_or("pick requires finite y")?;
+            let modifiers = params["modifiers"].clone();
+            pick_at(&tab, x, y, false, modifiers).await
+        }
+        "screenshot" => {
+            let rect = params.get("rect").filter(|v| v.is_object()).cloned();
+            let remember = params["rememberRegion"].as_bool().unwrap_or(true);
+            capture_evidence(&tab, rect, remember).await
+        }
+        "pointer" => handle_pointer(&tab, params).await,
+        "key" => handle_key(&tab, params).await,
+        "text" => {
+            let text = params["text"].as_str().unwrap_or("");
+            if !text.is_empty() {
+                let txt = serde_json::to_string(text).map_err(|e| e.to_string())?;
+                let _ = eval_json(
+                    &tab,
+                    &format!("(() => {{ document.execCommand('insertText', false, {txt}); return 'null'; }})()"),
+                )
+                .await;
+            }
+            Ok(Value::Null)
+        }
+        "clipboard" => handle_clipboard(&tab, params).await,
+        "emulation" => handle_emulation(&tab, params).await,
+        "devtoolsOpen" => {
+            open_dock(&tab)?;
+            Ok(json!({ "open": true }))
+        }
+        "devtoolsClose" => {
+            close_dock(&tab);
+            Ok(json!({ "open": false }))
+        }
+        "devtoolsResize" | "devtoolsInspect" | "devtoolsPointer" | "devtoolsKey"
+        | "devtoolsText" | "devtoolsClipboard" => Ok(Value::Null),
+        _ => Err(format!("Unsupported macOS WebKit browser method: {method}")),
+    }
+}
+
+async fn pick_at(
+    tab: &Rc<RefCell<WebKitTab>>,
+    x: f64,
+    y: f64,
+    walked: bool,
+    modifiers: Value,
+) -> Result<Value, String> {
+    let action = if walked { "pick-current" } else { "pick" };
+    let picked = read_page(tab, json!({ "x": x, "y": y }), json!(action), Value::Null, Value::Null).await?;
+    let elem = picked
+        .get("element")
+        .filter(|v| v.is_object())
+        .cloned()
+        .ok_or_else(|| "No element at the requested point.".to_owned())?;
+    let rect = elem.get("rect").cloned();
+    let screenshot = capture_evidence(tab, rect, false).await.ok();
+    let (vp, url) = {
+        let mut t = tab.borrow_mut();
+        t.selected = vec![elem.clone()];
+        let vp = t.viewport;
+        let url = t.url.clone();
+        (vp, url)
+    };
+    let additive = modifiers
+        .as_array()
+        .is_some_and(|arr| arr.iter().any(|m| matches!(m.as_str(), Some("shift" | "alt"))));
+    let result = json!({
+        "kind": "pick",
+        "element": elem,
+        "label": picked["label"],
+        "id": picked["id"],
+        "viewport": { "width": vp.width, "height": vp.height },
+        "screenshot": screenshot,
+        "additive": additive,
+        "url": url,
+    });
+    tab.borrow().session.event("selection", result.clone());
+    Ok(result)
+}
+
+async fn capture_evidence(
+    tab: &Rc<RefCell<WebKitTab>>,
+    rect: Option<Value>,
+    remember_region: bool,
+) -> Result<Value, String> {
+    let (vp, doc_epoch, inspecting, visible, evidence_dir) = {
+        let t = tab.borrow();
+        let dir = HOST.with(|s| {
+            s.borrow()
+                .as_ref()
+                .map(|h| h.evidence_dir.clone())
+                .unwrap_or_else(|| crate::mods::app_dir().join("browser").join("evidence"))
+        });
+        (t.viewport, t.document_epoch, t.inspecting, t.visible, dir)
+    };
+    let clip = match rect.as_ref() {
+        Some(r) => Some(origin_rect(r, vp)?),
+        None => None,
+    };
+    let rkey = if remember_region && inspecting && visible {
+        rect.as_ref().and_then(rect_key)
+    } else {
+        None
+    };
+    let origin = if rkey.is_some() {
+        read_page(tab, Value::Null, json!("scroll"), Value::Null, Value::Null)
+            .await
+            .ok()
+    } else {
+        None
+    };
+    let full_png = snapshot_png(tab, None, None).await?;
+    let file_name = next_evidence_filename();
+    let (path, width, height) =
+        crop_and_save_png(full_png, vp, clip, true, evidence_dir, file_name).await?;
+    if let (Some(key), Some(origin)) = (rkey, origin) {
+        let mut t = tab.borrow_mut();
+        if t.document_epoch == doc_epoch {
+            t.region_evidence.insert(key, origin);
+        }
+    }
+    Ok(json!({
+        "path": path.to_string_lossy(),
+        "width": width,
+        "height": height,
+        "mimeType": "image/png",
+    }))
+}
+
+async fn refresh_geometry(tab: &Rc<RefCell<WebKitTab>>) {
+    let (pins, selected, url, vp) = {
+        let t = tab.borrow();
+        if !t.inspecting || !t.visible {
+            return;
+        }
+        (t.pins.clone(), t.selected.clone(), t.url.clone(), t.viewport)
+    };
+    let refreshed = read_page(
+        tab,
+        Value::Null,
+        json!("geometry"),
+        Value::Null,
+        json!({ "pins": pins, "selected": selected }),
+    )
+    .await;
+    if let Ok(val) = refreshed {
+        let t = tab.borrow();
+        t.session.event(
+            "annotations",
+            json!({
+                "url": url,
+                "pins": val["pins"],
+                "selected": val["selected"],
+                "viewport": { "width": vp.width, "height": vp.height },
+            }),
+        );
+    }
+}
+
+async fn handle_pointer(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<Value, String> {
+    let kind = params["kind"].as_str().unwrap_or("");
+    let x = params["x"].as_f64().unwrap_or(0.0);
+    let y = params["y"].as_f64().unwrap_or(0.0);
+    let button = params["button"].as_str().unwrap_or("left");
+    let modifiers = params["modifiers"].clone();
+    let inspecting = tab.borrow().inspecting;
+    if inspecting {
+        match kind {
+            "leave" => {
+                let mut t = tab.borrow_mut();
+                t.point = None;
+                t.walked = false;
+                let url = t.url.clone();
+                t.session.event("selection", json!({ "kind": "leave", "url": url }));
+                return Ok(Value::Null);
+            }
+            "move" => {
+                let space = tab.borrow().space_held;
+                if !space {
+                    tab.borrow_mut().point = Some((x, y));
+                    tab.borrow_mut().walked = false;
+                    if let Ok(mut hover) =
+                        read_page(tab, json!({ "x": x, "y": y }), json!("hover"), Value::Null, Value::Null).await
+                        && hover.get("element").is_some_and(Value::is_object)
+                    {
+                        let t = tab.borrow();
+                        hover["kind"] = json!("hover");
+                        hover["url"] = json!(t.url);
+                        hover["viewport"] = json!({ "width": t.viewport.width, "height": t.viewport.height });
+                        t.session.event("selection", hover);
+                    }
+                }
+                return Ok(Value::Null);
+            }
+            "down" if button == "left" => {
+                tab.borrow_mut().press = Some((x, y, modifiers));
+                return Ok(Value::Null);
+            }
+            "up" if button == "left" => {
+                let press = tab.borrow_mut().press.take();
+                let (px, py, mods) = press.unwrap_or((x, y, modifiers));
+                let walked = tab.borrow().walked;
+                return pick_at(tab, px, py, walked, mods).await;
+            }
+            "click" => {
+                return pick_at(tab, x, y, false, modifiers).await;
+            }
+            _ => return Ok(Value::Null),
+        }
+    }
+    if kind == "click" {
+        let js = format!(
+            "(() => {{ const el = document.elementFromPoint({x}, {y}); if (el) {{ el.focus && el.focus(); el.click && el.click(); }} return 'null'; }})()"
+        );
+        let _ = eval_json(tab, &js).await;
+    }
+    Ok(Value::Null)
+}
+
+async fn handle_key(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<Value, String> {
+    let kind = params["kind"].as_str().unwrap_or("");
+    let key = params["key"].as_str().unwrap_or("").to_ascii_lowercase();
+    let inspecting = tab.borrow().inspecting;
+    if inspecting {
+        match (kind, key.as_str()) {
+            ("down", " ") | ("down", "space") => {
+                tab.borrow_mut().space_held = true;
+            }
+            ("up", " ") | ("up", "space") => {
+                tab.borrow_mut().space_held = false;
+            }
+            ("down" | "press", "escape") => {
+                let mut t = tab.borrow_mut();
+                if !t.selected.is_empty() {
+                    t.selected.clear();
+                    t.session.clear_highlight();
+                } else {
+                    t.inspecting = false;
+                    t.session.clear_highlight();
+                    emit_tab_state(&t);
+                }
+            }
+            ("down" | "press", "arrowup" | "arrowdown") => {
+                let dir = if key == "arrowup" { "up" } else { "down" };
+                tab.borrow_mut().walked = true;
+                if let Ok(mut hover) =
+                    read_page(tab, Value::Null, json!("walk"), json!(dir), Value::Null).await
+                    && hover.get("element").is_some_and(Value::is_object)
+                {
+                    let t = tab.borrow();
+                    hover["kind"] = json!("hover");
+                    hover["url"] = json!(t.url);
+                    hover["viewport"] = json!({ "width": t.viewport.width, "height": t.viewport.height });
+                    t.session.event("selection", hover);
+                }
+            }
+            ("down" | "press", "enter") => {
+                let pt = tab.borrow().point;
+                if let Some((x, y)) = pt {
+                    let walked = tab.borrow().walked;
+                    let _ = pick_at(tab, x, y, walked, params["modifiers"].clone()).await;
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(Value::Null)
+}
+
+async fn handle_clipboard(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<Value, String> {
+    let action = params["action"].as_str().unwrap_or("");
+    let text = params["text"].as_str().unwrap_or("");
+    if action == "paste" {
+        let encoded = serde_json::to_string(text).map_err(|e| e.to_string())?;
+        let js = format!(
+            "(() => {{ const s = {encoded}; const el = document.activeElement; if (document.execCommand('insertText', false, s)) return JSON.stringify({{text: s}}); if (el && 'value' in el && typeof el.selectionStart === 'number') {{ el.setRangeText(s, el.selectionStart, el.selectionEnd, 'end'); el.dispatchEvent(new Event('input', {{bubbles: true}})); }} return JSON.stringify({{text: s}}); }})()"
+        );
+        return eval_json(tab, &js).await;
+    }
+    if matches!(action, "copy" | "cut") {
+        let mode = serde_json::to_string(action).map_err(|e| e.to_string())?;
+        let js = format!(
+            "(() => {{ const mode = {mode}; const el = document.activeElement; let txt = ''; if (el && 'value' in el && typeof el.selectionStart === 'number') {{ txt = String(el.value || '').slice(el.selectionStart, el.selectionEnd); }} if (!txt) txt = String(window.getSelection ? window.getSelection() : ''); try {{ document.execCommand(mode); }} catch {{}} return JSON.stringify({{text: txt}}); }})()"
+        );
+        return eval_json(tab, &js).await;
+    }
+    Err("A valid browser clipboard action is required.".into())
+}
+
+async fn handle_emulation(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<Value, String> {
+    let enabled = params["enabled"].as_bool().unwrap_or(false);
+    let xray = params["xray"].as_bool().unwrap_or(false);
+    let ua_profile = params["uaProfile"].as_str().unwrap_or("none").to_owned();
+    let ua = match ua_profile.as_str() {
+        "iphone-17" => Some("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"),
+        "ipad-mini" | "ipad-air-11" => Some("Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"),
+        "pixel-10" | "galaxy-s25-ultra" | "android-mobile" => Some("Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36"),
+        _ => None,
+    };
+    {
+        let mut t = tab.borrow_mut();
+        t.emulation = EmulationConfig {
+            enabled,
+            width: params["width"].as_u64().unwrap_or(0) as u32,
+            height: params["height"].as_u64().unwrap_or(0) as u32,
+            dpr: params["dpr"].as_f64().unwrap_or(0.0),
+            mobile: params["mobile"].as_bool().unwrap_or(false),
+            touch: params["touch"].as_bool().unwrap_or(false),
+            xray,
+            rulers: params["rulers"].as_bool().unwrap_or(false),
+            ua_profile,
+        };
+        t.webview.set_custom_user_agent(if enabled { ua } else { None });
+        emit_tab_state(&t);
+    }
+    let outline_mode = if enabled && xray { "on" } else { "off" };
+    let _ = read_page(
+        tab,
+        Value::Null,
+        json!("device-outline"),
+        Value::Null,
+        json!(outline_mode),
+    )
+    .await;
+    Ok(json!({ "enabled": enabled }))
+}
+
+fn open_dock(tab: &Rc<RefCell<WebKitTab>>) -> Result<(), String> {
+    let host_view = HOST.with(|s| s.borrow().as_ref().map(|h| h.host_view).unwrap_or(0));
+    let mut t = tab.borrow_mut();
+    if t.dock_webview.is_none() {
+        let dock_id = NEXT_TAB_ID.fetch_add(1, Relaxed);
+        let dv = NativeWebView::new(dock_id, host_view, "", true)?;
+        t.dock_webview = Some(dv);
+        t.dock_tab_id = Some(dock_id);
+        t.session.dock.open.store(true, Relaxed);
+        refresh_dock_html(&t);
+    }
+    Ok(())
+}
+
+fn close_dock(tab: &Rc<RefCell<WebKitTab>>) {
+    let mut t = tab.borrow_mut();
+    t.dock_webview = None;
+    t.dock_tab_id = None;
+    t.dock_layout = None;
+    t.session.dock.open.store(false, Relaxed);
+    let _ = t.session.frames.0.force_send(FrameUpdate::Redraw);
+}
+
+fn refresh_dock_html(tab: &WebKitTab) {
+    let Some(ref dv) = tab.dock_webview else {
+        return;
+    };
+    let console_json = serde_json::to_string(&tab.console_records).unwrap_or_else(|_| "[]".into());
+    let network_json = serde_json::to_string(&tab.network_records).unwrap_or_else(|_| "[]".into());
+    let html = format!(
+        r#"<!doctype html><meta charset="utf-8"><style>
+        body{{margin:0;background:#14161c;color:#d6dce8;font:12px/1.45 -apple-system,BlinkMacSystemFont,monospace;padding:10px}}
+        h3{{margin:10px 0 6px;font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:#8c96aa}}
+        .row{{padding:3px 6px;border-bottom:1px solid #232733;word-break:break-all}}
+        .err{{color:#ff7b89}} .warn{{color:#f2c97d}} .ok{{color:#78d99c}}
+        </style>
+        <h3>Console</h3><div id="c"></div>
+        <h3>Network</h3><div id="n"></div>
+        <script>
+        const esc=s=>String(s??'').replace(/[&<>]/g,m=>({{'&':'&amp;','<':'&lt;','>':'&gt;'}}[m]));
+        const c={console_json}; const n={network_json};
+        document.getElementById('c').innerHTML=c.slice(-60).map(r=>`<div class="row ${{r.level==='error'?'err':r.level==='warn'?'warn':''}}">[${{esc(r.level)}}] ${{esc(r.text)}}</div>`).join('')||'<div class="row">No console output</div>';
+        document.getElementById('n').innerHTML=n.slice(-60).map(r=>`<div class="row ${{r.ok?'ok':'err'}}">${{esc(r.method)}} ${{esc(r.status)}} ${{esc(r.url)}} (${{r.duration||0}}ms)</div>`).join('')||'<div class="row">No network requests</div>';
+        </script>"#
+    );
+    dv.load_html(&html);
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_macos::webview::is_kavex_macos_shortcut;
+
+    #[test]
+    fn macos_shortcut_bridge_preserves_clipboard_and_editing() {
+        assert!(!is_kavex_macos_shortcut("c", true, false, false, false));
+        assert!(!is_kavex_macos_shortcut("x", true, false, false, false));
+        assert!(!is_kavex_macos_shortcut("v", true, false, false, false));
+        assert!(!is_kavex_macos_shortcut("v", true, true, false, false));
+        assert!(!is_kavex_macos_shortcut("a", true, false, false, false));
+        assert!(!is_kavex_macos_shortcut("z", true, false, false, false));
+        assert!(is_kavex_macos_shortcut("l", true, false, false, false));
+        assert!(is_kavex_macos_shortcut("r", true, false, false, false));
+        assert!(is_kavex_macos_shortcut("i", true, false, true, false));
+        assert!(is_kavex_macos_shortcut("p", true, true, false, false));
+    }
+}

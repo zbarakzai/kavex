@@ -1,6 +1,12 @@
 use std::{
+    cell::RefCell,
+    collections::HashMap,
+    ffi::c_void,
     slice,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use anyhow::{Context, Result};
@@ -86,6 +92,7 @@ struct DirectXResources {
 struct DirectXRenderPipelines {
     shadow_pipeline: PipelineState<Shadow>,
     quad_pipeline: PipelineState<Quad>,
+    surface_cutout_pipeline: PipelineState<Quad>,
     path_rasterization_pipeline: PipelineState<PathRasterizationSprite>,
     path_sprite_pipeline: PipelineState<PathSprite>,
     underline_pipeline: PipelineState<Underline>,
@@ -116,9 +123,170 @@ impl Drop for Annotation<'_> {
 }
 
 struct DirectComposition {
+    hwnd: isize,
+    generation: u64,
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
+    root_visual: IDCompositionVisual,
+    #[allow(dead_code)]
+    backdrop_visual: IDCompositionVisual,
     comp_visual: IDCompositionVisual,
+}
+
+#[derive(Clone)]
+struct DirectCompositionHost {
+    comp_device: IDCompositionDevice,
+    backdrop_visual: IDCompositionVisual,
+    generation: u64,
+}
+
+static NEXT_COMP_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static DIRECT_COMPOSITION_HOSTS: RefCell<HashMap<isize, DirectCompositionHost>> =
+        RefCell::new(HashMap::new());
+}
+
+/// HERDR: A DirectComposition visual slot hosted behind GPUI's swapchain for
+/// zero-copy native surfaces (e.g. Edge WebView2 CompositionController).
+pub struct CompositionSurface {
+    hwnd: isize,
+    generation: u64,
+    comp_device: IDCompositionDevice,
+    backdrop_visual: IDCompositionVisual,
+    clip_visual: IDCompositionVisual,
+    content_visual: IDCompositionVisual,
+    clip: IDCompositionRectangleClip,
+    scale_transform: IDCompositionScaleTransform,
+    attached: bool,
+    last_layout: Option<([f32; 4], [f32; 2], [f32; 2], bool)>,
+}
+
+impl CompositionSurface {
+    pub fn new(hwnd: isize) -> Option<Self> {
+        let host = DIRECT_COMPOSITION_HOSTS.with(|hosts| hosts.borrow().get(&hwnd).cloned())?;
+        Self::from_host(hwnd, host).ok()
+    }
+
+    fn from_host(hwnd: isize, host: DirectCompositionHost) -> Result<Self> {
+        let (clip_visual, content_visual, clip, scale_transform) = unsafe {
+            let clip_visual = host.comp_device.CreateVisual()?;
+            let content_visual = host.comp_device.CreateVisual()?;
+            let clip = host.comp_device.CreateRectangleClip()?;
+            let scale_transform = host.comp_device.CreateScaleTransform()?;
+            clip_visual.SetClip(&clip)?;
+            content_visual.SetTransform(&scale_transform)?;
+            clip_visual.AddVisual(&content_visual, false, None)?;
+            (clip_visual, content_visual, clip, scale_transform)
+        };
+        Ok(Self {
+            hwnd,
+            generation: host.generation,
+            comp_device: host.comp_device,
+            backdrop_visual: host.backdrop_visual,
+            clip_visual,
+            content_visual,
+            clip,
+            scale_transform,
+            attached: false,
+            last_layout: None,
+        })
+    }
+
+    /// Raw `IDCompositionVisual*` (`IUnknown*`) suitable for `put_RootVisualTarget`.
+    pub fn visual_ptr(&self) -> *mut c_void {
+        self.content_visual.as_raw()
+    }
+
+    /// Rebinds this surface if GPUI rebuilt its DirectComposition device after a
+    /// GPU device-lost event. Returns `Ok(true)` when the caller must re-apply
+    /// `put_RootVisualTarget(surface.visual_ptr())`.
+    pub fn sync_host(&mut self) -> Result<bool> {
+        let Some(host) =
+            DIRECT_COMPOSITION_HOSTS.with(|hosts| hosts.borrow().get(&self.hwnd).cloned())
+        else {
+            return Ok(false);
+        };
+        if host.generation == self.generation {
+            return Ok(false);
+        }
+        if self.attached {
+            unsafe {
+                let _ = self.backdrop_visual.RemoveVisual(&self.clip_visual);
+                let _ = self.comp_device.Commit();
+            }
+        }
+        let rebuilt = Self::from_host(self.hwnd, host)?;
+        *self = rebuilt;
+        Ok(true)
+    }
+
+    /// Updates physical-pixel clip `[left, top, right, bottom]`, content visual
+    /// offset `[x, y]`, scale `[sx, sy]`, and visibility inside `backdrop_visual`.
+    pub fn set_layout(
+        &mut self,
+        clip: [f32; 4],
+        offset: [f32; 2],
+        scale: [f32; 2],
+        visible: bool,
+    ) -> Result<()> {
+        let key = (clip, offset, scale, visible);
+        if self.last_layout == Some(key) {
+            return Ok(());
+        }
+        unsafe {
+            if visible {
+                self.clip.SetLeft2(clip[0])?;
+                self.clip.SetTop2(clip[1])?;
+                self.clip.SetRight2(clip[2])?;
+                self.clip.SetBottom2(clip[3])?;
+                self.clip_visual.SetClip(&self.clip)?;
+                self.scale_transform.SetScaleX2(scale[0])?;
+                self.scale_transform.SetScaleY2(scale[1])?;
+                self.content_visual.SetTransform(&self.scale_transform)?;
+                self.content_visual.SetOffsetX2(offset[0])?;
+                self.content_visual.SetOffsetY2(offset[1])?;
+                if !self.attached {
+                    self.backdrop_visual
+                        .AddVisual(&self.clip_visual, true, None)?;
+                    self.attached = true;
+                }
+            } else if self.attached {
+                self.backdrop_visual.RemoveVisual(&self.clip_visual)?;
+                self.attached = false;
+            }
+            self.comp_device.Commit()?;
+        }
+        self.last_layout = Some(key);
+        Ok(())
+    }
+
+    pub fn set_visible(&mut self, visible: bool) -> Result<()> {
+        if let Some((clip, offset, scale, _)) = self.last_layout {
+            self.set_layout(clip, offset, scale, visible)
+        } else if !visible && self.attached {
+            unsafe {
+                self.backdrop_visual.RemoveVisual(&self.clip_visual)?;
+                self.comp_device.Commit()?;
+            }
+            self.attached = false;
+            Ok(())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for CompositionSurface {
+    fn drop(&mut self) {
+        if self.attached {
+            unsafe {
+                let _ = self.backdrop_visual.RemoveVisual(&self.clip_visual);
+                let _ = self.comp_device.Commit();
+            }
+            self.attached = false;
+        }
+    }
 }
 
 impl DirectXRendererDevices {
@@ -814,10 +982,37 @@ impl DirectXRenderer {
     }
 
     fn draw_surfaces(&mut self, surfaces: &[PaintSurface]) -> Result<()> {
-        if surfaces.is_empty() {
+        if surfaces.is_empty() || self.direct_composition.is_none() {
             return Ok(());
         }
-        Ok(())
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let quads: Vec<Quad> = surfaces
+            .iter()
+            .map(|surface| Quad {
+                order: surface.order,
+                border_style: BorderStyle::Solid,
+                bounds: surface.bounds,
+                content_mask: surface.content_mask,
+                background: Background::default(),
+                border_color: Hsla::default(),
+                corner_radii: Corners::default(),
+                border_widths: Edges::default(),
+            })
+            .collect();
+        self.pipelines.surface_cutout_pipeline.update_buffer(
+            &devices.device,
+            &devices.device_context,
+            &quads,
+        )?;
+        self.pipelines.surface_cutout_pipeline.draw_range(
+            &devices.device_context,
+            self.globals
+                .batch_params_buffer
+                .as_ref()
+                .context("batch params buffer missing")?,
+            0,
+            quads.len() as u32,
+        )
     }
 
     pub(crate) fn gpu_specs(&self) -> Result<GpuSpecs> {
@@ -955,6 +1150,13 @@ impl DirectXRenderPipelines {
             64,
             create_blend_state(device)?,
         )?;
+        let surface_cutout_pipeline = PipelineState::new(
+            device,
+            "surface_cutout_pipeline",
+            ShaderModule::Quad,
+            4,
+            create_blend_state_for_cutout(device)?,
+        )?;
         let path_rasterization_pipeline = PipelineState::new(
             device,
             "path_rasterization_pipeline",
@@ -1001,6 +1203,7 @@ impl DirectXRenderPipelines {
         Ok(Self {
             shadow_pipeline,
             quad_pipeline,
+            surface_cutout_pipeline,
             path_rasterization_pipeline,
             path_sprite_pipeline,
             underline_pipeline,
@@ -1015,11 +1218,33 @@ impl DirectComposition {
     pub fn new(dxgi_device: &IDXGIDevice, hwnd: HWND) -> Result<Self> {
         let comp_device = get_comp_device(dxgi_device)?;
         let comp_target = unsafe { comp_device.CreateTargetForHwnd(hwnd, true) }?;
+        let root_visual = unsafe { comp_device.CreateVisual() }?;
+        let backdrop_visual = unsafe { comp_device.CreateVisual() }?;
         let comp_visual = unsafe { comp_device.CreateVisual() }?;
+        unsafe {
+            root_visual.AddVisual(&backdrop_visual, false, None)?;
+            root_visual.AddVisual(&comp_visual, true, Some(&backdrop_visual))?;
+        }
+        let generation = NEXT_COMP_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let hwnd_raw = hwnd.0 as isize;
+        DIRECT_COMPOSITION_HOSTS.with(|hosts| {
+            hosts.borrow_mut().insert(
+                hwnd_raw,
+                DirectCompositionHost {
+                    comp_device: comp_device.clone(),
+                    backdrop_visual: backdrop_visual.clone(),
+                    generation,
+                },
+            );
+        });
 
         Ok(Self {
+            hwnd: hwnd_raw,
+            generation,
             comp_device,
             comp_target,
+            root_visual,
+            backdrop_visual,
             comp_visual,
         })
     }
@@ -1027,10 +1252,21 @@ impl DirectComposition {
     pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
         unsafe {
             self.comp_visual.SetContent(swap_chain)?;
-            self.comp_target.SetRoot(&self.comp_visual)?;
+            self.comp_target.SetRoot(&self.root_visual)?;
             self.comp_device.Commit()?;
         }
         Ok(())
+    }
+}
+
+impl Drop for DirectComposition {
+    fn drop(&mut self) {
+        DIRECT_COMPOSITION_HOSTS.with(|hosts| {
+            let mut map = hosts.borrow_mut();
+            if map.get(&self.hwnd).is_some_and(|h| h.generation == self.generation) {
+                map.remove(&self.hwnd);
+            }
+        });
     }
 }
 
@@ -1501,6 +1737,24 @@ fn create_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
     desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
     desc.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
     desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ONE;
+    desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    unsafe {
+        let mut state = None;
+        device.CreateBlendState(&desc, Some(&mut state))?;
+        Ok(state.unwrap())
+    }
+}
+
+#[inline]
+fn create_blend_state_for_cutout(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+    let mut desc = D3D11_BLEND_DESC::default();
+    desc.RenderTarget[0].BlendEnable = true.into();
+    desc.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+    desc.RenderTarget[0].SrcBlend = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].DestBlend = D3D11_BLEND_ZERO;
+    desc.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_ZERO;
     desc.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     unsafe {
         let mut state = None;

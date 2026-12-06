@@ -168,9 +168,10 @@ class DockView extends PageContext {
   #visible = false
   #visibilityEpoch = 0
 
-  constructor(page, protocol, profile, emit, consoleReady, eligible, scale = 1) {
+  constructor(page, protocol, profile, emit, consoleReady, eligible, scale = 1, launchScale = 1) {
     super(page, protocol, profile, (event, data) => event === 'frame' && eligible() && emit(event, data), scale, {
       progressiveFirstFrame: true,
+      launchScale,
     })
     this.#page = page
     this.#eligible = eligible
@@ -242,9 +243,11 @@ class DockView extends PageContext {
   }
 
   text(text) { return this.#input(() => super.text(text)) }
+
+  clipboard(params) { return this.#input(() => super.clipboard(params)) }
 }
 
-export async function openDevTools({ target, profile, executablePath, viewport = { width: 600, height: 700 }, scale = 1, emit, onClose, onInspect = () => {} }) {
+export async function openDevTools({ target, profile, executablePath, viewport = { width: 600, height: 700 }, scale = 1, launchScale = 1, emit, onClose, onInspect = () => {} }) {
   if (target.isClosed() || !devToolsTarget(target.url())) throw new Error('Open a visible HTTP(S) preview to use Chromium DevTools.')
   const browser = target.context().browser()
   if (!browser) throw new Error('The preview Chromium browser is unavailable.')
@@ -443,7 +446,7 @@ export async function openDevTools({ target, profile, executablePath, viewport =
       })])
     } finally { clearTimeout(timeout) }
     requireTarget()
-    view = new DockView(page, frontendProtocol, profile, emit, consoleReady, eligible, scale)
+    view = new DockView(page, frontendProtocol, profile, emit, consoleReady, eligible, scale, launchScale)
     return {
       page, view, close,
       async inspect(enabled) {
