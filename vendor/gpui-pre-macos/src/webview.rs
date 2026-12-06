@@ -176,8 +176,107 @@ pub fn is_kavex_macos_shortcut(key: &str, cmd: bool, shift: bool, alt: bool, ctr
     false
 }
 
+unsafe fn webview_owns_focus(wv: id) -> bool {
+    unsafe {
+        let win: id = msg_send![wv, window];
+        if win.is_null() {
+            return false;
+        }
+        let fr: id = msg_send![win, firstResponder];
+        if fr.is_null() {
+            return false;
+        }
+        if fr == wv {
+            return true;
+        }
+        let is_view: BOOL = msg_send![fr, isKindOfClass: class!(NSView)];
+        if is_view == YES {
+            let is_desc: BOOL = msg_send![fr, isDescendantOf: wv];
+            return is_desc == YES;
+        }
+        false
+    }
+}
+
+unsafe fn send_wk_action(wv: id, action: Sel) -> bool {
+    unsafe {
+        let app = NSApplication::sharedApplication(nil);
+        let win: id = msg_send![wv, window];
+        if !win.is_null() {
+            let fr: id = msg_send![win, firstResponder];
+            if !fr.is_null() && fr != wv {
+                let responds: BOOL = msg_send![fr, respondsToSelector: action];
+                if responds == YES {
+                    let sent: BOOL = msg_send![app, sendAction: action to: fr from: wv];
+                    if sent == YES {
+                        return true;
+                    }
+                }
+            }
+        }
+        let responds: BOOL = msg_send![wv, respondsToSelector: action];
+        if responds == YES {
+            let sent: BOOL = msg_send![app, sendAction: action to: wv from: wv];
+            return sent == YES;
+        }
+        false
+    }
+}
+
+unsafe fn dispatch_wk_editing_shortcut(wv: id, event: id) -> bool {
+    unsafe {
+        let flags: NSEventModifierFlags = msg_send![event, modifierFlags];
+        let cmd = flags.contains(NSEventModifierFlags::NSCommandKeyMask);
+        let shift = flags.contains(NSEventModifierFlags::NSShiftKeyMask);
+        let alt = flags.contains(NSEventModifierFlags::NSAlternateKeyMask);
+        let ctrl = flags.contains(NSEventModifierFlags::NSControlKeyMask);
+        if !(cmd && !ctrl && !alt) {
+            return false;
+        }
+        let chars_obj: id = msg_send![event, charactersIgnoringModifiers];
+        let lower = from_nsstring(chars_obj).to_ascii_lowercase();
+        match (shift, lower.as_str()) {
+            (false, "a") => send_wk_action(wv, sel!(selectAll:)),
+            (false, "c") => send_wk_action(wv, sel!(copy:)),
+            (false, "x") => send_wk_action(wv, sel!(cut:)),
+            (false, "v") => send_wk_action(wv, sel!(paste:)),
+            (true, "v") => {
+                send_wk_action(wv, sel!(pasteAsPlainText:))
+                    || send_wk_action(wv, sel!(paste:))
+            }
+            (false, "z") => {
+                let um: id = msg_send![wv, undoManager];
+                if !um.is_null() {
+                    let can_undo: BOOL = msg_send![um, canUndo];
+                    if can_undo == YES {
+                        let _: () = msg_send![um, undo];
+                    }
+                }
+                true
+            }
+            (true, "z") => {
+                let um: id = msg_send![wv, undoManager];
+                if !um.is_null() {
+                    let can_redo: BOOL = msg_send![um, canRedo];
+                    if can_redo == YES {
+                        let _: () = msg_send![um, redo];
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 extern "C" fn wk_perform_key_equivalent(this: &Object, _sel: Sel, event: id) -> BOOL {
     unsafe {
+        let this_id = this as *const Object as id;
+        // Only handle key equivalents for the WKWebView that actually owns keyboard
+        // focus, so hidden or unfocused tabs never steal Cmd+A/C/V/L/R from GPUI.
+        if !webview_owns_focus(this_id) {
+            return NO;
+        }
         let flags: NSEventModifierFlags = msg_send![event, modifierFlags];
         let cmd = flags.contains(NSEventModifierFlags::NSCommandKeyMask);
         let shift = flags.contains(NSEventModifierFlags::NSShiftKeyMask);
@@ -197,29 +296,32 @@ extern "C" fn wk_perform_key_equivalent(this: &Object, _sel: Sel, event: id) -> 
                 return YES;
             }
         }
+        // Let WKWebView forward the key equivalent to WebContent first so pages
+        // with custom keydown preventDefault() handlers still win. If WebKit
+        // declines synchronously or re-dispatches via performKeyEquivalent:,
+        // fall back to AppKit editing selectors.
         let handled: BOOL = msg_send![super(this, class!(WKWebView)), performKeyEquivalent: event];
         if handled == YES {
             return YES;
         }
-        if cmd && !ctrl && !alt {
-            let edit_sel = match (shift, key.to_ascii_lowercase().as_str()) {
-                (false, "c") => Some(sel!(copy:)),
-                (false, "x") => Some(sel!(cut:)),
-                (false, "v") => Some(sel!(paste:)),
-                (false, "a") => Some(sel!(selectAll:)),
-                (false, "z") => Some(sel!(undo:)),
-                (true, "z") => Some(sel!(redo:)),
-                _ => None,
-            };
-            if let Some(action) = edit_sel {
-                let app = NSApplication::sharedApplication(nil);
-                let sent: BOOL = msg_send![app, sendAction: action to: nil from: this as *const Object as id];
-                if sent == YES {
-                    return YES;
-                }
-            }
+        if dispatch_wk_editing_shortcut(this_id, event) {
+            return YES;
         }
         NO
+    }
+}
+
+extern "C" fn wk_key_down(this: &Object, _sel: Sel, event: id) {
+    unsafe {
+        let this_id = this as *const Object as id;
+        // Kavex installs an app menu without a macOS Edit menu. When WebContent
+        // does not preventDefault() on Cmd+A/C/X/V/Z, WebKit2 checks mainMenu
+        // (finding no Edit item) and re-dispatches the event to WKWebView.keyDown:.
+        // Execute the native editing selector here so standard macOS shortcuts work.
+        if webview_owns_focus(this_id) && dispatch_wk_editing_shortcut(this_id, event) {
+            return;
+        }
+        let _: () = msg_send![super(this, class!(WKWebView)), keyDown: event];
     }
 }
 
@@ -679,6 +781,10 @@ fn ensure_classes() {
         wv_decl.add_method(
             sel!(performKeyEquivalent:),
             wk_perform_key_equivalent as extern "C" fn(&Object, Sel, id) -> BOOL,
+        );
+        wv_decl.add_method(
+            sel!(keyDown:),
+            wk_key_down as extern "C" fn(&Object, Sel, id),
         );
         WK_WEBVIEW_SUBCLASS = wv_decl.register();
 

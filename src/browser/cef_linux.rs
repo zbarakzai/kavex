@@ -32,7 +32,7 @@ use serde_json::{Value, json};
 
 use super::cef_ffi::*;
 use super::native_common::{
-    LOCAL_ERROR, MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, STYLE_FIELDS,
+    LOCAL_ERROR, MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, SELECT_ALL_JS, STYLE_FIELDS,
     crop_bgra_to_css_rect, next_evidence_filename, normalize_url, now_ms, origin_rect, rect_key,
 };
 use super::{EmulationState, FrameUpdate, Session, Viewport, find, local_address};
@@ -2677,10 +2677,38 @@ fn handle_host_fire(session: &str, method: &str, params: Value) {
         }
         "clipboard" | "devtoolsClipboard" => {
             let dock = method == "devtoolsClipboard";
-            if params["action"].as_str() == Some("paste")
-                && let Some(txt) = params["text"].as_str()
-            {
-                dispatch_text_to_session(session, dock, txt);
+            match params["action"].as_str() {
+                Some("paste") => {
+                    if let Some(txt) = params["text"].as_str() {
+                        dispatch_text_to_session(session, dock, txt);
+                    }
+                }
+                Some("selectAll") => {
+                    if !dock {
+                        let pkt = with_host(|host| {
+                            host.tabs
+                                .get_mut(session)?
+                                .queue_eval_js(SELECT_ALL_JS.to_owned(), |_| {})
+                        })
+                        .flatten();
+                        dispatch_cdp(session, pkt);
+                    } else {
+                        let b = with_host(|host| take_browser_ref(host, session, true))
+                            .unwrap_or(ptr::null_mut());
+                        if !b.is_null() {
+                            dispatch_key_to_browser(
+                                b,
+                                &json!({ "kind": "down", "key": "a", "modifiers": ["control"] }),
+                            );
+                            dispatch_key_to_browser(
+                                b,
+                                &json!({ "kind": "up", "key": "a", "modifiers": ["control"] }),
+                            );
+                            unsafe { cef_release(b) };
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         "annotations" => {
@@ -3125,7 +3153,38 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
         "clipboard" | "devtoolsClipboard" => {
             let action = params["action"].as_str().unwrap_or("copy").to_owned();
             let dock = method == "devtoolsClipboard";
-            if action == "paste" {
+            if action == "selectAll" {
+                if !dock {
+                    let w = writer.clone();
+                    let pkt = with_host(|host| {
+                        host.tabs.get_mut(session)?.queue_eval_js(
+                            SELECT_ALL_JS.to_owned(),
+                            move |_| reply_ok(&w, req_id, json!({ "ok": true })),
+                        )
+                    })
+                    .flatten();
+                    if pkt.is_some() {
+                        dispatch_cdp(session, pkt);
+                    } else {
+                        reply_ok(&writer, req_id, json!({ "ok": false }));
+                    }
+                } else {
+                    let b = with_host(|host| take_browser_ref(host, session, true))
+                        .unwrap_or(ptr::null_mut());
+                    if !b.is_null() {
+                        dispatch_key_to_browser(
+                            b,
+                            &json!({ "kind": "down", "key": "a", "modifiers": ["control"] }),
+                        );
+                        dispatch_key_to_browser(
+                            b,
+                            &json!({ "kind": "up", "key": "a", "modifiers": ["control"] }),
+                        );
+                        unsafe { cef_release(b) };
+                    }
+                    reply_ok(&writer, req_id, json!({ "ok": true }));
+                }
+            } else if action == "paste" {
                 let txt = params["text"].as_str().unwrap_or("");
                 dispatch_text_to_session(session, dock, txt);
                 reply_ok(&writer, req_id, json!({ "ok": true }));

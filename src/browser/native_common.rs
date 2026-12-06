@@ -11,6 +11,68 @@ use serde_json::{Value, json};
 use super::Viewport;
 
 pub(crate) const READ_PAGE_JS: &str = include_str!("read_page.js");
+/// Selects all text inside the focused `<input>`, `<textarea>`, `contenteditable`
+/// region (piercing Shadow DOM and same-origin iframes), or the active document.
+pub(crate) const SELECT_ALL_JS: &str = r#"(() => {
+  let doc = document, win = window, el = doc.activeElement;
+  while (el) {
+    if (el.shadowRoot && el.shadowRoot.activeElement) {
+      el = el.shadowRoot.activeElement;
+      continue;
+    }
+    if (el.tagName === 'IFRAME') {
+      try {
+        if (el.contentDocument && el.contentDocument.activeElement) {
+          doc = el.contentDocument;
+          win = el.contentWindow || win;
+          el = doc.activeElement;
+          continue;
+        }
+      } catch {}
+    }
+    break;
+  }
+  if (el && (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA')) {
+    if (typeof el.select === 'function') {
+      try {
+        el.select();
+        return true;
+      } catch {}
+    }
+    if (typeof el.setSelectionRange === 'function') {
+      try {
+        el.setSelectionRange(0, String(el.value || '').length);
+        return true;
+      } catch {}
+    }
+  }
+  if (el && el.isContentEditable) {
+    try {
+      const sel = win.getSelection && win.getSelection();
+      if (sel) {
+        const range = doc.createRange();
+        range.selectNodeContents(el);
+        sel.removeAllRanges();
+        sel.addRange(range);
+        return true;
+      }
+    } catch {}
+  }
+  try {
+    if (doc.execCommand('selectAll')) return true;
+  } catch {}
+  try {
+    const sel = win.getSelection && win.getSelection();
+    if (sel && doc.body) {
+      const range = doc.createRange();
+      range.selectNodeContents(doc.body);
+      sel.removeAllRanges();
+      sel.addRange(range);
+      return true;
+    }
+  } catch {}
+  return false;
+})()"#;
 pub(crate) const MAX_RECORDS: usize = 150;
 pub(crate) const MAX_ANNOTATIONS: usize = 64;
 pub(crate) const LOCAL_ERROR: &str =

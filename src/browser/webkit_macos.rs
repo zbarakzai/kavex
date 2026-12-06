@@ -14,8 +14,8 @@ use gpui_macos::webview::{self, NativeWebView, WebViewEvent};
 use serde_json::{Value, json};
 
 use super::native_common::{
-    LOCAL_ERROR, MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, STYLE_FIELDS, crop_and_save_png,
-    next_evidence_filename, normalize_url, now_ms, origin_rect, rect_key,
+    LOCAL_ERROR, MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, SELECT_ALL_JS, STYLE_FIELDS,
+    crop_and_save_png, next_evidence_filename, normalize_url, now_ms, origin_rect, rect_key,
 };
 pub(crate) use super::native_common::CapturedSurface;
 use super::{FrameUpdate, Session, Viewport, local_address};
@@ -1869,17 +1869,21 @@ async fn handle_key(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<Value
 async fn handle_clipboard(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<Value, String> {
     let action = params["action"].as_str().unwrap_or("");
     let text = params["text"].as_str().unwrap_or("");
+    if action == "selectAll" {
+        let js = format!("JSON.stringify({{ok: {SELECT_ALL_JS}}})");
+        return eval_json(tab, &js).await;
+    }
     if action == "paste" {
         let encoded = serde_json::to_string(text).map_err(|e| e.to_string())?;
         let js = format!(
-            "(() => {{ const s = {encoded}; const el = document.activeElement; if (document.execCommand('insertText', false, s)) return JSON.stringify({{text: s}}); if (el && 'value' in el && typeof el.selectionStart === 'number') {{ el.setRangeText(s, el.selectionStart, el.selectionEnd, 'end'); el.dispatchEvent(new Event('input', {{bubbles: true}})); }} return JSON.stringify({{text: s}}); }})()"
+            "(() => {{ const s = {encoded}; let doc = document, el = doc.activeElement; while (el) {{ if (el.shadowRoot && el.shadowRoot.activeElement) {{ el = el.shadowRoot.activeElement; continue; }} if (el.tagName === 'IFRAME') {{ try {{ if (el.contentDocument && el.contentDocument.activeElement) {{ doc = el.contentDocument; el = doc.activeElement; continue; }} }} catch {{}} }} break; }} if (doc.execCommand('insertText', false, s)) return JSON.stringify({{text: s}}); if (el && 'value' in el && typeof el.selectionStart === 'number') {{ el.setRangeText(s, el.selectionStart, el.selectionEnd, 'end'); el.dispatchEvent(new Event('input', {{bubbles: true}})); }} return JSON.stringify({{text: s}}); }})()"
         );
         return eval_json(tab, &js).await;
     }
     if matches!(action, "copy" | "cut") {
         let mode = serde_json::to_string(action).map_err(|e| e.to_string())?;
         let js = format!(
-            "(() => {{ const mode = {mode}; const el = document.activeElement; let txt = ''; if (el && 'value' in el && typeof el.selectionStart === 'number') {{ txt = String(el.value || '').slice(el.selectionStart, el.selectionEnd); }} if (!txt) txt = String(window.getSelection ? window.getSelection() : ''); try {{ document.execCommand(mode); }} catch {{}} return JSON.stringify({{text: txt}}); }})()"
+            "(() => {{ const mode = {mode}; let doc = document, win = window, el = doc.activeElement; while (el) {{ if (el.shadowRoot && el.shadowRoot.activeElement) {{ el = el.shadowRoot.activeElement; continue; }} if (el.tagName === 'IFRAME') {{ try {{ if (el.contentDocument && el.contentDocument.activeElement) {{ doc = el.contentDocument; win = el.contentWindow || win; el = doc.activeElement; continue; }} }} catch {{}} }} break; }} let txt = ''; if (el && 'value' in el && typeof el.selectionStart === 'number') {{ txt = String(el.value || '').slice(el.selectionStart, el.selectionEnd); }} if (!txt) txt = String(win.getSelection ? win.getSelection() : ''); try {{ doc.execCommand(mode); }} catch {{}} return JSON.stringify({{text: txt}}); }})()"
         );
         return eval_json(tab, &js).await;
     }
@@ -1999,6 +2003,7 @@ mod tests {
         assert!(!is_kavex_macos_shortcut("v", true, true, false, false));
         assert!(!is_kavex_macos_shortcut("a", true, false, false, false));
         assert!(!is_kavex_macos_shortcut("z", true, false, false, false));
+        assert!(!is_kavex_macos_shortcut("z", true, true, false, false));
         assert!(is_kavex_macos_shortcut("l", true, false, false, false));
         assert!(is_kavex_macos_shortcut("r", true, false, false, false));
         assert!(is_kavex_macos_shortcut("i", true, false, true, false));
