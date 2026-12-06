@@ -77,10 +77,14 @@ pub fn theme() -> Theme {
 fn is_agent_bar(bg: Rgb, terminal: Rgb) -> bool {
     let (r, g, b) = (i16::from(bg.0), i16::from(bg.1), i16::from(bg.2));
     let near = |base: i16| (16..=64).contains(&(r - base).abs());
-    // With a light terminal, Codex darkens the queried background by only 4%.
-    // Its cached white-terminal tint (truecolor or ANSI 256) can survive a theme switch.
-    let light_tint = terminal.0 >= 128 && (6..16).contains(&(i16::from(terminal.0) - r));
-    let cached_light = bg != terminal && matches!(bg, Rgb(245, 245, 245) | Rgb(238, 238, 238));
+    // On light terminals Codex darkens the background by 4% for input, but only 2% for
+    // submitted messages. Match that subtler tint exactly, including warm terminal colors.
+    let history = |channel| (u16::from(channel) * 98 / 100) as u8;
+    let light_tint = terminal.0 >= 128
+        && ((6..16).contains(&(i16::from(terminal.0) - r)) || bg == Rgb(history(terminal.0), history(terminal.1), history(terminal.2)));
+    // Old cells can retain a tint from the light palette or a white terminal after switching themes.
+    let cached_light = bg != terminal
+        && matches!(bg, Rgb(249, 249, 249) | Rgb(245, 245, 245) | Rgb(238, 238, 238) | Rgb(236, 235, 231));
     r.max(g).max(b) - r.min(g).min(b) <= 12 && (near(i16::from(terminal.0)) || near(0) || light_tint || cached_light)
 }
 
@@ -2032,6 +2036,7 @@ mod tests {
         let light = Rgb(0xf1, 0xf0, 0xec);
         assert!(is_agent_bar(Rgb(0xd9, 0xd8, 0xd4), light), "a bar worked out for the light theme");
         assert!(is_agent_bar(Rgb(0x2b, 0x2b, 0x2b), light), "one worked out for a black terminal");
+        assert!(!is_agent_bar(Rgb(236, 236, 236), light), "an unrelated pale fill stays unchanged");
         assert!(!is_agent_bar(Rgb(0x90, 0x90, 0x90), light), "a gray far from both");
     }
 
@@ -2083,17 +2088,21 @@ mod tests {
 
     #[test]
     fn codex_light_terminal_tints_use_the_rounded_bar_for_history_and_input() {
-        let mut vt = Vt::new(24, 6);
-        vt.set_agent(true);
-        let light = Rgb(255, 255, 255);
         let card = theme().agent_bar.unwrap();
-        vt.set_theme(Theme { bg: light, ..theme() });
-        vt.write("\x1b[48;2;245;245;245m› message               \x1b[0m\r\nanswer\r\n\x1b[48;5;255m› input                 \x1b[0m".as_bytes());
-        let frame = vt.frame();
-        for y in [0, 2] {
-            assert!(frame.rows[y].iter().all(|c| c.bar && c.bg == Some(card)), "colored cells drawn as a rounded surface");
+        for (light, history) in [(Rgb(241, 240, 236), "236;235;231"), (Rgb(255, 255, 255), "249;249;249"), (Rgb(255, 255, 255), "245;245;245")] {
+            let mut vt = Vt::new(24, 6);
+            vt.set_agent(true);
+            vt.set_theme(Theme { bg: light, ..theme() });
+            vt.write(format!("\x1b[48;2;{history}m› message\x1b[K\x1b[0m\r\nanswer\r\n\x1b[48;5;255m› input\x1b[K\x1b[0m").as_bytes());
+            for bg in [light, Rgb(15, 15, 15)] {
+                vt.set_theme(Theme { bg, ..theme() });
+                let frame = vt.frame();
+                for y in [0, 2] {
+                    assert!(frame.rows[y].iter().all(|c| c.bar && c.bg == Some(card)), "row {y}, history tint {history}, terminal {bg:?}");
+                }
+                assert!(frame.rows[1].iter().all(|c| !c.bar));
+            }
         }
-        assert!(frame.rows[1].iter().all(|c| !c.bar));
     }
 
     #[test]

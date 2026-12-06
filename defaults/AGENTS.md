@@ -1071,6 +1071,7 @@ What's about the user, never a look:
   `inspect_hover_outline`, `inspect_selected_outline` and `inspect_label_bg`, and the hex at 16%
   (`…29`) to `accent_text_soft` and `inspect_fill`; the first one removes those keys, so the
   theme's own accent shows. They apply in light and dark, and a layout's own `colors` still win.
+  The ram's horns in the sidebar and Welcome logos follow the active accent.
 - `appearance`: `"light"` or `"dark"` always; absent, the system's. It picks
   the theme's half: `kavex` (dark) or `kavex-light`.
 - Updates: an installed app downloads them by itself and offers Restart and

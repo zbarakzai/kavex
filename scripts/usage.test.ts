@@ -45,6 +45,7 @@ let state: {
   says: Record<string, Reply>;
   on: Record<string, Record<string, Reply>>;
   platform: string;
+  accent?: string;
   zoom?: number;
   active: boolean;
   awake?: { mode: string; active: boolean };
@@ -98,7 +99,7 @@ globalThis.fetch = (async (url: string, init?: RequestInit) => {
 
 mock.module("gpui-kit", () => ({ View: class {}, div: make, image: icon, svg: icon }));
 const input = { on: () => {}, value: () => "", focus: () => {}, set_value: () => {}, set_selected_range: () => {} };
-mock.module("gpui-base", () => ({ h_flex: make, v_flex: make, HoverCard: { new: make }, InputState: { new: () => input }, Input: { new: make } }));
+mock.module("gpui-base", () => ({ h_flex: make, v_flex: make, HoverCard: { new: make }, InputState: { new: () => input }, Input: { new: make }, Scrollbar: { vertical: make } }));
 mock.module("herdr", () => ({
   exec,
   knownAgents: async ({ on }: { on?: string | null } = {}) => {
@@ -110,7 +111,7 @@ mock.module("herdr", () => ({
   shared: (k: string) => state.shared[k] ?? null,
   setShared: (k: string, v: any) => { state.shared[k] = v === undefined ? v : JSON.parse(JSON.stringify(v)); },
   props: () => state.props,
-  theme: () => colors,
+  theme: () => state.accent ? { ...colors, accent: state.accent } : colors,
   settings: () => ({ zoom: state.zoom ?? 1, font_family: "Geist Mono", font_size: 13, ui_font_family: "Geist", theme: "kavex" }),
   window: () => ({ platform: state.platform, active: state.active, awake: state.awake }),
   home: () => "/home/person",
@@ -119,6 +120,7 @@ mock.module("herdr", () => ({
   writeTextFile: async () => {},
   hc: async () => ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
   fonts: () => ["Geist"],
+  keys: () => [],
   telemetry: () => null,
   layouts: () => ["main"],
   playSound: () => {},
@@ -147,6 +149,7 @@ mock.module("herdr", () => ({
 const { default: WorkspaceChrome } = await import("../defaults/mods/workspace-chrome/main.js");
 const { default: Usage } = await import("../defaults/mods/usage/main.js");
 const { default: Settings } = await import("../defaults/frame/settings/main.js");
+const { default: Welcome } = await import("../defaults/frame/welcome/main.js");
 const { default: WorkspaceStatus } = await import("../defaults/mods/workspace-status/main.js");
 const { subscriptions } = await import("../defaults/mods/usage/checks.js");
 // Warm the lazily imported probe modules before any test runs so the first
@@ -323,6 +326,44 @@ beforeEach(() => {
   };
 });
 afterEach(() => { setSystemTime(); });
+
+const ramBadge = (root: El) => all(root).find((el) => el.kids.some((kid) =>
+  mine(kid) && arg(kid.el, "path") === "mods/workspace-chrome/logo-horns.svg"));
+
+test("the sidebar logo recolors only its horns when the accent changes", () => {
+  const view = new WorkspaceChrome();
+  for (const accent of ["#5ee6ff", "#b18cff"]) {
+    state.accent = accent;
+    const badge = ramBadge(view.render(cx).el);
+    expect(badge && arg(badge, "size")).toBe(24);
+    expect(badge!.kids.map((kid) => [arg(kid.el, "path"), arg(kid.el, "text_color")])).toEqual([
+      ["mods/workspace-chrome/logo-base.svg", undefined],
+      ["mods/workspace-chrome/logo-horns.svg", accent],
+    ]);
+  }
+});
+
+test("the Welcome header has a larger ram whose horns use the chosen accent", () => {
+  const view = new Welcome();
+  view.init({}, cx);
+  state.accent = "#5ee6ff";
+  const badge = ramBadge(view.render().el);
+  expect(badge && arg(badge, "size")).toBe(32);
+  expect(badge!.kids.map((kid) => [arg(kid.el, "path"), arg(kid.el, "text_color")])).toEqual([
+    ["mods/workspace-chrome/logo-base.svg", undefined],
+    ["mods/workspace-chrome/logo-horns.svg", "#5ee6ff"],
+  ]);
+});
+
+test("Welcome uses the same machine and panel outlines as the workspace", () => {
+  const view = new Welcome();
+  view.init({}, cx);
+  view.machines = [{ name: "build-box", state: "connected" }];
+  for (const [page, icons] of [[2, ["kx/monitor", "heroicons/server-stack"]], [3, ["heroicons/folder", "git-branch-outline"]]] as const) {
+    view.page = page;
+    expect(paths(view.render().el)).toEqual(expect.arrayContaining(icons.map((name) => `mods/workspace-chrome/icons/${name}.svg`)));
+  }
+});
 
 test("the footer exposes More actions and Settings, with three short menu rows", () => {
   const f = footer(), root = f.draw();

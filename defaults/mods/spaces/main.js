@@ -322,7 +322,7 @@ export default class Spaces extends View {
           localStorage.setItem("machines.folded", JSON.stringify([...this.folded]));
           cx.notify();
         })
-        .child(h_flex().size(20).flex_none().items_center().justify_center().child(svg(ICON(m ? "machine" : "this-computer")).size(16)))
+        .child(h_flex().size(20).flex_none().items_center().justify_center().child(svg(ICON(m ? "heroicons/server-stack" : "kx/monitor")).size(16)))
         .child(div().min_w(0).truncate().child(m ?? "This computer"))
         .when(!connected, el => el.child(div().flex_none().text_size(12).text_color(k.text_faint).child((machine?.state ?? "asleep").replace(/_/g, " "))))
         .child(div().flex_1())
@@ -332,7 +332,7 @@ export default class Spaces extends View {
           .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", m ? { machine: m } : {}); })
           .child(svg(ICON("heroicons/plus")).size(16))))
         .child(h_flex().size(22).flex_none().items_center().justify_center().rounded(7).text_color(k.text_secondary)
-          .child(svg(ICON(`chevron-${folded ? "right" : "down"}`)).size(12).flex_none()));
+          .child(svg(ICON(`heroicons/chevron-${folded ? "right" : "down"}`)).size(12).flex_none()));
       const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().pl(8).pr(12).gap(10).items_center().rounded(9)
         .text_color(k.muted).cursor_pointer().hover(s => s.bg(k.hover).text_color(k.foreground))
         .on_click(() => run("space.new", m ? { machine: m } : {}))

@@ -28,7 +28,7 @@ const byId = (root: El, id: string) => all(root).find((e) => arg(e, "id") === id
 
 const colors = JSON.parse(readFileSync(new URL("../defaults/themes/kavex.json", import.meta.url), "utf8")).colors;
 let state: { spaces: any[]; agents: any[]; sidebar: number; notified: number };
-mock.module("gpui-kit", () => ({ View: class {}, div: make, image: make, svg: make }));
+mock.module("gpui-kit", () => ({ View: class {}, div: make, image: make, svg: (path: string) => make().path(path) }));
 mock.module("gpui-base", () => ({ h_flex: make, v_flex: make, HoverCard: { new: (id: string) => make().id(id) } }));
 mock.module("herdr", () => ({
   appHome: () => "/kavex",
@@ -115,6 +115,17 @@ test("agents: the rows sit in the scrolled list under their space's label, with 
   const ids = box.kids.map((k) => arg(mine(k)!, "id"));
   expect(ids[0]).toBe("sp-s0");
   expect(ids.slice(1).sort()).toEqual(state.agents.map((a) => `ag-${a.address}`).sort());
+});
+
+test("machine headers use outline icons for the computer, server, and disclosure", () => {
+  const { view, draw } = mount(Spaces);
+  view.machines = [{ name: "build-box", state: "connected" }];
+  view.folded.add("build-box");
+  const root = draw();
+  for (const [id, icon, direction] of [["local", "kx/monitor", "down"], ["build-box", "heroicons/server-stack", "right"]]) {
+    const icons = all(byId(root, `machine-${id}`)).map((el) => arg(el, "path")).filter(Boolean);
+    expect(icons).toEqual([icon, "heroicons/plus", `heroicons/chevron-${direction}`].map((name) => `mods/workspace-chrome/icons/${name}.svg`));
+  }
 });
 
 test("the rail shows workspace and agent avatars with names in right-side tooltips", () => {
