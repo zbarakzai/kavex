@@ -544,8 +544,8 @@ test("expand restores the panel width and narrow chrome keeps preview, DevTools,
   view.tab.started = true;
   view.receive({ event: "state", data: state }, cx);
   click(view, "browser-expand");
-  expect(commands.at(-1)).toEqual({ name: "layout.resize", args: { id: "panel", px: 900 } });
-  hostPanel.size.px = 900;
+  expect(commands.at(-1)).toEqual({ name: "layout.resize", args: { id: "panel", px: 1200 } });
+  hostPanel.size.px = 1200;
   click(view, "browser-expand");
   expect(commands.at(-1)).toEqual({ name: "layout.resize", args: { id: "panel", px: 680 } });
   view.chromeWidth = 280;

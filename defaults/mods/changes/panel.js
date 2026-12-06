@@ -7,7 +7,7 @@ import { iconButton } from "./look.js";
 
 const find = (node, id) => (node?.id === id ? node : (node?.children ?? []).reduce((hit, child) => hit ?? find(child, id), null));
 
-const PANEL_WIDE = 680, PANEL_FULL = 900;
+const PANEL_WIDE = 680, PANEL_FULL = 1200;
 const I = (name) => `mods/workspace-chrome/icons/${name}.svg`;
 
 // The title, then `extra` beside it (Changes' scope pill), then expand and close while docked.
@@ -15,7 +15,8 @@ const I = (name) => `mods/workspace-chrome/icons/${name}.svg`;
 export function panelHeader(k, active, extra = null) {
   const root = layout(), panel = find(root, "panel"), docked = Boolean(find(panel, active));
   const label = active === "changes" ? "Changes" : "Files";
-  const full = (panel?.size?.px ?? 0) >= PANEL_FULL - 40;
+  const panelMax = panel?.max ?? PANEL_FULL;
+  const full = (panel?.size?.px ?? 0) >= panelMax - 40;
   const stop = (_e, cx) => cx.stop_propagation();
   const button = (id, name, icon, click) => iconButton(k, id, I(icon), { size: 28, label: name, onClick: click }).on_mouse_down("left", stop);
   return h_flex().h(43).flex_none().pt(9).pb(6).pl(18).pr(10).gap(2).items_center()
@@ -24,6 +25,6 @@ export function panelHeader(k, active, extra = null) {
     .child(div().flex_1().min_w(0))
     .when(docked, (el) => el
       .child(button("panel-expand", full ? "Shrink panel" : "Expand panel", full ? "heroicons/arrows-pointing-in" : "kx/zoom",
-        () => run("layout.resize", { id: "panel", px: full ? PANEL_WIDE : PANEL_FULL })))
+        () => run("layout.resize", { id: "panel", px: full ? PANEL_WIDE : panelMax })))
       .child(button(`panel-close-${active}`, `Close ${label}`, "heroicons/x-mark", () => run("layout.hide", { id: "panel" }))));
 }

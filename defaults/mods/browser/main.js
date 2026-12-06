@@ -1330,14 +1330,15 @@ export default class Browser extends View {
   // its own in the design bar), expand, and the side-panel button that hides the Browser.
   tabStrip(k) {
     const host = props(), dock = !host?.pane && !host?.browserTab && !host?.overlay && findNode(layout(), "panel");
-    const panelWidth = dock?.size?.px ?? 680, expanded = panelWidth >= 860;
+    const panelMax = dock?.max ?? 1200;
+    const panelWidth = dock?.size?.px ?? 680, expanded = panelWidth >= panelMax - 40;
     const narrow = this.narrowChrome, design = this.page.inspecting;
     const tabWidth = narrow ? 112 : 160;
     const expand = (cx) => {
       if (host?.pane) run("pane.zoom", { pane: host.pane });
       else if (dock) {
         if (!expanded) this.panelRestoreWidth = panelWidth;
-        run("layout.resize", { id: dock.id, px: expanded ? this.panelRestoreWidth ?? 680 : 900 });
+        run("layout.resize", { id: dock.id, px: expanded ? this.panelRestoreWidth ?? 680 : panelMax });
       }
       cx.notify();
     };

@@ -154,7 +154,7 @@
         "px": 680
       },
       "min": 330,
-      "max": 900,
+      "max": 1200,
       "children": [
         {
           "id": "panel-body",

@@ -51,6 +51,7 @@ browser-helper:
 # The session recovery suites use Node.js 24 for TypeScript stripping and SQLite.
 test:
     bun test scripts/files.test.ts scripts/markdown.test.ts scripts/tab-groups.test.ts scripts/changes.test.ts scripts/look.test.ts
+    bun test scripts/changes-resize.test.ts
     bun test scripts/changes-live.test.ts
     bun test scripts/tabs-column.test.ts
     bun test scripts/pointer-moves.test.ts

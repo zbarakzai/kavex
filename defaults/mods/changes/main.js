@@ -26,7 +26,7 @@ const STRIPES = 140;
 const FILE_CARD = 34, FILE_SPACE = 8, FILE_ROW = FILE_CARD + 2 * FILE_SPACE, FILE_BUTTON = 24, FILE_GAP = 8, FILE_END = 6;
 const GAP_ROW = 26, NOTE_ROW = 32, SHUT_ROW = 36, COMMENT_TOP = 53, COMMENT_LINE = 18, TREE_ROW = 28, TREE_WIDTH = 230;
 // The hunk buttons stay clear of the scrollbar, which takes presses along that edge.
-const SPLITS_AT = 400, TREE_MIN = 140, TREE_STATS_AT = 190, HUNK_BUTTON = 66, HUNK_BUTTONS = 2 * HUNK_BUTTON + 4, HUNK_MARGIN = 16, PANEL_MIN = 680;
+const SPLITS_AT = 400, TREE_MIN = 140, TREE_STATS_AT = 190, HUNK_BUTTON = 66, HUNK_BUTTONS = 2 * HUNK_BUTTON + 4, HUNK_MARGIN = 16, PANEL_WIDTH = 680;
 // Codex's tree moves on a spring of 0.5 s and 0.1 bounce: this is that spring as a period and a damping.
 const TREE_SPRING = { response: 370, damping: 0.9 }, TREE_SNAP = { response: 0 }, TREE_SETTLE = 650, TIP_DELAY = 300;
 const JUMP_WIDTH = 380, JUMP_ROW = 30, JUMP_ROWS = 10, UI_CHAR = 7;
@@ -86,7 +86,7 @@ export default class Changes extends View {
     const view = store("view", {});
     this.scope = view.scope ?? "unstaged"; this.wrap = Boolean(view.wrap); this.tight = Boolean(view.tight);
     this.split = Boolean(view.split); this.showTree = view.tree !== false; this.unfold = Boolean(view.unfold);
-    this.width = PANEL_MIN; this.scrollX = 0; this.gen = 0; this.treeTurn = 0;
+    this.width = PANEL_WIDTH; this.scrollX = 0; this.gen = 0; this.treeTurn = 0;
     this.files = []; this.rows = []; this.sizes = []; this.byId = new Map(); this.lines = [];
     this.gaps = new Map(); this.shutDirs = new Set(); this.shut = new Set(); this.comments = []; this.viewed = {};
     this.statuses = {}; this.turns = store("turns", {}); this.refs = []; this.commits = []; this.branches = []; this.staged = 0;
@@ -871,12 +871,6 @@ export default class Changes extends View {
     cx.notify();
   }
 
-  // Changes needs its width; Files is happy with less, so it's asked for here.
-  keepWide() {
-    const root = layout(), panel = findNode(root, "panel");
-    if (panel && !panel.hidden && findNode(root, "panel-body")?.active === "changes" && (panel.size?.px ?? 0) < PANEL_MIN) run("layout.resize", { id: "panel", px: PANEL_MIN });
-  }
-
   pieces(spans, t) {
     return spans.map(([text, kind]) => {
       const piece = div().flex_none().whitespace_nowrap();
@@ -1354,7 +1348,6 @@ export default class Changes extends View {
   // The panel draws no card of its own: it sits on the layout's surface.
   render(cx) {
     if (key() !== this.context || (this.behind && this.shown())) this.refresh(cx);
-    this.keepWide();
     const t = look(theme()), file = this.currentFile(), hasRows = this.rows.length > 0, one = Boolean(file) && this.oneFile();
     this.tones = this.toned(t);
     this.paintSome(4);

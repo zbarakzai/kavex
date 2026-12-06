@@ -415,6 +415,29 @@ struct SidebarResize {
     offset: f32,
 }
 
+/// Computes the dragged size of child `a`, honoring both siblings' min/max
+/// limits and centering the pointer on the gap between them.
+fn drag_split(
+    pos_from_start: f32,
+    la: f32,
+    lb: f32,
+    gap: f32,
+    a_min: Option<f32>,
+    a_max: Option<f32>,
+    b_min: Option<f32>,
+    b_max: Option<f32>,
+) -> f32 {
+    let total = la + lb;
+    let a_lo = a_min.unwrap_or(24.0).max(24.0);
+    let a_hi = a_max.unwrap_or(f32::INFINITY);
+    let b_lo = b_min.unwrap_or(24.0).max(24.0);
+    let b_hi = b_max.unwrap_or(f32::INFINITY);
+    let max_a = (total - 24.0).max(24.0);
+    let lo = a_lo.max(total - b_hi).min(max_a);
+    let hi = a_hi.min(total - b_lo).min(max_a).max(lo);
+    (pos_from_start - gap * 0.5).clamp(lo, hi)
+}
+
 impl SidebarResize {
     fn new(width: f32) -> Self {
         // From the rail, a short outward pull opens the labeled sidebar at
@@ -2075,7 +2098,7 @@ impl AppWindow {
             | bit(mods::publish_panes(Value::Array(panes)), part::PANES)
             | bit(mods::publish_focused(focused.unwrap_or(Value::Null)), part::FOCUSED)
             | bit(mods::publish_floats(self.float_placements()), part::FLOATS)
-            | bit(mods::publish_layout(&self.chrome), part::LAYOUT);
+            | bit(self.drag.is_none() && mods::publish_layout(&self.chrome), part::LAYOUT);
         if changed != 0 {
             self.refresh_readers(changed, cx);
         }
@@ -4813,7 +4836,20 @@ impl AppWindow {
                         cx.listener(move |this, _: &MouseDownEvent, _, cx| {
                             if let Some(space) = this.model.space_of(&container)
                                 && this.require_document(space.machine.as_deref()).is_err() { return; }
+                            // Settle any opening slide on siblings before measuring drag bounds.
+                            let mut settled = false;
+                            if let Some(node) = this.find_node_mut(&container).map(|n| n.clone()) {
+                                for c in node.children().iter().filter(|c| !c.hidden) {
+                                    if this.slides.remove(&c.id).is_some() {
+                                        this.bounds.borrow_mut().remove(&c.id);
+                                        settled = true;
+                                    }
+                                }
+                            }
                             this.drag = Some(Drag { container: container.clone(), index, axis, sidebar: None });
+                            if settled {
+                                cx.notify();
+                            }
                             cx.stop_propagation();
                         }),
                     ),
@@ -4843,16 +4879,11 @@ impl AppWindow {
         let zoom = settings::zoom();
         let (la, lb, start, end, p) = (la / zoom, lb / zoom, start / zoom, end / zoom, p / zoom);
         let total = la + lb;
-        let mut new_a = (p - start).clamp(24.0, (end - start) - 24.0);
-        if let Some(min) = a.min {
-            new_a = new_a.max(min);
-        }
-        if let Some(max) = a.max {
-            new_a = new_a.min(max);
-        }
-        new_a = new_a.min(total - 24.0);
+        let gap = (end - start - total).max(0.0);
+        let mut new_a = drag_split(p - start, la, lb, gap, a.min, a.max, b.min, b.max);
         let (a_id, b_id) = (a.id.clone(), b.id.clone());
         let (sa, sb) = (a.size, b.size);
+        let (b_min, b_max) = (b.min, b.max);
         let sidebar = self.layout_name == "main" && container == self.chrome.id && axis == Axis::Row && a_id == "sidebar";
         let mut sidebar_mode_changed = false;
         if sidebar {
@@ -4872,7 +4903,10 @@ impl AppWindow {
         };
         match (sa, sb) {
             (Some(Span::Px { .. }), _) => set(children, &a_id, Span::Px { px: new_a.round() }),
-            (_, Some(Span::Px { .. })) => set(children, &b_id, Span::Px { px: (total - new_a).round() }),
+            (_, Some(Span::Px { .. })) => {
+                let px = (total - new_a).clamp(b_min.unwrap_or(24.0).max(24.0), b_max.unwrap_or(f32::INFINITY)).round();
+                set(children, &b_id, Span::Px { px });
+            }
             _ => {
                 let wa = match sa { Some(Span::Weight { weight }) => weight, _ => 1.0 };
                 let wb = match sb { Some(Span::Weight { weight }) => weight, _ => 1.0 };
@@ -5746,6 +5780,32 @@ mod tests {
         assert_eq!(outward.width(rail + 42.0, 480.0), 230.0);
         assert_eq!(outward.width(rail + 11.0, 480.0), rail);
         assert_eq!(outward.width(300.0, 190.0), rail);
+    }
+
+    #[test]
+    fn panel_drag_respects_right_child_min_max_and_gap() {
+        let main = super::default_layout("main");
+        let panel = main.find("panel").unwrap();
+        assert_eq!((panel.min, panel.max), (Some(330.0), Some(1200.0)));
+        // work-area (700) + 8 px gap + panel (680, min 330, max 1200) => total 1380.
+        let (la, lb, gap) = (700.0, 680.0, 8.0);
+        let total = la + lb;
+        // Center of the gap keeps both widths unchanged (no 4 px jump).
+        let at_center = super::drag_split(la + gap * 0.5, la, lb, gap, None, None, panel.min, panel.max);
+        assert_eq!((at_center, total - at_center), (700.0, 680.0));
+        // Dragging right narrows panel cleanly and stops at panel's min (330).
+        let narrow = super::drag_split(884.0 + gap * 0.5, la, lb, gap, None, None, panel.min, panel.max);
+        assert_eq!((narrow, total - narrow), (884.0, 496.0));
+        let past_min = super::drag_split(1300.0, la, lb, gap, None, None, panel.min, panel.max);
+        assert_eq!((past_min, total - past_min), (1050.0, 330.0));
+        // Dragging left widens panel up to panel's max (1200) and stops there.
+        let past_max = super::drag_split(50.0, la, lb, gap, None, None, panel.min, panel.max);
+        assert_eq!((past_max, total - past_max), (180.0, 1200.0));
+        // On a narrow window (total 600), work-area still keeps >= 24 px and panel >= 330 px.
+        let narrow_left = super::drag_split(0.0, 200.0, 400.0, gap, None, None, panel.min, panel.max);
+        let narrow_right = super::drag_split(600.0, 200.0, 400.0, gap, None, None, panel.min, panel.max);
+        assert_eq!((narrow_left, 600.0 - narrow_left), (24.0, 576.0));
+        assert_eq!((narrow_right, 600.0 - narrow_right), (270.0, 330.0));
     }
 
     #[gpui::test]
