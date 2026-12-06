@@ -1,4 +1,4 @@
-import { appHome, exec, hc, home, readTextFile, run, spaces, window, writeTextFile } from "herdr";
+import { appHome, exec, hc, home, panes, readTextFile, run, spaces, window, writeTextFile } from "herdr";
 import { hostPath } from "./recovery-shared.js";
 
 const ownerId = /^[a-zA-Z0-9_.:-]{1,200}$/;
@@ -8,66 +8,7 @@ const file = () => `${appHome()}/recovery-machines.json`;
 
 // Identical files share an immutable bundle. A core replay can still use its
 // original helper after Kavex replaces the shipped mod on a later start.
-const install = String.raw`
-const fs = require("node:fs");
-const p = require("node:path");
-const { createHash } = require("node:crypto");
-const { spawnSync } = require("node:child_process");
-const [major, minor] = process.versions.node.split(".").map(Number);
-if (major < 22 || (major === 22 && minor < 13)) throw new Error("Node.js 22.13 or later is required");
-const { DatabaseSync } = require("node:sqlite");
-new DatabaseSync(":memory:").close();
-const [app, coreId, savedDb] = process.argv.slice(1);
-const dir = p.join(app, "mods", "session-recovery");
-const captureAssets = fs.readdirSync(dir).filter(name => /^capture-[a-z-]+\.(?:mjs|js|ts|json)$/.test(name)).sort();
-const assets = Object.fromEntries(["runtime.mjs", "entry.mjs", "owner-lifetime.mjs", "shared.js", "adapters.js", "capture.js", ...captureAssets]
-  .map(name => [name, fs.readFileSync(p.join(dir, name), "utf8")]));
-for (const required of ["capture-pi.ts", "capture-claude.mjs"]) {
-  if (!Object.hasOwn(assets, required)) throw new Error("Missing recovery capture asset");
-}
-// This overlay is selected only for an individual managed OpenCode launch.
-// A profile's own TUI configuration is left to the capture planner.
-if (Object.hasOwn(assets, "capture-opencode.mjs")) {
-  assets["capture-opencode.json"] ??= '{"plugin":["./capture-opencode.mjs"]}\n';
-}
-assets["package.json"] = '{"type":"module"}\n';
-const version = createHash("sha256").update(JSON.stringify(assets)).digest("hex");
-const bundles = p.join(app, "recovery-runtimes");
-const bundle = p.join(bundles, version);
-const runtime = p.join(bundle, "runtime.mjs");
-fs.mkdirSync(bundles, { recursive: true, mode: 0o700 });
-if (!fs.existsSync(bundle)) {
-  const staging = fs.mkdtempSync(p.join(bundles, ".staging-"));
-  try {
-    for (const [name, text] of Object.entries(assets)) {
-      fs.writeFileSync(p.join(staging, name), text, { mode: 0o600, flag: "wx" });
-    }
-    try { fs.renameSync(staging, bundle); }
-    catch (error) { if (!fs.existsSync(bundle)) throw error; }
-  } finally {
-    if (fs.existsSync(staging)) {
-      for (const name of Object.keys(assets)) {
-        try { fs.unlinkSync(p.join(staging, name)); }
-        catch (error) { if (error.code !== "ENOENT") throw error; }
-      }
-      fs.rmdirSync(staging);
-    }
-  }
-}
-for (const [name, text] of Object.entries(assets)) {
-  if (fs.readFileSync(p.join(bundle, name), "utf8") !== text) throw new Error("Bundle files differ");
-}
-const home = require("node:os").homedir();
-const state = process.platform === "win32"
-  ? process.env.LOCALAPPDATA || p.join(home, "AppData", "Local")
-  : p.isAbsolute(process.env.XDG_STATE_HOME || "") ? process.env.XDG_STATE_HOME : p.join(home, ".local", "state");
-const db = savedDb ?? process.env.KAVEX_RECOVERY_DB ?? p.join(state, "kavex", "session-recovery", "recovery.sqlite");
-const check = spawnSync(process.execPath, [runtime, "status", coreId], {
-  env: { ...process.env, KAVEX_RECOVERY_DB: db }, encoding: "utf8", timeout: 6000, windowsHide: true,
-});
-if (check.status !== 0 || JSON.parse(check.stdout).ok !== true) throw new Error("Database or helper is unavailable");
-console.log(JSON.stringify({ enabled: true, node: process.execPath, runtime, db, status: JSON.parse(check.stdout) }));
-`;
+const install = () => `${appHome()}/mods/session-recovery/stage.cjs`;
 
 // exec takes argv. Set the DB in the helper process without interpreting any
 // path or command argument as shell source.
@@ -116,7 +57,7 @@ export async function enrollment(id) {
 async function stage(programs, id, savedDb) {
   for (const program of programs) {
     try {
-      const result = await exec(program, ["-e", install, appHome(), id, ...(savedDb ? [savedDb] : [])]);
+      const result = await exec(program, [install(), appHome(), id, ...(savedDb ? [savedDb] : [])]);
       const found = JSON.parse(result.stdout);
       if (result.code === 0 && validDescriptor(found)) return found;
     } catch {}
@@ -164,13 +105,29 @@ export async function resumeRuntime(id, previous, ready) {
   return next;
 }
 
-export function openSavedTab(entry, ticket, name, background) {
+// A session whose terminal still has a pane resumes beside it, in its own tab.
+// Returns that pane, else opens a new tab.
+export function openSavedTab(entry, ticket, name, background, terminal) {
+  const argv = [entry.node, entry.runtime, "resume-start", entry.db, ticket];
+  const pane = panes().find(pane => pane.terminal === terminal);
+  if (pane) {
+    run("pane.split", { pane: pane.pane, direction: "right", argv });
+    return pane;
+  }
   const local = spaces().filter(space => space.machine === null);
   const space = local.find(space => space.active) ?? local[0];
-  const argv = [entry.node, entry.runtime, "resume-start", entry.db, ticket];
   const folder = home();
   if (space) run("tab.new", { space: space.id, name, folder, argv, background });
   else run("space.new", { machine: null, name: "Recovered sessions", tab: name, folder, argv, background });
+  return null;
+}
+
+// After an interruption the core restores a kept terminal as a shell. Once the
+// resumed agent runs beside it, that idle shell gives the agent its place.
+export function closeRestoredShell(pane) {
+  const now = panes().find(candidate => candidate.pane === pane.pane);
+  if (now?.terminal !== pane.terminal || !now.program?.shell) return;
+  if (panes().filter(candidate => candidate.tab === now.tab).length > 1) run("pane.close", { pane: now.pane });
 }
 
 export async function helper(entry, ...args) {

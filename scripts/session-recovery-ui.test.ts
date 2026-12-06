@@ -43,6 +43,7 @@ let tasks: Promise<unknown>[];
 let failNext: string | null;
 let shownTerminal: typeof keptTerminal;
 let openTerminals: { address: string }[];
+let shownPanes: { pane: string; terminal: string; tab: string; program: { shell: boolean } }[];
 let coreTerminal: typeof keptTerminal;
 let coreReads: string[][];
 let shownSpaces: { id: string; machine: string | null; active: boolean }[];
@@ -82,7 +83,7 @@ mock.module("herdr", () => ({
       return ok(resumeTickets.get(argv[5]!) === resumeFailure
         ? { ok: true, state: "failed", detail: "program-unavailable" } : { ok: true, state: "opened" });
     }
-    if (argv[2] === "/app") return ok({ ...installed, status });
+    if (argv[1] === "/app") return ok({ ...installed, status });
     return ok(descriptor);
   },
   appHome: () => "/app",
@@ -95,6 +96,7 @@ mock.module("herdr", () => ({
     disk = text;
   },
   terminals: () => [shownTerminal, ...openTerminals],
+  panes: () => shownPanes,
   spaces: () => shownSpaces,
   window: () => ({ platform: "linux" }),
   theme: () => colors,
@@ -150,6 +152,7 @@ beforeEach(() => {
   failNext = null;
   shownTerminal = keptTerminal;
   openTerminals = [];
+  shownPanes = [];
   coreTerminal = keptTerminal;
   coreReads = [];
   shownSpaces = [{ id: "local-space", machine: null, active: true }];
@@ -216,6 +219,40 @@ test("Resume all leaves clean exits and closed tabs to their own Resume", async 
   expect(calls.filter(args => args[4] === "resume-claim").map(args => args[6])).toEqual(["exited"]);
 });
 
+test("Resume all reopens sessions in their own tabs, replaces a restored shell and labels closed and resumed sessions", async () => {
+  openTerminals = [{ address: "t-kept" }, { address: "t-busy" }];
+  shownPanes = [
+    { pane: "p1", terminal: "t-kept", tab: "tab-a", program: { shell: true } },
+    { pane: "p2", terminal: "t-busy", tab: "tab-b", program: { shell: false } },
+  ];
+  const common = { agent: "claude", phase: "lost", ownerAlive: false, canResume: true, revision: 2 };
+  status.invocations = [
+    { ...common, terminalId: "t-kept", enrollmentId: "e-kept", recordId: "kept", resumeKey: "kept" },
+    { ...common, terminalId: "t-busy", enrollmentId: "e-busy", recordId: "busy", resumeKey: "busy" },
+    { ...common, phase: "failed", detail: "child-signal", terminalId: "t-gone", enrollmentId: "e-gone", recordId: "gone", resumeKey: "gone" },
+    { ...common, terminalId: "t-old", enrollmentId: "e-old", recordId: "old", resumeKey: "again", canResume: false },
+    { ...common, phase: "active", ownerAlive: true, terminalId: "t-new", enrollmentId: "e-new", recordId: "new", resumeKey: "again", canResume: false },
+  ];
+  // The app places each split pane in its tab before the agent starts.
+  observeResume = () => {
+    const [, split] = commands.at(-1) as [string, { pane: string }];
+    const tab = shownPanes.find(pane => pane.pane === split.pane)!.tab;
+    shownPanes.push({ pane: `${split.pane}-agent`, terminal: "t-agent", tab, program: { shell: false } });
+  };
+  const draw = await open(Recovery);
+  expect(words(draw())).toContain("2 ready");
+  for (const text of ["Tab closed", "its tab was closed", "Resumed", "open in another terminal"]) expect(words(draw())).toContain(text);
+  expect(words(draw())).not.toContain("Resume failed");
+  await click(draw, "recovery-resume-all");
+  const argv = (ticket: string) => [descriptor.node, descriptor.runtime, "resume-start", descriptor.db, ticket.repeat(64)];
+  expect(commands).toEqual([
+    ["pane.split", { pane: "p1", direction: "right", argv: argv("1") }],
+    ["pane.close", { pane: "p1" }],
+    ["pane.split", { pane: "p2", direction: "right", argv: argv("2") }],
+  ]);
+  expect(words(draw())).toContain("2 opened · 0 skipped · 0 failed");
+});
+
 test("an explicit Resume stages the current helper without enabling new launches and creates a local space when needed", async () => {
   disk = JSON.stringify({ version: 1, machines: { "core-one": { ...descriptor, enabled: false } } });
   installed = { ...descriptor, runtime: "/app/recovery-runtimes/current/runtime.mjs" };
@@ -227,7 +264,7 @@ test("an explicit Resume stages the current helper without enabling new launches
   status.resumeVersion = 1;
   await click(draw, "recovery-open-saved");
   expect(JSON.parse(disk!).machines["core-one"]).toEqual({ ...installed, enabled: false });
-  expect(calls.find(args => args.length === 5 && args[2] === "/app")?.slice(2)).toEqual(["/app", "core-one", descriptor.db]);
+  expect(calls.find(args => args.length === 4 && args[1] === "/app")?.slice(1)).toEqual(["/app", "core-one", descriptor.db]);
   expect(commands).toEqual([["space.new", { machine: null, name: "Recovered sessions", tab: "Claude Code", folder: "/home/person",
     background: false, argv: [installed.node, installed.runtime, "resume-start", descriptor.db, "1".repeat(64)] }]]);
   expect(clipboard).toEqual([]);
@@ -325,7 +362,7 @@ test("toggles reuse verified setup and do not launch redundant status processes"
   expect(calls).toEqual([]);
   await click(draw, "recovery-enable");
   expect(calls).toHaveLength(1);
-  expect(calls[0]![2]).toBe("/app");
+  expect(calls[0]!.slice(0, 2)).toEqual(["/app/mods/session-recovery/stage.cjs", "/app"]);
   expect(calls[0]!.at(-1)).toBe(descriptor.db);
   await click(draw, "recovery-disable");
   await click(draw, "recovery-enable");
@@ -354,7 +391,7 @@ test("failed saves and replaced descriptors invalidate verified setup", async ()
     const draw = await open(Recovery);
     await click(draw, "recovery-disable");
     await click(draw, "recovery-enable");
-    const setups = () => calls.filter(args => args[2] === "/app").length;
+    const setups = () => calls.filter(args => args[1] === "/app").length;
     expect(setups()).toBe(1);
     if (replace) {
       disk = JSON.stringify({ version: 1, machines: { "core-one": { ...descriptor, runtime: "/app/recovery-runtimes/replaced/runtime.mjs" } } });
@@ -567,7 +604,6 @@ test("the real machine installer stages the bundled files and operates on a scra
   disk = null;
   const draw = await open(Recovery);
   await click(draw, "recovery-enable");
-  const setup = calls[0]!;
   const { helper } = await import("../defaults/frame/settings/recovery-machine.js");
   await helper(descriptor, "status", "core-one");
   const query = calls.find(args => args[4] === "status")!;
@@ -589,7 +625,7 @@ test("the real machine installer stages the bundled files and operates on a scra
       env: { ...process.env, KAVEX_RECOVERY_DB: db, OPENCODE_TUI_CONFIG: profileOverlay },
       encoding: "utf8" as const, timeout: 8000,
     };
-    const first = spawnSync("node", [setup[0]!, setup[1]!, app, "core-one"], options);
+    const first = spawnSync("node", [join(shipped, "stage.cjs"), app, "core-one"], options);
     expect(first.stderr).not.toContain("Error:");
     expect(first.status).toBe(0);
     const saved = JSON.parse(first.stdout);
@@ -644,14 +680,14 @@ test("the real machine installer stages the bundled files and operates on a scra
     });
     expect(readdirSync(profile)).toEqual([]);
     expect(JSON.parse(call("status", "core-one").stdout).invocations).toEqual([]);
-    const again = spawnSync(saved.node, [setup[0]!, setup[1]!, app, "core-one"], options);
+    const again = spawnSync(saved.node, [join(shipped, "stage.cjs"), app, "core-one"], options);
     const { status: currentStatus, ...currentEntry } = JSON.parse(again.stdout);
     const { status: initialStatus, ...initialEntry } = saved;
     expect(currentEntry).toEqual(initialEntry);
     expect(currentStatus).toMatchObject({ ok: true, policy: { mode: "auto", revision: 1 } });
     expect(initialStatus.policy).toMatchObject({ mode: "ask", revision: 0 });
     appendFileSync(join(shipped, "capture-pi.ts"), "\n// A new shipped bundle.\n");
-    const updated = spawnSync(saved.node, [setup[0]!, setup[1]!, app, "core-one"], options);
+    const updated = spawnSync(saved.node, [join(shipped, "stage.cjs"), app, "core-one"], options);
     expect(updated.status).toBe(0);
     expect(JSON.parse(updated.stdout).runtime).not.toEqual(saved.runtime);
     expect(call("status", "core-one").status).toBe(0);

@@ -464,7 +464,7 @@ test('Pi and Claude only install capture in an explicitly managed child', () => 
   assert.equal(managedReporter('claude', managedEnv), null);
 });
 
-test('Claude launch settings are additive and capture only the launch source and UUID', async () => {
+test('Claude launch settings are additive and capture only the launch session and later switches', async () => {
   const profile = resolve('custom Claude profile');
   const context = { ...planContext, version: '2.1.332', env: { CLAUDE_CONFIG_DIR: profile } };
   const original = ['claude', '--effort', 'high', '--resume', sessionId, 'Do not persist this task'];
@@ -475,19 +475,20 @@ test('Claude launch settings are additive and capture only the launch source and
   assert.deepEqual(Object.keys(settings), ['hooks']);
   assert.deepEqual(Object.keys(settings.hooks), ['SessionStart']);
   const [registration] = settings.hooks.SessionStart;
-  assert.equal(registration.matcher, 'resume');
+  assert.equal(registration.matcher, 'startup|resume|clear');
   assert.equal(registration.hooks[0].command, process.execPath);
   assert.match(registration.hooks[0].args[0], /capture-claude\.mjs$/);
   const events = [];
   const env = { ...context.env, ...managedEnv, ...launch.env };
-  const report = async event => events.push(event);
+  const report = async event => { events.push(event); return { ok: true }; };
   const payload = { hook_event_name: 'SessionStart', source: 'resume', session_id: sessionId, cwd: planContext.cwd, extra: 'discard this' };
-  await captureClaudeStart({ ...payload, source: 'clear' }, env, report);
-  await captureClaudeStart({ ...payload, session_id: otherId }, env, report);
-  await captureClaudeStart({ ...payload, hook_event_name: 'SessionEnd' }, env, report);
-  await captureClaudeStart({ ...payload, agent_id: 'agent-fixture' }, env, report);
-  await captureClaudeStart(payload, env, report);
-  assert.deepEqual(events, [{ event: 'exact', generation: 0, sequence: 1, locator: { kind: 'id', value: sessionId },
+  const now = () => 1000;
+  await captureClaudeStart({ ...payload, source: 'startup' }, env, report, now);
+  await captureClaudeStart({ ...payload, source: 'compact' }, env, report, now);
+  await captureClaudeStart({ ...payload, hook_event_name: 'SessionEnd' }, env, report, now);
+  await captureClaudeStart({ ...payload, agent_id: 'agent-fixture' }, env, report, now);
+  await captureClaudeStart(payload, env, report, now);
+  assert.deepEqual(events, [{ event: 'exact', generation: 0, sequence: 2000, locator: { kind: 'id', value: sessionId },
     cwd: planContext.cwd, profileEnv: { CLAUDE_CONFIG_DIR: profile }, launchContext: { effort: 'high' }, automatic: false }]);
   for (const args of [['--bare'], ['--settings', 'my-settings.json'], ['--print'], ['--resume', 'named-session']]) {
     const argv = ['claude', ...args];
@@ -498,6 +499,27 @@ test('Claude launch settings are additive and capture only the launch source and
   assert.equal(prepareCaptureLaunch('claude', original, { ...context, phase: 'recover' }).supported, false);
   assert.equal(prepareCaptureLaunch('claude', ['claude'], { ...context, env: { CLAUDE_CODE_SIMPLE: '1' } }).supported, false);
   assert.equal(prepareCaptureLaunch('claude', ['claude'], { ...context, env: { CLAUDE_CONFIG_DIR: 'relative' } }).supported, false);
+});
+
+test('Claude recovery follows /clear and in-app /resume, and an older hook stays stale', async t => {
+  const { cwd, openDatabase } = await sessionFiles(t);
+  const { store } = openDatabase();
+  const owner = { coreId: 'test-core', enrollmentId: 'test-enrollment', terminalId: 't-test' };
+  const { token } = store.start(owner, 'claude', process.pid, false);
+  const launch = prepareCaptureLaunch('claude', ['claude'], { ...planContext, cwd, version: '2.1.332' });
+  const env = { ...managedEnv, ...launch.env };
+  const report = async event => store.report(owner, token, event, {});
+  const hook = (source, id, at) => captureClaudeStart({ hook_event_name: 'SessionStart', source, session_id: id, cwd }, env, report, () => at);
+  const saved = () => JSON.parse(store.recipe(store.current(owner).record_id).payload).locator.value;
+  assert.equal((await hook('startup', sessionId, 1000)).ok, true);
+  assert.equal(saved(), sessionId);
+  assert.equal((await hook('clear', otherId, 3000)).ok, true);
+  assert.equal(saved(), otherId);
+  assert.equal((await hook('resume', sessionId, 2000)).code, 'stale-report');
+  assert.equal(saved(), otherId);
+  assert.equal((await hook('resume', sessionId, 4000)).ok, true);
+  assert.equal(saved(), sessionId);
+  assert.equal(store.current(owner).phase, 'active');
 });
 
 test('Claude management and noninteractive commands preserve their ordinary launch', () => {

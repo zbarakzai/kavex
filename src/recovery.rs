@@ -47,14 +47,73 @@ fn descriptor(text: &str, core_id: &str) -> Option<Descriptor> {
         return None;
     }
     let entry: Descriptor = Descriptor::deserialize(doc.get("machines")?.get(core_id)?).ok()?;
-    let absolute = |p: &str| Path::new(p).is_absolute() && !p.chars().any(char::is_control);
-    (entry.enabled
-        && [&entry.node, &entry.runtime, &entry.db].into_iter().all(|p| absolute(p))
-        && Path::new(&entry.runtime).file_name().is_some_and(|name| name == "runtime.mjs"))
-        .then_some(entry)
+    (entry.enabled && entry.paths_valid()).then_some(entry)
+}
+
+/// The helper files `stage.cjs` copies into a bundle.
+fn staged_file(name: &str) -> bool {
+    let capture = name.strip_prefix("capture-").and_then(|rest| rest.rsplit_once('.')).is_some_and(|(stem, ext)| {
+        !stem.is_empty() && stem.bytes().all(|b| b.is_ascii_lowercase() || b == b'-') && ["mjs", "js", "ts", "json"].contains(&ext)
+    });
+    capture || ["runtime.mjs", "entry.mjs", "owner-lifetime.mjs", "shared.js", "adapters.js", "capture.js"].contains(&name)
+}
+
+fn bundle_current(runtime: &Path, shipped: &Path) -> bool {
+    let (Some(bundle), Ok(files)) = (runtime.parent(), std::fs::read_dir(shipped)) else { return false };
+    files.flatten().filter_map(|file| file.file_name().into_string().ok()).filter(|name| staged_file(name)).all(|name| {
+        matches!((std::fs::read(shipped.join(&name)), std::fs::read(bundle.join(&name))), (Ok(a), Ok(b)) if a == b)
+    })
+}
+
+/// An update ships a new helper, but each enrolled core keeps the bundle staged
+/// when Save sessions was turned on. Stage the shipped one, keeping the database
+/// and the on/off choice. Running agents keep the bundle they started with.
+pub(crate) fn refresh_helpers() {
+    let app = crate::mods::app_dir();
+    let path = app.join("recovery-machines.json");
+    let shipped = app.join("mods").join("session-recovery");
+    let Ok(Some(text)) = crate::mod_files::read(&path) else { return };
+    let Ok(mut doc) = serde_json::from_str::<Value>(&text) else { return };
+    let ids: Vec<String> = doc["machines"].as_object().map(|m| m.keys().cloned().collect()).unwrap_or_default();
+    let mut changed = false;
+    for id in ids {
+        let Some(entry) = descriptor(&text, &id) else { continue };
+        if bundle_current(Path::new(&entry.runtime), &shipped) {
+            continue;
+        }
+        if let Some(staged) = entry.stage(&app, &shipped, &id) {
+            doc["machines"][&id]["node"] = staged.node.into();
+            doc["machines"][&id]["runtime"] = staged.runtime.into();
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    let next = serde_json::to_string_pretty(&doc).expect("JSON serializes") + "\n";
+    if let Err(e) = crate::mod_files::write(&path, &next, Some(&text)) {
+        tracing::warn!("recovery helper refresh: {e}");
+    }
 }
 
 impl Descriptor {
+    fn paths_valid(&self) -> bool {
+        let absolute = |p: &str| Path::new(p).is_absolute() && !p.chars().any(char::is_control);
+        [&self.node, &self.runtime, &self.db].into_iter().all(|p| absolute(p))
+            && Path::new(&self.runtime).file_name().is_some_and(|name| name == "runtime.mjs")
+    }
+
+    fn stage(&self, app: &Path, shipped: &Path, core_id: &str) -> Option<Descriptor> {
+        let out = crate::spawn::command(&self.node)
+            .arg(shipped.join("stage.cjs"))
+            .args([app.as_os_str(), core_id.as_ref(), self.db.as_ref()])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output().ok()?;
+        let staged: Descriptor = serde_json::from_slice(&out.stdout).ok().filter(|_| out.status.success())?;
+        (staged.db == self.db && staged.paths_valid()).then_some(staged)
+    }
+
     fn launch(&self, core_id: &str, enrollment: String, agent: &str, argv: &[String]) -> Launch {
         let mut managed = vec![self.node.clone(), self.runtime.clone(), "start".into(), agent.into(), "--".into()];
         managed.extend_from_slice(argv);
@@ -251,6 +310,24 @@ mod tests {
             invalid["machines"]["core-id"][key] = bad;
             assert!(descriptor(&invalid.to_string(), "core-id").is_none(), "{key}");
         }
+
+        // A start restages only when a helper file the bundle holds differs.
+        let fixture = std::env::temp_dir().join(format!("kavex-recovery-bundle-{}", std::process::id()));
+        let (shipped, bundle) = (fixture.join("shipped"), fixture.join("bundle"));
+        for dir in [&shipped, &bundle] {
+            std::fs::create_dir_all(dir).unwrap();
+            for (name, text) in [("runtime.mjs", "runtime"), ("capture-claude.mjs", "hook")] {
+                std::fs::write(dir.join(name), text).unwrap();
+            }
+        }
+        std::fs::write(shipped.join("main.js"), "the mod, not the helper").unwrap();
+        let runtime = bundle.join("runtime.mjs");
+        assert!(bundle_current(&runtime, &shipped));
+        std::fs::write(shipped.join("capture-claude.mjs"), "hook that follows /clear").unwrap();
+        assert!(!bundle_current(&runtime, &shipped));
+        assert!(staged_file("capture-more-report.mjs") && staged_file("adapters.js"));
+        assert!(!staged_file("stage.cjs") && !staged_file("capture-Bad.mjs") && !staged_file("capture-.js"));
+        std::fs::remove_dir_all(fixture).unwrap();
     }
 
     #[test]

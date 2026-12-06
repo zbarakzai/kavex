@@ -259,6 +259,7 @@ fn main() {
             }
             if core.is_ok() {
                 update::after_update();
+                std::thread::spawn(recovery::refresh_helpers);
             }
             match core {
                 Ok(ready) => open_main_ready(ready, requests, cx),

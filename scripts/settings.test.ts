@@ -46,6 +46,7 @@ mock.module("herdr", () => ({
   exec: async () => ({ code: 0, stdout: "{}", stderr: "" }),
   spaces: () => [],
   terminals: () => [],
+  panes: () => [],
   window: () => ({ platform: "linux" }),
   readTextFile: async () => state.file,
   writeTextFile: async (_path: string, text: string) => { state.file = text; },

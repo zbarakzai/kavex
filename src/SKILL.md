@@ -115,11 +115,13 @@ capture arguments would push it over CMD's length limit.
 Pi 1.7.0 can handle a shutdown signal and exit as if the person quit, so that
 shutdown may leave the session unrecovered.
 
-**Resume** opens a saved Claude Code, Codex or Antigravity session in a new
-local tab, even one that ended. **Resume all** reopens only sessions an
+**Resume** opens a saved Claude Code, Codex or Antigravity session in its own
+tab while that tab is still open, beside its terminal; a shell the core
+restored there closes once the agent runs. Otherwise it opens a new local tab,
+even for a session that ended. **Resume all** reopens only sessions an
 interruption left in a tab that is still open: a clean exit or a closed tab
-needs its own **Resume**. These actions use the saved reference, which can be
-historical after a session switch.
+needs its own **Resume**. Claude Code's saved reference follows `/clear` and
+an in-app `/resume`; the others' can be historical after a session switch.
 
 **Copy command** is available for other recoverable agents with a validated
 exact command once the owner is gone and there is no unresolved attempt or
