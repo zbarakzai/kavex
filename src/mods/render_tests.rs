@@ -862,6 +862,30 @@ fn settings_keep_notes_in_the_whats_new_window(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn changes_panel_does_not_resize_itself_back_when_narrowed(cx: &mut TestAppContext) {
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, Value::Null, updates("current", "current"));
+    let mut layout: Node = serde_json::from_value(values.get("layout").unwrap().clone()).unwrap();
+    let panel = layout.find_mut("panel").unwrap();
+    panel.hidden = false;
+    panel.size = Some(crate::layout::Size::Px { px: 450.0 });
+    layout.select("panel-body", "changes");
+    values.insert("layout".into(), serde_json::to_value(&layout).unwrap());
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let tree = describe_with_calls(cx, &staged, "mods/changes", values, None, calls.clone()).unwrap();
+    assert!(tree.contains("Changes"), "{tree}");
+    let resizes: Vec<_> = calls
+        .borrow()
+        .effects
+        .iter()
+        .filter(|(fn_name, args)| fn_name == "run" && args.first().and_then(Value::as_str) == Some("layout.resize"))
+        .cloned()
+        .collect();
+    assert!(resizes.is_empty(), "narrowed changes panel should not force a layout.resize: {resizes:?}");
+}
+
+#[gpui::test]
 fn local_state_and_overlay_initial_descriptions(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let start = Instant::now();

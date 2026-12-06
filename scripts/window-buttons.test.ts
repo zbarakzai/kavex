@@ -234,14 +234,14 @@ test("settings hide the toolbar button for a disabled view", () => {
 });
 
 test("the side panel header shows only the current view with its own close button at any width", () => {
-  for (const width of [330, 370, 680, 900]) {
+  for (const width of [330, 370, 680, 900, 1200]) {
     show({ panel: true, column: true, width });
     for (const panel of ["files", "changes"]) {
       const h = header(panel);
       expect([arg(h, "h"), arg(h, "pl"), arg(h, "pr"), byId(h, "window-buttons")], `${panel} ${width}`).toEqual([43, 18, 10, undefined]);
       expect(byId(h, "panel-expand")).toBeDefined();
       expect(icons(h)).toEqual([
-        width >= 860 ? "mods/workspace-chrome/icons/heroicons/arrows-pointing-in.svg" : "mods/workspace-chrome/icons/kx/zoom.svg",
+        width >= 1160 ? "mods/workspace-chrome/icons/heroicons/arrows-pointing-in.svg" : "mods/workspace-chrome/icons/kx/zoom.svg",
         "mods/workspace-chrome/icons/heroicons/x-mark.svg",
       ]);
       const other = panel === "files" ? "changes" : "files";

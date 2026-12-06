@@ -49,11 +49,16 @@ impl AppWindow {
     }
 }
 
+/// Clamps a fixed-size sliding node to its declared min/max limits, matching `sized`.
+fn slide_span(full: f32, min: Option<f32>, max: Option<f32>) -> f32 {
+    full.max(min.unwrap_or(0.0)).min(max.unwrap_or(f32::INFINITY))
+}
+
 /// `slot` cut down to how open it is, around `content` at full size. `seam` is the
 /// gap beside it, which closes with it. The first child goes out by its start edge.
 pub(super) fn slid(slot: Div, n: &Node, axis: Axis, open: f32, seam: f32, first: bool, content: AnyElement) -> Div {
     let Some(Span::Px { px: full }) = n.size else { return slot.child(content) };
-    let full = full.max(n.min.unwrap_or(0.0));
+    let full = slide_span(full, n.min, n.max);
     let (row, shown, pull) = (axis == Axis::Row, settings::z(full * open.max(0.0)), px(seam * (open - 1.0)));
     let inner = div().relative().flex().flex_none();
     let inner = if row { inner.w(settings::z(full)).h_full() } else { inner.h(settings::z(full)).w_full() };
@@ -69,7 +74,15 @@ pub(super) fn slid(slot: Div, n: &Node, axis: Axis, open: f32, seam: f32, first:
 
 #[cfg(test)]
 mod tests {
-    use super::{Duration, Instant, SETTLED, Slide, spring};
+    use super::{Duration, Instant, SETTLED, Slide, slide_span, spring};
+
+    #[test]
+    fn slide_span_clamps_to_min_and_max() {
+        assert_eq!(slide_span(200.0, Some(330.0), Some(900.0)), 330.0);
+        assert_eq!(slide_span(680.0, Some(330.0), Some(900.0)), 680.0);
+        assert_eq!(slide_span(1100.0, Some(330.0), Some(900.0)), 900.0);
+        assert_eq!(slide_span(500.0, None, None), 500.0);
+    }
 
     #[test]
     fn the_spring_starts_still_and_rests_at_its_end() {

@@ -825,7 +825,7 @@ The default window, in short (`layouts/main.json` is the whole of it):
                     "border": { "width": 1, "color": "border" },
                     "focus": { "width": 1, "color": "accent" } } } } ] },
     { "id": "panel", "type": "column", "background": "surface", "radius": 16, "hidden": true,
-      "size": { "px": 680 }, "min": 330, "max": 900,
+      "size": { "px": 680 }, "min": 330, "max": 1200,
       "children": [ { "id": "panel-body", "type": "stack", "active": "files", "children": [
         { "id": "files", "type": "block", "content": { "mod": "files" } },
         { "id": "changes", "type": "block", "content": { "mod": "changes" } },
