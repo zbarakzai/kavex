@@ -14,13 +14,19 @@ let tasks: Promise<unknown>[];
 
 function element() {
   const words: string[] = [];
+  const sizes: number[] = [];
   const handlers: Record<string, Function> = {};
-  const node: any = new Proxy({ words, handlers }, {
+  const node: any = new Proxy({ words, sizes, handlers }, {
     get(target, key: string) {
       if (key in target) return target[key as keyof typeof target];
       if (key === "when") return (condition: boolean, f: Function) => condition ? f(node) : node;
+      if (key === "size") return (n: number) => { sizes.push(n); return node; };
       if (key === "child") return (kid: any) => {
-        words.push(...(typeof kid === "string" ? [kid] : kid.words));
+        if (typeof kid === "string") words.push(kid);
+        else if (kid) {
+          words.push(...kid.words);
+          sizes.push(...kid.sizes);
+        }
         return node;
       };
       if (key === "children") return (kids: any[]) => {
@@ -125,4 +131,14 @@ test("losing the active machine during discovery keeps its cached agents", async
   expect(draw().words).not.toContain("not installed");
   expect(open()().words).not.toContain("not installed");
   expect(lookups).toHaveLength(1);
+});
+
+test("agent logos align with the 16 px menu icon column", () => {
+  sharedState.set("new-menu.agents:", [
+    { ...claude, icon: "icons/claude.svg", tint: false },
+    { ...codex, icon: "icons/gemini.svg", tint: true },
+  ]);
+  const rendered = open()();
+  expect(rendered.sizes).toContain(16);
+  expect(rendered.sizes).not.toContain(18);
 });

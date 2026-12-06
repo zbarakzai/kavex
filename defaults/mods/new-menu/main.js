@@ -59,7 +59,7 @@ export default class NewMenu extends View {
     if (this.from) setShared("popup.closed", { from: this.from, at: Date.now() });
   }
   // A row as the board draws it: the kit's menu item with 10 px sides, a 16 px icon in the
-  // secondary grey (or the agent's 18 px logo), and its key in mono 10.5.
+  // secondary grey (or the agent's 16 px logo), and its key in mono 10.5.
   row(k, id, glyph, name, action, hint = "", enabled = true) {
     return menuItem(k, id, { glyph, label: name, disabled: !enabled, onClick: () => { closeOverlay(props().overlay); action(); } }).h(ROW).px(10)
       .when(Boolean(hint), el => el.child(div().flex_none().font_family(MONO).text_size(10.5).text_color(k.muted).child(hint)));
@@ -96,8 +96,8 @@ export default class NewMenu extends View {
       .child(this.row(k, "terminal", this.icon(k, kx("term")), "Terminal", () => this.open({}), shortcut("tab.new")))
       .child(h_flex().h(26).px(10).flex_none().items_center().text_size(12).text_color(k.muted).child("Start an agent"))
       .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar()
-        // An agent's own round logo, 18 px, in the 16 px an icon takes.
-        .children(choices.map((a, i) => this.row(k, a.key, h_flex().size(16).flex_none().items_center().justify_center().child(agentLogo(a, 18, k).when(!a.installed, el => el.opacity(0.5))), a.name,
+        // An agent's own round logo, 16 px, flush with the 16 px menu icons.
+        .children(choices.map((a, i) => this.row(k, a.key, agentLogo(a, 16, k).when(!a.installed, el => el.opacity(0.5)), a.name,
           () => this.open({ name: a.name, argv: a.run }), a.installed ? (i < 9 ? String(i + 1) : "") : "not installed", a.installed)))
         .when(this.agents.length === 0, el => el.child(div().px(10).py(6).text_color(k.muted).child(this.failed ? "Could not load agents" : "Checking installed agents…"))))
       .child(menuSeparator(k))
