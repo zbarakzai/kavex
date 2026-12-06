@@ -31,6 +31,7 @@ on:
       - scripts/package
       - scripts/provision-browser*
       - scripts/stage-browser.mjs
+      - distribution/browser-cef.tsv
       - distribution/browser-node.tsv
       - browser-helper/**
       - scripts/notices.*
@@ -143,19 +144,20 @@ jobs:
           work=$(mktemp -d)
           trap 'rm -rf "$work"' EXIT
           tar -xzf "dist/kavex-${{ matrix.target }}.tar.gz" -C "$work"
-          if [[ '${{ runner.os }}' == macOS ]]; then
-            helper="$work/Kavex.app/Contents/Resources/browser-helper"
-          else
-            helper="$work/kavex/browser-helper"
-          fi
-          node="$helper/node"
-          if [[ '${{ runner.os }}' == Windows ]]; then node="$node.exe"; fi
-          "$node" scripts/stage-browser.mjs verify "$helper" "${{ matrix.target }}"
-          PLAYWRIGHT_BROWSERS_PATH="$helper/browsers" "$node" "$helper/main.mjs" --profile "$work/profile" </dev/null
           if [[ '${{ runner.os }}' == Linux ]]; then
-            "$node" "$helper/node_modules/playwright-core/cli.js" install-deps chromium
+            cef="$work/kavex/cef"
+            test ! -e "$work/kavex/browser-helper"
+            for req in libcef.so icudtl.dat v8_context_snapshot.bin resources.pak locales/en-US.pak LICENSE.txt; do
+              test -s "$cef/$req" || { echo "missing or empty CEF runtime file: $req" >&2; exit 1; }
+            done
+            "$work/kavex/kavex" --version
+          elif [[ '${{ runner.os }}' == macOS ]]; then
+            test ! -e "$work/Kavex.app/Contents/Resources/browser-helper"
+            "$work/Kavex.app/Contents/MacOS/Kavex" --version
+          else
+            test ! -e "$work/kavex/browser-helper"
+            "$work/kavex/kavex.exe" --version
           fi
-          "$node" scripts/stage-browser.mjs smoke "$helper" "${{ matrix.target }}" "$work/smoke-profile"
       - name: Note the sources the cache was built from
         if: github.ref == 'refs/heads/master'
         run: scripts/ci-sources record
