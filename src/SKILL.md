@@ -153,6 +153,9 @@ use the current agent session when Kavex can identify it.
 
 In the Kavex layout, click the globe near the top right. Enter an HTTP or HTTPS
 address and press Enter, or use `kavex do browser.open --url http://localhost:5173`.
+Cmd/Ctrl+clicking an HTTP(S) link or local `.html` file in a terminal, or choosing
+**Open in Browser** from a local `.html` file's right-click menu in Files, also
+opens it in Kavex's embedded Browser.
 Kavex loads it on this computer. Start the server first. Use **+ New tab** inside
 Browser to open a blank address field. Click a tab to switch pages. Back and
 Forward work within each tab. Closing a tab closes its page, and closing the

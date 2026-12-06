@@ -997,7 +997,7 @@ The main ones:
   Terminals display Kitty graphics, including Unicode placeholder images used by
   programs such as yazi; partial images and scrolling follow the placeholder cells.
 - Agents: `agent.next`, `agent.prev`, `agent.focus {terminal}`.
-- Browser: `browser.open {url?}`, opens the Browser panel or a Browser tab, optionally at a local URL.
+- Browser: `browser.open {url?, file?}`, opens the Browser panel or a Browser tab, optionally at a local URL (or from the UI, a local `.html`/`.htm` file served over loopback). Cmd/Ctrl+clicking HTTP(S) or local HTML links in a terminal opens them in Browser.
 - Files: `file.preview {file, on?}` (shows a file in the Files panel, Markdown rendered; the path
   is absolute or from the focused terminal's folder, `on` is the machine it's on; `kavex do` from
   a shell means that shell's folder on this computer unless `on` says otherwise; a layout

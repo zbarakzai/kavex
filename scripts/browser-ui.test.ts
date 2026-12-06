@@ -2213,3 +2213,73 @@ test("missing native WebView2 renders the guided setup card with copyable comman
   render(view);
   expect(renderedIds.has("browser-runtime-card")).toBe(false);
 });
+
+test("browser tab shows a loading spinner while a page is loading and clears when finished", () => {
+  const view = open();
+  const tab = view.tab;
+  view.receive({ event: "state", data: { ...state, loading: true } }, cx, tab);
+  render(view);
+  expect(renderedIds.has("browser-tab-loading-" + tab.id)).toBe(true);
+  view.receive({ event: "state", data: { ...state, loading: false, title: "Loaded App" } }, cx, tab);
+  render(view);
+  expect(renderedIds.has("browser-tab-loading-" + tab.id)).toBe(false);
+});
+
+test("removing the last queued annotation closes the Send dropdown and backdrop dismisses open menus", () => {
+  const view = open();
+  draftNote(view, "Temporary note.");
+  queueDraft(view);
+  openMenu(view, "queue");
+  render(view);
+  expect(renderedIds.has("browser-annotation-menu")).toBe(true);
+  expect(renderedIds.has("browser-annotation-menu-backdrop")).toBe(true);
+  click(view, "browser-remove-" + view.pins()[0].id);
+  expect(view.pins()).toEqual([]);
+  expect(view.noteContext().menu).toBeNull();
+  const text = render(view);
+  expect(renderedIds.has("browser-annotation-menu")).toBe(false);
+  expect(text.has("To t2")).toBe(false);
+
+  // Clicking outside dismisses any open inspector/browser menu.
+  openMenu(view, "settings");
+  render(view);
+  expect(renderedIds.has("browser-annotation-menu")).toBe(true);
+  click(view, "browser-annotation-menu-backdrop");
+  expect(view.noteContext().menu).toBeNull();
+  render(view);
+  expect(renderedIds.has("browser-annotation-menu")).toBe(false);
+});
+
+test("annotation composer starts compact and immediately expands with organized bottom controls as text grows", () => {
+  const view = open();
+  view.page.inspecting = true;
+  view.previewSize = { width: 760, height: 520 };
+  view.receive({ event: "selection", data: { kind: "pick", viewport: view.previewSize,
+    element: { selector: "header > img", tag: "img", rect: { x: 40, y: 60, width: 160, height: 42 } },
+  } }, cx);
+  render(view);
+  expect(renderedIds.has("browser-note-compact")).toBe(true);
+  expect(renderedIds.has("browser-note-expanded")).toBe(false);
+  const compactWidth = parseFloat(String(renderedSizing.get("browser-anchored-editor")?.w)) / 100 * view.previewSize.width;
+  const compactHeight = parseFloat(String(renderedSizing.get("browser-anchored-editor")?.h)) / 100 * view.previewSize.height;
+  expect(compactWidth).toBeCloseTo(380, 0);
+  expect(compactHeight).toBeLessThan(54);
+
+  // As soon as the message grows, the composer immediately widens and moves controls to the bottom footer.
+  view.noteInput.writeText("Design a beautiful logo for this app matching the guideline and design system of this app");
+  render(view);
+  expect(renderedIds.has("browser-note-expanded")).toBe(true);
+  expect(renderedIds.has("browser-note-footer")).toBe(true);
+  expect(renderedIds.has("browser-batch-edits")).toBe(true);
+  expect(renderedIds.has("browser-send-note")).toBe(true);
+  const expandedWidth = parseFloat(String(renderedSizing.get("browser-anchored-editor")?.w)) / 100 * view.previewSize.width;
+  const expandedHeight = parseFloat(String(renderedSizing.get("browser-anchored-editor")?.h)) / 100 * view.previewSize.height;
+  expect(expandedWidth).toBeCloseTo(420, 0);
+  expect(expandedHeight).toBeGreaterThan(compactHeight + 35);
+
+  // Adding more lines grows the composer height smoothly so text stays visible.
+  view.noteInput.writeText("Line one\nLine two\nLine three\nLine four");
+  render(view);
+  const tallHeight = parseFloat(String(renderedSizing.get("browser-anchored-editor")?.h)) / 100 * view.previewSize.height;
+  expect(tallHeight).toBeGreaterThan(expandedHeight);
+});

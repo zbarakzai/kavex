@@ -1,6 +1,7 @@
 //! The app's Browser surface and its private helper transport. Browser policy,
 //! navigation chrome, notes and agent handoff stay in the Browser mod.
 
+mod local_files;
 mod native_common;
 mod surface;
 #[cfg(test)]
@@ -141,6 +142,10 @@ pub fn open(copy: u64, url: &str, local_startup: bool) {
     for session in all_sessions().into_iter().filter(|s| s.copy == copy) {
         session.event("open", value.clone());
     }
+}
+
+pub(crate) fn serve_local_html(path: &Path) -> Result<String, String> {
+    local_files::serve_html_file(path)
 }
 
 pub fn opening(copy: u64) -> Option<Value> {

@@ -412,3 +412,19 @@ test("a menu from before the folder changed does nothing", async () => {
 test("the new icons ship", () => {
   for (const name of ["file-new", "trash", "copy", "attach"]) expect(existsSync(new URL(`../defaults/mods/workspace-chrome/icons/${name}.svg`, import.meta.url))).toBe(true);
 });
+
+test("right-clicking a local HTML file offers Open in Browser and opens it via browser.open", async () => {
+  expect(menuWords({ dir: false, local: true, html: true })[0]).toBe("Open in Browser");
+  expect(menuWords({ dir: false, local: false, html: true })).not.toContain("Open in Browser");
+  expect(menuWords({ dir: false, local: true, html: false })).not.toContain("Open in Browser");
+  expect(menuWords({ dir: true, local: true, html: true })).not.toContain("Open in Browser");
+
+  writeFileSync(join(scratch, "index.html"), "<h1>Hi</h1>");
+  const { f, cx, tree } = await panel();
+  const row = byId(tree(), "file-index.html");
+  expect(row).toBeDefined();
+  press(row!, "on_mouse_down", cx, "right");
+  expect(state.opened.at(-1)?.props).toMatchObject({ dir: false, local: true, html: true });
+  await f.command("browser", cx);
+  expect(state.ran.at(-1)).toEqual(["browser.open", { file: `${scratch}/index.html` }]);
+});

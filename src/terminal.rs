@@ -46,6 +46,10 @@ pub enum TerminalEvent {
     SelectionDismissed,
     /// A Markdown file was opened: it shows in the Files panel.
     Preview(PathBuf),
+    /// An HTTP(S) link was Cmd/Ctrl+clicked: open in Kavex's embedded Browser.
+    OpenUrl(String),
+    /// A local HTML file was Cmd/Ctrl+clicked: open in Kavex's embedded Browser.
+    OpenHtml(PathBuf),
 }
 
 /// Most a new pane keeps of what's typed before it attaches; beyond that it's dropped, as before.
@@ -1754,7 +1758,13 @@ impl Render for TerminalView {
                     match target {
                         LinkTarget::External(target) => match links::markdown_file(&target, this.remote()) {
                             Some(path) => cx.emit(TerminalEvent::Preview(path)),
-                            None => links::open(&target),
+                            None => if let Some(url) = links::web_url(&target) {
+                                cx.emit(TerminalEvent::OpenUrl(url));
+                            } else if let Some(path) = links::html_file(&target, this.remote()) {
+                                cx.emit(TerminalEvent::OpenHtml(path));
+                            } else {
+                                links::open(&target);
+                            }
                         },
                         LinkTarget::Terminal(address) => cx.emit(TerminalEvent::Peek(address)),
                     }

@@ -35,10 +35,21 @@ const NS_BITMAP_IMAGE_FILE_TYPE_PNG: NSUInteger = 4;
 const WK_USER_SCRIPT_INJECTION_TIME_AT_DOCUMENT_START: NSInteger = 0;
 const WK_NAVIGATION_ACTION_POLICY_CANCEL: NSInteger = 0;
 const WK_NAVIGATION_ACTION_POLICY_ALLOW: NSInteger = 1;
+const NS_URL_SESSION_AUTH_CHALLENGE_USE_CREDENTIAL: NSInteger = 0;
+const NS_URL_SESSION_AUTH_CHALLENGE_PERFORM_DEFAULT_HANDLING: NSInteger = 1;
+const NS_ALERT_FIRST_BUTTON_RETURN: NSInteger = 1000;
+const NS_MODAL_RESPONSE_OK: NSInteger = 1;
+const SAFARI_APPLICATION_UA: &str = "Version/18.3 Safari/605.1.15";
 
 static CLASSES_INIT: Once = Once::new();
 static mut WK_WEBVIEW_SUBCLASS: *const Class = ptr::null();
 static mut WK_DELEGATE_CLASS: *const Class = ptr::null();
+
+thread_local! {
+    static SHARED_PROCESS_POOL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SHARED_NON_PERSISTENT_STORE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static PREWARM_VIEW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 const NS_KEY_VALUE_OBSERVING_OPTION_NEW: NSUInteger = 1;
 
@@ -49,7 +60,9 @@ pub enum WebViewEvent {
     NavFinish { tab_id: u64, url: String, title: String, can_back: bool, can_forward: bool },
     NavFail { tab_id: u64, url: String, error: String },
     TitleChange { tab_id: u64, title: String },
-    Popup { tab_id: u64, url: String },
+    LoadingChange { tab_id: u64, loading: bool },
+    Popup { tab_id: u64, url: String, activate: bool },
+    ProcessTerminated { tab_id: u64 },
     ScriptMessage { tab_id: u64, body: String },
 }
 
@@ -151,7 +164,7 @@ pub fn is_kavex_macos_shortcut(key: &str, cmd: bool, shift: bool, alt: bool, ctr
     if alt && !shift && lower == "i" {
         return true; // Cmd+Opt+I DevTools
     }
-    if shift && !alt && matches!(lower.as_str(), "p" | "i" | "[" | "]") {
+    if shift && !alt && matches!(lower.as_str(), "d" | "p" | "i" | "[" | "]") {
         return true;
     }
     if !shift && !alt {
@@ -184,7 +197,67 @@ extern "C" fn wk_perform_key_equivalent(this: &Object, _sel: Sel, event: id) -> 
                 return YES;
             }
         }
-        msg_send![super(this, class!(WKWebView)), performKeyEquivalent: event]
+        let handled: BOOL = msg_send![super(this, class!(WKWebView)), performKeyEquivalent: event];
+        if handled == YES {
+            return YES;
+        }
+        if cmd && !ctrl && !alt {
+            let edit_sel = match (shift, key.to_ascii_lowercase().as_str()) {
+                (false, "c") => Some(sel!(copy:)),
+                (false, "x") => Some(sel!(cut:)),
+                (false, "v") => Some(sel!(paste:)),
+                (false, "a") => Some(sel!(selectAll:)),
+                (false, "z") => Some(sel!(undo:)),
+                (true, "z") => Some(sel!(redo:)),
+                _ => None,
+            };
+            if let Some(action) = edit_sel {
+                let app = NSApplication::sharedApplication(nil);
+                let sent: BOOL = msg_send![app, sendAction: action to: nil from: this as *const Object as id];
+                if sent == YES {
+                    return YES;
+                }
+            }
+        }
+        NO
+    }
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    h == "localhost"
+        || h == "127.0.0.1"
+        || h == "::1"
+        || h == "[::1]"
+        || h.ends_with(".localhost")
+}
+
+unsafe fn failing_url_from_error(error: id) -> String {
+    unsafe {
+        if error.is_null() {
+            return String::new();
+        }
+        let user_info: id = msg_send![error, userInfo];
+        if user_info.is_null() {
+            return String::new();
+        }
+        let str_key = nsstring("NSErrorFailingURLStringKey");
+        let val: id = msg_send![user_info, objectForKey: str_key];
+        let _: () = msg_send![str_key, release];
+        if !val.is_null() {
+            let s = from_nsstring(val);
+            if !s.is_empty() {
+                return s;
+            }
+        }
+        let url_key = nsstring("NSErrorFailingURLKey");
+        let url_obj: id = msg_send![user_info, objectForKey: url_key];
+        let _: () = msg_send![url_key, release];
+        if !url_obj.is_null() {
+            let abs: id = msg_send![url_obj, absoluteString];
+            return from_nsstring(abs);
+        }
+        String::new()
     }
 }
 
@@ -228,6 +301,49 @@ extern "C" fn delegate_decide_policy(
             let block = &*(decision_handler as *const Block<dyn Fn(NSInteger)>);
             block.call((policy,));
         }
+    }
+}
+
+extern "C" fn delegate_auth_challenge(
+    _this: &Object,
+    _sel: Sel,
+    _webview: id,
+    challenge: id,
+    completion_handler: *const c_void,
+) {
+    unsafe {
+        if completion_handler.is_null() {
+            return;
+        }
+        let block = &*(completion_handler as *const Block<dyn Fn(NSInteger, *mut AnyObject)>);
+        if !challenge.is_null() {
+            let space: id = msg_send![challenge, protectionSpace];
+            if !space.is_null() {
+                let method_obj: id = msg_send![space, authenticationMethod];
+                let method = from_nsstring(method_obj);
+                if method == "NSURLAuthenticationMethodServerTrust" {
+                    let host_obj: id = msg_send![space, host];
+                    let host = from_nsstring(host_obj);
+                    if is_loopback_host(&host) {
+                        let trust: *const c_void = msg_send![space, serverTrust];
+                        if !trust.is_null() {
+                            let cred: id = msg_send![class!(NSURLCredential), credentialForTrust: trust];
+                            if !cred.is_null() {
+                                block.call((
+                                    NS_URL_SESSION_AUTH_CHALLENGE_USE_CREDENTIAL,
+                                    cred as *mut AnyObject,
+                                ));
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        block.call((
+            NS_URL_SESSION_AUTH_CHALLENGE_PERFORM_DEFAULT_HANDLING,
+            ptr::null_mut(),
+        ));
     }
 }
 
@@ -275,6 +391,7 @@ extern "C" fn delegate_did_finish(this: &Object, _sel: Sel, webview: id, _nav: i
 
 extern "C" fn delegate_did_fail(this: &Object, _sel: Sel, webview: id, _nav: id, error: id) {
     unsafe {
+        let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
         if !error.is_null() {
             let code: NSInteger = msg_send![error, code];
             // NSURLErrorCancelled (-999) or WebKitFrameLoadInterruptedByPolicyChange (102)
@@ -282,8 +399,12 @@ extern "C" fn delegate_did_fail(this: &Object, _sel: Sel, webview: id, _nav: id,
                 return;
             }
         }
-        let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
-        let url = webview_url_string(webview);
+        let failing = failing_url_from_error(error);
+        let url = if !failing.is_empty() {
+            failing
+        } else {
+            webview_url_string(webview)
+        };
         let desc: id = if !error.is_null() {
             msg_send![error, localizedDescription]
         } else {
@@ -299,6 +420,13 @@ extern "C" fn delegate_did_fail(this: &Object, _sel: Sel, webview: id, _nav: id,
                 err_str
             },
         });
+    }
+}
+
+extern "C" fn delegate_process_terminated(this: &Object, _sel: Sel, _webview: id) {
+    unsafe {
+        let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
+        emit_event(WebViewEvent::ProcessTerminated { tab_id });
     }
 }
 
@@ -319,11 +447,180 @@ extern "C" fn delegate_create_webview(
         } else {
             nil
         };
+        let flags: NSEventModifierFlags = msg_send![navigation_action, modifierFlags];
+        let activate = !flags.contains(NSEventModifierFlags::NSCommandKeyMask);
         let url = from_nsstring(abs);
         if !url.is_empty() {
-            emit_event(WebViewEvent::Popup { tab_id, url });
+            emit_event(WebViewEvent::Popup { tab_id, url, activate });
         }
         nil
+    }
+}
+
+extern "C" fn delegate_js_alert(
+    _this: &Object,
+    _sel: Sel,
+    _webview: id,
+    message: id,
+    _frame: id,
+    completion_handler: *const c_void,
+) {
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let alert: id = msg_send![class!(NSAlert), alloc];
+        let alert: id = msg_send![alert, init];
+        let title = nsstring("Page Alert");
+        let _: () = msg_send![alert, setMessageText: title];
+        let _: () = msg_send![title, release];
+        if !message.is_null() {
+            let _: () = msg_send![alert, setInformativeText: message];
+        }
+        let ok = nsstring("OK");
+        let _: id = msg_send![alert, addButtonWithTitle: ok];
+        let _: () = msg_send![ok, release];
+        let _: NSInteger = msg_send![alert, runModal];
+        let _: () = msg_send![alert, release];
+        pool.drain();
+        if !completion_handler.is_null() {
+            let block = &*(completion_handler as *const Block<dyn Fn()>);
+            block.call(());
+        }
+    }
+}
+
+extern "C" fn delegate_js_confirm(
+    _this: &Object,
+    _sel: Sel,
+    _webview: id,
+    message: id,
+    _frame: id,
+    completion_handler: *const c_void,
+) {
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let alert: id = msg_send![class!(NSAlert), alloc];
+        let alert: id = msg_send![alert, init];
+        let title = nsstring("Confirm");
+        let _: () = msg_send![alert, setMessageText: title];
+        let _: () = msg_send![title, release];
+        if !message.is_null() {
+            let _: () = msg_send![alert, setInformativeText: message];
+        }
+        let ok = nsstring("OK");
+        let _: id = msg_send![alert, addButtonWithTitle: ok];
+        let _: () = msg_send![ok, release];
+        let cancel = nsstring("Cancel");
+        let _: id = msg_send![alert, addButtonWithTitle: cancel];
+        let _: () = msg_send![cancel, release];
+        let resp: NSInteger = msg_send![alert, runModal];
+        let _: () = msg_send![alert, release];
+        pool.drain();
+        if !completion_handler.is_null() {
+            let block = &*(completion_handler as *const Block<dyn Fn(objc2::runtime::Bool)>);
+            block.call((objc2::runtime::Bool::new(resp == NS_ALERT_FIRST_BUTTON_RETURN),));
+        }
+    }
+}
+
+extern "C" fn delegate_js_prompt(
+    _this: &Object,
+    _sel: Sel,
+    _webview: id,
+    prompt: id,
+    default_text: id,
+    _frame: id,
+    completion_handler: *const c_void,
+) {
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let alert: id = msg_send![class!(NSAlert), alloc];
+        let alert: id = msg_send![alert, init];
+        let title = nsstring("Prompt");
+        let _: () = msg_send![alert, setMessageText: title];
+        let _: () = msg_send![title, release];
+        if !prompt.is_null() {
+            let _: () = msg_send![alert, setInformativeText: prompt];
+        }
+        let field: id = msg_send![class!(NSTextField), alloc];
+        let field: id = NSView::initWithFrame_(
+            field,
+            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(280.0, 24.0)),
+        );
+        if !default_text.is_null() {
+            let _: () = msg_send![field, setStringValue: default_text];
+        }
+        let _: () = msg_send![alert, setAccessoryView: field];
+        let ok = nsstring("OK");
+        let _: id = msg_send![alert, addButtonWithTitle: ok];
+        let _: () = msg_send![ok, release];
+        let cancel = nsstring("Cancel");
+        let _: id = msg_send![alert, addButtonWithTitle: cancel];
+        let _: () = msg_send![cancel, release];
+        let resp: NSInteger = msg_send![alert, runModal];
+        let result: id = if resp == NS_ALERT_FIRST_BUTTON_RETURN {
+            let val: id = msg_send![field, stringValue];
+            msg_send![val, retain]
+        } else {
+            nil
+        };
+        let _: () = msg_send![field, release];
+        let _: () = msg_send![alert, release];
+        pool.drain();
+        if !completion_handler.is_null() {
+            let block = &*(completion_handler as *const Block<dyn Fn(*mut AnyObject)>);
+            block.call((result as *mut AnyObject,));
+        }
+        if !result.is_null() {
+            let _: () = msg_send![result, release];
+        }
+    }
+}
+
+extern "C" fn delegate_open_panel(
+    _this: &Object,
+    _sel: Sel,
+    _webview: id,
+    parameters: id,
+    _frame: id,
+    completion_handler: *const c_void,
+) {
+    unsafe {
+        if completion_handler.is_null() {
+            return;
+        }
+        let pool = NSAutoreleasePool::new(nil);
+        let panel: id = msg_send![class!(NSOpenPanel), openPanel];
+        let allows_multiple: BOOL = if !parameters.is_null() {
+            msg_send![parameters, allowsMultipleSelection]
+        } else {
+            NO
+        };
+        let allows_dirs: BOOL = if !parameters.is_null() {
+            let responds: BOOL = msg_send![parameters, respondsToSelector: sel!(allowsDirectories)];
+            if responds == YES {
+                msg_send![parameters, allowsDirectories]
+            } else {
+                NO
+            }
+        } else {
+            NO
+        };
+        let _: () = msg_send![panel, setAllowsMultipleSelection: allows_multiple];
+        let _: () = msg_send![panel, setCanChooseFiles: YES];
+        let _: () = msg_send![panel, setCanChooseDirectories: allows_dirs];
+        let resp: NSInteger = msg_send![panel, runModal];
+        let urls: id = if resp == NS_MODAL_RESPONSE_OK {
+            let list: id = msg_send![panel, URLs];
+            msg_send![list, retain]
+        } else {
+            nil
+        };
+        pool.drain();
+        let block = &*(completion_handler as *const Block<dyn Fn(*mut AnyObject)>);
+        block.call((urls as *mut AnyObject,));
+        if !urls.is_null() {
+            let _: () = msg_send![urls, release];
+        }
     }
 }
 
@@ -336,11 +633,20 @@ extern "C" fn delegate_observe_value(
     _context: *mut c_void,
 ) {
     unsafe {
+        if object.is_null() {
+            return;
+        }
         let key = from_nsstring(key_path);
-        if key == "title" && !object.is_null() {
-            let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
+        let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
+        if key == "title" {
             let title = webview_title_string(object);
             emit_event(WebViewEvent::TitleChange { tab_id, title });
+        } else if key == "loading" {
+            let loading: BOOL = msg_send![object, isLoading];
+            emit_event(WebViewEvent::LoadingChange {
+                tab_id,
+                loading: loading == YES,
+            });
         }
     }
 }
@@ -393,6 +699,10 @@ fn ensure_classes() {
             delegate_decide_policy as extern "C" fn(&Object, Sel, id, id, *const c_void),
         );
         del_decl.add_method(
+            sel!(webView:didReceiveAuthenticationChallenge:completionHandler:),
+            delegate_auth_challenge as extern "C" fn(&Object, Sel, id, id, *const c_void),
+        );
+        del_decl.add_method(
             sel!(webView:didStartProvisionalNavigation:),
             delegate_did_start as extern "C" fn(&Object, Sel, id, id),
         );
@@ -413,8 +723,28 @@ fn ensure_classes() {
             delegate_did_fail as extern "C" fn(&Object, Sel, id, id, id),
         );
         del_decl.add_method(
+            sel!(webViewWebContentProcessDidTerminate:),
+            delegate_process_terminated as extern "C" fn(&Object, Sel, id),
+        );
+        del_decl.add_method(
             sel!(webView:createWebViewWithConfiguration:forNavigationAction:windowFeatures:),
             delegate_create_webview as extern "C" fn(&Object, Sel, id, id, id, id) -> id,
+        );
+        del_decl.add_method(
+            sel!(webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:completionHandler:),
+            delegate_js_alert as extern "C" fn(&Object, Sel, id, id, id, *const c_void),
+        );
+        del_decl.add_method(
+            sel!(webView:runJavaScriptConfirmPanelWithMessage:initiatedByFrame:completionHandler:),
+            delegate_js_confirm as extern "C" fn(&Object, Sel, id, id, id, *const c_void),
+        );
+        del_decl.add_method(
+            sel!(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:),
+            delegate_js_prompt as extern "C" fn(&Object, Sel, id, id, id, id, *const c_void),
+        );
+        del_decl.add_method(
+            sel!(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:),
+            delegate_open_panel as extern "C" fn(&Object, Sel, id, id, id, *const c_void),
         );
         del_decl.add_method(
             sel!(userContentController:didReceiveScriptMessage:),
@@ -425,6 +755,98 @@ fn ensure_classes() {
             delegate_observe_value as extern "C" fn(&Object, Sel, id, id, id, *mut c_void),
         );
         WK_DELEGATE_CLASS = del_decl.register();
+    });
+}
+
+unsafe fn shared_process_pool() -> id {
+    SHARED_PROCESS_POOL.with(|slot| {
+        let existing = slot.get();
+        if existing != 0 {
+            return existing as id;
+        }
+        unsafe {
+            let pool_obj: id = msg_send![class!(WKProcessPool), alloc];
+            let pool_obj: id = msg_send![pool_obj, init];
+            slot.set(pool_obj as usize);
+            pool_obj
+        }
+    })
+}
+
+unsafe fn shared_data_store(non_persistent: bool) -> id {
+    if !non_persistent {
+        return unsafe { msg_send![class!(WKWebsiteDataStore), defaultDataStore] };
+    }
+    SHARED_NON_PERSISTENT_STORE.with(|slot| {
+        let existing = slot.get();
+        if existing != 0 {
+            return existing as id;
+        }
+        unsafe {
+            let store: id = msg_send![class!(WKWebsiteDataStore), nonPersistentDataStore];
+            let store: id = msg_send![store, retain];
+            slot.set(store as usize);
+            store
+        }
+    })
+}
+
+unsafe fn configure_webview_config(config: id, non_persistent: bool) {
+    unsafe {
+        let process_pool = shared_process_pool();
+        let _: () = msg_send![config, setProcessPool: process_pool];
+        let store = shared_data_store(non_persistent);
+        let _: () = msg_send![config, setWebsiteDataStore: store];
+
+        // Match Safari's UA suffix so modern web apps (Google, Clerk, Auth0, etc.)
+        // don't reject a bare WKWebView user-agent.
+        let ua_suffix = nsstring(SAFARI_APPLICATION_UA);
+        let _: () = msg_send![config, setApplicationNameForUserAgent: ua_suffix];
+        let _: () = msg_send![ua_suffix, release];
+
+        let has_media_prop: BOOL =
+            msg_send![config, respondsToSelector: sel!(setMediaTypesRequiringUserActionForPlayback:)];
+        if has_media_prop == YES {
+            let _: () = msg_send![config, setMediaTypesRequiringUserActionForPlayback: 0 as NSUInteger];
+        }
+
+        let prefs: id = msg_send![config, preferences];
+        let _: () = msg_send![prefs, setJavaScriptCanOpenWindowsAutomatically: YES];
+        let has_fs: BOOL =
+            msg_send![prefs, respondsToSelector: sel!(setElementFullscreenEnabled:)];
+        if has_fs == YES {
+            let _: () = msg_send![prefs, setElementFullscreenEnabled: YES];
+        }
+        let key = nsstring("developerExtrasEnabled");
+        let val: id = msg_send![class!(NSNumber), numberWithBool: YES];
+        let _: () = msg_send![prefs, setValue: val forKey: key];
+        let _: () = msg_send![key, release];
+    }
+}
+
+/// Prewarm WebKit's Networking/WebContent/GPU XPC helper processes in the
+/// background so the first localhost navigation doesn't pay a 4+ second cold boot.
+pub fn prewarm(non_persistent: bool) {
+    ensure_classes();
+    PREWARM_VIEW.with(|slot| {
+        if slot.get() != 0 {
+            return;
+        }
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let config: id = msg_send![class!(WKWebViewConfiguration), alloc];
+            let config: id = msg_send![config, init];
+            configure_webview_config(config, non_persistent);
+            let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
+            let wv: id = msg_send![class!(WKWebView), alloc];
+            let wv: id = msg_send![wv, initWithFrame: frame configuration: config];
+            let html = nsstring("<!doctype html>");
+            let _: id = msg_send![wv, loadHTMLString: html baseURL: nil];
+            let _: () = msg_send![html, release];
+            let _: () = msg_send![config, release];
+            slot.set(wv as usize);
+            pool.drain();
+        }
     });
 }
 
@@ -456,10 +878,7 @@ impl NativeWebView {
 
             let config: id = msg_send![class!(WKWebViewConfiguration), alloc];
             let config: id = msg_send![config, init];
-            if non_persistent {
-                let store: id = msg_send![class!(WKWebsiteDataStore), nonPersistentDataStore];
-                let _: () = msg_send![config, setWebsiteDataStore: store];
-            }
+            configure_webview_config(config, non_persistent);
             let ucc: id = msg_send![config, userContentController];
 
             let delegate: id = msg_send![WK_DELEGATE_CLASS, alloc];
@@ -484,12 +903,6 @@ impl NativeWebView {
                 let _: () = msg_send![src, release];
             }
 
-            let prefs: id = msg_send![config, preferences];
-            let key = nsstring("developerExtrasEnabled");
-            let val: id = msg_send![class!(NSNumber), numberWithBool: YES];
-            let _: () = msg_send![prefs, setValue: val forKey: key];
-            let _: () = msg_send![key, release];
-
             let initial = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1000.0, 700.0));
             let clip_view: id = msg_send![class!(NSView), alloc];
             let clip_view: id = NSView::initWithFrame_(clip_view, initial);
@@ -505,15 +918,17 @@ impl NativeWebView {
             (*webview).set_ivar(HOST_VIEW_IVAR, host_view_ptr);
             let _: () = msg_send![webview, setNavigationDelegate: delegate];
             let _: () = msg_send![webview, setUIDelegate: delegate];
-            let title_key = nsstring("title");
-            let _: () = msg_send![
-                webview,
-                addObserver: delegate
-                forKeyPath: title_key
-                options: NS_KEY_VALUE_OBSERVING_OPTION_NEW
-                context: ptr::null_mut::<c_void>()
-            ];
-            let _: () = msg_send![title_key, release];
+            for key_name in ["title", "loading"] {
+                let obs_key = nsstring(key_name);
+                let _: () = msg_send![
+                    webview,
+                    addObserver: delegate
+                    forKeyPath: obs_key
+                    options: NS_KEY_VALUE_OBSERVING_OPTION_NEW
+                    context: ptr::null_mut::<c_void>()
+                ];
+                let _: () = msg_send![obs_key, release];
+            }
             let can_inspect: BOOL = msg_send![webview, respondsToSelector: sel!(setInspectable:)];
             if can_inspect == YES {
                 let _: () = msg_send![webview, setInspectable: YES];
@@ -954,9 +1369,11 @@ impl Drop for NativeWebView {
                     let _: () = msg_send![handler_name, release];
                 }
             }
-            let title_key = nsstring("title");
-            let _: () = msg_send![self.webview, removeObserver: self.delegate forKeyPath: title_key];
-            let _: () = msg_send![title_key, release];
+            for key_name in ["title", "loading"] {
+                let obs_key = nsstring(key_name);
+                let _: () = msg_send![self.webview, removeObserver: self.delegate forKeyPath: obs_key];
+                let _: () = msg_send![obs_key, release];
+            }
             let _: () = msg_send![self.webview, setNavigationDelegate: nil];
             let _: () = msg_send![self.webview, setUIDelegate: nil];
             let _: () = msg_send![self.webview, stopLoading];

@@ -21,8 +21,10 @@ test("the page note has a definite height and falls back if the preview is too s
   const viewport = { width: 700, height: 480 };
   const hit = { viewport, element: { rect: { x: 20, y: 45, width: 160, height: 40 } } };
   const height = (anchor: ReturnType<typeof noteAnchor>) => parseFloat(anchor!.height) / 100 * viewport.height;
+  const width = (anchor: ReturnType<typeof noteAnchor>) => parseFloat(anchor!.width) / 100 * viewport.width;
   expect(height(noteAnchor(hit, viewport))).toBe(39);
   expect(height(noteAnchor(hit, viewport, 66))).toBeCloseTo(66);
+  expect(width(noteAnchor(hit, viewport, 104, undefined, 420))).toBeCloseTo(420);
   expect(noteAnchor({ ...hit, viewport: { width: 700, height: 42 } }, { width: 700, height: 42 })).toBeNull();
 });
 
