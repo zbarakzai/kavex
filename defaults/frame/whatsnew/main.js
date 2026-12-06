@@ -1,6 +1,6 @@
 // One window for this launch's unpresented spotlights. The app supplies the
 // release range; only entries shown in full here count as presented.
-import { View, div, image } from "gpui-kit";
+import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar } from "gpui-base";
 import { theme, props, closeOverlay, presentUpdateNotes, updates } from "herdr";
 import { button, iconButton, look } from "./look.js";
@@ -46,7 +46,9 @@ export default class WhatsNew extends View {
       })
       // Only the title row drags the window.
       .child(h_flex().flex_none().h(52).cursor_grab().pl(20).pr(10).gap(10).items_center()
-        .child(image("frame/welcome/kavex.png").size(18).rounded(5).flex_none())
+        .child(div().relative().size(32).flex_none()
+          .child(image("mods/workspace-chrome/logo-base.svg").size_full())
+          .child(svg("mods/workspace-chrome/logo-horns.svg").absolute().inset_0().size_full().text_color(k.accent)))
         .child(div().flex_1().min_w(0).truncate().text_size(15).font_semibold().child("What's new in Kavex"))
         .child(iconButton(k, "wn-close", I("heroicons/x-mark"), { label: "Close", onClick: () => this.done() }).on_mouse_down("left", keep)))
       .child(div().relative().flex_1().min_h(0)

@@ -477,6 +477,13 @@ impl Settings {
             option_as_alt: person.option_as_alt,
         }
     }
+
+    pub(crate) fn resolved_theme(&self) -> Theme {
+        // A broken theme file shows the half as shipped (problems() names it).
+        let (p, mut colors) = palette(&self.theme).unwrap_or_else(|_| shipped_palette(&self.theme));
+        colors.extend(self.colors.clone());
+        resolve(&p, &colors)
+    }
 }
 
 pub fn parse_hex(s: &str) -> Option<Hsla> {
@@ -669,10 +676,7 @@ pub fn set(s: Settings) -> bool {
         if *c.borrow().settings == s {
             return false;
         }
-        // A broken theme file shows the half as shipped (problems() names it).
-        let (p, mut colors) = palette(&s.theme).unwrap_or_else(|_| shipped_palette(&s.theme));
-        colors.extend(s.colors.clone());
-        let theme = resolve(&p, &colors);
+        let theme = s.resolved_theme();
         gpui_shell::set_pixel_scale(s.zoom);
         REVISION.fetch_add(1, Ordering::Relaxed);
         *c.borrow_mut() = ResolvedState::new(s, theme);

@@ -15,7 +15,8 @@ use gpui::*;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-const ICON: &[u8] = include_bytes!("../assets/icons/kavex-ui-icon-clean.png");
+const LOGO_BASE: &[u8] = include_bytes!("../defaults/mods/workspace-chrome/logo-base.svg");
+const LOGO_HORNS: &[u8] = include_bytes!("../defaults/mods/workspace-chrome/logo-horns.svg");
 #[cfg(not(windows))]
 const CORE_INSTALL: &str = "curl -fsSL https://releases.herdr.dev/core/install.sh | sh";
 #[cfg(windows)]
@@ -39,6 +40,17 @@ pub struct Setup {
     state: State,
     requests: Option<async_channel::Receiver<Request>>,
     icon: Arc<Image>,
+    accent: Hsla,
+}
+
+fn logo_accent(person: &settings::Person, appearance: WindowAppearance) -> Hsla {
+    // Setup can open before the main window applies a layout and its theme.
+    let dark = matches!(appearance, WindowAppearance::Dark | WindowAppearance::VibrantDark);
+    settings::Settings::compose(person, &Default::default(), dark)
+        .resolved_theme()
+        .get("accent")
+        .and_then(|color| settings::parse_hex(color))
+        .unwrap_or_else(|| c("accent"))
 }
 
 pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App) {
@@ -48,8 +60,12 @@ pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App
         app_id: Some("kavex".into()),
         ..Default::default()
     };
-    let icon = Arc::new(Image::from_bytes(ImageFormat::Png, ICON.to_vec()));
-    cx.open_window(options, |_, cx| cx.new(|_| Setup { need, state: State::Ready, requests: Some(requests), icon }))
+    let icon = Arc::new(Image::from_bytes(ImageFormat::Svg, LOGO_BASE.to_vec()));
+    let person = settings::load_person().unwrap_or_default();
+    cx.open_window(options, |window, cx| {
+        let accent = logo_accent(&person, window.appearance());
+        cx.new(|_| Setup { need, state: State::Ready, requests: Some(requests), icon, accent })
+    })
         .expect("cannot open the Kavex window");
     cx.activate(true);
 }
@@ -204,7 +220,9 @@ impl Render for Setup {
             .text_color(c("foreground"))
             .text_size(px(13.0))
             .font_family(settings::get().ui_font_family.clone())
-            .child(img(self.icon.clone()).w(px(48.0)).h(px(48.0)).rounded(px(16.0)))
+            .child(div().relative().size(px(48.0)).rounded(px(16.0)).overflow_hidden()
+                .child(img(self.icon.clone()).size_full())
+                .child(svg().data(LOGO_HORNS).absolute().inset_0().size_full().text_color(self.accent)))
             .child(div().text_size(px(19.0)).font_weight(FontWeight::SEMIBOLD).child(title))
             .child(div().text_size(px(13.5)).line_height(px(21.6)).text_color(c("text_secondary")).child(body))
             .child(div().flex_1())
@@ -214,5 +232,23 @@ impl Render for Setup {
                 State::Busy(what) => div().min_h(px(16.0)).text_size(px(12.0)).text_color(c("muted")).child(*what),
                 State::Failed(e) => div().min_h(px(16.0)).text_size(px(12.0)).text_color(c("failed")).child(e.clone()),
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::logo_accent;
+    use crate::settings::{Person, parse_hex};
+    use gpui::WindowAppearance;
+
+    #[test]
+    fn setup_logo_follows_the_saved_accent_before_a_layout_loads() {
+        let mut person = Person::default();
+        for accent in ["#5ee6ff", "#b18cff"] {
+            person.colors.insert("accent".into(), accent.into());
+            for appearance in [WindowAppearance::Light, WindowAppearance::Dark] {
+                assert_eq!(Some(logo_accent(&person, appearance)), parse_hex(accent));
+            }
+        }
     }
 }

@@ -1,6 +1,6 @@
 # In-app logo sizing
 
-Use a **24 × 24 logical px** ram tile in the sidebar header and **32 × 32 logical px** in Welcome. The sidebar’s 44 px row leaves 10 px above and below the mark. Welcome’s 48 px row leaves 8 px above and below it, with a stronger emphasis on the brand. Keep both squares centered vertically. These are in-app sizes and do not change the packaged app icon.
+Use a **24 × 24 logical px** ram tile in the sidebar header and **32 × 32 logical px** in Welcome and What’s New. The sidebar’s 44 px row leaves 10 px above and below the mark. The 48 px Welcome and 52 px What’s New headers give the brand more room. Keep the squares centered vertically. Setup retains its **48 × 48 logical px** mark and reads the saved accent before a layout opens. These are in-app sizes and do not change the packaged app icon.
 
 The Atlassian Design System is a useful precedent because it sizes a brand mark, not an action glyph. It offers a 24 px size for tight spaces and defaults to 32 px. Microsoft specifies 16 px for the native Windows title-bar icon in its 32 px title bar. That icon also opens the system menu, so it serves a different purpose from Kavex’s in-app brand. [Atlassian Logo sizes](https://atlassian.design/components/logo/#size) · [Microsoft title-bar icon](https://learn.microsoft.com/en-us/windows/apps/design/basics/titlebar-design#icon)
 

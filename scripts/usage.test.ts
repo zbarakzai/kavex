@@ -111,6 +111,7 @@ mock.module("herdr", () => ({
   shared: (k: string) => state.shared[k] ?? null,
   setShared: (k: string, v: any) => { state.shared[k] = v === undefined ? v : JSON.parse(JSON.stringify(v)); },
   props: () => state.props,
+  presentUpdateNotes: () => {},
   theme: () => state.accent ? { ...colors, accent: state.accent } : colors,
   settings: () => ({ zoom: state.zoom ?? 1, font_family: "Geist Mono", font_size: 13, ui_font_family: "Geist", theme: "kavex" }),
   window: () => ({ platform: state.platform, active: state.active, awake: state.awake }),
@@ -150,6 +151,7 @@ const { default: WorkspaceChrome } = await import("../defaults/mods/workspace-ch
 const { default: Usage } = await import("../defaults/mods/usage/main.js");
 const { default: Settings } = await import("../defaults/frame/settings/main.js");
 const { default: Welcome } = await import("../defaults/frame/welcome/main.js");
+const { default: WhatsNew } = await import("../defaults/frame/whatsnew/main.js");
 const { default: WorkspaceStatus } = await import("../defaults/mods/workspace-status/main.js");
 const { subscriptions } = await import("../defaults/mods/usage/checks.js");
 // Warm the lazily imported probe modules before any test runs so the first
@@ -362,6 +364,20 @@ test("Welcome uses the same machine and panel outlines as the workspace", () => 
   for (const [page, icons] of [[2, ["kx/monitor", "heroicons/server-stack"]], [3, ["heroicons/folder", "git-branch-outline"]]] as const) {
     view.page = page;
     expect(paths(view.render().el)).toEqual(expect.arrayContaining(icons.map((name) => `mods/workspace-chrome/icons/${name}.svg`)));
+  }
+});
+
+test("the What's New logo follows the accent without recoloring the face", () => {
+  const view = new WhatsNew();
+  view.init({}, cx);
+  for (const accent of ["#5ee6ff", "#b18cff"]) {
+    state.accent = accent;
+    const badge = ramBadge(view.render().el);
+    expect(badge && arg(badge, "size")).toBe(32);
+    expect(badge?.kids.map((kid) => [arg(kid.el, "path"), arg(kid.el, "text_color")])).toEqual([
+      ["mods/workspace-chrome/logo-base.svg", undefined],
+      ["mods/workspace-chrome/logo-horns.svg", accent],
+    ]);
   }
 });
 
