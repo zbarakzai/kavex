@@ -1,5 +1,17 @@
 # Kavex changelog
 
+## [0.9.2] - 2026-12-06
+
+### New
+
+- **Native GPU Browser on every platform.** Browser now renders natively with Edge WebView2 on Windows, Apple WebKit on macOS, and Chromium Embedded Framework on Linux for smooth 60/120 Hz scrolling, crisp HiDPI text, and native input and clipboard shortcuts. (#57)
+
+### Fixed
+
+- View, mod and updater errors appear as dismissible bottom-right toasts below the title bar, keeping your last working view and window controls usable. (#56)
+- Sending a Browser annotation as the first message to Codex submits immediately without stalling or reporting a false delivery error. (#57)
+- Resizing the Changes panel no longer flickers or jumps back to 680 px, and Browser, Changes and Files can now expand up to 1,200 px wide. (#58)
+
 ## [0.9.1] - 2026-12-05
 
 ### Fixed
