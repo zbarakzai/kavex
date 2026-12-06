@@ -1,5 +1,26 @@
 # Kavex changelog
 
+## [0.9.3] - 2026-12-06
+
+### New
+
+- **Open links and HTML files in Browser.** Cmd/Ctrl+click an HTTP(S) link or a local `.html` file in a terminal, or right-click an `.html` file in Files and choose **Open in Browser**. Local pages keep their images, scripts and Design mode. (#64)
+- Browser tabs show a spinner while a page loads, including tabs in the background. (#64)
+- When Browser's engine is missing, Browser shows what is missing, the steps to fix it with commands to copy, and **Try again**. (#60)
+
+### Fixed
+
+- Updates on Windows no longer fail because Kavex's folder is in use, and a failed update shows the real reason instead of "no update is ready yet". (#60)
+- Downloads are much smaller: about 85% on Windows and macOS, about half on Linux. (#60)
+- After a crash, **Resume all** brings back the right Claude Code chat after `/clear` or an in-app `/resume`, and reopens each session in its own tab instead of the active space. A session whose tab was closed reads **Tab closed**, not **Resume failed**. (#61)
+- Scrolling back in an agent's terminal keeps its input visible, so you can type while reading earlier output. Enter returns to the latest output. (#62)
+- On macOS, Browser loads HTTP pages and self-signed `https://localhost` without hanging, Stop works at once, and Back, Forward and **Try again** work. (#64)
+- Select all and the usual macOS text editing shortcuts work inside Browser pages. (#64)
+- The send menu for queued Browser comments closes after you send or remove the last one, and the comment box grows to fit longer notes. (#64)
+- The ram's horns in the sidebar, Welcome, What's New and the setup window follow your accent color. (#63, #66)
+- Codex's submitted messages have rounded corners again in light and dark mode. (#63)
+- Agent logos in the New menu are the same size as its other icons. (#65)
+
 ## [0.9.2] - 2026-12-06
 
 ### New
