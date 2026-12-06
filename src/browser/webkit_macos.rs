@@ -1400,8 +1400,8 @@ async fn handle_pointer(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<V
                 let mut t = tab.borrow_mut();
                 t.point = None;
                 t.walked = false;
-                t.session.highlight.lock().unwrap().hover = None;
-                let _ = t.session.frames.0.force_send(FrameUpdate::Redraw);
+                let url = t.url.clone();
+                t.session.event("selection", json!({ "kind": "leave", "url": url }));
                 return Ok(Value::Null);
             }
             "move" => {
