@@ -27,7 +27,7 @@ const arg = (e: El, name: string) => e.calls.findLast(([k]) => k === name)?.[1][
 const byId = (root: El, id: string) => all(root).find((e) => arg(e, "id") === id)!;
 
 const colors = JSON.parse(readFileSync(new URL("../defaults/themes/kavex.json", import.meta.url), "utf8")).colors;
-let state: { spaces: any[]; agents: any[]; sidebar: number; notified: number };
+let state: { spaces: any[]; agents: any[]; terminals: any[]; sidebar: number; notified: number };
 mock.module("gpui-kit", () => ({ View: class {}, div: make, image: make, svg: (path: string) => make().path(path) }));
 mock.module("gpui-base", () => ({ h_flex: make, v_flex: make, HoverCard: { new: (id: string) => make().id(id) } }));
 mock.module("herdr", () => ({
@@ -38,7 +38,7 @@ mock.module("herdr", () => ({
   agents: () => state.agents,
   machines: () => [],
   panes: () => [],
-  terminals: () => [],
+  terminals: () => state.terminals,
   focused: () => null,
   theme: () => colors,
   layout: () => ({ id: "root", children: [{ id: "sidebar", size: { px: state.sidebar } }, { id: "spaces", size: { px: 200 } }] }),
@@ -74,7 +74,7 @@ const space = (n: number) => ({ id: `s${n}`, name: `s${n}`, named: true, active:
 const agent = (n: number) => ({ address: `a${n}`, pane: `p${n}`, space: "s0", space_name: "s0", tab: "t0", tab_index: 1, status: "idle", program: { key: "claude", name: "Claude Code" }, seq: n, focused: false });
 
 beforeEach(() => {
-  state = { spaces: Array.from({ length: 12 }, (_, i) => space(i)), agents: Array.from({ length: 12 }, (_, i) => agent(i)), sidebar: 230, notified: 0 };
+  state = { spaces: Array.from({ length: 12 }, (_, i) => space(i)), agents: Array.from({ length: 12 }, (_, i) => agent(i)), terminals: [], sidebar: 230, notified: 0 };
   const store = new Map<string, string>();
   (globalThis as any).localStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) };
 });
@@ -164,5 +164,45 @@ test("the rail shows workspace and agent avatars with names in right-side toolti
     expect([arg(content, "bg"), arg(content, "rounded"), arg(content, "text_size")]).toEqual([colors.pill, 9, 12]);
     expect(content.calls.some(([k]) => k === "shadow_sm")).toBe(true);
     expect(all(content).flatMap(label)).toContain(name);
+  }
+});
+
+test("the loading ring appears only while an agent is actively working, never when idle or done", () => {
+  state.sidebar = 272;
+  state.agents = [
+    { ...agent(0), status: "idle" },
+    { ...agent(1), status: "done" },
+    { ...agent(2), status: "blocked" },
+    { ...agent(3), status: "working" },
+    { ...agent(4), status: "working" },
+    { ...agent(5), status: "blocked" },
+  ];
+  state.terminals = [
+    { address: "a5", state: "live", status: "error" },
+    { address: "sub-idle", parent: "a0", state: "live", status: "idle", name: "helper-idle", program: { key: "claude", name: "Claude Code" } },
+    { address: "sub-work", parent: "a0", state: "live", status: "working", name: "helper-work", program: { key: "claude", name: "Claude Code" } },
+  ];
+  const { view, draw } = mount(Agents);
+  const percents: Record<string, number> = { a0: 13, a1: 27, a2: 85, a3: 0, a4: 42, a5: 60, "sub-idle": 33, "sub-work": 15 };
+  view.sessions.contextOf = (addr: string) => percents[addr] ?? null;
+  const root = draw();
+
+  const ringSvgs = (id: string) => all(byId(root, `logo-${id}`))
+    .filter((el) => typeof arg(el, "path") === "string" && arg(el, "path").includes("icons/ring/"));
+
+  for (const id of ["a0", "a1", "a2", "a5", "sub-idle"]) {
+    expect(ringSvgs(id), `${id} should not draw a ring while inactive`).toEqual([]);
+  }
+  const idleWords = all(byId(root, "ag-a0")).flatMap((el) => el.kids.filter((k) => typeof k === "string"));
+  expect(idleWords).toContain("13%");
+
+  for (const id of ["a3", "a4", "sub-work"]) {
+    const svgs = ringSvgs(id);
+    expect(svgs.map((el) => arg(el, "path"))).toEqual([
+      "mods/workspace-chrome/icons/ring/track.svg",
+      "mods/workspace-chrome/icons/ring/arc-22.svg",
+    ]);
+    expect(arg(svgs[1], "spin")).toBe(1000);
+    expect(arg(svgs[1], "text_color")).toBe(colors.agent_ring_arc_working);
   }
 });

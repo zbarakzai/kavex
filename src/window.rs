@@ -1829,7 +1829,7 @@ impl AppWindow {
                     this.open_overlay(
                         SELECTION_POPUP.into(),
                         json!({
-                            "mod": "agents", "kind": "popup", "width": 66, "height": 36,
+                            "mod": "agents", "kind": "popup", "width": 96, "height": 36,
                             "at": { "x": f32::from(at.x), "y": f32::from(at.y) + 8.0 },
                             "props": { "notes": "selection", "terminal": addr, "text": text, "anchor": anchor },
                         }),
@@ -1950,6 +1950,14 @@ impl AppWindow {
         self.terms.values().find(|t| t.focus.is_focused(window))
             .or_else(|| self.focused_pane.as_deref().and_then(|p| self.pane_term(p)))
             .or_else(|| self.model.focused_pane().and_then(|p| self.pane_term(&p)))
+    }
+
+    /// A visible terminal view matching `address`, preferring the focused one.
+    fn visible_terminal(&self, address: &str, window: &Window) -> Option<&Term> {
+        let shown = self.visible().0;
+        self.focused_terminal(window)
+            .filter(|t| t.address == address && shown.iter().any(|(_, a)| a == address))
+            .or_else(|| shown.iter().find(|(_, a)| a == address).and_then(|(slot, _)| self.terms.get(slot)))
     }
 
     fn pane_focus(&self, pane: &str) -> Option<FocusHandle> {
@@ -3694,9 +3702,39 @@ impl AppWindow {
                 }
             }
             "terminal.copy" | "terminal.paste" | "terminal.paste_image" => {
+                if name == "terminal.paste" {
+                    if a.get("text").is_some_and(|v| !v.is_null() && !v.is_string()) {
+                        return self.fail("terminal.paste text must be a string");
+                    }
+                    if a.get("terminal").is_some_and(|v| !v.is_null() && !v.is_string()) {
+                        return self.fail("terminal.paste terminal must be a string");
+                    }
+                    let explicit_terminal = Self::arg(a, "terminal");
+                    let target = match explicit_terminal {
+                        Some(addr) => match self.visible_terminal(addr, window) {
+                            Some(t) => Some(t),
+                            None => return self.fail(format!("no visible terminal {addr:?}")),
+                        },
+                        None => self.focused_terminal(window),
+                    };
+                    if let Some((view, focus)) = target.map(|t| (t.view.clone(), t.focus.clone())) {
+                        match Self::arg(a, "text") {
+                            Some(text) => {
+                                view.update(cx, |v, cx| v.paste_text(text, cx));
+                                focus.focus(window, cx);
+                            }
+                            None => {
+                                view.update(cx, |v, cx| v.paste(cx));
+                                if explicit_terminal.is_some() {
+                                    focus.focus(window, cx);
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
                 if let Some(t) = self.focused_terminal(window) {
                     t.view.update(cx, |v, cx| match name {
-                        "terminal.paste" => v.paste(cx),
                         "terminal.paste_image" => v.paste_image(cx),
                         _ => v.copy(cx),
                     });
@@ -4264,10 +4302,7 @@ impl AppWindow {
             Request::Run { name, args } => self.run(&name, args, window, cx),
             Request::OpenOverlay { id, spec } => self.open_overlay(id, spec, window, cx),
             Request::RevealTerminalNote { terminal, anchor, text, reply } => {
-                let shown = self.visible().0;
-                let view = self.focused_terminal(window)
-                    .filter(|t| t.address == terminal && shown.iter().any(|(_, address)| *address == terminal))
-                    .or_else(|| shown.iter().find(|(_, address)| *address == terminal).and_then(|(slot, _)| self.terms.get(slot)));
+                let view = self.visible_terminal(&terminal, window);
                 let found = view.is_some_and(|term| term.view.update(cx, |view, cx| view.reveal_note(anchor.as_deref(), &text, cx)));
                 let _ = reply.try_send(found);
             }

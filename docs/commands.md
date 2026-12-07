@@ -299,9 +299,12 @@ No arguments.
 
 ## `terminal.paste`
 
-Paste into the focused terminal (copied files as if dropped; an image alone as terminal.paste_image pastes it).
+Paste into a terminal (default: the focused one). Without text, pastes the clipboard (copied files as if dropped; an image alone as terminal.paste_image pastes it).
 
-No arguments.
+| Argument | Required |
+|---|---|
+| `text` | no |
+| `terminal` | no |
 
 ## `terminal.paste_image`
 

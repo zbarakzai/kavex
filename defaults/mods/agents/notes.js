@@ -1,6 +1,6 @@
 import { div, svg } from "gpui-kit";
 import * as ui from "gpui-base";
-import { closeOverlay, notify, openOverlay, revealTerminalNote, theme, window } from "herdr";
+import { closeOverlay, notify, openOverlay, revealTerminalNote, run, theme, window } from "herdr";
 import { button, iconButton, inputFrame, keyHint, kx, look, MONO } from "./look.js";
 import { noteScope, noteSource, terminalScope } from "./notes-scope.js";
 import { listNotes, saveNote } from "./notes-store.js";
@@ -96,6 +96,13 @@ export class TerminalNotes {
     const { text, anchor } = this.p;
     this.close();
     openOverlay({ mod: "agents", kind: "dialog", width: EDIT_WIDTH, props: { notes: "edit", source: this.source, text, anchor } });
+  }
+
+  sendToInput() {
+    const text = `"${this.p.text}" `;
+    const args = this.p.terminal ? { terminal: this.p.terminal, text } : { text };
+    this.close();
+    run("terminal.paste", args);
   }
 
   save(cx) {
@@ -292,7 +299,7 @@ export class TerminalNotes {
   render() {
     const k = look(theme());
     if (this.p.notes === "selection") {
-      // Two icon buttons right under the selected text, on the popup's frame.
+      // Three icon buttons right under the selected text, on the popup's frame.
       const action = (id, name, label, click) => iconButton(k, id, kx(name), { size: 28, label, tooltip: label, onClick: click })
         .border_1().border_color(k.clear).role("button").tab_index(0)
         .focus((el) => el.border_color(k.accent).text_color(k.foreground))
@@ -303,7 +310,8 @@ export class TerminalNotes {
         });
       return ui.h_flex().id("selection-actions").w_full().p(4).gap(2).items_center().justify_center()
         .child(action("add-note", "pencil", "Add note", () => this.edit()))
-        .child(action("copy-selection", "copy", "Copy", (_e, cx) => { this.copy(this.p.text, cx); this.close(); }));
+        .child(action("copy-selection", "copy", "Copy", (_e, cx) => { this.copy(this.p.text, cx); this.close(); }))
+        .child(action("send-to-input", "term", "Send to input", () => this.sendToInput()));
     }
     const edit = this.p.notes === "edit";
     let title = this.scope?.terminalRun || this.showTerminal ? "Terminal notes" : "Session notes";

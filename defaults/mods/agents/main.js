@@ -34,7 +34,7 @@ const BAR = 16;
 const RANK = { failed: 4, blocked: 4, done: 3, working: 2, idle: 1 };
 // "Needs you" and "Failed" are always spelled out; any other state is a dot until it's clicked.
 const LOUD = new Set(["blocked", "failed"]);
-// From here a context is nearly full: its percent turns amber, as its ring does.
+// From here a context is nearly full: its percent turns amber.
 const HIGH = 80;
 // How a clicked status dot opens into its word, and closes again.
 const SAY = { duration: 180, easing: "ease-out" };
@@ -113,11 +113,10 @@ export default class Agents extends View {
     return div().flex_none().text_size(12).text_color(k.muted).child(text);
   }
 
-  // The logo in its context ring, which spins while the agent works. `none` has nothing true to
+  // The logo in its working ring, which spins while the agent works. `none` has nothing true to
   // say, so then the logo is part of the row, as for an agent with no numbers; otherwise it opens
   // the session's dropdown. A sub-agent with no logo of its own gets a "›".
   logo(a, k, working, sub = false) {
-    const context = this.sessions.contextOf(a.address);
     const glyph = sub && !a.program?.icon
       ? h_flex().size(18).flex_none().items_center().justify_center().rounded(9).bg(k.pill).text_size(11).text_color(k.text_secondary).child("›")
       : agentLogo(a.program, 18, k);
@@ -128,7 +127,7 @@ export default class Agents extends View {
         cx.stop_propagation();
         openOverlay({ mod: "agents", kind: "popup", width: 300, height: 200, props: { session: a.address, first: this.sessions.shown(a.address) } });
       }))
-      .child(agentRing(k, glyph, { context: typeof context === "number" ? context : null, working, size: 26 }));
+      .child(agentRing(k, glyph, { working, size: 26 }));
   }
 
   // Needs you and Failed are spelled out. Any other state is a dot; a click opens it into its word

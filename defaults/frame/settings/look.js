@@ -172,20 +172,15 @@ export function agentLogo(program, size, k) {
 // The arc of `percent` (1..100) of a 26 px ring, from 12 o'clock clockwise.
 const arc = (percent) => I(`ring/arc-${Math.max(1, Math.min(100, Math.round(percent)))}`);
 
-// The agent's ring: its length is the context used, it spins while the agent works, and it turns
-// amber from 80%. No context and not working: no ring, the logo stays where it is.
-// opts: { context: number | null, working: boolean, size: 26 }.
-export function agentRing(k, logo, { context = null, working = false, size = 26 } = {}) {
-  const has = typeof context === "number";
-  const high = has && context >= 80;
-  const color = high ? k.agent_ring_arc_high : working ? k.agent_ring_arc_working : k.agent_ring_arc;
+// The agent's working ring: a spinning arc round the logo while the agent works; nothing when
+// idle, done, blocked or failed so the logo stays clean and in place.
+// opts: { working: boolean, size: 26 }.
+export function agentRing(k, logo, { working = false, size = 26 } = {}) {
   const box = div().size(size).flex_none().relative().flex().items_center().justify_center();
-  if (!has && !working) return box.child(logo);
-  const length = has ? context : 22;
+  if (!working) return box.child(logo);
   return box
     .child(svg(I("ring/track")).size(size).absolute().top(0).left(0).text_color(k.agent_ring_track))
-    .when(length > 0, (el) => el.child(svg(arc(length)).size(size).absolute().top(0).left(0).text_color(color)
-      .when(working, (s) => s.spin(1000))))
+    .child(svg(arc(22)).size(size).absolute().top(0).left(0).text_color(k.agent_ring_arc_working).spin(1000))
     .child(logo);
 }
 
