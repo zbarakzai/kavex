@@ -26,6 +26,7 @@ export function dropdown(t, session) {
   }
   const { used, total, percent } = session.context;
   const known = percent !== undefined;
+  const shownPercent = known ? Number(percent.toFixed(2)) : undefined;
   const size = used === null ? "?" : count(used);
   const context = total ? (used === undefined ? `${count(total)} max` : `${size} / ${count(total)}`) : size;
   const figure = () => h_flex().flex_none().gap(5).items_center().font_family(MONO).text_size(12).text_color(k.foreground);
@@ -40,7 +41,7 @@ export function dropdown(t, session) {
     .text_size(13)
     .child(div().font_semibold().text_color(k.foreground).child(session.model))
     .child(v_flex().w_full().gap(6)
-      .child(line("Context", figure().child(context).when(known, (el) => el.child("·").child(`${percent}%`))))
+      .child(line("Context", figure().child(context).when(known, (el) => el.child("·").child(`${shownPercent}%`))))
       .when(known, (el) => el.child(div().w_full().h(6).flex_none().rounded(3).bg(k.pill).overflow_hidden()
         .child(div().h_full().w(`${Math.min(100, percent)}%`).rounded(3).bg(percent >= HIGH ? k.agent_ring_arc_high : k.accent)))))
     .child(line("API cost", figure().child(money(session.cost))))

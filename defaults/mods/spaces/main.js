@@ -403,10 +403,11 @@ export default class Spaces extends View {
       .child(body);
   }
 
-  // The 20 px letter tile: the pill grey, solid for the shown space.
+  // The 20 px letter tile: the pill grey; for the shown space one tone further from the
+  // background (lighter on dark, darker on light) with the letter in the foreground.
   avatar(w, k) {
     return h_flex().size(20).flex_none().items_center().justify_center().rounded(7)
-      .bg(w.active ? k.solid : k.pill).text_color(w.active ? k.solid_foreground : k.text_secondary)
+      .bg(w.active ? k.pill_selected : k.pill).text_color(w.active ? k.foreground : k.text_secondary)
       .text_size(11).font_semibold().child([...w.name][0]?.toUpperCase() ?? "?");
   }
 
@@ -417,7 +418,7 @@ export default class Spaces extends View {
     const dot = status === "blocked" ? k.blocked : status === "working" ? k.foreground : null;
     const button = h_flex().id(id).size(32).flex_none().relative().items_center().justify_center().rounded(10)
       .accessibility_label(name).cursor_pointer()
-      .bg(w.active ? k.solid : k.pill).text_color(w.active ? k.solid_foreground : k.text_secondary)
+      .bg(w.active ? k.pill_selected : k.pill).text_color(w.active ? k.foreground : k.text_secondary)
       .when(!w.active, (el) => el.hover((s) => s.bg(k.hover_strong).text_color(k.foreground)))
       .on_click(() => run("space.select", { id: w.id }))
       .on_mouse_down("right", () => this.menu(w))

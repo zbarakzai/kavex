@@ -89,6 +89,29 @@ test("upgrading the released Antigravity bridge refreshes only its still referen
   expect(readFileSync(bridge, "utf8")).toContain("KAVEX_RECOVERY_ANTIGRAVITY_V1");
 });
 
+test("upgrading a released Windows quoted title command migrates it to an unquoted cmd path", async () => {
+  const fixture = installation('{"title":{"command":"echo original","future":42},"model":"custom"}');
+  const legacyLauncher = `${fixture.home}/.kavex/antigravity/title.cmd`;
+  const legacyCommand = `"${legacyLauncher}" --kavex-antigravity`;
+  writeFileSync(fixture.path, JSON.stringify({ model: "custom", title: { type: "command", command: legacyCommand, future: 42 } }, null, 2) + "\n");
+  const bridge = fixture.home + "/.kavex/antigravity/title.cjs";
+  mkdirSync(dirname(bridge), { recursive: true });
+  writeFileSync(bridge, "// released version 3 payload");
+  fixture.writes.length = 0;
+  fixture.runs.length = 0;
+  const winMachine = { ...fixture.machine, windows: true };
+  expect(await antigravity.install(fixture.files, winMachine, { previousSetup: 3 })).toBe(true);
+  expect(fixture.runs).toEqual([]);
+  expect(fixture.writes).toContain(bridge);
+  expect(fixture.writes).toContain(fixture.path);
+  const migrated = JSON.parse(readFileSync(fixture.path, "utf8"));
+  expect(migrated).toMatchObject({ model: "custom", title: { type: "command", future: 42 } });
+  expect(migrated.title.command).not.toContain('"');
+  expect(migrated.title.command).toEndWith(" --kavex-antigravity");
+  expect(migrated.title.command).toContain("\\.kavex\\antigravity\\title.cmd");
+  expect(readFileSync(bridge, "utf8")).toContain("KAVEX_RECOVERY_ANTIGRAVITY_V1");
+});
+
 test("unreadable or disabled title settings are left untouched, and the row says why", async () => {
   const why: [string, RegExp][] = [
     ["{broken", /can't read/], ["null", /can't read/], ["[]", /can't read/],
@@ -126,6 +149,7 @@ test("the live payload keeps only documented numbers and never invents cached or
     session: "11111111-2222-4333-8444-555555555555", terminal: "t1", model: "Gemini Model",
     percent: 14.24, total: 1048576, input: 88244, output: 61074, cost: 0.4213, estimated: true,
   });
+  expect(liveReport(state({ context_window: { ...state().context_window, used_percentage: 41.36457443237305 } }), "t1")?.percent).toBe(41.36);
   expect(liveReport(state({ context_window: { current_usage: null, total_input_tokens: 0, total_output_tokens: 0, used_percentage: 0 } }), "t1")).toMatchObject({
     input: undefined, output: undefined, percent: undefined, cost: undefined,
   });
@@ -214,6 +238,53 @@ test.skipIf(!Bun.which("node"))("the configured command works through the real p
   const result = callback(fixture, state(), "t3", true);
   expect(result.stdout.trim()).toBe("User title");
   expect(result.labels.slice(0, 2)).toEqual(["label", "t3"]);
+});
+
+test.skipIf(process.platform !== "win32" || !Bun.which("node"))("Windows title.command runs when invoked as cmd /c <arg> like Go os/exec, including spaces and cmd metacharacters", async () => {
+  const fixture = installation('{"title":{"command":"echo Go cmd title"}}', true, Bun.which("node")!);
+  const trickyHome = join(fixture.home, "a b & (c) 'd' ,e;f=g ^h");
+  mkdirSync(join(trickyHome, ".gemini", "antigravity-cli"), { recursive: true });
+  const trickyPath = join(trickyHome, ".gemini", "antigravity-cli", "settings.json");
+  writeFileSync(trickyPath, '{"title":{"command":"echo Go cmd title"}}');
+  const files = { ...fixture.files, home: trickyHome };
+  expect(await antigravity.install(files, fixture.machine)).toBe(true);
+  const command = JSON.parse(readFileSync(trickyPath, "utf8")).title.command;
+  expect(command).not.toContain('"');
+  // Reproduces Go exec.Command("cmd", "/c", command), which escapes any double quotes as \" on Windows.
+  const trace = join(trickyHome, "hc.json");
+  const preload = join(trickyHome, "hc-fixture.cjs");
+  writeFileSync(preload, `const cp = require('node:child_process'); const real = cp.spawnSync;
+cp.spawnSync = (program, args, options) => {
+  if (args?.[0] === 'label') { require('node:fs').writeFileSync(${JSON.stringify(trace)}, JSON.stringify({ args, timeout: options?.timeout })); return { status: 0 }; }
+  return real(program, args, options);
+};`);
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: trickyHome, USERPROFILE: trickyHome, HC_TERMINAL_ID: "t7", NODE_OPTIONS: "--require " + JSON.stringify(preload) };
+  const reply = spawnSync("cmd.exe", ["/c", command], { env, input: JSON.stringify(state()), encoding: "utf8", windowsHide: true });
+  expect(reply.status).toBe(0);
+  expect(reply.stderr).toBe("");
+  expect(reply.stdout.trim()).toBe("Go cmd title");
+  const recorded = JSON.parse(readFileSync(trace, "utf8"));
+  expect(recorded.args.slice(0, 2)).toEqual(["label", "t7"]);
+  expect(recorded.timeout).toBeGreaterThanOrEqual(3000);
+});
+
+test("the bridge gives hc label the remaining time budget when the title command finishes quickly", async () => {
+  const fixture = installation();
+  expect(await antigravity.install(fixture.files, fixture.machine)).toBe(true);
+  const trace = join(fixture.home, "hc-timeout.json");
+  const preload = join(fixture.home, "hc-timeout-preload.cjs");
+  writeFileSync(preload, `const cp = require('node:child_process'); const real = cp.spawnSync;
+cp.spawnSync = (program, args, options) => {
+  if (args?.[0] === 'label') { require('node:fs').writeFileSync(${JSON.stringify(trace)}, JSON.stringify({ timeout: options?.timeout })); return { status: 0 }; }
+  return real(program, args, options);
+};`);
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: fixture.home, USERPROFILE: fixture.home, HC_TERMINAL_ID: "t5" };
+  const script = fixture.home + "/.kavex/antigravity/title.cjs";
+  const reply = spawnSync(Bun.which("node") ?? process.execPath, ["--require", preload, script], { env, input: JSON.stringify(state()), encoding: "utf8", windowsHide: true });
+  expect(reply.status).toBe(0);
+  const recorded = JSON.parse(readFileSync(trace, "utf8"));
+  expect(recorded.timeout).toBeGreaterThanOrEqual(3000);
+  expect(recorded.timeout).toBeLessThanOrEqual(4500);
 });
 
 test("a callback before the next conversation exists clears the previous session label", async () => {

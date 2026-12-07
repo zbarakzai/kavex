@@ -1572,10 +1572,30 @@ pub fn apply_theme(cx: &mut App) {
             colors.selection = colors.primary.alpha(SELECTION_ALPHA);
             let theme = gpui_base::Theme::global_mut(cx);
             theme.appearance = if crate::settings::get().dark { gpui_base::ThemeAppearance::Dark } else { gpui_base::ThemeAppearance::Light };
+            theme.scrollbar = scrollbar_theme(&colors, theme.scrollbar.mode());
             theme.tokens.colors = colors;
         }
         Err(e) => tracing::error!("theme did not map onto mod tokens: {e}"),
     }
+}
+
+/// Every mod scrollbar: a slim pill that sits clear of the edge, faint at rest, widening
+/// under the pointer and taking the accent while dragged. gpui-base's own default is a
+/// square-cornered grey block, and since Kavex draws it itself it looks the same on every OS.
+fn scrollbar_theme(colors: &gpui_base::ColorTokens, mode: gpui_base::ScrollbarMode) -> gpui_base::ScrollbarTheme {
+    use std::time::Duration;
+    // Wider than any thumb: the pill's radius is clamped to half its width, so it stays round.
+    const PILL: f32 = 99.;
+    let ink = colors.foreground;
+    let styles = gpui_base::ScrollbarStyles::default()
+        .thumb(|s| s.width(4.).inset(4.).radius(PILL).min_length(32.).bg(ink.alpha(0.16)))
+        .thumb_hover(|s| s.width(7.).inset(4.).radius(PILL).min_length(32.).bg(ink.alpha(0.34)))
+        .thumb_active(|s| s.width(7.).inset(4.).radius(PILL).min_length(32.).bg(colors.primary.alpha(0.9)));
+    let motion = gpui_base::ScrollbarMotion::default()
+        .with_enter(Duration::from_millis(120))
+        .with_exit(Duration::from_millis(240))
+        .with_expand(Duration::from_millis(140));
+    gpui_base::ScrollbarTheme::new().with_mode(mode).with_styles(styles).with_motion(motion)
 }
 
 fn capabilities() -> Capabilities {

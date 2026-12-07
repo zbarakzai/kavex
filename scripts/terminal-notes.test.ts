@@ -13,6 +13,7 @@ const shell = { address: "t7", created_ms: 100, program: { key: "shell" } };
 let currentTerminal: typeof shell & { labels?: Record<string, string>; foreground?: { pid: number } } = shell;
 let clipboard = "";
 let dismissed: string[] = [];
+let ran: unknown[][] = [];
 let jobs: Promise<unknown>[] = [];
 let noteScrolls: number[] = [];
 let interfere: (() => void) | null = null;
@@ -27,7 +28,7 @@ mock.module("herdr", () => ({
   layouts: () => [],
   keys: () => [],
   props: () => currentProps,
-  run: () => { throw new Error("The palette should open the Notes mod directly."); },
+  run: (name: string, args?: unknown) => ran.push([name, args]),
   shared: (key: string) => sharedValues[key] ?? null,
   setShared: (key: string, value: unknown) => { sharedValues[key] = value; },
   focused: () => currentFocus,
@@ -134,6 +135,7 @@ beforeEach(() => {
   clipboard = "";
   currentTerminal = shell;
   dismissed = [];
+  ran = [];
   jobs = [];
   interfere = null;
   platform = "linux";
@@ -345,15 +347,31 @@ test("Claude notes use the session record of the foreground process", async () =
   expect(await noteScope({ ...claude, foreground: { pid: 102 } })).toEqual({ machine: null, terminalRun: "t7:100" });
 });
 
-test("the selection buttons copy the captured text or open an editor for it", () => {
+test("the selection buttons copy, open an editor, or send quoted text to the terminal input", () => {
   const panel = new TerminalNotes({ notes: "selection", terminal: "t7", overlay: "o1", text: quote.text, anchor: quote.anchor }, cx);
-  button(panel.render(cx).node, "Copy")!.click!({}, cx);
+  const rendered = panel.render(cx).node as Element;
+  expect(rendered.children.map((child) => child.id)).toEqual(["add-note", "copy-selection", "send-to-input"]);
+  button(rendered, "Copy")!.click!({}, cx);
   expect(clipboard).toBe(quote.text);
   expect(dismissed).toEqual(["o1"]);
 
   const another = new TerminalNotes({ notes: "selection", terminal: "t7", overlay: "o2", text: quote.text, anchor: quote.anchor }, cx);
   button(another.render(cx).node, "Add note")!.click!({}, cx);
   expect(opened[0]).toMatchObject({ mod: "agents", kind: "dialog", props: { notes: "edit", text: quote.text, anchor: quote.anchor } });
+
+  clipboard = "keep existing clipboard";
+  const quotedText = 'echo "hi"\nsecond line';
+  const sendPanel = new TerminalNotes({ notes: "selection", terminal: "t7", overlay: "o3", text: quotedText, anchor: quote.anchor }, cx);
+  button(sendPanel.render(cx).node, "Send to input")!.click!({}, cx);
+  expect(ran).toEqual([["terminal.paste", { terminal: "t7", text: `"${quotedText}" ` }]]);
+  expect(clipboard).toBe("keep existing clipboard");
+  expect(dismissed).toEqual(["o1", "o2", "o3"]);
+
+  ran = [];
+  const keyPanel = new TerminalNotes({ notes: "selection", terminal: "vps/t9", overlay: "o4", text: "--decorate v0.9.3", anchor: quote.anchor }, cx);
+  button(keyPanel.render(cx).node, "Send to input")!.keyDown!({ key: "enter" }, cx);
+  expect(ran).toEqual([["terminal.paste", { terminal: "vps/t9", text: '"--decorate v0.9.3" ' }]]);
+  expect(dismissed.at(-1)).toBe("o4");
 });
 
 test("the note editor saves a quoted selection without requiring a comment", async () => {
@@ -372,6 +390,7 @@ test("%note in the command palette opens the session notes", () => {
   palette.query = "%note";
   palette.go(palette.rows()[0]?.e);
   expect(opened[0]).toMatchObject({ mod: "agents", kind: "dialog", props: { notes: "browse", terminal: "vps/t9" } });
+  expect(ran).toEqual([]);
   expect(dismissed).toEqual(["palette"]);
 });
 

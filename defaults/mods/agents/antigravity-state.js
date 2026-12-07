@@ -9,7 +9,7 @@ export function sessionReport(value, terminal) {
   return {
     session: value.session, terminal,
     model: model || "Antigravity",
-    percent: Number.isFinite(value.percent) && value.percent >= 0 && value.percent <= 100 ? value.percent : undefined,
+    percent: Number.isFinite(value.percent) && value.percent >= 0 && value.percent <= 100 ? Math.round(value.percent * 100) / 100 : undefined,
     total: tokens(value.total) > 0 ? value.total : undefined,
     input: tokens(value.input), output: tokens(value.output),
     cost: Number.isFinite(value.cost) && value.cost >= 0 ? value.cost : undefined,

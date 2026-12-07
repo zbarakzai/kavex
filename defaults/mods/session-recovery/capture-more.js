@@ -53,6 +53,7 @@ function jsonFile(path) {
 }
 
 const shellQuoted = path => "'" + path.replaceAll("'", "'\\''") + "'";
+const cmdPath = path => path.replaceAll('/', '\\').replace(/[\^ &()<>|,;=+`]/g, '^$&');
 
 function homeSpellings(home) {
   const full = resolve(home);
@@ -248,7 +249,7 @@ function agyPlan(args, { cwd, home, version }) {
   const folder = join(home, '.kavex', 'antigravity');
   const configured = homeSpellings(home).some(spelling => {
     const launcher = spelling + '/.kavex/antigravity/' + launcherName;
-    const command = windows ? '"' + launcher + '"' : 'sh ' + shellQuoted(launcher);
+    const command = windows ? cmdPath(launcher) : 'sh ' + shellQuoted(launcher);
     return settings.title?.command === command + ' --kavex-antigravity';
   });
   if (settings.title?.type !== 'command' || !configured || !fileText(join(folder, launcherName))) {

@@ -64,7 +64,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("terminal.peek", &[req("terminal")], "Peek at a running terminal over the tab, with keep-as-tab and close controls."),
     cmd("terminal.show", &[opt("terminal"), opt("pane")], "Show a terminal in a pane for now, in place of its own (no terminal: back)."),
     cmd("terminal.copy", &[], "Copy the focused terminal's selection."),
-    cmd("terminal.paste", &[], "Paste into the focused terminal (copied files as if dropped; an image alone as terminal.paste_image pastes it)."),
+    cmd("terminal.paste", &[opt("text"), opt("terminal")], "Paste into a terminal (default: the focused one). Without text, pastes the clipboard (copied files as if dropped; an image alone as terminal.paste_image pastes it)."),
     cmd("terminal.paste_image", &[], "Ctrl+V: the clipboard's image as a file on the focused terminal's machine, when that's another one; on Windows, paste clipboard text; otherwise Ctrl+V goes to the terminal."),
     cmd("agent.focus", &[req("terminal")], "Show an agent (sub-agents too)."),
     cmd("agent.next", &[], "Show the next agent, in the order the agents list shows them."),
@@ -203,5 +203,9 @@ mod tests {
         assert_eq!(missing(move_, &json!({ "id": "sp1", "index": 1 })), None);
         // Names are optional: none is Kavex's automatic one.
         assert_eq!(missing(find("space.new").unwrap(), &json!({})), None);
+        let paste = find("terminal.paste").unwrap();
+        assert_eq!(missing(paste, &json!({})), None);
+        assert!(validate_args(paste, &json!({ "text": "\"hi\" ", "terminal": "t7" })).is_ok());
+        assert_eq!(shorthand(paste, "\"hi\" "), json!({ "text": "\"hi\" " }));
     }
 }

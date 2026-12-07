@@ -46,8 +46,9 @@ try {
 } catch {}
 
 // The original command, saved ready for this system's shell, still gets the unmodified input, in
-// the same working directory. agy stops a title command after five seconds; the label below needs
-// well under one of them.
+// the same working directory. agy stops a title command after five seconds; whatever budget is
+// left after the title runs goes to hc label, which can take >1 s cold or under load on Windows.
+const started = Date.now();
 try {
   const command = readFileSync(join(__dirname, "title-original.txt"), "utf8");
   if (command.trim()) {
@@ -65,10 +66,11 @@ try {
   if (!report) process.exit(0);
   // An empty conversation reports only its identity marker, clearing the previous numbers.
   const label = "antigravity:" + JSON.stringify(report);
+  const timeout = Math.max(750, 4500 - (Date.now() - started));
   // From Kavex's own folder, not the project: Windows looks for a bare name in the current folder
   // before PATH, unless NoDefaultCurrentDirectoryInExePath is set.
   for (const program of hcPrograms(places, process.platform === "win32", homedir(), process.env.LOCALAPPDATA)) {
-    const child = spawnSync(program, ["label", terminal, "kavex.session=" + label], { cwd: __dirname, windowsHide: true, timeout: 750, stdio: "ignore" });
+    const child = spawnSync(program, ["label", terminal, "kavex.session=" + label], { cwd: __dirname, windowsHide: true, timeout, stdio: "ignore" });
     if (child.error?.code !== "ENOENT") break;
   }
 } catch {}

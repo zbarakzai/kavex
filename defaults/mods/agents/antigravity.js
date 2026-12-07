@@ -33,7 +33,7 @@ const wrappable = (title) => title === undefined || title === true
 
 export const antigravity = {
   // Goes up when what `install` puts on a machine changes.
-  setup: 3,
+  setup: 4,
 
   // True once set up, or what the row says when it can't be.
   async install({ home, read, write, keep }, machine, { previousSetup } = {}) {
@@ -46,8 +46,15 @@ export const antigravity = {
     const folder = `${home}/.kavex/antigravity`;
     const launcher = `${folder}/${launch.file}`;
     if (previousSetup !== undefined) {
-      if (!launch.unsafe(folder) && wrappable(title) && title?.command === launch.command(launcher)) {
+      const current = launch.command(launcher);
+      const legacy = launch.legacyCommands?.(launcher) ?? [];
+      if (!launch.unsafe(folder) && wrappable(title) && (title?.command === current || legacy.includes(title?.command))) {
         await keep(`${folder}/title.cjs`, BRIDGE);
+        if (title?.command !== current) {
+          const edited = { ...settings, title: { ...(isObject(title) ? title : {}), type: "command", command: current } };
+          const text = `${JSON.stringify(edited, null, 2)}\n`;
+          if (text !== before) await write(path, text, before);
+        }
       }
       return true;
     }

@@ -138,8 +138,10 @@ to refresh the helper for future launches.
 
 ## Terminal notes
 
-Drag to select output for the Add note (pencil) or Copy (clipboard) outline icons;
-hover an icon for its label. Shift is not required, even inside
+Drag to select output for the Add note (pencil), Copy (clipboard), or Send to input
+(terminal) outline icons; hover an icon for its label. Send to input pastes the exact
+selection wrapped in double quotes with a trailing space into that terminal's input box
+without touching the clipboard. Shift is not required, even inside
 mouse-tracking programs. Plain clicks still reach the program; Alt-drag sends
 a drag to it. Save with Cmd+Enter on macOS or Ctrl+Enter elsewhere. Notes appears
 first among the sidebar footer's buttons when the visible session has saved

@@ -170,8 +170,10 @@ on this screen in `shared("spaces.recent")`.
   agent session there. Splits and mod panes stay. An exited or killed terminal
   is closed, not restarted.
   Focus, zoom, recent spaces, settled tabs and seen attention stay on this screen.
-- **Terminal notes:** Drag to select text and release the mouse for the **Add note** (pencil)
-  and **Copy** (clipboard) outline icons. Hover an icon for its label.
+- **Terminal notes:** Drag to select text and release the mouse for the **Add note** (pencil),
+  **Copy** (clipboard), and **Send to input** (terminal) outline icons. Hover an icon for its label.
+  **Send to input** pastes the exact selected text wrapped in double quotes with a trailing space
+  into that terminal's input box, clears the selection, focuses it, and leaves the clipboard unchanged.
   Selection works inside agents that track the mouse; Shift is not required. Plain clicks still
   go to the program. Hold Alt when a mouse-tracking program should handle a drag itself.
   **Notes**, the first button in the sidebar footer, opens the visible session's saved notes;
@@ -224,8 +226,8 @@ on this screen in `shared("spaces.recent")`.
   A space row shows an amber dot when one of its agents needs you, else a spinner while one works.
 - **Session context**: a Claude Code, Codex, Pi or Antigravity row in the agents list, and such a sub-agent's, on
   any machine, shows how full its session's context is as a small percent between the name and the
-  time, amber from 80%, and its logo sits in a ring whose arc is that percent (amber from 80%; it
-  spins while the agent works; no ring without a percent). Its tab in the right-hand Tabs panel shows the same, the fullest agent if the
+  time, amber from 80%. An agent's logo shows a spinning ring only while the agent is actively
+  working (no ring when idle, done, needs you, or failed). Its tab in the right-hand Tabs panel shows the same context percent, the fullest agent if the
   tab has several, read from `shared("agents.contexts")`, `{ address: percent or "–" }`, which the
   agents list keeps. Clicking its logo opens a dropdown that follows the session: the model running
   now, a context bar with tokens used, the total and the percent, the API cost, and input, output and
@@ -978,9 +980,11 @@ The main ones:
   starting directory for tabs and right/down splits, with or without `argv`), `terminal.kill {terminal}`,
   `terminal.keep {terminal, place?}`, `terminal.park {terminal}`,
   `terminal.peek {terminal}` (peek over the tab, with keep-as-tab and close),
-  `terminal.show {terminal?, pane?}`, `terminal.copy`, `terminal.paste` (copied
-  files, such as Finder's or a clipboard manager's image, as if dropped; an image
-  alone as `terminal.paste_image` pastes it), `terminal.paste_image` (Ctrl+V: an
+  `terminal.show {terminal?, pane?}`, `terminal.copy`, `terminal.paste {text?, terminal?}`
+  (targets `terminal` if given and visible, else the focused terminal; with `text`, pastes that
+  string directly without touching the clipboard, clears the selection, and focuses the terminal;
+  without `text`, pastes the clipboard — copied files, such as Finder's or a clipboard manager's
+  image, as if dropped; an image alone as `terminal.paste_image` pastes it), `terminal.paste_image` (Ctrl+V: an
   image, into a terminal on another machine: copied there, its path pasted; on
   Windows, clipboard text is pasted; otherwise Ctrl+V goes to the program, which
   reads the clipboard itself). TIFF and BMP clipboard

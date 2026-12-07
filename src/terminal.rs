@@ -625,11 +625,24 @@ impl TerminalView {
         if let Some(paths) = copied_files(&item) {
             self.dropped(paths, cx);
         } else if let Some(text) = item.text() {
-            let bytes = self.grid.borrow().vt.paste_bytes(&text);
-            self.send(&bytes);
+            self.paste_text(&text, cx);
         } else if item.entries().iter().any(|e| matches!(e, ClipboardEntry::Image(_))) {
             self.paste_image(cx);
         }
+    }
+
+    /// Pastes `text` into the terminal (bracketed when the program asked for it)
+    /// without touching the clipboard, clearing any active selection.
+    pub fn paste_text(&mut self, text: &str, cx: &mut Context<Self>) {
+        let bytes = prepare_paste_bytes(&mut self.grid.borrow_mut().vt, text);
+        if bytes.is_empty() {
+            return;
+        }
+        if std::mem::take(&mut self.selection_popup) {
+            cx.emit(TerminalEvent::SelectionDismissed);
+        }
+        self.send(&bytes);
+        cx.notify();
     }
 
     /// Ctrl+V: a remote image, clipboard text on Windows, or the key itself.
@@ -1097,6 +1110,14 @@ fn is_icon(text: &str) -> bool {
     }
     let mut chars = text.chars();
     matches!((chars.next(), chars.next()), (Some(c), None) if matches!(c as u32, 0xE000..=0xF8FF | 0xF0000..=0x10FFFD))
+}
+
+fn prepare_paste_bytes(vt: &mut vt::Vt, text: &str) -> Vec<u8> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    vt.clear_selection();
+    vt.paste_bytes(text)
 }
 
 fn paste_image_fallback(vt: &mut vt::Vt, text: Option<&str>) -> Option<Vec<u8>> {
@@ -2172,6 +2193,27 @@ mod tests {
             is_held: false,
             prefer_character_input: false,
         }
+    }
+
+    #[test]
+    fn paste_text_clears_selection_and_respects_bracketed_paste() {
+        use crate::vt::Select;
+        let mut vt = Vt::new(30, 3);
+        vt.write(b"hello world\r\nsecond line");
+        vt.select(Select::Press, 0, 0, 1.0, 5.0, 10.0, 60.0);
+        vt.select(Select::Drag, 4, 0, 46.0, 5.0, 10.0, 60.0);
+        vt.select(Select::Release, 4, 0, 46.0, 5.0, 10.0, 60.0);
+        assert_eq!(vt.selection_text().as_deref(), Some("hello"));
+        assert!(super::prepare_paste_bytes(&mut vt, "").is_empty());
+        assert_eq!(vt.selection_text().as_deref(), Some("hello"), "empty paste leaves selection alone");
+
+        vt.write(b"\x1b[?2004h");
+        let bytes = super::prepare_paste_bytes(&mut vt, "\"hello\n\"world\"\" ");
+        assert_eq!(vt.selection_text(), None);
+        assert_eq!(bytes, b"\x1b[200~\"hello\n\"world\"\" \x1b[201~");
+
+        vt.write(b"\x1b[?2004l");
+        assert_eq!(super::prepare_paste_bytes(&mut vt, "\"hello\" "), b"\"hello\" ");
     }
 
     #[test]
