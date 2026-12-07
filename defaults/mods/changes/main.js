@@ -26,7 +26,7 @@ const STRIPES = 140;
 const FILE_CARD = 34, FILE_SPACE = 8, FILE_ROW = FILE_CARD + 2 * FILE_SPACE, FILE_BUTTON = 24, FILE_GAP = 8, FILE_END = 6;
 const GAP_ROW = 26, NOTE_ROW = 32, SHUT_ROW = 36, COMMENT_TOP = 53, COMMENT_LINE = 18, TREE_ROW = 28, TREE_WIDTH = 230;
 // The hunk buttons stay clear of the scrollbar, which takes presses along that edge.
-const SPLITS_AT = 400, TREE_MIN = 140, TREE_STATS_AT = 190, HUNK_BUTTON = 66, HUNK_BUTTONS = 2 * HUNK_BUTTON + 4, HUNK_MARGIN = 16, PANEL_WIDTH = 680;
+const SPLITS_AT = 400, TREE_MIN = 140, TREE_STATS_AT = 190, FILE_NAV_LABELS_AT = 600, FILE_COUNTER_AT = 340, HUNK_BUTTON = 66, HUNK_BUTTONS = 2 * HUNK_BUTTON + 4, HUNK_MARGIN = 16, PANEL_WIDTH = 680;
 // Codex's tree moves on a spring of 0.5 s and 0.1 bounce: this is that spring as a period and a damping.
 const TREE_SPRING = { response: 370, damping: 0.9 }, TREE_SNAP = { response: 0 }, TREE_SETTLE = 650, TIP_DELAY = 300;
 const JUMP_WIDTH = 380, JUMP_ROW = 30, JUMP_ROWS = 10, UI_CHAR = 7;
@@ -1206,23 +1206,34 @@ export default class Changes extends View {
       .child(div().min_w(0).truncate().child(row.text));
   }
 
-  fileLabel(file, t) {
+  statsWidth(file) {
+    return (commas(file.add).length + commas(file.del).length + 2) * UI_CHAR + 14;
+  }
+
+  fileLabelRoom(file, reserved) {
+    return Math.max(0, this.diffWidth() - this.statsWidth(file) - reserved);
+  }
+
+  fileLabel(file, t, { maxWidth = Infinity } = {}) {
     const parts = file.path.split("/"), name = parts.pop();
-    return h_flex().min_w(0).gap(8).items_center()
+    const folder = parts.length ? `${parts.join(" / ")} /` : "";
+    const folderRoom = Math.floor((maxWidth - 24 - name.length * UI_CHAR - 8) / UI_CHAR);
+    const shownFolder = folder && folderRoom >= 6 ? middle(folder, folderRoom) : "";
+    return h_flex().id("changes-file-label").min_w(0).flex_shrink(1).overflow_hidden().gap(8).items_center()
       .child(fileIcon(file.path, t))
-      .when(parts.length > 0, (el) => el.child(div().min_w(0).truncate().text_color(t.muted).child(`${parts.join(" / ")} /`)))
-      .child(div().flex_none().max_w_full().truncate().font_medium().when(file.isDeleted, (el) => el.line_through()).child(name));
+      .when(Boolean(shownFolder), (el) => el.child(div().min_w(0).flex_shrink(1).truncate().text_color(t.muted).child(shownFolder)))
+      .child(div().min_w(0).flex_shrink(1).truncate().font_medium().when(file.isDeleted, (el) => el.line_through()).child(name));
   }
 
   stats(file, t, size = 11.5) {
     return h_flex().flex_none().gap(6).font_family(MONO).text_size(size)
-      .child(div().text_color(t.added).child(`+${commas(file.add)}`))
-      .child(div().text_color(t.removed).child(`${minus}${commas(file.del)}`));
+      .child(div().whitespace_nowrap().text_color(t.added).child(`+${commas(file.add)}`))
+      .child(div().whitespace_nowrap().text_color(t.removed).child(`${minus}${commas(file.del)}`));
   }
 
   counter(file, t) {
     const at = this.fileIndex.get(file.path) ?? this.files.indexOf(file);
-    return div().flex_none().font_family(MONO).text_size(11).text_color(t.muted).child(`${at + 1} / ${this.files.length}`);
+    return div().flex_none().whitespace_nowrap().font_family(MONO).text_size(11).text_color(t.muted).child(`${at + 1} / ${this.files.length}`);
   }
 
   commentRow(row, t) {
@@ -1239,13 +1250,16 @@ export default class Changes extends View {
   fileRow(row, t) {
     const file = row.file, buttons = this.fileButtons(file), more = buttons.find((b) => b.name === "more");
     const steps = buttons.filter((b) => b !== more).reverse();
+    const showCounter = this.diffWidth() >= FILE_COUNTER_AT;
+    const actionsWidth = steps.length * (FILE_BUTTON + FILE_GAP) + (more ? FILE_BUTTON : 0);
+    const labelRoom = this.fileLabelRoom(file, actionsWidth + (showCounter ? 68 : 0) + 42);
     const step = (name) => h_flex().size(FILE_BUTTON).flex_none().items_center().justify_center().rounded(8).text_color(t.text_secondary).child(icon(name, 16));
     return div().w_full().h_full().pt(row.first ? 0 : FILE_SPACE).pb(FILE_SPACE).child(
       h_flex().id("file").relative().w_full().h(FILE_CARD).pl(12).pr(FILE_END).gap(8).items_center().rounded(10).bg(t.card).hover((s) => s.bg(t.pill))
-        .child(this.fileLabel(file, t))
-        .child(this.stats(file, t))
-        .child(div().flex_1())
-        .child(this.counter(file, t))
+        .child(h_flex().flex_1().min_w(0).overflow_hidden().gap(8).items_center()
+          .child(this.fileLabel(file, t, { maxWidth: labelRoom }))
+          .child(this.stats(file, t)))
+        .when(showCounter, (el) => el.child(this.counter(file, t)))
         .child(h_flex().flex_none().gap(FILE_GAP).children(steps.map((b) => step(b.name))).when(Boolean(more), (el) => el.child(div().size(FILE_BUTTON).flex_none())))
         .when(Boolean(more), (el) => el.child(div().id("options").absolute().inset_0().opacity(0).hover((s) => s.opacity(1))
           .child(step("more").absolute().right(FILE_END).top((FILE_CARD - FILE_BUTTON) / 2)))));
@@ -1467,15 +1481,25 @@ export default class Changes extends View {
 
   // A large diff's one file at a time, above it.
   fileHeader(file, t) {
+    const compact = this.diffWidth() < FILE_NAV_LABELS_AT;
+    const showCounter = this.diffWidth() >= FILE_COUNTER_AT;
+    const labelRoom = this.fileLabelRoom(file, (compact ? 98 : 230) + (showCounter ? 68 : 0) + 48);
     const trigger = iconButton(t, "changes-file-more", iconPath("more"), { size: 26, active: this.menu === "file", label: "File options" });
+    const stepButton = (id, label, glyph, delta) => compact
+      ? this.tip(id, label, h_flex().id(id).size(26).flex_none().items_center().justify_center().rounded(13)
+          .bg(t.pill).text_color(t.foreground).cursor_pointer().hover((s) => s.bg(t.hover_strong))
+          .accessibility_label(label).on_click((_e, cx) => this.stepFile(delta, cx))
+          .child(icon(glyph, 12)), t)
+      : button(t, id, label, "secondary", { small: true, onClick: (_e, cx) => this.stepFile(delta, cx) });
     return h_flex().h(38).flex_none().mb(8).pl(14).pr(6).gap(8).items_center().rounded(12).bg(t.card)
-      .child(this.fileLabel(file, t))
-      .child(this.stats(file, t))
-      .child(div().flex_1())
-      .child(this.counter(file, t))
+      .child(h_flex().id("changes-file-lead").flex_1().min_w(0).overflow_hidden().gap(8).items_center()
+        .child(this.fileLabel(file, t, { maxWidth: labelRoom }))
+        .child(this.stats(file, t)))
+      .when(showCounter, (el) => el.child(this.counter(file, t)))
       .child(this.tip("changes-file-more", "File options", this.popover("file", "top_right", trigger, () => this.fileMenu(file, t)), t))
-      .child(button(t, "changes-prev", "Previous file", "secondary", { small: true, onClick: (_e, cx) => this.stepFile(-1, cx) }))
-      .child(button(t, "changes-next", "Next file", "secondary", { small: true, onClick: (_e, cx) => this.stepFile(1, cx) }));
+      .child(h_flex().flex_none().gap(compact ? 4 : 6).items_center()
+        .child(stepButton("changes-prev", "Previous file", "chevron-left", -1))
+        .child(stepButton("changes-next", "Next file", "chevron-right", 1)));
   }
 
   fileMenu(file, t) {
