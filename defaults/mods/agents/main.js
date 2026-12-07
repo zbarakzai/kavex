@@ -6,7 +6,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, focused, spaces, machines, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, layout } from "herdr";
-import { look, duration, sectionLabel, agentLogo, agentRing, statusPill, iconButton, menuItem, menuCaption, menuSeparator, kx, MONO } from "./look.js";
+import { look, duration, sectionLabel, agentLogo, agentRing, spinner, statusPill, iconButton, menuItem, menuCaption, menuSeparator, kx, MONO } from "./look.js";
 import { tooltip, railTooltip } from "./tooltip.js";
 import { fitRow } from "./fit.js";
 import { dropdown } from "./dropdown.js";
@@ -34,6 +34,10 @@ const BAR = 16;
 const RANK = { failed: 4, blocked: 4, done: 3, working: 2, idle: 1 };
 // "Needs you" and "Failed" are always spelled out; any other state is a dot until it's clicked.
 const LOUD = new Set(["blocked", "failed"]);
+// The rail's agent: a 26 px coin in a 32 px slot, whose ring (the orbit) clears the coin by 2 px.
+const RAIL_SLOT = 32, RAIL_COIN = 26, RAIL_GLYPH = 16;
+const RAIL_ICONS = "mods/workspace-chrome/icons";
+const RAIL_TRACK = `${RAIL_ICONS}/ring/track.svg`, RAIL_TERMINAL = `${RAIL_ICONS}/terminal.svg`;
 // From here a context is nearly full: its percent turns amber.
 const HIGH = 80;
 // How a clicked status dot opens into its word, and closes again.
@@ -442,23 +446,30 @@ export default class Agents extends View {
         .child(this.status(k, t.address, status)));
   }
 
-  // The rail's agent: its logo, a spinner round it while it works, a dot at its corner when it
-  // needs you or failed.
+  // The rail's agent: a round coin with its logo, every one the same size. Around it, an orbit
+  // 2 px out says how it is: a quiet full ring for the shown agent, the working spinner while it
+  // works. The shown one's coin steps a tone off the rail, as
+  // the shown space's tile does, never the solid white or black. A dot at the corner when it needs
+  // you or failed.
   railAgent(a, k, words) {
     const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
     const name = a.program?.name || a.tab_name || "Agent";
     const label = [...new Set([name, a.space_name, machine].filter(Boolean))].join(" · ");
-    const status = failed(a, words);
-    const iconSize = 16;
-    const glyph = a.program?.icon && !a.program.tint
-      ? image(a.program.icon).size(iconSize).flex_none()
-      : agentLogo(a.program, iconSize, k);
-    const button = h_flex().id(`ag-${a.address}`).size(32).flex_none().relative().items_center().justify_center().rounded(10)
+    const status = failed(a, words), working = status === "working", on = Boolean(a.focused);
+    const p = a.program;
+    const glyph = !p?.icon ? svg(RAIL_TERMINAL).size(RAIL_GLYPH).flex_none().text_color(on ? k.foreground : k.text_secondary)
+      : p.tint ? svg(p.icon).size(RAIL_GLYPH).flex_none().text_color(p.color ?? k.foreground)
+      : image(p.icon).size(RAIL_GLYPH).flex_none();
+    const coin = h_flex().id(`ag-coin-${a.address}`).size(RAIL_COIN).flex_none().items_center().justify_center().rounded(RAIL_COIN / 2)
+      .bg(on ? k.pill_selected : k.pill)
+      .when(!on, (el) => el.hover((s) => s.bg(k.hover_strong)))
+      .child(glyph);
+    const button = h_flex().id(`ag-${a.address}`).size(RAIL_SLOT).flex_none().relative().items_center().justify_center().rounded(RAIL_SLOT / 2)
       .accessibility_label(label).cursor_pointer()
-      .when(a.focused, (el) => el.bg(k.solid))
-      .when(!a.focused, (el) => el.hover((s) => s.bg(k.hover_strong)))
       .on_click(() => run("pane.focus", { pane: a.pane }))
-      .child(agentRing(k, glyph, { working: status === "working", size: 24 }))
+      .when(on && !working, (el) => el.child(svg(RAIL_TRACK).size(RAIL_SLOT).absolute().top(0).left(0).text_color(k.text_faint)))
+      .when(working, (el) => el.child(spinner(k, RAIL_SLOT).absolute().top(0).left(0)))
+      .child(coin)
       .when(LOUD.has(status), (el) => el.child(div().absolute().right(0).bottom(0).size(10).rounded(5).border_2().border_color(k.canvas).bg(k.status[status].dot)));
     return railTooltip(`agent-${a.address}`, label, button, k);
   }

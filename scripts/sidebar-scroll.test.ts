@@ -143,14 +143,21 @@ test("the rail shows workspace and agent avatars with names in right-side toolti
   expect(label(side)).toEqual(["W"]);
   expect(label(agents)).toEqual([]);
   expect(byId(agents, "agent-rail-rule")).toBeDefined();
-  // The shown space's letter is solid; the focused agent uses the same tile.
-  const letter = byId(side, "space-s0"), logo = byId(agents, "ag-a0");
-  expect([arg(letter, "size"), arg(letter, "rounded"), arg(letter, "bg"), arg(letter, "text_color")]).toEqual([32, 10, colors.solid, colors.solid_foreground]);
-  expect([arg(logo, "size"), arg(logo, "rounded"), arg(logo, "bg")]).toEqual([32, 10, colors.solid]);
-  const ring = logo.kids[0].el;
-  const glyph = ring.kids.at(-1).el;
-  expect([arg(ring, "size"), arg(glyph, "size")]).toEqual([24, 16]);
+  // The shown space's letter and the focused agent's coin step one tone off the rail, never the
+  // solid white or black; the letter is the foreground.
+  const letter = byId(side, "space-s0"), logo = byId(agents, "ag-a0"), coin = byId(agents, "ag-coin-a0");
+  expect([arg(letter, "size"), arg(letter, "rounded"), arg(letter, "bg"), arg(letter, "text_color")]).toEqual([32, 10, colors.pill_selected, colors.foreground]);
+  // Every agent is a round 26 px coin in a 32 px slot, the logo 16 px inside.
+  expect([arg(logo, "size"), arg(logo, "rounded"), arg(logo, "bg")]).toEqual([32, 16, undefined]);
+  expect([arg(coin, "size"), arg(coin, "rounded"), arg(coin, "bg")]).toEqual([26, 13, colors.pill_selected]);
+  const glyph = coin.kids.at(-1).el;
+  expect(arg(glyph, "size")).toBe(16);
   expect(glyph.calls.some(([name]: [string]) => name === "flex_none")).toBe(true);
+  // The focused agent's orbit: a quiet full ring, no spinner while it doesn't work.
+  const orbit = (root: El) => all(root).filter((el) => typeof arg(el, "path") === "string" && arg(el, "path").includes("icons/ring/"));
+  expect(orbit(logo).map((el) => [arg(el, "path"), arg(el, "size"), arg(el, "text_color")])).toEqual([
+    ["mods/workspace-chrome/icons/ring/track.svg", 32, colors.text_faint],
+  ]);
   for (const [root, id, name] of [
     [side, "kavex-chrome-tooltip-space-new", "New space"],
     [side, "kavex-chrome-tooltip-space-s0", "Workspace alpha"],
@@ -165,6 +172,21 @@ test("the rail shows workspace and agent avatars with names in right-side toolti
     expect(content.calls.some(([k]) => k === "shadow_sm")).toBe(true);
     expect(all(content).flatMap(label)).toContain(name);
   }
+});
+
+test("on the rail, a working agent's arc turns on the orbit round its coin, and an idle one has no orbit", () => {
+  state.sidebar = 44;
+  state.agents = [{ ...agent(0), status: "working" }, { ...agent(1), status: "idle" }];
+  const root = mount(Agents).draw();
+  const orbit = (id: string) => all(byId(root, id)).filter((el) => typeof arg(el, "path") === "string" && arg(el, "path").includes("icons/ring/"));
+  const working = orbit("ag-a0");
+  expect(working.map((el) => [arg(el, "path"), arg(el, "size")])).toEqual([
+    ["mods/workspace-chrome/icons/ring/track.svg", 32],
+    ["mods/workspace-chrome/icons/ring/arc-22.svg", 32],
+  ]);
+  expect([arg(working[0], "text_color"), arg(working[1], "text_color"), arg(working[1], "spin")]).toEqual([colors.agent_ring_track, colors.agent_ring_arc_working, 1000]);
+  expect(orbit("ag-a1")).toEqual([]);
+  expect([arg(byId(root, "ag-coin-a1"), "size"), arg(byId(root, "ag-coin-a1"), "rounded"), arg(byId(root, "ag-coin-a1"), "bg")]).toEqual([26, 13, colors.pill]);
 });
 
 test("the loading ring appears only while an agent is actively working, never when idle or done", () => {
