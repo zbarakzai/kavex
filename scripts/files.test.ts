@@ -109,3 +109,25 @@ test("Files lists literal folder names, not shell expressions", async () => {
     await rm(root, { recursive: true, force: true });
   }
 }, 20000);
+
+test("Files renders directory entries without waiting for git status", async () => {
+  const body = source.replace(/^import .*$/gm, "").replace("export default class Files extends View", "return class Files extends View");
+  const element: unknown = new Proxy(() => element, { get: () => element });
+  const never = () => new Promise(() => {});
+  let notifications = 0;
+  const host = {
+    View: class {}, div: () => element, svg: () => element, v_flex: () => element, h_flex: () => element, Editor: {}, EditorState: {},
+    fs: { readdir: async () => [dirent(".git", true), dirent("src", true), dirent("README.md")] },
+    fileIcon: () => element, folderIcon: () => element, panelHeader: () => element, look: (t: unknown) => t, MONO: "",
+    spaces: () => [{ id: "s", active: true, folder: "C:\\repo", machine: null }], panes: () => [], focused: () => ({ pane: null, cwd: "C:\\repo" }),
+    exec: never, readTextFile: never, watchFolder: never, nextCommand: never, props: () => ({}), theme: () => ({}), window: () => ({ platform: "windows" }),
+    rememberedMode: () => "preview", isAbsolute: () => false,
+  };
+  const Files = new Function(...Object.keys(host), body)(...Object.values(host));
+  const cx = { spawn: (task: (cx: unknown) => unknown) => { task(cx); }, notify() { notifications++; }, timer: { every() {} } };
+  const mod = new Files();
+  mod.init({}, cx);
+  await settled();
+  expect(mod.rows("", 0, [], {}).length).toBe(2);
+  expect(notifications).toBeGreaterThan(0);
+});

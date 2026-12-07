@@ -40,47 +40,80 @@ pub fn write_atomic(path: &Path, body: impl AsRef<[u8]>) -> std::io::Result<()> 
     result
 }
 
+enum WriteOp {
+    Put(String),
+    Remove,
+}
+
 /// One app-owned file written on a thread of its own, so the window never
 /// waits on the disk (on Windows each create and rename is slow). The newest
 /// text wins, an older one never lands last, and `finish` waits for the last.
 pub struct Later {
     path: PathBuf,
-    writer: Option<(std::sync::mpsc::Sender<String>, std::thread::JoinHandle<()>)>,
+    create_parent: bool,
+    writer: Option<(std::sync::mpsc::Sender<WriteOp>, std::thread::JoinHandle<()>)>,
     failed: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Later {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, writer: None, failed: Default::default() }
+        Self { path, create_parent: false, writer: None, failed: Default::default() }
+    }
+
+    pub fn creating(path: PathBuf) -> Self {
+        Self { path, create_parent: true, writer: None, failed: Default::default() }
     }
 
     /// Writes `text` soon (now, if no thread can start).
     pub fn write(&mut self, text: String) {
+        self.send(WriteOp::Put(text));
+    }
+
+    /// Removes the file soon (now, if no thread can start).
+    pub fn remove(&mut self) {
+        self.send(WriteOp::Remove);
+    }
+
+    fn send(&mut self, op: WriteOp) {
         if self.writer.is_none() {
-            let (tx, rx) = std::sync::mpsc::channel::<String>();
-            let (path, failed) = (self.path.clone(), self.failed.clone());
+            let (tx, rx) = std::sync::mpsc::channel::<WriteOp>();
+            let (path, create_parent, failed) = (self.path.clone(), self.create_parent, self.failed.clone());
             let worker = std::thread::Builder::new().name("write-later".into()).spawn(move || {
-                while let Ok(mut text) = rx.recv() {
+                while let Ok(mut op) = rx.recv() {
                     for newer in rx.try_iter() {
-                        text = newer;
+                        op = newer;
                     }
-                    Self::put(&path, &failed, &text);
+                    Self::apply(&path, create_parent, &failed, op);
                 }
             });
             match worker {
                 Ok(worker) => self.writer = Some((tx, worker)),
-                Err(_) => return Self::put(&self.path, &self.failed, &text),
+                Err(_) => return Self::apply(&self.path, self.create_parent, &self.failed, op),
             }
         }
         if let Some((tx, _)) = &self.writer
-            && let Err(e) = tx.send(text)
+            && let Err(e) = tx.send(op)
         {
-            Self::put(&self.path, &self.failed, &e.0);
+            Self::apply(&self.path, self.create_parent, &self.failed, e.0);
         }
     }
 
-    fn put(path: &Path, failed: &std::sync::atomic::AtomicBool, text: &str) {
-        let result = write_atomic(path, text);
+    fn apply(path: &Path, create_parent: bool, failed: &std::sync::atomic::AtomicBool, op: WriteOp) {
+        let result = match op {
+            WriteOp::Put(text) => {
+                if create_parent
+                    && let Some(parent) = path.parent()
+                {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                write_atomic(path, &text)
+            }
+            WriteOp::Remove => match std::fs::remove_file(path) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            },
+        };
         if let Err(error) = &result {
             tracing::warn!("cannot write {}: {error}", path.display());
         }
@@ -128,6 +161,10 @@ mod later_tests {
         file.write("again".into());
         file.finish();
         assert_eq!(std::fs::read_to_string(dir.join("view.json")).unwrap(), "again");
+        file.remove();
+        file.finish();
+        assert!(!dir.join("view.json").exists());
+        assert!(!file.failed());
 
         let mut nowhere = Later::new(dir.join("missing-folder").join("view.json"));
         nowhere.write("x".into());

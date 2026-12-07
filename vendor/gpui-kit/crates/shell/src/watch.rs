@@ -241,6 +241,9 @@ fn scan_with_limit(directory: &Path, max_files: usize) -> Result<TreeStamp> {
 
 /// Whether a file name is script source the runtime would evaluate.
 fn is_source(name: &str) -> bool {
+    if name.ends_with(".d.ts") {
+        return false;
+    }
     name.rsplit_once('.')
         .is_some_and(|(_, extension)| SOURCE_EXTENSIONS.contains(&extension))
 }

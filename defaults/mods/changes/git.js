@@ -18,6 +18,35 @@ export function parseNumstat(text) {
   return files;
 }
 
+export const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+// Reads `git status --porcelain=v2 --branch -z --no-renames`.
+export function parseStatusV2(text) {
+  let hasHead = false, head = "", branch = "", staged = 0;
+  const untracked = [];
+  const entries = text.split("\0");
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    if (!entry) continue;
+    if (entry.startsWith("# branch.oid ")) {
+      const oid = entry.slice(13);
+      hasHead = oid !== "(initial)";
+      head = hasHead ? oid : "";
+    } else if (entry.startsWith("# branch.head ")) {
+      const name = entry.slice(14);
+      branch = name === "(detached)" ? "" : name;
+    } else if (entry.startsWith("? ")) {
+      untracked.push(entry.slice(2));
+    } else if (entry.startsWith("1 ") || entry.startsWith("u ")) {
+      if (entry[2] !== ".") staged++;
+    } else if (entry.startsWith("2 ")) {
+      if (entry[2] !== ".") staged++;
+      i++;
+    }
+  }
+  return { hasHead, head, branch: branch || head.slice(0, 7) || "HEAD", staged, untracked };
+}
+
 export const untrackedPaths = (status) => status.split("\0").filter((entry) => entry.startsWith("?? ")).map((entry) => entry.slice(3));
 
 export function parseRefs(text) {
@@ -29,6 +58,20 @@ export function parseRefs(text) {
   return out;
 }
 
+export function parseRefOids(text) {
+  const refs = [], oids = new Map();
+  for (const line of text.split("\n")) {
+    if (!line) continue;
+    const at = line.indexOf("\0");
+    const ref = at < 0 ? line : line.slice(0, at);
+    if (!ref || ref.endsWith("/HEAD")) continue;
+    const name = ref.replace(/^refs\/(heads|remotes)\//, "");
+    refs.push(name);
+    if (at >= 0) oids.set(name, line.slice(at + 1));
+  }
+  return { refs, oids };
+}
+
 export function chooseBase(branch, refs, originHead, kept) {
   const wanted = [kept, originHead?.replace(/^refs\/remotes\//, ""), "origin/main", "origin/master", "main", "master", "upstream/main"];
   return wanted.find((ref) => ref && ref !== branch && refs.includes(ref)) ?? refs.find((ref) => ref !== branch) ?? null;
@@ -36,8 +79,10 @@ export function chooseBase(branch, refs, originHead, kept) {
 
 export function parseLog(text) {
   return text.split("\n").filter(Boolean).map((line) => {
-    const [sha, short, subject, when] = line.split("\0");
-    return { sha, short, subject, when };
+    const [sha, short, subject, when, parents] = line.split("\0");
+    const entry = { sha, short, subject, when };
+    if (parents !== undefined) entry.parent = parents.split(" ")[0] || null;
+    return entry;
   });
 }
 

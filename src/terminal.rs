@@ -212,6 +212,18 @@ pub fn next_frame() {
     FRAME.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Whether a panel or sidebar slide animation is in progress on the window thread.
+/// While true, terminals defer VT reflow and PTY resize RPCs until the slide settles.
+static SLIDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_sliding(sliding: bool) {
+    SLIDING.store(sliding, Ordering::Relaxed);
+}
+
+fn is_sliding() -> bool {
+    SLIDING.load(Ordering::Relaxed)
+}
+
 impl EventEmitter<TerminalEvent> for TerminalView {}
 
 /// `cell`: in device pixels, what the core reports to programs (CSI 14t, 16t).
@@ -1837,7 +1849,7 @@ impl Render for TerminalView {
                         let (px_, py_) = pad();
                         let cols = ((f32::from(bounds.size.width) - 2.0 * px_) / f32::from(cell.width)).floor().max(2.0) as u16;
                         let rows = ((f32::from(bounds.size.height) - 2.0 * py_) / f32::from(cell.height)).floor().max(1.0) as u16;
-                        if (cols, rows) != (g.vt.cols, g.vt.rows) || dev != g.vt_cell {
+                        if !is_sliding() && ((cols, rows) != (g.vt.cols, g.vt.rows) || dev != g.vt_cell) {
                             g.vt.resize(cols, rows, dev.0, dev.1);
                             g.vt_cell = dev;
                             if let Some(chan) = g.channel {

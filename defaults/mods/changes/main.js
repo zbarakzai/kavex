@@ -11,7 +11,7 @@ import { look, popoverOn, soft, MONO, agentLogo, button, iconButton, inputFrame,
 import { fileIcon, folderIcon } from "./file-icons.js";
 import { panelHeader } from "./panel.js";
 import { buildTree, filtered, inTreeOrder, jumpList, middle, treeRows } from "./tree.js";
-import { DIFF, READ, SNAPSHOT, chooseBase, parseCounts, parseLog, parseNumstat, parseRefs, planAction, reviewMessage, untrackedPaths } from "./git.js";
+import { DIFF, EMPTY_TREE, READ, SNAPSHOT, chooseBase, parseCounts, parseLog, parseNumstat, parseRefOids, parseRefs, parseStatusV2, planAction, reviewMessage, untrackedPaths } from "./git.js";
 
 const SCOPES = [["unstaged", "Unstaged"], ["staged", "Staged"], ["commit", "Commit"], ["branch", "Branch"], ["turn", "Last turn"]];
 const NOTHING = { unstaged: "No unstaged changes", staged: "Nothing staged", commit: "This commit changes no files", branch: "No changes on this branch", turn: "That turn changed nothing" };
@@ -67,6 +67,35 @@ const store = (name, fallback) => { try { return JSON.parse(localStorage.getItem
 const keep = (name, value) => localStorage.setItem(name, JSON.stringify(value));
 const findNode = (node, id) => { if (!node || typeof node !== "object") return null; if (node.id === id) return node; for (const child of node.children ?? []) { const hit = findNode(child, id); if (hit) return hit; } return null; };
 
+const slash = (path) => (path ? path.replaceAll("\\", "/") : "");
+
+// Local git root lookup via fs.readdir: avoids spawning `git rev-parse` on every refresh.
+// Returns string root if found as a regular `.git` dir, null if definitely not a git repo,
+// or undefined if indeterminate (worktree `.git` file, missing folder, or outside fs read roots).
+async function findLocalGitRoot(cwd) {
+  let dir = slash(cwd).replace(/\/+$/, "");
+  if (!dir) return null;
+  for (let depth = 0; depth < 64; depth++) {
+    let found;
+    try { found = await fs.readdir(dir, { withFileTypes: true }); }
+    catch { return undefined; }
+    const git = found.find((e) => e.name === ".git");
+    if (git) return git.isDirectory() ? dir : undefined;
+    const at = dir.lastIndexOf("/");
+    if (at <= 0 || (at === 2 && dir[1] === ":")) return null;
+    dir = dir.slice(0, at);
+  }
+  return undefined;
+}
+
+function countTextLines(text) {
+  if (!text || text.includes("\0")) return null;
+  let n = 1;
+  const end = text.endsWith("\n") ? text.length - 1 : text.length;
+  for (let i = 0; i < end; i++) if (text.charCodeAt(i) === 10) n++;
+  return n;
+}
+
 function location() {
   const space = spaces().find((s) => s.active), f = focused();
   const pane = f?.pane ? panes().find((p) => p.pane === f.pane) : null;
@@ -88,6 +117,10 @@ export default class Changes extends View {
     this.split = Boolean(view.split); this.showTree = view.tree !== false; this.unfold = Boolean(view.unfold);
     this.width = PANEL_WIDTH; this.scrollX = 0; this.gen = 0; this.treeTurn = 0;
     this.files = []; this.rows = []; this.sizes = []; this.byId = new Map(); this.lines = [];
+    this.fileIndex = new Map(); this.mergeCache = new Map(); this.totalAdd = 0; this.totalDel = 0;
+    this.diffHover = false; this.visibleRange = { start: 0, end: 40 };
+    this.cachedTheme = null; this.cachedLook = null; this.cachedTones = null;
+    this.localGitDir = false; this.lastPoll = Date.now();
     this.gaps = new Map(); this.shutDirs = new Set(); this.shut = new Set(); this.comments = []; this.viewed = {};
     this.statuses = {}; this.turns = store("turns", {}); this.refs = []; this.commits = []; this.branches = []; this.staged = 0;
     this.job = null; this.spans = new Map();
@@ -114,7 +147,10 @@ export default class Changes extends View {
     this.jumpInput.on("submit", (_e, cx) => this.jumpTo(jumpList(this.files, this.jumpWanted)[this.jumpAt], cx));
 
     this.refresh(cx);
-    cx.timer.every(10000, (cx) => this.refresh(cx));
+    cx.timer.every(10000, (cx) => {
+      if (this.watched && Date.now() - this.lastPoll < 60000) return;
+      this.refresh(cx);
+    });
     cx.timer.every(1500, (cx) => this.watchTurns(cx));
     cx.spawn(async (cx) => {
       for (;;) {
@@ -147,7 +183,7 @@ export default class Changes extends View {
   }
 
   reset(context) {
-    this.context = context; this.root = null; this.spec = null; this.raw = null; this.files = []; this.open = null;
+    this.context = context; this.root = null; this.localGitDir = false; this.spec = null; this.raw = null; this.files = []; this.open = null;
     this.gaps = new Map(); this.shutDirs = new Set(); this.shut = new Set(); this.tooLong = false; this.error = null; this.note = null; this.empty = null;
     this.watched = null; this.large = false; this.limited = false;
     this.draft = null; this.comments = []; this.viewed = {}; this.loadedRoot = null; this.branch = null;
@@ -174,44 +210,149 @@ export default class Changes extends View {
     const { cwd, on } = location(), context = key();
     if (context !== this.context) this.reset(context);
     if (!cwd) return;
-    if (!this.shown()) { this.behind = true; return; }
+    if (!this.shown()) {
+      if (!this.behind) { this.behind = true; cx.notify(); }
+      return;
+    }
     this.behind = false;
-    this.loading = true; this.loadStarted = Date.now();
+    this.loading = true; this.loadStarted = Date.now(); this.lastPoll = this.loadStarted;
     const gen = this.gen, current = () => key() === context && gen === this.gen;
-    const previousRoot = this.root;
-    const findRoot = (cwd) => exec("git", ["rev-parse", "--show-toplevel"], { cwd, on });
+    const previousRoot = this.root, knownLocalGitDir = this.localGitDir;
+    const findRoot = (dir) => exec("git", ["rev-parse", "--show-toplevel"], { cwd: dir, on });
     cx.spawn(async (cx) => {
+      let changed = false;
       try {
-        const top = await findRoot(cwd).catch((error) => {
-          // A terminal can keep reporting its old cwd after that folder is moved or removed.
-          if (!previousRoot || previousRoot === cwd || !current()) throw error;
-          return findRoot(previousRoot);
-        });
+        let root = previousRoot, localGitDir = knownLocalGitDir;
+        if (!root && !on) {
+          const local = await findLocalGitRoot(cwd);
+          if (local) { root = local; localGitDir = true; }
+          else if (local === null) {
+            if (!current()) return;
+            this.root = null; this.localGitDir = false; this.spec = null; this.error = "Not a git repository"; this.clear(null); changed = true; return;
+          }
+        }
+        if (!root) {
+          const top = await findRoot(cwd).catch((error) => {
+            // A terminal can keep reporting its old cwd after that folder is moved or removed.
+            if (!previousRoot || previousRoot === cwd || !current()) throw error;
+            return findRoot(previousRoot);
+          });
+          if (!current()) return;
+          if (top.code !== 0) { this.root = null; this.localGitDir = false; this.spec = null; this.error = "Not a git repository"; this.clear(null); changed = true; return; }
+          root = top.stdout.trim();
+        }
         if (!current()) return;
-        if (top.code !== 0) { this.root = null; this.spec = null; this.error = "Not a git repository"; this.clear(null); return; }
-        const root = top.stdout.trim(), git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
-        this.root = root; this.on = on; this.error = null;
+        const git = (args) => exec("git", [...READ, ...args], { cwd: root, on });
+        if (this.root !== root || this.error !== null) changed = true;
+        this.root = root; this.localGitDir = localGitDir; this.on = on; this.error = null;
         this.remember(root);
         this.watch(root, cx);
-        const [head, branch, staged] = await Promise.all([
-          git(["rev-parse", "--verify", "-q", "HEAD"]),
-          git(["branch", "--show-current"]),
-          git(["diff", "--cached", "--name-only", "-z"]),
-        ]);
-        this.hasHead = head.code === 0; this.head = head.stdout.trim();
-        this.branch = branch.stdout.trim() || this.head.slice(0, 7) || "HEAD";
-        this.staged = staged.stdout.split("\0").filter(Boolean).length;
-        const spec = await this.resolve(git, root, on);
+
+        const flags = this.tight ? ["-w"] : [];
+        const statusArgs = (untracked) => ["status", "--porcelain=v2", "--branch", "-z", "--no-renames", untracked ? "--untracked-files=all" : "--untracked-files=no"];
+        const applyStatus = (res) => {
+          if (res.code !== 0) throw new Error(res.stderr.trim());
+          const st = parseStatusV2(res.stdout);
+          if (this.branch !== st.branch || this.staged !== st.staged) changed = true;
+          this.hasHead = st.hasHead; this.head = st.head; this.branch = st.branch; this.staged = st.staged;
+          return st;
+        };
+
+        let spec, prefetched = {};
+        if (this.scope === "unstaged") {
+          const [statusRes, diffRes] = await Promise.all([git(statusArgs(true)), git(["diff", ...DIFF, ...flags])]);
+          if (!current()) return;
+          const st = applyStatus(statusRes);
+          spec = { args: [], untracked: true };
+          prefetched = { diff: diffRes, untracked: st.untracked };
+        } else if (this.scope === "staged") {
+          const [statusRes, diffRes] = await Promise.all([git(statusArgs(false)), git(["diff", ...DIFF, ...flags, "--cached"])]);
+          if (!current()) return;
+          applyStatus(statusRes);
+          spec = { args: ["--cached"], right: "index" };
+          prefetched = { diff: diffRes };
+        } else if (this.scope === "commit") {
+          const [statusRes, logRes] = await Promise.all([
+            git(statusArgs(false)),
+            git(["log", "-n", "100", "--format=%H%x00%h%x00%s%x00%cr%x00%P"]),
+          ]);
+          if (!current()) return;
+          applyStatus(statusRes);
+          if (!this.hasHead) spec = { empty: "No commits yet" };
+          else {
+            this.commits = parseLog(logRes.stdout);
+            const commit = this.commits.find((c) => c.sha === this.picked) ?? this.commits[0];
+            if (!commit) spec = { empty: "No commits yet" };
+            else {
+              if (this.shownCommit !== commit.sha) changed = true;
+              this.shownCommit = commit.sha;
+              const left = commit.parent ?? (commit.sha.length === 40 ? EMPTY_TREE : (await git(["hash-object", "-t", "tree", "--stdin"])).stdout.trim());
+              spec = { args: [left, commit.sha], right: commit.sha };
+            }
+          }
+        } else if (this.scope === "branch") {
+          const originRead = localGitDir
+            ? readTextFile(`${root}/.git/refs/remotes/origin/HEAD`).then((s) => {
+                const m = /^ref:\s*(.+)$/.exec(s.trim());
+                return m ? m[1].trim() : "";
+              }).catch(() => "")
+            : git(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]).then((r) => r.stdout.trim());
+          const [statusRes, refsRes, originHead] = await Promise.all([
+            git(statusArgs(true)),
+            git(["for-each-ref", "--sort=-committerdate", "--count=300", "--format=%(refname)%00%(objectname)", "refs/heads", "refs/remotes"]),
+            originRead,
+          ]);
+          if (!current()) return;
+          const st = applyStatus(statusRes);
+          if (!this.hasHead) spec = { empty: "No commits yet" };
+          else {
+            const { refs, oids } = parseRefOids(refsRes.stdout);
+            this.refs = refs;
+            const bases = store("bases", {});
+            const base = chooseBase(this.branch, this.refs, originHead, bases[root]);
+            if (this.base !== base) changed = true;
+            this.base = base;
+            if (!base) spec = { empty: "No other branch to compare with" };
+            else {
+              const baseOid = oids.get(base);
+              const mergeKey = baseOid && this.head ? `${root}\0${this.head}\0${baseOid}` : null;
+              let mergeBase = mergeKey ? this.mergeCache.get(mergeKey) : null;
+              if (!mergeBase) {
+                const merge = await git(["merge-base", "HEAD", base]);
+                if (!current()) return;
+                if (merge.code !== 0) spec = { empty: `${this.branch} and ${base} share no history` };
+                else {
+                  mergeBase = merge.stdout.trim();
+                  if (mergeKey) this.mergeCache.set(mergeKey, mergeBase);
+                }
+              }
+              if (!spec) {
+                spec = { args: [mergeBase], untracked: true };
+                prefetched = { untracked: st.untracked };
+              }
+            }
+          }
+        } else {
+          const statusRes = await git(statusArgs(false));
+          if (!current()) return;
+          applyStatus(statusRes);
+          spec = await this.resolve(git, root, on);
+        }
+
         if (!current()) return;
-        if (spec.empty) { this.spec = null; this.clear(spec.empty); return; }
+        if (spec.empty) {
+          if (this.empty !== spec.empty || this.files.length) changed = true;
+          this.spec = null; this.clear(spec.empty); return;
+        }
+        if (this.empty !== null) changed = true;
         this.spec = spec; this.empty = null;
-        await this.load(git, spec, current);
-      } catch (e) { if (current()) { this.error = String(e?.message ?? e); this.clear(null); } }
+        if (await this.load(git, spec, current, cx, prefetched)) changed = true;
+      } catch (e) { if (current()) { this.error = String(e?.message ?? e); this.clear(null); changed = true; } }
       finally {
         this.loading = false;
         if (gen !== this.gen) { this.again = false; this.refresh(cx); }
         else if (this.again) { this.again = false; cx.timer.after(300, (cx) => this.refresh(cx)); }
-        cx.notify();
+        if (changed || !this.rows.length) cx.notify();
       }
     });
   }
@@ -227,29 +368,6 @@ export default class Changes extends View {
   async resolve(git, root, on) {
     switch (this.scope) {
       case "staged": return { args: ["--cached"], right: "index" };
-      case "commit": {
-        if (!this.hasHead) return { empty: "No commits yet" };
-        const log = await git(["log", "-n", "100", "--format=%H%x00%h%x00%s%x00%cr"]);
-        this.commits = parseLog(log.stdout);
-        const sha = this.commits.some((c) => c.sha === this.picked) ? this.picked : this.commits[0]?.sha;
-        if (!sha) return { empty: "No commits yet" };
-        this.shownCommit = sha;
-        const parent = await git(["rev-parse", "--verify", "-q", `${sha}^`]);
-        const left = parent.code === 0 ? parent.stdout.trim() : (await git(["hash-object", "-t", "tree", "--stdin"])).stdout.trim();
-        return { args: [left, sha], right: sha };
-      }
-      case "branch": {
-        if (!this.hasHead) return { empty: "No commits yet" };
-        const refs = await git(["for-each-ref", "--sort=-committerdate", "--count=300", "--format=%(refname)", "refs/heads", "refs/remotes"]);
-        const origin = await git(["symbolic-ref", "-q", "refs/remotes/origin/HEAD"]);
-        this.refs = parseRefs(refs.stdout);
-        const bases = store("bases", {});
-        this.base = chooseBase(this.branch, this.refs, origin.stdout.trim(), bases[root]);
-        if (!this.base) return { empty: "No other branch to compare with" };
-        const merge = await git(["merge-base", "HEAD", this.base]);
-        if (merge.code !== 0) return { empty: `${this.branch} and ${this.base} share no history` };
-        return { args: [merge.stdout.trim()], untracked: true };
-      }
       case "turn": {
         const turn = this.turns[`${on ?? ""}:${root}`];
         if (!turn) return { empty: "No agent turn seen yet. Turns count once this panel has been opened." };
@@ -261,10 +379,8 @@ export default class Changes extends View {
     }
   }
 
-  async untracked(git, root, on) {
-    const status = await git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);
-    if (status.code !== 0) throw new Error(status.stderr.trim());
-    const paths = untrackedPaths(status.stdout), files = [];
+  async readUntracked(paths, root, on) {
+    const files = [];
     this.limited = paths.length > MOST_UNTRACKED;
     const sliced = paths.slice(0, MOST_UNTRACKED);
     for (let i = 0; i < sliced.length; i += 16) {
@@ -280,46 +396,120 @@ export default class Changes extends View {
     return files;
   }
 
-  // The list of files comes from the totals; only the chosen file's diff is read.
-  async load(git, spec, current) {
+  async untracked(git, root, on) {
+    const status = await git(["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);
+    if (status.code !== 0) throw new Error(status.stderr.trim());
+    return this.readUntracked(untrackedPaths(status.stdout), root, on);
+  }
+
+  // Parses the full diff directly when under EXEC_LIMIT; falls back to --numstat + single-file diff only on overflow.
+  async load(git, spec, current, cx, prefetched = {}) {
     const flags = this.tight ? ["-w"] : [];
-    const numstat = await git(["diff", ...DIFF, ...flags, "--numstat", "-z", ...spec.args]);
-    if (numstat.code !== 0) throw new Error(numstat.stderr.trim());
-    const fresh = spec.untracked ? await this.untracked(git, this.root, this.on) : [];
+    const diffPromise = prefetched.diff
+      ? Promise.resolve(prefetched.diff)
+      : git(["diff", ...DIFF, ...flags, ...spec.args]);
+    const freshPromise = spec.untracked
+      ? (prefetched.untracked ? this.readUntracked(prefetched.untracked, this.root, this.on) : this.untracked(git, this.root, this.on))
+      : Promise.resolve([]);
+    const [diffRes, fresh] = await Promise.all([diffPromise, freshPromise]);
+    if (diffRes.code !== 0) throw new Error(diffRes.stderr.trim());
     if (!spec.untracked) this.limited = false;
-    if (!current()) return;
-    const stats = parseNumstat(numstat.stdout);
-    const lines = stats.reduce((n, f) => n + f.add + f.del, 0) + fresh.reduce((n, f) => n + f.add, 0);
-    let large = stats.length + fresh.length > MOST_FILES || lines > MOST_LINES;
-    if (stats.length > MOST_LISTED) { stats.length = MOST_LISTED; this.limited = true; }
+    if (!current()) return false;
+
     const before = new Map(this.files.map((file) => [file.path, file]));
-    const files = inTreeOrder([
-      ...stats.filter((stat) => !this.tight || stat.add + stat.del || stat.binary).map((stat) => {
-        const old = before.get(stat.path), same = old?.add === stat.add && old?.del === stat.del;
-        return { head: [], hunks: [], ...stat, sig: same ? old.sig : null };
-      }),
-      ...fresh.map((file) => ({ ...file, sig: signature(file) })),
-    ]);
-    const open = files.some((f) => f.path === this.open) ? this.open : files[0]?.path ?? null;
-    const file = files.find((f) => f.path === open);
-    let text = "";
-    if (!large) { text = await this.fileDiff(git, spec, null); large = text.length >= EXEC_LIMIT; }
-    if (large) text = file && !file.fresh ? await this.fileDiff(git, spec, open) : "";
-    if (!current()) return;
-    const seen = [large, large ? open : "", numstat.stdout, text, ...fresh.map((f) => f.path + f.sig)].join("\0");
-    if (seen === this.raw) return;
-    if (large && this.open !== null && this.open !== open && files.some((f) => f.path === this.open)) { this.again = true; return; }
-    if (!large) await this.fillAll(files, text, git, spec);
-    else if (file && !file.fresh) await this.fillFile(file, text, git, spec);
-    if (!current()) return;
+    let files, large, open, text = "", numstatOut = "";
+    const overflow = diffRes.stdout.length >= EXEC_LIMIT;
+
+    if (!overflow) {
+      text = diffRes.stdout;
+      const parsed = parseDiff(text).filter((f) => !this.tight || f.add + f.del || f.binary || f.conflict);
+      const lines = parsed.reduce((n, f) => n + f.add + f.del, 0) + fresh.reduce((n, f) => n + f.add, 0);
+      large = parsed.length + fresh.length > MOST_FILES || lines > MOST_LINES;
+      if (parsed.length > MOST_LISTED) { parsed.length = MOST_LISTED; this.limited = true; }
+      files = inTreeOrder([
+        ...parsed.map((file) => {
+          const old = before.get(file.path);
+          const sig = large ? (old?.add === file.add && old?.del === file.del ? old.sig : null) : signature(file);
+          return { ...file, sig };
+        }),
+        ...fresh.map((file) => ({ ...file, sig: signature(file) })),
+      ]);
+      open = files.some((f) => f.path === this.open) ? this.open : files[0]?.path ?? null;
+      const file = files.find((f) => f.path === open);
+      if (large && file && !file.fresh && !file.sig) file.sig = signature(file);
+    } else {
+      const numstat = await git(["diff", ...DIFF, ...flags, "--numstat", "-z", ...spec.args]);
+      if (numstat.code !== 0) throw new Error(numstat.stderr.trim());
+      if (!current()) return false;
+      numstatOut = numstat.stdout;
+      const stats = parseNumstat(numstatOut);
+      large = true;
+      if (stats.length > MOST_LISTED) { stats.length = MOST_LISTED; this.limited = true; }
+      files = inTreeOrder([
+        ...stats.filter((stat) => !this.tight || stat.add + stat.del || stat.binary).map((stat) => {
+          const old = before.get(stat.path), same = old?.add === stat.add && old?.del === stat.del;
+          return { head: [], hunks: [], ...stat, sig: same ? old.sig : null };
+        }),
+        ...fresh.map((file) => ({ ...file, sig: signature(file) })),
+      ]);
+      open = files.some((f) => f.path === this.open) ? this.open : files[0]?.path ?? null;
+      const file = files.find((f) => f.path === open);
+      text = file && !file.fresh ? await this.fileDiff(git, spec, open) : "";
+      if (!current()) return false;
+      if (file && !file.fresh) {
+        if (text.length >= EXEC_LIMIT) Object.assign(file, { hunks: [], head: [], note: "This file's diff is too large to show" });
+        else {
+          const [parsedFile] = parseDiff(text);
+          if (parsedFile) Object.assign(file, parsedFile);
+          file.sig = signature(file);
+        }
+      }
+    }
+
+    const seen = [large, large ? open : "", numstatOut, text, ...fresh.map((f) => f.path + f.sig)].join("\0");
+    if (seen === this.raw) return false;
+    if (large && this.open !== null && this.open !== open && files.some((f) => f.path === this.open)) { this.again = true; return false; }
+
+    const targets = large ? files.filter((f) => f.path === open && !f.fresh) : files;
+    const localWorking = !this.on && !spec.right;
+    if (localWorking) {
+      await this.fillLocalTotals(targets);
+      if (!current()) return false;
+    }
+
     this.raw = seen; this.large = large; this.tooLong = false; this.files = files; this.open = open;
+    const fileMap = new Map(files.map((f) => [f.path, f]));
     for (const [path, state] of this.gaps) {
-      const now = files.find((f) => f.path === path);
+      const now = fileMap.get(path);
       if (!now || ((!large || path === open) && now.sig !== state.sig)) this.gaps.delete(path);
     }
-    for (const path of this.spans.keys()) if (!files.some((f) => f.path === path)) this.spans.delete(path);
-    for (const shown of this.shownFiles()) await this.readForUnfold(shown);
+    for (const path of this.spans.keys()) if (!fileMap.has(path)) this.spans.delete(path);
+    if (this.unfold) {
+      await Promise.all(this.shownFiles().map((shown) => this.readForUnfold(shown)));
+      if (!current()) return false;
+    }
     this.compose();
+
+    if (!localWorking && targets.some((f) => !f.isNew && !f.isDeleted && !f.binary && !f.fresh)) {
+      cx.spawn(async (cx) => {
+        try {
+          await this.fillTotals(targets, git, spec);
+          if (!current() || this.raw !== seen) return;
+          this.compose();
+          cx.notify();
+        } catch {}
+      });
+    }
+    return true;
+  }
+
+  async fillLocalTotals(files) {
+    const known = files.filter((file) => !file.isNew && !file.isDeleted && !file.binary && !file.fresh);
+    for (let i = 0; i < known.length; i += 16) {
+      const batch = known.slice(i, i + 16);
+      const texts = await Promise.all(batch.map((file) => readTextFile(`${this.root}/${file.path}`).catch(() => null)));
+      for (let j = 0; j < batch.length; j++) batch[j].total = countTextLines(texts[j]);
+    }
   }
 
   async readForUnfold(file) {
@@ -339,7 +529,8 @@ export default class Changes extends View {
     const [parsed] = parseDiff(text);
     if (parsed) Object.assign(file, parsed);
     file.sig = signature(file);
-    await this.fillTotals([file], git, spec);
+    if (!this.on && !spec.right) await this.fillLocalTotals([file]);
+    else await this.fillTotals([file], git, spec);
   }
 
   async fillAll(files, text, git, spec) {
@@ -413,19 +604,44 @@ export default class Changes extends View {
 
   // Lays what's shown out as rows; the visible ones are drawn each frame.
   compose() {
+    let commentsByPath = null;
+    if (this.comments.length) {
+      commentsByPath = new Map();
+      for (const c of this.comments) {
+        const list = commentsByPath.get(c.path);
+        if (list) list.push(c);
+        else commentsByPath.set(c.path, [c]);
+      }
+    }
+    this.fileIndex = new Map();
+    let totalAdd = 0, totalDel = 0;
+    for (let i = 0; i < this.files.length; i++) {
+      const f = this.files[i];
+      this.fileIndex.set(f.path, i);
+      totalAdd += f.add;
+      totalDel += f.del;
+    }
+    this.totalAdd = totalAdd;
+    this.totalDel = totalDel;
     const files = this.shownFiles(), optionsOf = (file) => {
       const state = this.gaps.get(file.path);
-      return { text: state?.text ?? null, total: file.total ?? null, open: state?.open, all: state?.all || this.unfold, comments: this.comments.filter((c) => c.path === file.path) };
+      return { text: state?.text ?? null, total: file.total ?? null, open: state?.open, all: state?.all || this.unfold, comments: commentsByPath?.get(file.path) ?? [] };
     };
     const list = this.oneFile() ? files.flatMap((file) => fileRows(file, optionsOf(file))) : this.withShutNotes(stackedRows(files, this.shut, optionsOf));
     // Shown lines can outgrow what the runtime lays out in a step, as every line of every file does.
     if (!this.oneFile() && list.length > MOST_ROWS) { this.tooLong = true; return this.compose(); }
     const rows = this.splitting() ? splitRows(list) : list, columns = this.columns();
     // A file's rows sit in one well: its first and last round the well's corners.
-    rows.forEach((row, i) => {
+    for (let i = 0; i < rows.length; i++) {
+      const row = rows[i];
       row.top = row.kind !== "file" && (i === 0 || rows[i - 1].kind === "file");
       row.bottom = row.kind !== "file" && (i === rows.length - 1 || rows[i + 1].kind === "file");
-    });
+      row._rowIndex = i;
+      if (row.kind === "pair") {
+        if (row.left) row.left._rowIndex = i;
+        if (row.right) row.right._rowIndex = i;
+      }
+    }
     this.lines = list.filter((row) => row.text !== undefined && row.kind !== "note");
     this.longest = this.lines.reduce((most, row) => Math.max(most, row.text.length), 0);
     this.rows = rows;
@@ -464,16 +680,20 @@ export default class Changes extends View {
 
   paintSome(ms) {
     const stop = Date.now() + ms;
+    const { start, end } = this.visibleRange;
+    let hitVisible = false;
     while (this.job && Date.now() < stop) {
       const part = this.job.parts[this.job.part];
       if (!part) { this.job = null; break; }
-      for (const end = Math.min(part.at + 40, part.lines.length); part.at < end; part.at++) {
+      for (const limit = Math.min(part.at + 40, part.lines.length); part.at < limit; part.at++) {
         const row = part.lines[part.at];
         row.spans = part.next(row.text);
         part.known.set(row.id, row.spans);
+        if (row._rowIndex >= start && row._rowIndex < end) hitVisible = true;
       }
       if (part.at >= part.lines.length) this.job.part++;
     }
+    return hitVisible;
   }
 
   paintRest(cx) {
@@ -483,8 +703,7 @@ export default class Changes extends View {
       try {
         while (this.job) {
           await cx.sleep(1);
-          this.paintSome(12);
-          cx.notify();
+          if (this.paintSome(12)) cx.notify();
         }
       } finally { this.painting = false; }
     });
@@ -515,7 +734,16 @@ export default class Changes extends View {
     const file = this.currentFile(), spec = this.spec, git = (args) => this.git(args);
     cx.spawn(async (cx) => {
       try {
-        if (!file.fresh) await this.fillFile(file, await this.fileDiff(git, spec, path), git, spec);
+        if (!file.fresh) {
+          if (!file.head.length) await this.fillFile(file, await this.fileDiff(git, spec, path), git, spec);
+          else {
+            if (!file.sig) file.sig = signature(file);
+            if (file.total === undefined) {
+              if (!this.on && !spec.right) await this.fillLocalTotals([file]);
+              else await this.fillTotals([file], git, spec);
+            }
+          }
+        }
         if (this.open !== path) return;
         await this.readForUnfold(file);
         if (this.open !== path) return;
@@ -864,6 +1092,7 @@ export default class Changes extends View {
   }
 
   resized(size, cx) {
+    if (size.width === this.width) { this.height = size.height; return; }
     const splitting = this.splitting(), columns = this.columns();
     this.width = size.width; this.height = size.height;
     if (splitting !== this.splitting() || (this.wrap && columns !== this.columns())) this.compose();
@@ -887,10 +1116,18 @@ export default class Changes extends View {
   // Unified, a context line keeps an empty marker so its code lines up with the changed ones.
   code(row, columns, t) {
     const tone = this.tones[row.kind];
-    const cell = div().flex_1().min_w(0).h_full().overflow_hidden().pr(CODE_RIGHT).font_family(MONO).text_size(12).text_color(tone ? t.diff_text : t.text_secondary);
     const spans = row.spans ?? [[row.text, null]];
-    const body = this.wrap ? cell.child(v_flex().children(wrapSpans(spans, columns).map((line) => h_flex().h(LINE).items_center().children(this.pieces(line, t)))))
-      : cell.child(h_flex().h(LINE).items_center().ml(-this.scrollX).children(this.pieces(spans, t)));
+    let body;
+    if (this.wrap) {
+      body = div().flex_1().min_w(0).h_full().overflow_hidden().pr(CODE_RIGHT).font_family(MONO).text_size(12).text_color(tone ? t.diff_text : t.text_secondary)
+        .child(v_flex().children(wrapSpans(spans, columns).map((line) => h_flex().h(LINE).items_center().children(this.pieces(line, t)))));
+    } else if (this.scrollX === 0) {
+      const flat = h_flex().flex_1().min_w(0).h_full().items_center().overflow_hidden().whitespace_nowrap().pr(CODE_RIGHT).font_family(MONO).text_size(12).text_color(tone ? t.diff_text : t.text_secondary);
+      body = spans.length === 1 && !spans[0][1] ? flat.child(spans[0][0]) : flat.children(this.pieces(spans, t));
+    } else {
+      body = div().flex_1().min_w(0).h_full().overflow_hidden().pr(CODE_RIGHT).font_family(MONO).text_size(12).text_color(tone ? t.diff_text : t.text_secondary)
+        .child(h_flex().h(LINE).items_center().ml(-this.scrollX).children(this.pieces(spans, t)));
+    }
     if (this.splitting()) return body;
     return h_flex().flex_1().min_w(0).h_full().items_start()
       .child(h_flex().w(MARKER).h(LINE).flex_none().items_center().justify_center().font_family(MONO).text_size(12)
@@ -901,6 +1138,11 @@ export default class Changes extends View {
   // `row` is the drawn row, whose ends the gutter's fill rounds with it.
   gutter(side, row, t) {
     const tone = this.tones[side?.kind], number = side ? side.new ?? side.old : "";
+    if (!this.wrap) {
+      return h_flex().w(this.gutterWidth()).h_full().flex_none().pr(8).items_center().justify_end().font_family(MONO).text_size(11).text_color(t.line_number)
+        .when(Boolean(tone) && !this.splitting(), (el) => this.ends(el.bg(tone.gutter), row, true, false))
+        .child(String(number));
+    }
     return div().w(this.gutterWidth()).h_full().flex_none().when(Boolean(tone) && !this.splitting(), (el) => this.ends(el.bg(tone.gutter), row, true, false))
       .child(h_flex().h(LINE).pr(8).items_center().justify_end().font_family(MONO).text_size(11).text_color(t.line_number).child(String(number)));
   }
@@ -936,7 +1178,8 @@ export default class Changes extends View {
 
   lineRow(row, columns, t) {
     return this.ends(h_flex().relative().w_full().h_full().items_start().bg(this.tones[row.kind]?.row ?? t.well), row)
-      .child(this.gutter(row, row, t)).child(this.code(row, columns, t)).child(this.hoverLayer(row, t));
+      .child(this.gutter(row, row, t)).child(this.code(row, columns, t))
+      .when(this.diffHover, (el) => el.child(this.hoverLayer(row, t)));
   }
 
   pairRow(row, columns, t) {
@@ -946,7 +1189,8 @@ export default class Changes extends View {
       .child(this.gutter(side, row, t))
       .when(Boolean(side), (el) => el.child(this.code(side, columns, t)));
     return this.ends(h_flex().relative().w_full().h_full().gap(1).items_start().bg(t.well), row)
-      .child(cell(row.left, true)).child(cell(row.right, false)).child(this.hoverLayer(row, t));
+      .child(cell(row.left, true)).child(cell(row.right, false))
+      .when(this.diffHover, (el) => el.child(this.hoverLayer(row, t)));
   }
 
   gapRow(row, t) {
@@ -977,7 +1221,8 @@ export default class Changes extends View {
   }
 
   counter(file, t) {
-    return div().flex_none().font_family(MONO).text_size(11).text_color(t.muted).child(`${this.files.indexOf(file) + 1} / ${this.files.length}`);
+    const at = this.fileIndex.get(file.path) ?? this.files.indexOf(file);
+    return div().flex_none().font_family(MONO).text_size(11).text_color(t.muted).child(`${at + 1} / ${this.files.length}`);
   }
 
   commentRow(row, t) {
@@ -1077,7 +1322,7 @@ export default class Changes extends View {
   // The scope pill beside the title: which changes, and the lines they add and remove.
   scopeControl(t) {
     const label = SCOPES.find(([id]) => id === this.scope)?.[1];
-    const add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
+    const add = this.totalAdd, del = this.totalDel;
     const trigger = h_flex().id("changes-scope").h(26).pl(11).pr(10).gap(7).flex_none().items_center().rounded(13).cursor_pointer()
       .bg(this.menu === "scope" ? t.hover_strong : t.pill).hover((s) => s.bg(t.hover_strong))
       .child(label).child(icon("chevron-down", 12).text_color(t.muted))
@@ -1256,9 +1501,13 @@ export default class Changes extends View {
     const rows = this.rows, columns = this.columns(), menuFile = this.menu === "row" ? this.files.find((f) => f.path === this.rowMenu?.path) : null;
     return div().flex_1().min_h(0).relative()
       .id("changes-diff-wrap")
+      .on_hover((on, cx) => { if (this.diffHover !== on) { this.diffHover = on; cx.notify(); } })
       .on_mouse_down("left", (e) => this.pressed(e))
       .on_scroll_wheel((e, cx) => this.wheel(e, cx))
-      .child(v_virtual_list("changes-diff", rows.length, this.sizes, (i) => rows[i].id, (range) => rows.slice(range.start, range.end).map((row) => this.drawRow(row, columns, t)))
+      .child(v_virtual_list("changes-diff", rows.length, this.sizes, (i) => rows[i].id, (range) => {
+        this.visibleRange = range;
+        return rows.slice(range.start, range.end).map((row) => this.drawRow(row, columns, t));
+      })
         .track_scroll(this.scroll).on_item_click((id, cx) => this.clickRow(id, cx)).size_full())
       .child(Scrollbar.vertical("changes-diff").viewport_from_layout().absolute().inset_0())
       .when(this.maxScroll > 0 && !this.wrap, (el) => el.child(this.sideways(t)))
@@ -1348,9 +1597,15 @@ export default class Changes extends View {
   // The panel draws no card of its own: it sits on the layout's surface.
   render(cx) {
     if (key() !== this.context || (this.behind && this.shown())) this.refresh(cx);
-    const t = look(theme()), file = this.currentFile(), hasRows = this.rows.length > 0, one = Boolean(file) && this.oneFile();
-    this.tones = this.toned(t);
-    this.paintSome(4);
+    const rawTheme = theme(), themeKey = JSON.stringify(rawTheme);
+    if (themeKey !== this.cachedTheme) {
+      this.cachedTheme = themeKey;
+      this.cachedLook = look(rawTheme);
+      this.cachedTones = this.toned(this.cachedLook);
+    }
+    const t = this.cachedLook, file = this.currentFile(), hasRows = this.rows.length > 0, one = Boolean(file) && this.oneFile();
+    this.tones = this.cachedTones;
+    this.paintSome(8);
     if (this.job) this.paintRest(cx);
     const line = (text, color) => div().flex_none().px(4).pt(6).text_size(12).text_color(color).child(text);
     const diff = v_flex().flex_1().min_w(0).min_h(0).h_full()

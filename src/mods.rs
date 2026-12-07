@@ -633,6 +633,11 @@ fn scan_dir(root: &Path, prefix: &str) -> Vec<Found> {
                 .into_iter()
                 .flatten()
                 .flatten()
+                .filter(|f| {
+                    let name = f.file_name();
+                    let name = name.to_string_lossy();
+                    name != "jsconfig.json" && !name.ends_with(".d.ts")
+                })
                 .filter_map(|f| f.metadata().ok()?.modified().ok())
                 .max()
                 .unwrap_or(SystemTime::UNIX_EPOCH);
@@ -818,44 +823,135 @@ thread_local! {
     static OVERLAY_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+struct Cached {
+    raw: Value,
+    host: HostValue,
+}
+
+impl Cached {
+    fn new(raw: Value) -> Self {
+        let host = to_host(&raw);
+        Self { raw, host }
+    }
+
+    fn set(&mut self, v: Value) -> bool {
+        if self.raw == v {
+            return false;
+        }
+        self.host = to_host(&v);
+        self.raw = v;
+        true
+    }
+}
+
 pub struct Snapshot {
-    pub layout: Value,
-    pub spaces: Value,
-    pub machines: Value,
-    pub agents: Value,
+    layout: Cached,
+    spaces: Cached,
+    machines: Cached,
+    agents: Cached,
     /// Every pane: { pane, terminal, tab, title, cwd, branch, status, app, focused, zoomed }.
-    pub panes: Value,
-    pub terminals: Value,
-    pub focused: Value,
+    panes: Cached,
+    terminals: Cached,
+    focused: Cached,
     /// Floating blocks by id: { edge, align, vertical }.
-    pub floats: Value,
+    floats: Cached,
     /// { platform, titlebar, buttons, maximized, fullscreen, active }.
-    pub window: Value,
+    window: Cached,
 }
 
 impl Default for Snapshot {
     /// Lists start empty, never null, so mods can map over them right away.
     fn default() -> Self {
-        Snapshot { layout: Value::Null, spaces: json!([]), machines: json!([]), agents: json!([]), panes: json!([]), terminals: json!([]), focused: Value::Null, floats: json!({}), window: Value::Null }
+        Snapshot {
+            layout: Cached::new(Value::Null),
+            spaces: Cached::new(json!([])),
+            machines: Cached::new(json!([])),
+            agents: Cached::new(json!([])),
+            panes: Cached::new(json!([])),
+            terminals: Cached::new(json!([])),
+            focused: Cached::new(Value::Null),
+            floats: Cached::new(json!({})),
+            window: Cached::new(Value::Null),
+        }
     }
 }
 
 /// Replaces one part of the snapshot only if it changed, without cloning.
-fn publish_field(select: impl FnOnce(&mut Snapshot) -> &mut Value, v: Value) -> bool {
-    SNAPSHOT.with(|s| {
-        let mut s = s.borrow_mut();
-        let field = select(&mut s);
-        if *field == v {
-            return false;
-        }
-        *field = v;
-        true
-    })
+fn publish_field(select: impl FnOnce(&mut Snapshot) -> &mut Cached, v: Value) -> bool {
+    SNAPSHOT.with(|s| select(&mut s.borrow_mut()).set(v))
 }
 
-pub fn publish_layout(layout: &Node) -> bool {
+/// Reports which layout parts differ between two layout trees so sidebar mods
+/// stay clean on docked-panel changes (`panel.hidden`, `panel-body.active`,
+/// `panel.size`) and panel mods only refresh on `panel.size` (expand/shrink
+/// button state), not on clean show/hide/tab-switch.
+fn diff_layout_parts(a: &Value, b: &Value) -> u16 {
+    if a == b {
+        return 0;
+    }
+    match (a, b) {
+        (Value::Object(ma), Value::Object(mb)) => {
+            let id = ma.get("id").and_then(Value::as_str);
+            if id != mb.get("id").and_then(Value::as_str) {
+                return part::LAYOUT | part::LAYOUT_PANEL | part::LAYOUT_PANEL_SIZE;
+            }
+            let mut bits = 0u16;
+            let classify = |k: &str| match (id, k) {
+                (Some("panel"), "hidden") | (Some("panel-body"), "active") => Some(part::LAYOUT_PANEL),
+                (Some("panel"), "size") => Some(part::LAYOUT_PANEL_SIZE),
+                _ => None,
+            };
+            for (k, va) in ma {
+                match mb.get(k) {
+                    Some(vb) if va == vb => {}
+                    Some(vb) => {
+                        if let Some(bit) = classify(k) {
+                            bits |= bit;
+                        } else {
+                            bits |= diff_layout_parts(va, vb);
+                        }
+                    }
+                    None => {
+                        bits |= classify(k).unwrap_or(part::LAYOUT | part::LAYOUT_PANEL | part::LAYOUT_PANEL_SIZE);
+                    }
+                }
+                if bits == (part::LAYOUT | part::LAYOUT_PANEL | part::LAYOUT_PANEL_SIZE) {
+                    return bits;
+                }
+            }
+            for k in mb.keys() {
+                if !ma.contains_key(k) {
+                    bits |= classify(k).unwrap_or(part::LAYOUT | part::LAYOUT_PANEL | part::LAYOUT_PANEL_SIZE);
+                }
+            }
+            bits
+        }
+        (Value::Array(la), Value::Array(lb)) if la.len() == lb.len() => {
+            let mut bits = 0u16;
+            for (x, y) in la.iter().zip(lb) {
+                bits |= diff_layout_parts(x, y);
+                if bits == (part::LAYOUT | part::LAYOUT_PANEL | part::LAYOUT_PANEL_SIZE) {
+                    return bits;
+                }
+            }
+            bits
+        }
+        _ => part::LAYOUT | part::LAYOUT_PANEL | part::LAYOUT_PANEL_SIZE,
+    }
+}
+
+pub fn publish_layout(layout: &Node) -> u16 {
     let v = serde_json::to_value(layout).unwrap_or(Value::Null);
-    publish_field(|s| &mut s.layout, v)
+    SNAPSHOT.with(|s| {
+        let mut s = s.borrow_mut();
+        let bits = diff_layout_parts(&s.layout.raw, &v);
+        if bits == 0 {
+            return 0;
+        }
+        s.layout.host = to_host(&v);
+        s.layout.raw = v;
+        bits
+    })
 }
 pub fn publish_machines(v: Value) -> bool {
     publish_field(|s| &mut s.machines, v)
@@ -875,7 +971,7 @@ pub fn publish_terminals(v: Value) -> bool {
 pub fn terminal_address(word: &str, source: &str) -> Option<String> {
     SNAPSHOT.with(|s| {
         let s = s.borrow();
-        let live = s.terminals.as_array()?;
+        let live = s.terminals.raw.as_array()?;
         crate::links::terminal_address(word, source, live.iter().filter_map(|t| t["address"].as_str()))
     })
 }
@@ -902,6 +998,8 @@ pub mod part {
     pub const FOCUSED: u16 = 1 << 6;
     pub const FLOATS: u16 = 1 << 7;
     pub const WINDOW: u16 = 1 << 8;
+    pub const LAYOUT_PANEL: u16 = 1 << 9;
+    pub const LAYOUT_PANEL_SIZE: u16 = 1 << 10;
 }
 
 thread_local! {
@@ -915,9 +1013,9 @@ thread_local! {
     static SETTINGS_HOST_CACHE: RefCell<(u64, HostValue, HostValue)> = RefCell::new((0, HostValue::Null, HostValue::Null));
 }
 
-fn read(copy: u64, part: u16, f: impl FnOnce(&Snapshot) -> &Value) -> HostValue {
+fn read(copy: u64, part: u16, f: impl FnOnce(&Snapshot) -> &Cached) -> HostValue {
     READS.with(|r| *r.borrow_mut().entry(copy).or_default() |= part);
-    SNAPSHOT.with(|s| to_host(f(&s.borrow())))
+    SNAPSHOT.with(|s| f(&s.borrow()).host.clone())
 }
 
 /// Whether copy `copy` has read any of `parts`.
@@ -1030,19 +1128,24 @@ fn run_blocking(command: &str, args: &[String], cwd: Option<String>) -> Result<(
         .spawn()
         .map_err(|e| format!("cannot run {command}: {e}"))?;
     // Bounded: a chatty command can't fill memory; the rest is drained and dropped.
-    let drain = |r: Box<dyn Read + Send>| {
+    let (eof_tx, eof_rx) = std::sync::mpsc::channel::<()>();
+    let drain = |r: Box<dyn Read + Send>, notify: Option<std::sync::mpsc::Sender<()>>| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
             let mut r = r;
             let _ = (&mut r).take(EXEC_OUTPUT).read_to_end(&mut buf);
             let _ = std::io::copy(&mut r, &mut std::io::sink());
+            if let Some(tx) = notify {
+                let _ = tx.send(());
+            }
             String::from_utf8_lossy(&buf).into_owned()
         })
     };
-    let out = drain(Box::new(child.stdout.take().unwrap()));
-    let err = drain(Box::new(child.stderr.take().unwrap()));
+    let out = drain(Box::new(child.stdout.take().unwrap()), Some(eof_tx));
+    let err = drain(Box::new(child.stderr.take().unwrap()), None);
     let start = std::time::Instant::now();
     let mut poll_ms = 1u64;
+    let mut eof_seen = false;
     let status = loop {
         match child.try_wait() {
             Ok(Some(s)) => break s,
@@ -1052,8 +1155,16 @@ fn run_blocking(command: &str, args: &[String], cwd: Option<String>) -> Result<(
                 return Err(format!("{command} took longer than 30 s and was stopped"));
             }
             Ok(None) => {
-                std::thread::sleep(Duration::from_millis(poll_ms));
-                poll_ms = (poll_ms * 2).min(10);
+                let wait = Duration::from_millis(poll_ms);
+                if !eof_seen && eof_rx.recv_timeout(wait).is_ok() {
+                    eof_seen = true;
+                    poll_ms = 1;
+                } else {
+                    if eof_seen {
+                        std::thread::sleep(wait);
+                    }
+                    poll_ms = (poll_ms * 2).min(10);
+                }
             }
             Err(e) => return Err(e.to_string()),
         }
@@ -1172,6 +1283,11 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     let (cmd_tx, commands) = async_channel::unbounded::<String>();
     COMMANDS.with(|c| c.borrow_mut().push((copy, inst.name.clone(), cmd_tx)));
     let browser = inst.name == "browser" || inst.name.starts_with("browser-");
+    let layout_part = match inst.name.as_str() {
+        "agents" | "spaces" | "workspace-chrome" => part::LAYOUT,
+        "files" | "changes" => part::LAYOUT | part::LAYOUT_PANEL_SIZE,
+        _ => part::LAYOUT | part::LAYOUT_PANEL | part::LAYOUT_PANEL_SIZE,
+    };
     let module = HostModule::new("herdr")
         .declarations(DECLARATIONS)
         .async_function("exec", |a| {
@@ -1318,7 +1434,7 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         })
         .function("terminals", move |_| Ok(read(copy, part::TERMINALS, |s| &s.terminals)))
         .function("focused", move |_| Ok(read(copy, part::FOCUSED, |s| &s.focused)))
-        .function("layout", move |_| Ok(read(copy, part::LAYOUT, |s| &s.layout)))
+        .function("layout", move |_| Ok(read(copy, layout_part, |s| &s.layout)))
         .function("layouts", |_| Ok(to_host(&json!(crate::window::layout_names()))))
         .function("commands", |_| {
             static COMMANDS_HOST: OnceLock<HostValue> = OnceLock::new();
@@ -1389,7 +1505,12 @@ fn module(inst: Instance, copy: u64) -> HostModule {
         })
         .function("placement", {
             let float = props.get("float").and_then(Value::as_str).map(str::to_owned);
-            move |_| Ok(float.as_ref().map_or(HostValue::Null, |id| read(copy, part::FLOATS, |s| s.floats.get(id).unwrap_or(&Value::Null))))
+            move |_| {
+                Ok(float.as_ref().map_or(HostValue::Null, |id| {
+                    READS.with(|r| *r.borrow_mut().entry(copy).or_default() |= part::FLOATS);
+                    SNAPSHOT.with(|s| s.borrow().floats.raw.get(id).map(to_host).unwrap_or(HostValue::Null))
+                }))
+            }
         })
         .function("props", move |_| Ok(props_host.clone()))
         .function("shared", move |a| {
@@ -1517,6 +1638,31 @@ mod tests {
     fn browser_host_exports_match_the_installed_type_declarations() {
         let browser = Instance { name: "browser".into(), props: Value::Null };
         module(browser, 0).validate().expect("browser imports must be registered and declared");
+    }
+
+    #[test]
+    fn panel_only_layout_changes_report_only_layout_panel_part() {
+        let base: Node = serde_json::from_str(include_str!("../defaults/layouts/main.json")).unwrap();
+        let _ = publish_layout(&base);
+        assert_eq!(publish_layout(&base), 0);
+
+        let mut shown = base.clone();
+        shown.find_mut("panel").unwrap().hidden = false;
+        assert_eq!(publish_layout(&shown), part::LAYOUT_PANEL);
+
+        let mut switched = shown.clone();
+        if let crate::layout::Kind::Stack { active, .. } = &mut switched.find_mut("panel-body").unwrap().kind {
+            *active = Some("changes".into());
+        }
+        assert_eq!(publish_layout(&switched), part::LAYOUT_PANEL);
+
+        let mut resized_panel = switched.clone();
+        resized_panel.find_mut("panel").unwrap().size = Some(crate::layout::Size::Px { px: 1200.0 });
+        assert_eq!(publish_layout(&resized_panel), part::LAYOUT_PANEL_SIZE);
+
+        let mut resized_sidebar = resized_panel.clone();
+        resized_sidebar.find_mut("sidebar").unwrap().size = Some(crate::layout::Size::Px { px: 120.0 });
+        assert_eq!(publish_layout(&resized_sidebar), part::LAYOUT | part::LAYOUT_PANEL | part::LAYOUT_PANEL_SIZE);
     }
 
     #[cfg(unix)]

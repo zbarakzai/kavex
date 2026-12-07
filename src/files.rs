@@ -50,7 +50,9 @@ fn watched(rel: &Path) -> bool {
     let first = parts.next().and_then(|c| c.as_os_str().to_str()).unwrap_or_default();
     match first {
         "mods" => mod_file_counts(parts),
-        "layouts" | "themes" | "fonts" => true,
+        // Click state lives under `layouts/.state/` (and `.tmp` siblings while writing).
+        "layouts" => !rel.components().any(|c| c.as_os_str().to_str().is_some_and(|s| s.starts_with('.'))),
+        "themes" | "fonts" => true,
         "settings.json" | "keys.json" | "programs.json" => parts.next().is_none(),
         _ => false,
     }
@@ -71,7 +73,10 @@ fn mod_file_counts(rest: std::path::Components) -> bool {
     if parts.iter().any(|p| p.starts_with('.') || p.ends_with('~') || *p == "node_modules") {
         return false;
     }
-    !matches!(parts.as_slice(), [_, "jsconfig.json"] | [_, .., "gpui-kit.d.ts"])
+    if parts.last().is_some_and(|p| p.ends_with(".d.ts")) {
+        return false;
+    }
+    !matches!(parts.as_slice(), [_, "jsconfig.json"])
 }
 
 /// Folders mods watch (`watchFolder`): one OS watcher each, shared by every
@@ -207,6 +212,8 @@ mod tests {
         assert!(watched(Path::new("settings.json")));
         assert!(watched(Path::new("mods/agents/main.js")));
         assert!(watched(Path::new("layouts/main.json")));
+        assert!(!watched(Path::new("layouts/.state/main.json")));
+        assert!(!watched(Path::new("layouts/.state/main.json.tmp.1.0")));
         assert!(!watched(Path::new("view.json")));
         assert!(!watched(Path::new("shared.json")));
         assert!(!watched(Path::new("data/x")));

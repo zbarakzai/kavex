@@ -592,6 +592,11 @@ pub struct AppWindow {
     file_chrome: Node,
     last_saved_chrome: Option<Node>,
     written_state: String,
+    /// layouts/.state/<name>.json, written off the window's thread.
+    state_file: crate::persist::Later,
+    /// Snapshot parts published early (before mod construction) that still need
+    /// to refresh existing readers in `publish`.
+    pending_parts: u16,
     /// Whether the shown layout's file read and parsed (or is simply
     /// missing): a broken one is never written over.
     layout_file_ok: bool,
@@ -702,6 +707,8 @@ impl AppWindow {
             file_chrome: main_layout,
             last_saved_chrome: None,
             written_state: String::new(),
+            state_file: crate::persist::Later::creating(state_path("main")),
+            pending_parts: 0,
             layout_file_ok: true,
             written_view: String::new(),
             view_file: crate::persist::Later::new(file("view.json")),
@@ -1075,6 +1082,25 @@ impl AppWindow {
                 }
             }
         }));
+        w._tasks.push(cx.spawn_in(window, async move |this, cx| {
+            // Warm the docked panel mods after startup paints settle so opening
+            // Files or Changes for the first time skips JS module parse/eval.
+            for (delay_ms, name) in [(700u64, "files"), (150u64, "changes")] {
+                cx.background_executor().timer(Duration::from_millis(delay_ms)).await;
+                let keep_going = this.update(cx, |this, _| {
+                    if this.copies.values().any(|c| c.inst.name == name) {
+                        return;
+                    }
+                    if let (Some(runtime), Some(folder)) = (&this.runtime, this.folders.get(name)) {
+                        let _span = crate::bench::named_span("ui:mod_prewarm", name);
+                        let _ = runtime.prewarm(&folder.dir);
+                    }
+                });
+                if keep_going.is_err() {
+                    break;
+                }
+            }
+        }));
         Self::note_core(&w.core);
         w.sync(window, cx);
         w.flush_documents(false, window, cx);
@@ -1267,7 +1293,9 @@ impl AppWindow {
     /// Makes `name` the shown layout (its file, or its default if missing or
     /// broken), with the person's clicks on it.
     fn load_layout(&mut self, name: &str) {
+        self.state_file.finish();
         self.layout_name = name.to_owned();
+        self.state_file = crate::persist::Later::creating(state_path(name));
         self.written_layout.clear();
         let mut from_file = false;
         // A file that's there but broken or unreadable is shown as shipped for
@@ -1477,19 +1505,15 @@ impl AppWindow {
             state.file = serde_json::to_value(&self.file_chrome).ok();
         }
         let text = state_text(&state);
-        if text == self.written_state {
+        if text == self.written_state && !self.state_file.failed() {
             return;
         }
-        let path = state_path(&self.layout_name);
-        let ok = if state.is_empty() {
-            std::fs::remove_file(&path).is_ok() || !path.exists()
+        if state.is_empty() {
+            self.state_file.remove();
         } else {
-            let _ = std::fs::create_dir_all(file("layouts/.state"));
-            write_atomic(&path, &text)
-        };
-        if ok {
-            self.written_state = text;
+            self.state_file.write(text.clone());
         }
+        self.written_state = text;
     }
 
     /// Gives nodes without an id one and writes it into the file, so clicks
@@ -1837,6 +1861,12 @@ impl AppWindow {
             self.remove_copy(&slot, window, cx);
         }
         let want: HashMap<String, Instance> = mods_visible.into_iter().collect();
+        // Publish layout changes before constructing newly visible mods so their
+        // `init()` immediately sees the new visibility/active tab (e.g. `files`
+        // and `changes` start fetching right away instead of waiting a frame).
+        if self.drag.is_none() && want.keys().any(|slot| !self.copies.contains_key(slot)) {
+            self.pending_parts |= mods::publish_layout(&self.chrome);
+        }
         for (slot, inst) in want {
             if !self.copies.contains_key(&slot) {
                 let copy = self.load(inst, window, cx);
@@ -2094,13 +2124,14 @@ impl AppWindow {
         })).collect();
         use mods::part;
         let bit = |changed: bool, part: u16| if changed { part } else { 0 };
-        let changed = bit(mods::publish_machines(Value::Array(machines)), part::MACHINES)
+        let changed = std::mem::take(&mut self.pending_parts)
+            | bit(mods::publish_machines(Value::Array(machines)), part::MACHINES)
             | bit(mods::publish_spaces(Value::Array(spaces)), part::SPACES)
             | bit(mods::publish_agents(Value::Array(agents)), part::AGENTS)
             | bit(mods::publish_panes(Value::Array(panes)), part::PANES)
             | bit(mods::publish_focused(focused.unwrap_or(Value::Null)), part::FOCUSED)
             | bit(mods::publish_floats(self.float_placements()), part::FLOATS)
-            | bit(self.drag.is_none() && mods::publish_layout(&self.chrome), part::LAYOUT);
+            | if self.drag.is_none() { mods::publish_layout(&self.chrome) } else { 0 };
         if changed != 0 {
             self.refresh_readers(changed, cx);
         }
@@ -2219,8 +2250,9 @@ impl AppWindow {
         if self.draining { return; }
         self.awake.close();
         self.save();
-        // The last view is on disk before the window goes (saves stop now).
+        // The last view and layout state are on disk before the window goes (saves stop now).
         self.view_file.finish();
+        self.state_file.finish();
         self.draining = true;
         QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
         // A terminal still starting is placed, so the layout saved below has it.
@@ -4207,6 +4239,7 @@ impl AppWindow {
                 let _ = std::fs::rename(file(name), aside(&file(name), "reset"));
             }
         }
+        self.state_file.finish();
         let _ = std::fs::remove_file(state_path(&self.layout_name));
         tracing::warn!("escape hatch: {layout} and keys.json set aside as *.reset-<time>");
         self.watched.keys = None;
@@ -4486,6 +4519,7 @@ impl AppWindow {
         let Some(runtime) = self.runtime.clone() else { return };
         for copy in self.copies.values_mut().filter(|c| edited.contains(&c.inst.name) && loaded.contains(&c.id)) {
             let Some(root) = &copy.root else { continue };
+            let _reload = crate::bench::span("ui:mod_reload");
             let error = runtime.reload_now(root, window, cx).err().map(|e| format!("{e:#}"));
             if let Some(e) = &error {
                 tracing::warn!("mod reload failed: {e}");
@@ -4932,8 +4966,11 @@ impl AppWindow {
             }
         }
         // Rebuild the sidebar's mods at the snap. Ordinary drags publish on release.
-        if sidebar_mode_changed && mods::publish_layout(&self.chrome) {
-            self.refresh_readers(mods::part::LAYOUT, cx);
+        if sidebar_mode_changed {
+            let parts = mods::publish_layout(&self.chrome);
+            if parts != 0 {
+                self.refresh_readers(parts, cx);
+            }
         }
     }
 
@@ -5599,7 +5636,16 @@ impl Render for AppWindow {
             self.publish(cx);
         }
         self.tick_floats(window);
+        let was_sliding = !self.slides.is_empty();
         self.tick_slides(window);
+        let sliding = !self.slides.is_empty();
+        crate::terminal::set_sliding(sliding);
+        if was_sliding && !sliding {
+            // Slide just settled: let visible terminals resize once to their final bounds.
+            for t in self.terms.values() {
+                t.view.update(cx, |_, cx| cx.notify());
+            }
+        }
         self.apply_titlebar(window);
         if mods::publish_window(self.window_json(window)) {
             self.refresh_readers(mods::part::WINDOW, cx);
