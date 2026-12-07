@@ -1,5 +1,22 @@
 # Kavex changelog
 
+## [0.9.4] - 2026-12-07
+
+### New
+
+- **Send to input.** Select text in a terminal and choose **Send to input** to paste it, in quotes, into that terminal's input. Your clipboard stays as it was. (#69)
+
+### Fixed
+
+- The Changes panel and its file tree open over 10x faster. (#68)
+- An agent's logo shows its spinning ring only while the agent is working, so idle, done and waiting agents show a clean logo. (#69)
+- Scrollbars are slim, rounded and quiet until you point at them, and look the same on Windows, macOS and Linux. (#69)
+- Long file names in Changes no longer run into the line counts and buttons when the panel is narrow. (#69)
+- Peeking at a sub-agent opens one clean rounded window instead of a box inside a box. (#69)
+- Codex's input box and messages are readable on the light theme, also for Codex started by another agent. (#69)
+- In the collapsed sidebar, the shown space and agent are highlighted in a shade of the sidebar instead of solid white or black, and every agent sits in the same round badge with its working ring around it. (#69)
+- Antigravity on Windows names its sessions reliably, also on a busy machine, and context percents show as whole numbers. (#69)
+
 ## [0.9.3] - 2026-12-06
 
 ### New
