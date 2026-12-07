@@ -39,6 +39,7 @@ mock.module("gpui-kit", () => ({ div: element, image: element, svg: element }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element }));
 
 const { Sessions } = await import("../defaults/mods/agents/sessions.js");
+const { fitRow } = await import("../defaults/mods/agents/fit.js");
 const { noteScope } = await import("../defaults/mods/agents/notes-scope.js");
 const { dropdown } = await import("../defaults/mods/agents/dropdown.js");
 const theme = await Bun.file(new URL("../defaults/themes/kavex.json", import.meta.url)).json();
@@ -68,7 +69,7 @@ const terminal = (address = "t1", label = report()) => ({
 
 beforeEach(() => {
   terms = [terminal()];
-  saved = { "agents.setup": { antigravity: 3 } };
+  saved = { "agents.setup": { antigravity: 4 } };
   tasks = [];
   labels = [];
   offline = false;
@@ -85,7 +86,7 @@ test("Antigravity shows its reported context and API cost without reading conver
     tokens: { input: 88244, output: 61074 },
     cost: 0.4213, estimated: true,
   });
-  expect(saved["agents.contexts"]).toEqual({ t1: 14.24 });
+  expect(saved["agents.contexts"]).toEqual({ t1: 14 });
 });
 
 test("simultaneous Antigravity sessions keep their own figures, including on another machine", async () => {
@@ -95,7 +96,7 @@ test("simultaneous Antigravity sessions keep their own figures, including on ano
   const sessions = new Sessions();
   sessions.start(cx);
   await settle();
-  expect(sessions.contextOf("t1")).toBe(14.24);
+  expect(sessions.contextOf("t1")).toBe(14);
   expect(sessions.contextOf("t2")).toBe(70);
   expect(sessions.contextOf("remote/t1")).toBe(3);
   expect(sessions.shown("remote/t1").cost).toBe(0.01);
@@ -168,6 +169,27 @@ test("the dropdown distinguishes unavailable token figures from zero", async () 
   expect(text).toContain("1M max");
   expect(text).toContain("cached ?");
   expect(text).not.toMatch(/NaN|undefined/);
+});
+
+test("raw float percentages from Antigravity round cleanly for sidebar rows and the dropdown", async () => {
+  terms[0].labels["kavex.session"] = report({ percent: 41.36457443237305 });
+  const sessions = new Sessions();
+  sessions.start(cx);
+  await settle();
+  expect(sessions.shown("t1").context.percent).toBe(41.36);
+  expect(sessions.contextOf("t1")).toBe(41);
+  expect(saved["agents.contexts"]).toEqual({ t1: 41 });
+  expect(fitRow(248, {
+    name: "Antigravity", number: 1, machine: null, kids: 0,
+    percent: `${sessions.contextOf("t1")}%`, time: "11m", loud: null, open: null, hovered: false, pin: "Pin",
+  })).toEqual({ percent: true, time: true });
+  const text = dropdown(colors, sessions.shown("t1")).words.join(" ");
+  expect(text).toContain("41.36%");
+  expect(text).not.toContain("41.36457443237305");
+  // Even a legacy label with an unrounded float formats cleanly in the dropdown.
+  const legacyText = dropdown(colors, { ...sessions.shown("t1"), context: { percent: 41.36457443237305, total: 1048576 } }).words.join(" ");
+  expect(legacyText).toContain("41.36%");
+  expect(legacyText).not.toContain("41.36457443237305");
 });
 
 test("a connected bridge with no conversation yet stays at No usage yet", async () => {

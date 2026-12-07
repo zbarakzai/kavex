@@ -42,8 +42,9 @@ function fixture(t) {
   write(join(codexHome, 'config.toml'), 'model = "test-model"\n');
   write(join(home, '.kavex', windows ? 'codex-session.ps1' : 'codex-session.sh'), '# KAVEX_RECOVERY_CODEX_V1\n');
   const agy = home + '/.kavex/antigravity';
+  const agyWinCmd = (agy + '/title.cmd').replaceAll('/', '\\').replace(/[\^ &()<>|,;=+`]/g, '^$&');
   write(settingsPath, JSON.stringify({ title: {
-    type: 'command', command: (windows ? `"${agy}/title.cmd"` : `sh '${agy}/title.sh'`) + ' --kavex-antigravity',
+    type: 'command', command: (windows ? agyWinCmd : `sh '${agy}/title.sh'`) + ' --kavex-antigravity',
   } }));
   write(join(agy, windows ? 'title.cmd' : 'title.sh'), 'Kavex title launcher\n');
   write(join(agy, 'title.cjs'), '// KAVEX_RECOVERY_ANTIGRAVITY_V1\n');
@@ -280,7 +281,10 @@ test('Antigravity declines disabled or replaced title setup and unrecordable fla
   assert.match(f.plan('antigravity', ['agy'], '1.4.4').reason, /bridge needs the recovery-capable update/);
   rmSync(bridge);
   assert.match(f.plan('antigravity', ['agy'], '1.4.4').reason, /bridge needs the recovery-capable update/);
-  for (const [title, reason] of [[false, /disabled/], [{ enabled: false }, /disabled/], [{ command: 'echo another title' }, /bridge/]]) {
+  for (const [title, reason] of [
+    [false, /disabled/], [{ enabled: false }, /disabled/], [{ command: 'echo another title' }, /bridge/],
+    ...(windows ? [[{ type: 'command', command: `"${f.home}/.kavex/antigravity/title.cmd" --kavex-antigravity` }, /bridge/]] : []),
+  ]) {
     f.write(f.settingsPath, JSON.stringify({ title }));
     assert.match(f.plan('antigravity', ['agy'], '1.4.4').reason, reason);
   }

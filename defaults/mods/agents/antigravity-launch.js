@@ -30,6 +30,11 @@ const unix = {
   unsafe: () => false,
 };
 
+// agy runs Windows title commands via Go's exec.Command("cmd", "/c", command), which escapes any
+// double quote as `\"` on the command line and breaks quoted paths. Emit an unquoted backslash
+// path with cmd.exe caret escaping for spaces and command separators instead.
+const cmdPath = (path) => path.replaceAll("/", "\\").replace(/[\^ &()<>|,;=+`]/g, "^$&");
+
 // cmd's usual lookup also searches the current project folder, so the runtime is found through
 // PATH alone. The person's command runs as `cmd /d /s /c "<command>"`, the way Node.js runs a
 // shell command for the bridge, and `for /f` hands it over without cmd reading it a second time.
@@ -47,7 +52,9 @@ const windows = {
     '    "%ComSpec%" /d /s /c "%%C"', "    exit /b", "  )", ")",
     `echo ${DEFAULT_TITLE}`, "exit /b 0", "",
   ].join("\r\n"),
-  command: (launcher) => `"${launcher}" ${MARK}`,
+  command: (launcher) => `${cmdPath(launcher)} ${MARK}`,
+  // Setup versions 1–3 wrote double-quoted Windows launcher paths that Go's cmd /c breaks.
+  legacyCommands: (launcher) => [...new Set([launcher, launcher.replaceAll("\\", "/"), launcher.replaceAll("/", "\\")].map((path) => `"${path}" ${MARK}`))],
   // agy expands a leading ~ on every system and cmd doesn't, so it's done once, here. The path is
   // quoted up to an argument or a shell operator.
   original: (command, home) => command.replace(/^~([\\/][^\s&|<>]*)/, (_match, rest) => `"${home}${rest}"`),

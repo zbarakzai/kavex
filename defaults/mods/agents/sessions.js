@@ -86,10 +86,10 @@ export class Sessions {
     return { ...found, context: total >= used ? { used, total, percent: Math.round((used / total) * 100) } : { used } };
   }
 
-  // What a row says of its context: a percent, a dash for an agent yet to report, or nothing.
+  // What a row says of its context: a whole percent, a dash for an agent yet to report, or nothing.
   contextOf(address) {
     const { state, context } = this.shown(address);
-    return state === "waiting" ? "–" : context?.percent ?? null;
+    return state === "waiting" ? "–" : typeof context?.percent === "number" ? Math.round(context.percent) : null;
   }
 
   // A pass that's still reading is left alone. `reading` holds a time because a stopped script

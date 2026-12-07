@@ -401,7 +401,9 @@ test('generic probe returns the canonical agent of an eligible launcher and decl
   mkdirSync(profile, { recursive: true });
   mkdirSync(folder, { recursive: true });
   const launcher = `${home}/.kavex/antigravity/title.${windows ? 'cmd' : 'sh'}`;
-  const command = windows ? `"${launcher}"` : `sh '${launcher.replaceAll("'", "'\\''")}'`;
+  const command = windows
+    ? launcher.replaceAll('/', '\\').replace(/[\^ &()<>|,;=+`]/g, '^$&')
+    : `sh '${launcher.replaceAll("'", "'\\''")}'`;
   writeFileSync(join(profile, 'settings.json'), JSON.stringify({ title: { type: 'command', command: `${command} --kavex-antigravity` } }));
   writeFileSync(join(folder, windows ? 'title.cmd' : 'title.sh'), 'fixture launcher');
   const bridge = join(folder, 'title.cjs');
