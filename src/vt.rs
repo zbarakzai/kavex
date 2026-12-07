@@ -85,7 +85,11 @@ fn is_agent_bar(bg: Rgb, terminal: Rgb) -> bool {
     // Old cells can retain a tint from the light palette or a white terminal after switching themes.
     let cached_light = bg != terminal
         && matches!(bg, Rgb(249, 249, 249) | Rgb(245, 245, 245) | Rgb(238, 238, 238) | Rgb(236, 235, 231));
-    r.max(g).max(b) - r.min(g).min(b) <= 12 && (near(i16::from(terminal.0)) || near(0) || light_tint || cached_light)
+    // A Codex that was told a dark terminal (the core's colors before any view attached, or a
+    // One Dark style bluish black) blends its bar up to about #4a4d54. On a light terminal no
+    // agent paints a dark neutral fill of its own, so any of them up to #606060 is that bar.
+    let dark_guess = terminal.0 >= 128 && (16..=96).contains(&r);
+    r.max(g).max(b) - r.min(g).min(b) <= 12 && (near(i16::from(terminal.0)) || near(0) || light_tint || cached_light || dark_guess)
 }
 
 // The terminal program may have chosen white ink for its original dark bar. When Kavex
@@ -2036,6 +2040,9 @@ mod tests {
         let light = Rgb(0xf1, 0xf0, 0xec);
         assert!(is_agent_bar(Rgb(0xd9, 0xd8, 0xd4), light), "a bar worked out for the light theme");
         assert!(is_agent_bar(Rgb(0x2b, 0x2b, 0x2b), light), "one worked out for a black terminal");
+        assert!(is_agent_bar(Rgb(0x41, 0x45, 0x4c), light), "Codex's input, worked out for a bluish black terminal");
+        assert!(is_agent_bar(Rgb(0x4a, 0x4d, 0x54), light), "and its submitted message");
+        assert!(!is_agent_bar(Rgb(0x6a, 0x6a, 0x6a), light), "a mid gray is the program's own");
         assert!(!is_agent_bar(Rgb(236, 236, 236), light), "an unrelated pale fill stays unchanged");
         assert!(!is_agent_bar(Rgb(0x90, 0x90, 0x90), light), "a gray far from both");
     }

@@ -4215,14 +4215,17 @@ impl AppWindow {
             "kind": "dialog",
             "width": 0.8,
             "height": 0.8,
-            // The dialog on the surface fill, the terminal in a well card 34 px down and 6 px in.
+            // One surface: the bar sits on the terminal's own paper, so there is no card inside the
+            // dialog. Rounded like the dialog, as its square fill would show past the dialog's corners.
             "layout": {
                 "type": "column",
-                "background": "surface",
+                "background": "background",
+                "radius": DIALOG_RADIUS,
+                "border": { "width": 1, "color": "border" },
                 "children": [
-                    { "type": "block", "size": { "px": 28 }, "content": { "mod": "peek", "props": { "terminal": address } } },
-                    { "type": "column", "padding": 6, "children": [
-                        { "type": "block", "background": "well", "radius": 12, "content": { "terminal": address } }
+                    { "type": "block", "size": { "px": 40 }, "padding": [0, 8], "content": { "mod": "peek", "props": { "terminal": address } } },
+                    { "type": "column", "padding": [4, 10], "children": [
+                        { "type": "block", "content": { "terminal": address } }
                     ] }
                 ]
             }
