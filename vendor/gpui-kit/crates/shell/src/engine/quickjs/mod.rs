@@ -925,6 +925,7 @@ pub struct ViewObject {
     module_lease: Option<ApplicationModuleLease>,
     application: Option<Rc<ApplicationGeneration>>,
     jit_warm: Rc<Cell<bool>>,
+    virtual_jit_warm: Rc<Cell<bool>>,
 }
 
 impl std::fmt::Debug for ViewObject {
@@ -940,6 +941,7 @@ impl ViewObject {
             module_lease: None,
             application: None,
             jit_warm: Rc::new(Cell::new(false)),
+            virtual_jit_warm: Rc::new(Cell::new(false)),
         }
     }
 
@@ -1415,6 +1417,8 @@ pub struct ShellRuntime {
     /// HERDR: application roots whose type declarations were already refreshed
     /// by this runtime, avoiding repeated disk walks on overlay reopens.
     written_typings: RefCell<HashSet<std::path::PathBuf>>,
+    /// HERDR: cached declaration text shared across background typings writes.
+    cached_typings: std::cell::OnceCell<std::sync::Arc<String>>,
     /// A runtime whose opaque QuickJS job queue could not reach an ownership
     /// boundary safely is never entered again. QuickJS exposes no selective
     /// pending-job removal, so terminal quarantine is the only way to prevent
@@ -1528,6 +1532,26 @@ impl ShellRuntime {
         let result = operation();
         suspension.finish()?;
         result
+    }
+
+    /// Parses and evaluates a mod's JavaScript modules into the reusable cache
+    /// without instantiating a view, so the first open skips module parse/eval.
+    pub fn prewarm(self: &Rc<Self>, directory: &Path) -> Result<()> {
+        let root = crate::runtime::resolve_app_root(directory, "main.js")?;
+        if self
+            .reusable_apps
+            .borrow()
+            .iter()
+            .any(|app| app.modules.root == root)
+        {
+            return Ok(());
+        }
+        let loaded = self.load_app(directory, "main.js")?;
+        if let Some(application) = &loaded.application {
+            self.release_application_generation_without_context(application);
+        }
+        drop(loaded);
+        Ok(())
     }
 
     /// Loads an application's JavaScript entry without exposing engine values.
@@ -1731,6 +1755,7 @@ impl ShellRuntime {
             panel_scripts: RefCell::new(HashMap::new()),
             reusable_apps: RefCell::new(Vec::new()),
             written_typings: RefCell::new(HashSet::new()),
+            cached_typings: std::cell::OnceCell::new(),
             active_context: Cell::new(None),
             terminal_job_error: RefCell::new(None),
             metrics: Metrics::default(),
@@ -2228,20 +2253,26 @@ impl ShellRuntime {
             }
         }
 
-        // HERDR: refresh declarations once per root per runtime (unless removed).
+        // HERDR: refresh declarations once per root per runtime (unless removed),
+        // reusing the cached declaration text so loading a mod avoids rebuilding
+        // the ~160 KB typings string each time.
         let needs_typings = !self.written_typings.borrow().contains(&root)
             || !root.join(crate::typings::FILE_NAME).exists();
         if needs_typings {
-            match self.write_type_declarations(&root) {
-                Ok(_) => {
-                    self.written_typings.borrow_mut().insert(root.clone());
-                }
-                Err(error) => {
-                    tracing::debug!(
-                        "could not update declarations in {}: {error}",
-                        root.display()
-                    );
-                }
+            let current = self.cached_typings.get_or_init(|| {
+                std::sync::Arc::new(crate::typings::declarations_with_components(
+                    &self.components,
+                ))
+            });
+            if let Err(error) =
+                crate::typings::write_application_with_declarations(&root, current)
+            {
+                tracing::debug!(
+                    "could not update declarations in {}: {error}",
+                    root.display()
+                );
+            } else {
+                self.written_typings.borrow_mut().insert(root.clone());
             }
         }
 
@@ -3050,6 +3081,7 @@ impl ShellRuntime {
                     module_lease: view_type.module_lease.clone(),
                     application: view_type.application.clone(),
                     jit_warm: Rc::new(Cell::new(false)),
+                    virtual_jit_warm: Rc::new(Cell::new(false)),
                 })
             })
         })
@@ -3333,6 +3365,12 @@ impl ShellRuntime {
         }
 
         let view = entry.live_view()?;
+        let virtual_jit_warm = view
+            .as_ref()
+            .map(|view| view.read(cx).object().virtual_jit_warm.clone());
+        let first_virtual = virtual_jit_warm
+            .as_ref()
+            .is_some_and(|warm| !warm.get());
         let policy = view
             .as_ref()
             .map(|view| view.read(cx).policy())
@@ -3353,45 +3391,62 @@ impl ShellRuntime {
         scope::adopt(entry.registered_in);
 
         let outer = std::mem::take(&mut *self.arena.borrow_mut());
-        let described = self.with_js(|ctx| {
-            let handler = entry.value.clone().restore(ctx)?;
-            let key_handler = key_entry.value.clone().restore(ctx)?;
-            let payload = Object::new(ctx.clone())?;
-            payload.set("start", range.start)?;
-            payload.set("end", range.end)?;
-            let produced: Value =
-                handler.call((payload, context_object(ctx, ContextBinding::Call(generation))?))?;
-            let items = produced.into_array().ok_or_else(|| {
-                Exception::throw_type(
-                    ctx,
-                    "a virtual list's item renderer must return an array of elements, one per                      item in the range it was given",
-                )
-            })?;
-            let mut roots = SmallVec::new();
-            for item in items.iter::<Value>() {
-                roots.push(element_id(ctx, &item?)?);
-            }
-            let mut keys = Vec::new();
-            keys.try_reserve_exact(range.len()).map_err(|_| {
-                Exception::throw_range(ctx, "the virtual list item-key table could not be allocated")
-            })?;
-            let mut unique = HashSet::new();
-            for index in range.clone() {
-                let key: String = key_handler.call((index,))?;
-                if !unique.insert(key.clone()) {
-                    return Err(Exception::throw_type(
+        let run = || {
+            self.with_js(|ctx| {
+                let handler = entry.value.clone().restore(ctx)?;
+                let key_handler = key_entry.value.clone().restore(ctx)?;
+                let payload = Object::new(ctx.clone())?;
+                payload.set("start", range.start)?;
+                payload.set("end", range.end)?;
+                let produced: Value =
+                    handler.call((payload, context_object(ctx, ContextBinding::Call(generation))?))?;
+                let items = produced.into_array().ok_or_else(|| {
+                    Exception::throw_type(
                         ctx,
-                        &format!("virtual list get_key returned duplicate key `{key}` in one visible range"),
-                    ));
+                        "a virtual list's item renderer must return an array of elements, one per                      item in the range it was given",
+                    )
+                })?;
+                let mut roots = SmallVec::new();
+                for item in items.iter::<Value>() {
+                    roots.push(element_id(ctx, &item?)?);
                 }
-                keys.push(key);
+                let mut keys = Vec::new();
+                keys.try_reserve_exact(range.len()).map_err(|_| {
+                    Exception::throw_range(ctx, "the virtual list item-key table could not be allocated")
+                })?;
+                let mut unique = HashSet::new();
+                for index in range.clone() {
+                    let key: String = key_handler.call((index,))?;
+                    if !unique.insert(key.clone()) {
+                        return Err(Exception::throw_type(
+                            ctx,
+                            &format!("virtual list get_key returned duplicate key `{key}` in one visible range"),
+                        ));
+                    }
+                    keys.push(key);
+                }
+                Ok((roots, keys))
+            })
+        };
+        let described = if first_virtual {
+            match self.with_jit_suspended(|| Ok(run())) {
+                Ok(res) => res,
+                Err(error) => Err(error),
             }
-            Ok((roots, keys))
-        });
+        } else {
+            run()
+        };
         let arena = std::mem::replace(&mut *self.arena.borrow_mut(), outer);
 
         match described {
-            Ok((roots, keys)) => Some(crate::spec::ItemSpecs::new(arena, roots, keys)),
+            Ok((roots, keys)) => {
+                if first_virtual && range.len() > 1 {
+                    if let Some(warm) = virtual_jit_warm {
+                        warm.set(true);
+                    }
+                }
+                Some(crate::spec::ItemSpecs::new(arena, roots, keys))
+            }
             Err(error) => {
                 tracing::error!("error in virtual list item renderer: {error}");
                 None
@@ -5275,6 +5330,12 @@ fn shell_jit_config() -> Result<JitConfig> {
     // production thresholds and continue to tier hot functions up to native code.
     #[cfg(debug_assertions)]
     let builder = builder.call_threshold(u32::MAX).loop_threshold(u32::MAX);
+
+    // Raise release tier-up thresholds above a single panel render (~30-50 rows)
+    // so opening a panel stays responsive instead of blocking the UI thread on
+    // Cranelift codegen, while steady-state scrolling still tiers up.
+    #[cfg(not(debug_assertions))]
+    let builder = builder.call_threshold(512).loop_threshold(2048);
 
     builder
         .build()

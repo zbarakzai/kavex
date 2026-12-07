@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { buttonAt, fileRows, hunkPatch, lineCount, newFile, parseDiff, signature, splitRows, stackedRows, stepped, wrapSpans } from "../defaults/mods/changes/diff.js";
 import { languageOf, paint } from "../defaults/mods/changes/tokens.js";
 import { buildTree, filtered, inTreeOrder, jumpList, middle, treeRows } from "../defaults/mods/changes/tree.js";
-import { SNAPSHOT, chooseBase, parseCounts, parseLog, parseNumstat, parseRefs, planAction, reviewMessage, untrackedPaths } from "../defaults/mods/changes/git.js";
+import { SNAPSHOT, chooseBase, parseCounts, parseLog, parseNumstat, parseRefOids, parseRefs, parseStatusV2, planAction, reviewMessage, untrackedPaths } from "../defaults/mods/changes/git.js";
 
 const edited = `diff --git a/src/app.ts b/src/app.ts
 index 1111111..2222222 100644
@@ -429,4 +429,56 @@ test("the whole diff parses into each file's own hunks, which patch alone", () =
     git("apply", "--cached", "p.patch");
     expect(git("diff", "--cached", "--name-only").trim()).toBe("b.txt");
   } finally { cleanup(); }
+});
+
+test("parseStatusV2 reads branch, head, staged count, and untracked files in one pass", () => {
+  const raw = [
+    "# branch.oid 0123456789abcdef0123456789abcdef01234567",
+    "# branch.head feature/fast",
+    "1 M. N... 100644 100644 100644 aaa bbb src/staged.ts",
+    "1 .M N... 100644 100644 100644 aaa bbb src/unstaged.ts",
+    "1 MM N... 100644 100644 100644 aaa bbb src/both.ts",
+    "u UU N... 100644 100644 100644 100644 aaa bbb ccc src/conflict.ts",
+    "? new file.txt",
+    "? dir/added.rs",
+    "",
+  ].join("\0");
+  expect(parseStatusV2(raw)).toEqual({
+    hasHead: true,
+    head: "0123456789abcdef0123456789abcdef01234567",
+    branch: "feature/fast",
+    staged: 3,
+    untracked: ["new file.txt", "dir/added.rs"],
+  });
+  expect(parseStatusV2("# branch.oid (initial)\0# branch.head main\0")).toEqual({
+    hasHead: false,
+    head: "",
+    branch: "main",
+    staged: 0,
+    untracked: [],
+  });
+  expect(parseStatusV2("# branch.oid abcdef012345\0# branch.head (detached)\0")).toEqual({
+    hasHead: true,
+    head: "abcdef012345",
+    branch: "abcdef0",
+    staged: 0,
+    untracked: [],
+  });
+});
+
+test("parseDiff counts added and deleted lines alongside hunks", () => {
+  const [file] = parseDiff(edited);
+  expect(file.add).toBe(3);
+  expect(file.del).toBe(2);
+});
+
+test("parseRefOids and parseLog preserve ref oids and optional parent sha", () => {
+  const parsed = parseRefOids("refs/heads/main\0aaa111\nrefs/remotes/origin/HEAD\0bbb222\nrefs/remotes/origin/dev\0ccc333\n");
+  expect(parsed.refs).toEqual(["main", "origin/dev"]);
+  expect(parsed.oids.get("main")).toBe("aaa111");
+  expect(parsed.oids.get("origin/dev")).toBe("ccc333");
+  expect(parseLog("111\x0011\x00merge\x00now\x00p1 p2\n222\x0022\x00root\x00earlier\x00\n")).toEqual([
+    { sha: "111", short: "11", subject: "merge", when: "now", parent: "p1" },
+    { sha: "222", short: "22", subject: "root", when: "earlier", parent: null },
+  ]);
 });

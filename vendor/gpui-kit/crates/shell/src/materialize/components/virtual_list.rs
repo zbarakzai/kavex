@@ -54,7 +54,7 @@
 //! [`Scrollbar`]: gpui_base::Scrollbar
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     ops::Range,
     rc::{Rc, Weak},
 };
@@ -111,7 +111,28 @@ pub(in crate::materialize) fn warn_lazy_list_misuse(
     }
 }
 
-struct VirtualItems;
+struct CachedVirtualBatch {
+    render_items: CallbackId,
+    get_key: CallbackId,
+    range: Range<usize>,
+    described: Rc<crate::spec::ItemSpecs>,
+}
+
+struct VirtualItems {
+    /// Two-slot cache: slot 0 holds the representative measurement item (`len == 1`),
+    /// slot 1 holds the visible window. Keyed by `(render_items, get_key, range)` so
+    /// any snapshot rebuild (which mints fresh callback ids) invalidates automatically,
+    /// while slide animations and clean re-materializations skip re-entering QuickJS.
+    cache: RefCell<[Option<CachedVirtualBatch>; 2]>,
+}
+
+impl VirtualItems {
+    fn new() -> Self {
+        Self {
+            cache: RefCell::new([None, None]),
+        }
+    }
+}
 
 impl Render for VirtualItems {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -143,7 +164,7 @@ pub(in crate::materialize) fn virtual_list(
 
     let identity = ElementId::Name(SharedString::from(spec.id().to_owned()));
     let scroll = scroll_position(runtime, &behavior, &identity, window, cx);
-    let host = window.use_keyed_state((identity.clone(), "virtual-list"), cx, |_, _| VirtualItems);
+    let host = window.use_keyed_state((identity.clone(), "virtual-list"), cx, |_, _| VirtualItems::new());
 
     // Weak, so an element outliving its runtime renders nothing rather than
     // keeping the VM alive for the length of a frame.
@@ -154,11 +175,11 @@ pub(in crate::materialize) fn virtual_list(
         click: behavior.on_item_click,
         secondary_click: behavior.on_item_secondary_click,
     };
-    let describe = move |_: &mut VirtualItems,
+    let describe = move |items: &mut VirtualItems,
                          range: Range<usize>,
                          window: &mut Window,
                          cx: &mut Context<VirtualItems>| {
-        render_range(&weak, get_key, render_items, handlers, range, window, cx)
+        render_range_with_cache(&weak, Some(items), get_key, render_items, handlers, range, window, cx)
     };
 
     let sizes = spec.sizes().clone();
@@ -235,15 +256,60 @@ pub(in crate::materialize) fn render_range(
     window: &mut Window,
     cx: &mut App,
 ) -> Vec<AnyElement> {
+    render_range_with_cache(runtime, None, get_key, render_items, handlers, range, window, cx)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_range_with_cache(
+    runtime: &Weak<ShellRuntime>,
+    items: Option<&VirtualItems>,
+    get_key: CallbackId,
+    render_items: CallbackId,
+    handlers: ItemHandlers,
+    range: Range<usize>,
+    window: &mut Window,
+    cx: &mut App,
+) -> Vec<AnyElement> {
     let Some(runtime) = runtime.upgrade() else {
         return Vec::new();
     };
 
     runtime.metrics().time_frame_script(|| {
-        let Some(described) =
-            runtime.render_virtual_items(render_items, get_key, range.clone(), window, cx)
-        else {
-            return Vec::new();
+        let slot = usize::from(range.len() != 1);
+        let cached = items.and_then(|items| {
+            items.cache.borrow()[slot]
+                .as_ref()
+                .filter(|entry| {
+                    entry.render_items == render_items
+                        && entry.get_key == get_key
+                        && entry.range == range
+                })
+                .map(|entry| Rc::clone(&entry.described))
+        });
+
+        let described = match cached {
+            Some(described) => described,
+            None => {
+                let Some(described) = runtime.render_virtual_items(
+                    render_items,
+                    get_key,
+                    range.clone(),
+                    window,
+                    cx,
+                ) else {
+                    return Vec::new();
+                };
+                let described = Rc::new(described);
+                if let Some(items) = items {
+                    items.cache.borrow_mut()[slot] = Some(CachedVirtualBatch {
+                        render_items,
+                        get_key,
+                        range: range.clone(),
+                        described: Rc::clone(&described),
+                    });
+                }
+                described
+            }
         };
 
         // Base zips the returned elements against the range, so a short answer

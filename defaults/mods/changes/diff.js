@@ -21,7 +21,7 @@ export function parseDiff(text) {
   let file = null, hunk = null, left = 0;
   for (const line of text.split("\n")) {
     if (line.startsWith("diff --")) {
-      file = { path: pathOf(line), head: [line], hunks: [], binary: false, isNew: false, isDeleted: false, conflict: !line.startsWith("diff --git") };
+      file = { path: pathOf(line), head: [line], hunks: [], add: 0, del: 0, binary: false, isNew: false, isDeleted: false, conflict: !line.startsWith("diff --git") };
       hunk = null; left = 0;
       files.push(file);
       continue;
@@ -40,6 +40,8 @@ export function parseDiff(text) {
       else if (left > 0) {
         // A blank context line has lost its space under diff.suppressBlankEmpty.
         const body = line === "" ? " " : line;
+        if (body[0] === "+") file.add++;
+        else if (body[0] === "-") file.del++;
         left -= body[0] === " " ? 2 : 1;
         hunk.lines.push(body);
       }
@@ -80,16 +82,22 @@ export function fileRows(file, { text = null, total = null, open = new Set(), al
   const rows = [], path = file.path;
   const plain = text === null ? null : text.replace(/\n$/, "").split("\n");
   const count = plain?.length ?? total;
-  const notes = new Map();
-  for (const comment of comments) {
-    const at = `${comment.side}:${comment.line}`;
-    notes.set(at, [...(notes.get(at) ?? []), comment]);
+  const notes = comments.length ? new Map() : null;
+  if (notes) {
+    for (const comment of comments) {
+      const at = `${comment.side}:${comment.line}`;
+      const list = notes.get(at);
+      if (list) list.push(comment);
+      else notes.set(at, [comment]);
+    }
   }
   const line = (kind, old, next, body, hunk) => {
     const row = { id: `${path}\0${kind}${old ?? ""}:${next ?? ""}`, kind, path, old, new: next, text: clean(body), hunk, spans: null };
     rows.push(row);
-    for (const comment of notes.get(kind === "del" ? `old:${old}` : `new:${next}`) ?? [])
-      rows.push({ id: `${path}\0c${comment.id}`, kind: "comment", path, comment });
+    if (notes) {
+      for (const comment of notes.get(kind === "del" ? `old:${old}` : `new:${next}`) ?? [])
+        rows.push({ id: `${path}\0c${comment.id}`, kind: "comment", path, comment });
+    }
   };
   const gap = (from, to, shift, tail = false) => {
     if (to < from) return;

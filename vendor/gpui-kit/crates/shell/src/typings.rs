@@ -531,6 +531,14 @@ pub(crate) fn write_application_with_components(
     root: &Path,
     components: &crate::FrozenComponentRegistry,
 ) -> std::io::Result<Vec<PathBuf>> {
+    let current = declarations_with_components(components);
+    write_application_with_declarations(root, &current)
+}
+
+pub(crate) fn write_application_with_declarations(
+    root: &Path,
+    current: &str,
+) -> std::io::Result<Vec<PathBuf>> {
     std::fs::create_dir_all(root)?;
     let mut directories = vec![root.to_path_buf()];
     directories.extend(
@@ -551,10 +559,8 @@ pub(crate) fn write_application_with_components(
             first_error.get_or_insert(error);
         }
     }
-    // HERDR: build the declarations once for all directories in the application.
-    let current = declarations_with_components(components);
     for directory in directories {
-        match refresh_content(&directory, &current) {
+        match refresh_content(&directory, current) {
             Ok(Some(path)) => written.push(path),
             Ok(None) => {}
             Err(error) => {
