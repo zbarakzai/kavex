@@ -291,6 +291,12 @@ fn macos_webview_focus_guards() {
 }
 
 fn main() {
+    // This opt-in Windows test samples only two pixels inside its own test
+    // windows. Run on an unobscured desktop with DirectComposition enabled.
+    #[cfg(windows)]
+    if std::env::var_os("KAVEX_TEST_NATIVE_CUTOUT").is_some() {
+        return windows_cutout::check();
+    }
     #[cfg(not(windows))]
     if std::env::var_os("HERDR_SHOT_NATIVE_TEST").is_none() {
         headless();
@@ -299,4 +305,135 @@ fn main() {
         return;
     }
     native();
+}
+
+#[cfg(windows)]
+mod windows_cutout {
+    use super::*;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        Foundation::{HWND, POINT},
+        Graphics::Gdi::{ClientToScreen, GetDC, GetPixel, ReleaseDC},
+        UI::WindowsAndMessaging::{HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowPos},
+    };
+
+    struct Cutout(bool);
+
+    impl Render for Cutout {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div()
+                .size_full()
+                .bg(rgb(if self.0 { 0x123456 } else { 0xff00ff }))
+                .child(
+                    canvas(|_, _, _| {}, {
+                        let cutout = self.0;
+                        move |_, _, window, _| {
+                            if cutout {
+                                // Exactly the frame Kavex presents when a native surface
+                                // has no pixels yet, or has already been detached.
+                                window.paint_native_surface(Bounds::new(
+                                    point(px(16.), px(16.)),
+                                    size(px(64.), px(64.)),
+                                ));
+                            }
+                        }
+                    })
+                    .size_full(),
+                )
+        }
+    }
+
+    pub fn check() {
+        let passed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let result = passed.clone();
+        gpui_platform::application().run(move |cx| {
+            let open = |cx: &mut App, cutout| {
+                cx.open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                            point(px(88.), px(88.)),
+                            size(px(112.), px(112.)),
+                        ))),
+                        focus: false,
+                        titlebar: None,
+                        show: false,
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| Cutout(cutout)),
+                )
+                .unwrap()
+            };
+            let under = open(cx, false);
+            let over = open(cx, true);
+            cx.spawn(async move |cx| {
+                for win in [under, over] {
+                    cx.update_window(win.into(), |_, window, cx| {
+                        let hwnd = hwnd(window);
+                        assert_ne!(
+                            unsafe {
+                                SetWindowPos(
+                                    hwnd,
+                                    HWND_TOPMOST,
+                                    88,
+                                    88,
+                                    180,
+                                    180,
+                                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                                )
+                            },
+                            0
+                        );
+                        let _ = window.draw(cx);
+                    })
+                    .unwrap();
+                }
+                let mut pixels = (u32::MAX, u32::MAX);
+                for _ in 0..50 {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(20))
+                        .await;
+                    pixels = over
+                        .update(cx, |_, window, _| (pixel(window, 8.), pixel(window, 40.)))
+                        .unwrap();
+                    if pixels == (0x563412, 0xffffff) {
+                        break;
+                    }
+                }
+                println!("Native window pixels (chrome, empty surface): {pixels:06x?}");
+                result.store(
+                    pixels == (0x563412, 0xffffff),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                cx.update(|cx| cx.quit());
+            })
+            .detach();
+        });
+        assert!(
+            passed.load(std::sync::atomic::Ordering::Relaxed),
+            "empty native surface must not show the magenta window behind it"
+        );
+    }
+
+    fn hwnd(window: &Window) -> HWND {
+        let RawWindowHandle::Win32(handle) =
+            HasWindowHandle::window_handle(window).unwrap().as_raw()
+        else {
+            unreachable!();
+        };
+        handle.hwnd.get() as HWND
+    }
+
+    fn pixel(window: &Window, at: f32) -> u32 {
+        let px = (at * window.scale_factor()).round() as i32;
+        let mut point = POINT { x: px, y: px };
+        unsafe {
+            assert_ne!(ClientToScreen(hwnd(window), &mut point), 0);
+            let desktop = std::ptr::null_mut();
+            let dc = GetDC(desktop);
+            assert!(!dc.is_null());
+            let value = GetPixel(dc, point.x, point.y);
+            ReleaseDC(desktop, dc);
+            value
+        }
+    }
 }

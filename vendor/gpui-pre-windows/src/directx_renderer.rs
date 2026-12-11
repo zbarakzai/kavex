@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use gpui_util::ResultExt;
 use windows::{
     Win32::{
-        Foundation::HWND,
+        Foundation::{HWND, POINT},
         Graphics::{
             Direct3D::*,
             Direct3D11::*,
@@ -131,6 +131,7 @@ struct DirectComposition {
     #[allow(dead_code)]
     backdrop_visual: IDCompositionVisual,
     comp_visual: IDCompositionVisual,
+    opaque_backing: Option<IDCompositionVisual>,
 }
 
 #[derive(Clone)]
@@ -504,6 +505,9 @@ impl DirectXRenderer {
             // skip drawing this frame, we just recovered from a device lost event
             // and so likely do not have the textures anymore that are required for drawing
             return Ok(());
+        }
+        if let Some(composition) = &mut self.direct_composition {
+            composition.update_opaque_backing(background_appearance, !scene.surfaces.is_empty())?;
         }
         self.render(scene, background_appearance)?;
         self.present()
@@ -1246,7 +1250,48 @@ impl DirectComposition {
             root_visual,
             backdrop_visual,
             comp_visual,
+            opaque_backing: None,
         })
+    }
+
+    fn update_opaque_backing(
+        &mut self,
+        appearance: WindowBackgroundAppearance,
+        has_cutouts: bool,
+    ) -> Result<()> {
+        if appearance != WindowBackgroundAppearance::Opaque {
+            if let Some(visual) = &self.opaque_backing {
+                unsafe {
+                    self.root_visual.RemoveVisual(visual)?;
+                    self.comp_device.Commit()?;
+                }
+                self.opaque_backing = None;
+            }
+        } else if has_cutouts && self.opaque_backing.is_none() {
+            // WebView2's visual and GPUI's cutout arrive on separate compositor
+            // updates. Keep the host's opaque clear color behind both, even after
+            // the WebView detaches while the previous GPUI frame is still visible.
+            let visual = unsafe { self.comp_device.CreateVisual()? };
+            let surface = white_pixel(&self.comp_device)?;
+            unsafe {
+                let scale = self.comp_device.CreateScaleTransform()?;
+                // Clamp by the HWND's own clip rather than reallocating on resize.
+                let extent = D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION as f32;
+                scale.SetScaleX2(extent)?;
+                scale.SetScaleY2(extent)?;
+                visual.SetTransform(&scale)?;
+                visual.SetBitmapInterpolationMode(
+                    DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                )?;
+                visual.SetContent(&surface)?;
+                self.root_visual.AddVisual(&visual, false, Some(&self.backdrop_visual))?;
+                self.comp_device.Commit()?;
+                // Do not present the first cutout before DWM has processed its backing.
+                self.comp_device.WaitForCommitCompletion()?;
+            }
+            self.opaque_backing = Some(visual);
+        }
+        Ok(())
     }
 
     pub fn set_swap_chain(&self, swap_chain: &IDXGISwapChain1) -> Result<()> {
@@ -1256,6 +1301,41 @@ impl DirectComposition {
             self.comp_device.Commit()?;
         }
         Ok(())
+    }
+}
+
+fn white_pixel(device: &IDCompositionDevice) -> Result<IDCompositionSurface> {
+    unsafe {
+        let surface = device.CreateSurface(1, 1, RENDER_TARGET_FORMAT, DXGI_ALPHA_MODE_IGNORE)?;
+        let mut offset = POINT::default();
+        let target: IDXGISurface = surface.BeginDraw(None, &mut offset)?;
+        let draw = (|| -> Result<()> {
+            let texture: ID3D11Texture2D = target.cast()?;
+            let device: ID3D11Device = target.GetDevice()?;
+            // DirectComposition may return an atlas. Write only the assigned pixel.
+            let pixel = D3D11_BOX {
+                left: offset.x as u32,
+                top: offset.y as u32,
+                front: 0,
+                right: offset.x as u32 + 1,
+                bottom: offset.y as u32 + 1,
+                back: 1,
+            };
+            device.GetImmediateContext()?.UpdateSubresource(
+                &texture,
+                0,
+                Some(&pixel),
+                [255u8; 4].as_ptr().cast(),
+                4,
+                4,
+            );
+            Ok(())
+        })();
+        drop(target);
+        let end = surface.EndDraw();
+        draw?;
+        end?;
+        Ok(surface)
     }
 }
 

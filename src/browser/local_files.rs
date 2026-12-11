@@ -20,8 +20,8 @@ pub(crate) fn is_html_file(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm") || e.eq_ignore_ascii_case("xhtml"))
 }
 
-/// Start (or reuse) a loopback-only HTTP server rooted at `path`'s parent
-/// folder and return `http://127.0.0.1:<port>/<file>`.
+/// Start (or reuse) a loopback-only HTTP server for the nearest static site
+/// (`index.html`), or just the selected file's directory for standalone pages.
 pub(crate) fn serve_html_file(path: &Path) -> Result<String, String> {
     if !is_html_file(path) {
         return Err("Only local .html or .htm files can be opened in Browser.".into());
@@ -31,17 +31,26 @@ pub(crate) fn serve_html_file(path: &Path) -> Result<String, String> {
     if !canonical.is_file() {
         return Err(format!("{} is not a file.", path.display()));
     }
-    let root = canonical
+    let folder = canonical
         .parent()
-        .ok_or_else(|| format!("{} has no parent directory.", canonical.display()))?
-        .to_path_buf();
-    let file_name = canonical
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "File name is not valid UTF-8.".to_owned())?;
+        .ok_or_else(|| format!("{} has no parent directory.", canonical.display()))?;
+    let root = folder
+        .ancestors()
+        // Don't widen the preview to an entire volume because of an index.html.
+        .take_while(|dir| dir.parent().is_some())
+        .find(|dir| dir.join("index.html").is_file())
+        .unwrap_or(folder);
+    let route = canonical
+        .strip_prefix(root)
+        .expect("the site root is an ancestor of the page")
+        .iter()
+        .map(|segment| segment.to_str().map(percent_encode))
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| "The file path is not valid UTF-8.".to_owned())?
+        .join("/");
 
-    let port = ensure_server(&root)?;
-    Ok(format!("http://127.0.0.1:{port}/{}", percent_encode(file_name)))
+    let port = ensure_server(root)?;
+    Ok(format!("http://127.0.0.1:{port}/{route}"))
 }
 
 fn ensure_server(root: &Path) -> Result<u16, String> {
@@ -264,6 +273,38 @@ mod tests {
         let mut buf = String::new();
         s.read_to_string(&mut buf).unwrap();
         buf
+    }
+
+    #[test]
+    fn nested_page_can_load_assets_from_its_site_root() {
+        let dir = std::env::temp_dir().join(format!("kavex-html-site-test-{}", std::process::id()));
+        let site = dir.join("course");
+        let lessons = site.join("course lessons");
+        std::fs::create_dir_all(&lessons).unwrap();
+        std::fs::create_dir_all(site.join("assets")).unwrap();
+        std::fs::write(dir.join("outside.txt"), "outside the site").unwrap();
+        std::fs::write(site.join("index.html"), "<title>Course</title>").unwrap();
+        let lesson = lessons.join("lesson one.html");
+        let html = r#"<link rel="stylesheet" href="../assets/course.css">
+<script type="module" src="../assets/quiz.js"></script>"#;
+        std::fs::write(&lesson, html).unwrap();
+        std::fs::write(site.join("assets/course.css"), "body { color: red; }").unwrap();
+        std::fs::write(site.join("assets/quiz.js"), "export const score = 1;").unwrap();
+
+        let url = serve_html_file(&lesson).expect("serve lesson");
+        let (addr, path) = url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+        assert_eq!(path, "course%20lessons/lesson%20one.html");
+        assert!(http_get(addr, &format!("/{path}")).ends_with(html));
+        let css = http_get(addr, "/assets/course.css");
+        assert!(css.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(css.contains("Content-Type: text/css; charset=utf-8"));
+        let js = http_get(addr, "/assets/quiz.js");
+        assert!(js.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(js.contains("Content-Type: text/javascript; charset=utf-8"));
+        assert!(http_get(addr, "/outside.txt").starts_with("HTTP/1.1 404 "));
+        assert!(http_get(addr, "/%2e%2e%2foutside.txt").starts_with("HTTP/1.1 403 "));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

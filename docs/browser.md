@@ -13,6 +13,12 @@ addresses. It has a separate profile from the browser you normally use.
 In layouts without the panel, the command opens Browser as a Kavex tab instead.
 From a shell, `browser.open` takes an explicit localhost HTTP(S) URL.
 
+To preview a local HTML file, Cmd/Ctrl+click its terminal link or choose
+**Open in Browser** in Files. Kavex serves it over loopback from the nearest
+folder with an `index.html`, so nested pages can load assets elsewhere in the
+site. If no folder in the path has an `index.html`, Kavex serves only the
+page's own folder.
+
 ## Browse and recover
 
 The docked Browser belongs to the selected space and agent (or terminal). Each
