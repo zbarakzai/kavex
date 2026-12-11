@@ -1,5 +1,17 @@
 # Kavex changelog
 
+## [0.9.5] - 2026-12-11
+
+### Fixed
+
+- Nested local HTML pages in Browser can load shared stylesheets and scripts from their site. (#71)
+- On Windows, Browser no longer briefly shows the desktop through the Kavex window. (#71)
+- Browser notes reach local agents at a ready prompt, including after a run finishes or a session is resumed, and work with supported custom agents. (#72)
+- Long errors when sending Browser notes are no longer cut off. (#72)
+- On macOS, you can type in the terminal immediately after hiding Browser, and hidden Browser tabs no longer steal keyboard input. (#72)
+- On macOS, Kavex shortcuts work while the Browser page has focus. (#72)
+- On macOS, certain clicks and scroll gestures in Browser no longer crash Kavex. (#72)
+
 ## [0.9.4] - 2026-12-07
 
 ### New
