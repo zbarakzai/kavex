@@ -194,6 +194,8 @@ chip and press Backspace or Delete to remove it. Hold Space to use the page.
 Escape closes the active menu or draft before leaving Design Mode.
 
 Enter or the send arrow sends the comment to the named local agent.
+Claude Code can receive notes at its prompt while background tasks are still
+running; agents actively working or waiting for confirmation cannot.
 Shift+Enter adds a line. Press **Batch** in the comment to have Enter or **+** save a
 numbered pin instead. Click a pin to reopen it, or use the counted **Send**
 button and its dropdown in browsing or Design Mode to inspect, assign, or send

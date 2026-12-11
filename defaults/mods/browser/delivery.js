@@ -12,6 +12,7 @@ const DIRECT_INTERPRETERS = new Set(["node", "bun", "deno", "python", "python3",
 const RUNNER_INTERPRETERS = new Set(["npx", "bunx", "pnpm", "yarn", "uv", "uvx", "bundle", "env", "sudo", "nice", "time"]);
 const RUNNER_SUBCOMMANDS = new Set(["run", "exec", "dlx", "x"]);
 const READY_STATES = new Set(["idle", "done"]);
+const BACKGROUND_STILL_RUNNING = /^\d+\s+(?:shells?|agents?|tasks?|monitors?)(?:,\s*\d+\s+(?:shells?|agents?|tasks?|monitors?))*\s+still\s+running$/i;
 const RECOVERY_RUNTIME = /(?:^|[\\/])(?:recovery-runtimes[\\/][a-f0-9]+|session-recovery)[\\/]runtime\.mjs$/i;
 const RECOVERY_DIRECT_MODES = new Set(["recover", "resume-start", "manual"]);
 const VERSIONED_CLAUDE = /[\\/]claude[\\/]versions[\\/]\d+\.\d+\.\d+(?:\.exe)?$/i;
@@ -34,6 +35,25 @@ const absolutePath = (path) => /^(?:[a-z]:[\\/]|\/(?!\/))/i.test(path);
 const npmCodex = (argv) => cmdName(argv?.[0]) === "node"
   && typeof argv?.[1] === "string" && /[\\/]node_modules[\\/]@openai[\\/]codex[\\/]bin[\\/]codex\.js$/i.test(argv[1]);
 const status = (term) => typeof term?.status === "string" ? term.status : (term?.status?.state ?? term?.report?.state ?? null);
+const statusMessage = (term) => {
+  const msg = term?.status?.msg ?? term?.report?.msg;
+  return typeof msg === "string" ? msg.trim() : "";
+};
+function hasWorkingRecords(term) {
+  return Boolean(term?.records && typeof term.records === "object"
+    && Object.values(term.records).some(rec => rec?.state === "working"));
+}
+// Claude Code reports `state: "working"` with `msg: "N shell(s) still running"`
+// and active background `records` while waiting at its prompt with background
+// shells (dev server, watcher, caffeinate) still running.
+function backgroundShellsOnly(term) {
+  return status(term) === "working"
+    && BACKGROUND_STILL_RUNNING.test(statusMessage(term))
+    && hasWorkingRecords(term);
+}
+function promptReady(term) {
+  return READY_STATES.has(status(term)) || backgroundShellsOnly(term);
+}
 const reportedApp = (term) => {
   const app = term?.status?.app ?? term?.report?.app;
   return typeof app === "string" && app.trim() ? app.trim().toLowerCase() : null;
@@ -195,7 +215,7 @@ async function checkRecipient(host, target, key, expected, matchOptions = {}) {
     || !livePrompt(live, key, target.app) || !sameRun(expected, snapshot(live), matchOptions)) {
     throw new Error("The bound agent changed or no longer has a verified local prompt. Open that agent or copy the draft.");
   }
-  if (!READY_STATES.has(status(live))) {
+  if (!promptReady(live)) {
     throw new Error("The bound agent is not at an idle prompt. Your notes are still here.");
   }
   return live;
@@ -263,11 +283,13 @@ function countOccurrences(haystack, needle) {
   return count;
 }
 
-function turnStarted(record, beforeTurn, beforeState = "idle") {
+function turnStarted(record, beforeTurn, beforeState = "idle", beforeBackgroundOnly = false) {
   const current = status(record);
-  return current === "working"
-    || (beforeState === "idle" && current === "done")
-    || (beforeTurn !== null && Number.isSafeInteger(record?.turn) && record.turn > beforeTurn);
+  if (beforeTurn !== null && Number.isSafeInteger(record?.turn) && record.turn > beforeTurn) return true;
+  if (beforeBackgroundOnly) {
+    return current === "working" && !backgroundShellsOnly(record);
+  }
+  return current === "working" || (beforeState === "idle" && current === "done");
 }
 
 // While `hc send` is in flight to Codex on Windows ConPTY, Codex's paste-burst
@@ -280,6 +302,7 @@ async function assistSwallowedEnter(host, bound, key, expected, beforeLive, refe
   if (needle.length < 6) return;
   const beforeTurn = Number.isSafeInteger(beforeLive?.turn) ? beforeLive.turn : null;
   const beforeState = status(beforeLive);
+  const beforeBackgroundOnly = backgroundShellsOnly(beforeLive);
   let baseline = 0;
   if (beforeTurn !== 0) {
     await wait(50);
@@ -305,7 +328,8 @@ async function assistSwallowedEnter(host, bound, key, expected, beforeLive, refe
       const live = decode(probe);
       if (live?.address !== bound.address || !activeAgent(host, bound)
         || !livePrompt(live, key, bound.app) || !sameRun(expected, snapshot(live))) return;
-      if (turnStarted(live, beforeTurn, beforeState) || status(live) !== beforeState) return;
+      if (turnStarted(live, beforeTurn, beforeState, beforeBackgroundOnly)
+        || status(live) !== beforeState || backgroundShellsOnly(live) !== beforeBackgroundOnly) return;
       await host.hc(["keys", "--json", bound.address, "enter"]).catch(() => {});
       return;
     }
@@ -313,18 +337,19 @@ async function assistSwallowedEnter(host, bound, key, expected, beforeLive, refe
 }
 
 // Fallback when `hc send` already timed out with `started: false` and the exact
-// same live agent process is still sitting at an idle/done prompt.
+// same live agent process is still sitting at a ready prompt.
 async function confirmSwallowedEnter(host, bound, key, expected, beforeLive, sendAnswer, wait) {
-  if (!READY_STATES.has(sendAnswer?.status)) return false;
   const beforeTurn = Number.isSafeInteger(beforeLive?.turn) ? beforeLive.turn : null;
   const beforeState = status(beforeLive);
+  const beforeBackgroundOnly = backgroundShellsOnly(beforeLive);
   if (beforeTurn !== null && Number.isSafeInteger(sendAnswer?.turn) && sendAnswer.turn > beforeTurn) return true;
+  if (!READY_STATES.has(sendAnswer?.status) && !(beforeBackgroundOnly && sendAnswer?.status === "working")) return false;
   const probe = await host.hc(["get", "--json", bound.address]);
   const live = decode(probe);
   if (probe.code !== 0 || live?.address !== bound.address || !activeAgent(host, bound)
     || !livePrompt(live, key, bound.app) || !sameRun(expected, snapshot(live))) return false;
-  if (turnStarted(live, beforeTurn, beforeState)) return true;
-  if (status(live) !== beforeState) return false;
+  if (turnStarted(live, beforeTurn, beforeState, beforeBackgroundOnly)) return true;
+  if (status(live) !== beforeState || backgroundShellsOnly(live) !== beforeBackgroundOnly) return false;
   const pressed = await host.hc(["keys", "--json", bound.address, "enter"]);
   if (pressed.code !== 0) return false;
   for (let attempt = 0; attempt < 10; attempt++) {
@@ -332,8 +357,8 @@ async function confirmSwallowedEnter(host, bound, key, expected, beforeLive, sen
     const check = await host.hc(["get", "--json", bound.address]);
     const current = decode(check);
     if (check.code !== 0 || current?.address !== bound.address || !sameRun(expected, snapshot(current))) return false;
-    if (turnStarted(current, beforeTurn, beforeState)) return true;
-    if (status(current) !== beforeState) return false;
+    if (turnStarted(current, beforeTurn, beforeState, beforeBackgroundOnly)) return true;
+    if (status(current) !== beforeState || backgroundShellsOnly(current) !== beforeBackgroundOnly) return false;
   }
   return false;
 }
@@ -421,15 +446,16 @@ export function createBrowserNoteDelivery(host, { wait: defaultWait = pause } = 
         live = await checkRecipient(host, bound, key, expected);
       }
       const readyState = status(live);
-      if (!READY_STATES.has(readyState)) {
+      if (!promptReady(live)) {
         throw new Error("The bound agent is not at an idle prompt. Your notes are still here.");
       }
       // Kavex opens every agent in a shell that stays when it quits, so the
       // terminal's own program is that shell: checkRecipient has just seen the
       // agent itself in front. `hc send --if` only accepts `idle` or `working`,
-      // while agents such as Claude Code rest in `done` after a turn; keep
-      // `--if idle` when `idle` and use plain guarded `hc send` (still refusing
-      // `blocked` and waiting for a person's draft) when `done`.
+      // while agents such as Claude Code rest in `done` after a turn (or report
+      // `working` with `"N shell(s) still running"` while background shells stay
+      // open); keep `--if idle` when `idle` and use plain guarded `hc send`
+      // (still refusing `blocked` and waiting for a person's draft) otherwise.
       dispatched = true;
       let sendDone = false;
       const sendArgs = readyState === "idle"
