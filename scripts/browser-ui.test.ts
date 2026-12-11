@@ -2301,3 +2301,17 @@ test("queue menu grows to keep multi-line send error messages readable without c
   const after = Number(renderedSizing.get("browser-annotation-menu")?.h ?? 0);
   expect(after - before).toBeGreaterThanOrEqual(60);
 });
+
+test("inline note composer grows to fit wrapped multi-line send error messages", () => {
+  const view = open();
+  view.previewSize = { width: 700, height: 500 };
+  draftNote(view, "Short note");
+  const withoutError = view.composeLayout(view.draft, view.noteContext());
+  view.noteContext().feedback = {
+    error: true,
+    text: "Couldn't send to Claude Code. The bound agent changed or no longer has a verified local prompt. Open that agent or copy the draft.",
+  };
+  const withError = view.composeLayout(view.draft, view.noteContext());
+  expect(withError.expanded).toBe(true);
+  expect(withError.height).toBeGreaterThan(withoutError.height + 50);
+});

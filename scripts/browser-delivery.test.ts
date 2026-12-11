@@ -511,3 +511,87 @@ test("confirmSwallowedEnter on a done agent requires working or higher turn befo
   await expect(submit(target, notes)).resolves.toEqual({ screenshots: "files" });
   expect(calls.map(([command]) => command)).toEqual(["get", "send", "get", "keys", "get"]);
 });
+
+test("allows Claude Code waiting at its prompt while background shells are still running", async () => {
+  const bgRecords = {
+    bjjwzdlbu: { app: "claude-code", state: "working", title: "Watch workers for reports or stalls" },
+    bnc862qh0: { app: "claude-code", state: "working", title: "Keep the Mac awake for up to 12 hours" },
+  };
+  const ready = setup("claude");
+  ready.live.status = { app: "claude-code", msg: "2 shells still running", state: "working" } as any;
+  ready.live.report = undefined as any;
+  (ready.live as any).records = bgRecords;
+  ready.host.terminals = () => [{
+    ...ready.live,
+    status: "working",
+    report: { app: "claude-code", msg: "2 shells still running", state: "working" },
+    records: bgRecords,
+  } as any];
+  await expect(ready.submit(ready.target, notes)).resolves.toEqual({ screenshots: "files" });
+  const sendCall = ready.calls.find(([cmd]) => cmd === "send")!;
+  expect(sendCall).toBeDefined();
+  expect(sendCall.slice(0, 3)).toEqual(["send", "--json", "t7"]);
+
+  // Multi-kind background rollup ("1 shell, 1 agent still running") is also accepted.
+  const multi = setup("claude");
+  multi.live.status = { app: "claude-code", msg: "1 shell, 1 agent still running", state: "working" } as any;
+  multi.live.report = undefined as any;
+  (multi.live as any).records = bgRecords;
+  await expect(multi.submit(multi.target, notes)).resolves.toEqual({ screenshots: "files" });
+
+  // Actively working Claude Code (no background-only rollup msg) is still refused.
+  const busy = setup("claude");
+  busy.live.status = { app: "claude-code", state: "working" } as any;
+  busy.live.report = undefined as any;
+  (busy.live as any).records = bgRecords;
+  await expect(busy.submit(busy.target, notes)).rejects.toThrow(/not at an idle prompt/);
+
+  // Blocked on a confirmation dialog is still refused even with active background records.
+  const blocked = setup("claude");
+  blocked.live.status = { app: "claude-code", msg: "2 shells still running", state: "blocked" } as any;
+  blocked.live.report = undefined as any;
+  (blocked.live as any).records = bgRecords;
+  await expect(blocked.submit(blocked.target, notes)).rejects.toThrow(/not at an idle prompt/);
+
+  // Background-shells-only message without any active records is refused.
+  const staleMsg = setup("claude");
+  staleMsg.live.status = { app: "claude-code", msg: "1 shell still running", state: "working" } as any;
+  staleMsg.live.report = undefined as any;
+  (staleMsg.live as any).records = {};
+  await expect(staleMsg.submit(staleMsg.target, notes)).rejects.toThrow(/not at an idle prompt/);
+});
+
+test("confirmSwallowedEnter handles background-shell working status without false positives", async () => {
+  const bgRecords = { b1: { app: "claude-code", state: "working", title: "Dev server" } };
+  const { target, host, live, calls } = setup("claude");
+  (live as { turn?: number }).turn = 4;
+  live.status = { app: "claude-code", msg: "1 shell still running", state: "working" } as any;
+  live.report = undefined as any;
+  (live as any).records = bgRecords;
+  let currentTurn = 4;
+  let currentMsg: string | undefined = "1 shell still running";
+  host.hc = async (args) => {
+    calls.push(args);
+    if (args[0] === "get") {
+      return {
+        code: 0,
+        stdout: JSON.stringify({
+          ...live,
+          turn: currentTurn,
+          status: currentMsg ? { app: "claude-code", msg: currentMsg, state: "working" } : { app: "claude-code", state: "working" },
+        }),
+        stderr: "",
+      };
+    }
+    if (args[0] === "send") return { code: 0, stdout: JSON.stringify({ started: false, status: "working", turn: 4 }), stderr: "" };
+    if (args[0] === "keys" && args.includes("enter")) {
+      currentTurn = 5;
+      currentMsg = undefined;
+      return { code: 0, stdout: "{}", stderr: "" };
+    }
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+  const submit = createBrowserNoteDelivery(host, { wait: async () => {} });
+  await expect(submit(target, notes)).resolves.toEqual({ screenshots: "files" });
+  expect(calls.map(([command]) => command)).toEqual(["get", "send", "get", "keys", "get"]);
+});

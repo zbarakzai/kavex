@@ -1919,7 +1919,7 @@ export default class Browser extends View {
       .when(Boolean(layout.status || layout.notice), col => col
         .child(v_flex().w_full().flex_none().px(12).pb(7).gap(3)
           .when(Boolean(layout.status), el => el.child(div().h(18).flex_none().truncate().text_size(12).text_color(k.muted).child(layout.status)))
-          .when(Boolean(layout.notice), el => el.child(div().h(18).flex_none().truncate().text_size(12)
+          .when(Boolean(layout.notice), el => el.child(div().min_h(18).flex_none().text_size(12).line_height("18px")
             .text_color(layout.notice.error ? k.failed_text : k.muted).tooltip(layout.notice.text).child(layout.notice.text)))))
       .child(div().h(1).mx(10).flex_none().bg(k.border))
       .child(h_flex().id("browser-note-footer").w_full().h(NOTE_FOOTER - 1).flex_none().px(10).pb(2).gap(8).items_center()
@@ -1977,8 +1977,10 @@ export default class Browser extends View {
     const rows = Math.min(maxRows, Math.max(1, measured.rows));
     // Extra 4 px below the last line keeps descenders and the active caret cleanly visible.
     const field = rows * NOTE_LINE + 4;
-    const lines = Number(Boolean(status)) + Number(Boolean(notice));
-    const statusHeight = lines > 0 ? 7 + lines * 18 + (lines - 1) * 3 : 0;
+    const statusLines = status ? 1 : 0;
+    const noticeLines = notice ? Math.min(4, Math.max(1, Math.ceil(notice.text.length / 54))) : 0;
+    const lines = statusLines + noticeLines;
+    const statusHeight = lines > 0 ? 7 + lines * 18 + (statusLines && noticeLines ? 3 : 0) : 0;
     return {
       target, ready, status, notice, expanded: true,
       width: NOTE_EXPANDED_WIDTH,

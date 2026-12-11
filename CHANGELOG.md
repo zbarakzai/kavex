@@ -1,5 +1,12 @@
 # Kavex changelog
 
+## [0.9.6] - 2026-12-11
+
+### Fixed
+
+- Browser notes reach Claude Code while it waits at its prompt with background tasks still running. (#74)
+- Long send errors wrap in Browser's comment box so the whole message stays readable. (#74)
+
 ## [0.9.5] - 2026-12-11
 
 ### Fixed
