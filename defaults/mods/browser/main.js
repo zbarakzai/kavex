@@ -600,6 +600,10 @@ export default class Browser extends View {
     else if (event?.event === "shortcut") {
       if (event.data?.key === "l" && !this.page.inspecting) this.focusAddress();
       else if (event.data?.key === "r" && this.started) this.retry(cx);
+      else if (event.data?.key === "t") this.addTab(cx);
+      else if (event.data?.key === "w") this.closeTab(this.tab, cx);
+      else if (event.data?.key === "back") { if (this.page.canBack) this.command("back", cx); }
+      else if (event.data?.key === "forward") { if (this.page.canForward) this.command("forward", cx); }
       else if (event.data?.key === "design") this.toggleDesign(cx);
       else if (event.data?.key === "devtools") return this.toggleDevtools(cx, true);
       else return;
@@ -1303,17 +1307,23 @@ export default class Browser extends View {
   }
 
   key(e, cx) {
-    const cmd = window()?.platform === "macos" ? e.modifiers?.platform : e.modifiers?.control;
+    const mac = window()?.platform === "macos";
+    const cmd = mac ? e.modifiers?.platform : e.modifiers?.control;
     const shortcut = cmd && !e.modifiers?.shift && !e.modifiers?.alt;
     const key = e.key.toLowerCase();
     if ((key === "f12" && !e.modifiers?.shift && !e.modifiers?.alt && !e.modifiers?.control && !e.modifiers?.platform)
-      || (key === "i" && (cmd || e.modifiers?.control) && e.modifiers?.shift && !e.modifiers?.alt)) {
+      || (key === "i" && (cmd || e.modifiers?.control) && e.modifiers?.shift && !e.modifiers?.alt)
+      || (mac && key === "i" && e.modifiers?.platform && e.modifiers?.alt && !e.modifiers?.shift && !e.modifiers?.control)) {
       if (this.devtoolsDisabled) return;
       this.toggleDevtools(cx, true);
     }
     else if (cmd && e.modifiers?.shift && !e.modifiers?.alt && key === "d") this.toggleDesign(cx);
-    else if (shortcut && e.key === "l" && !this.page.inspecting) this.focusAddress();
-    else if (shortcut && e.key === "r" && this.started) this.retry(cx);
+    else if (shortcut && key === "l" && !this.page.inspecting) this.focusAddress();
+    else if (shortcut && key === "r" && this.started) this.retry(cx);
+    else if (shortcut && key === "t") this.addTab(cx);
+    else if (shortcut && key === "w") this.closeTab(this.tab, cx);
+    else if (shortcut && key === "[") { if (this.page.canBack) this.command("back", cx); }
+    else if (shortcut && key === "]") { if (this.page.canForward) this.command("forward", cx); }
     else if (e.key === "escape") {
       const context = this.noteContext();
       if (this.deviceDrag || this.dockDrag) this.deviceDrag = this.dockDrag = null;

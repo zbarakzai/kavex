@@ -153,6 +153,7 @@ const colors: Record<string, string> = { background: kavex.background, foregroun
 mock.module("gpui-kit", () => ({ View: class {}, div: element, image: element, svg: (path: string) => { renderedSvg.add(path); return element(); } }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: Field, TextareaState: InlineField,
   Input: { new: () => element("web-address-field") }, Textarea: { new: element } }));
+let mockPlatform = "windows";
 mock.module("herdr", () => ({
   theme: () => colors, BrowserSurface: { new: (id: string) => { surfaceIds.push(id); return element(id); } },
   browserActivate: () => {}, browserRelease: () => {},
@@ -183,7 +184,7 @@ mock.module("herdr", () => ({
   agents: () => entries,
   terminals: () => entries,
   panes: () => entries.map(entry => ({ terminal: entry.address })),
-  window: () => ({ platform: "windows" }),
+  window: () => ({ platform: mockPlatform }),
   layout: () => ({ id: "root", children: [hostPanel] }),
   props: () => panelProps,
   shared: () => opening,
@@ -810,6 +811,42 @@ test("chrome and guest DevTools shortcuts toggle the active inspector and focus 
   await tasks.at(-1);
   render(view);
   expect(surfaceIds).toEqual(["preview", "preview:devtools"]);
+});
+
+test("macOS Browser shortcuts open/close Browser tabs, navigate back/forward, and support Cmd+Opt+I", async () => {
+  const prevPlatform = mockPlatform;
+  mockPlatform = "macos";
+  try {
+    const view = liveBrowser();
+    view.page.canBack = true;
+    view.page.canForward = true;
+
+    // Cmd+Opt+I toggles DevTools on macOS.
+    withCallContext(cx => view.key({ key: "i", modifiers: { platform: true, alt: true } }, cx));
+    await tasks.at(-1);
+    expect(view.tab.devtoolsWanted).toBe(true);
+    withCallContext(cx => view.key({ key: "i", modifiers: { platform: true, alt: true } }, cx));
+    await tasks.at(-1);
+    expect(view.tab.devtoolsWanted).toBe(false);
+
+    // Cmd+[ and Cmd+] (plus surface "back"/"forward" shortcuts) navigate history.
+    withCallContext(cx => view.key({ key: "[", modifiers: { platform: true } }, cx));
+    await tasks.at(-1);
+    expect(calls.at(-1)?.method).toBe("back");
+    view.page.canForward = true;
+    view.receive({ event: "shortcut", data: { key: "forward" } }, cx);
+    await tasks.at(-1);
+    expect(calls.at(-1)?.method).toBe("forward");
+
+    // Cmd+T opens a new Browser tab; Cmd+W closes the current Browser tab (never the Kavex agent tab).
+    expect(view.tabs.length).toBe(1);
+    view.receive({ event: "shortcut", data: { key: "t" } }, cx);
+    expect(view.tabs.length).toBe(2);
+    withCallContext(cx => view.key({ key: "w", modifiers: { platform: true } }, cx));
+    expect(view.tabs.length).toBe(1);
+  } finally {
+    mockPlatform = prevPlatform;
+  }
 });
 
 test("Responsive has eight grips and dragging a corner resizes both CSS axes around the center", async () => {

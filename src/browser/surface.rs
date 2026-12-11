@@ -1070,6 +1070,15 @@ fn clipboard_action(stroke: &Keystroke) -> Option<ClipboardAction> {
 
 fn devtools_shortcut(stroke: &Keystroke) -> bool {
     let modifiers = stroke.modifiers;
+    if cfg!(target_os = "macos")
+        && modifiers.platform
+        && modifiers.alt
+        && !modifiers.shift
+        && !modifiers.control
+        && stroke.key.eq_ignore_ascii_case("i")
+    {
+        return true;
+    }
     !modifiers.alt
         && if modifiers.control || modifiers.platform {
             modifiers.shift && stroke.key.eq_ignore_ascii_case("i")
@@ -1224,6 +1233,24 @@ impl Render for Surface {
             .track_focus(&self.focus)
             .key_context("Browser")
             .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                if !this.dock
+                    && (!this.session.inspecting() || this.browsing)
+                    && !this.session.region.load(Relaxed)
+                {
+                    match ev.button {
+                        MouseButton::Navigate(NavigationDirection::Back) => {
+                            this.session.event("shortcut", json!({"key": "back"}));
+                            cx.stop_propagation();
+                            return;
+                        }
+                        MouseButton::Navigate(NavigationDirection::Forward) => {
+                            this.session.event("shortcut", json!({"key": "forward"}));
+                            cx.stop_propagation();
+                            return;
+                        }
+                        _ => {}
+                    }
+                }
                 if ev.button == MouseButton::Left {
                     let pin = this.pin_at(ev.position);
                     if this.pin_press.begin(pin) {
@@ -1326,6 +1353,34 @@ impl Render for Surface {
                 this.pointer("wheel", ev.position, None, ev.modifiers, 0, delta);
                 cx.stop_propagation();
             }))
+            .on_pinch(cx.listener(|this, ev: &PinchEvent, _, cx| {
+                if !this.dock && (this.session.region.load(Relaxed) || this.drag.is_some()) {
+                    cx.stop_propagation();
+                    return;
+                }
+                #[cfg(target_os = "macos")]
+                if super::webkit_macos::is_enabled()
+                    && (this.dock || !this.session.inspecting() || this.browsing)
+                    && super::webkit_macos::forward_pointer_or_wheel(
+                        &this.session.key,
+                        this.dock,
+                        "magnify",
+                        None,
+                    )
+                {
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.dock || !this.session.inspecting() || this.browsing {
+                    let mut mods = ev.modifiers;
+                    mods.control = true;
+                    let dy = -ev.delta * 100.;
+                    if dy.abs() > f32::EPSILON {
+                        this.pointer("wheel", ev.position, None, mods, 0, (0., dy));
+                    }
+                }
+                cx.stop_propagation();
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let stroke = &ev.keystroke;
                 if devtools_shortcut(stroke) {
@@ -1361,9 +1416,14 @@ impl Render for Surface {
                 } else if (stroke.modifiers.platform || stroke.modifiers.control)
                     && !stroke.modifiers.alt
                     && !stroke.modifiers.shift
-                    && matches!(stroke.key.as_str(), "l" | "r")
+                    && matches!(stroke.key.as_str(), "l" | "r" | "t" | "w" | "[" | "]")
                 {
-                    this.session.event("shortcut", json!({"key":stroke.key}));
+                    let key = match stroke.key.as_str() {
+                        "[" => "back",
+                        "]" => "forward",
+                        other => other,
+                    };
+                    this.session.event("shortcut", json!({"key": key}));
                     cx.stop_propagation();
                 } else if this.session.inspecting() {
                     if !this.session.region.load(Relaxed)
@@ -1413,7 +1473,7 @@ impl Render for Surface {
                     || (stroke.modifiers.platform || stroke.modifiers.control)
                         && !stroke.modifiers.alt
                         && !stroke.modifiers.shift
-                        && matches!(stroke.key.as_str(), "l" | "r")
+                        && matches!(stroke.key.as_str(), "l" | "r" | "t" | "w" | "[" | "]")
                     || clipboard_action(stroke).is_some()
                     || this.key("up", stroke)
                 {

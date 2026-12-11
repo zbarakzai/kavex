@@ -4,9 +4,17 @@ use gpui::{prelude::*, *};
 struct Scene;
 impl Render for Scene {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div()
+        let root = div()
+            .id("shot-scene")
             .size_full()
-            .bg(rgb(0x123456))
+            .bg(rgb(0x123456));
+        #[cfg(target_os = "macos")]
+        let root = root.on_pinch(|_, _, cx| {
+            if gpui_macos::webview::forward_event_for_tab(9010, "magnify", None) {
+                cx.stop_propagation();
+            }
+        });
+        root
             .child(
                 div()
                     .absolute()
@@ -261,6 +269,178 @@ fn check_macos_webview_focus_guards(window: &mut Window) {
 }
 
 #[cfg(target_os = "macos")]
+async fn eval_webview_js(wv: &gpui_macos::webview::NativeWebView, script: &str) -> String {
+    let (tx, rx) = async_channel::bounded(1);
+    wv.eval_js_string(script, move |res| {
+        let _ = tx.try_send(res);
+    });
+    rx.recv()
+        .await
+        .expect("eval_js channel")
+        .expect("eval_js result")
+}
+
+#[cfg(target_os = "macos")]
+async fn check_macos_webview_gestures_and_shortcuts(
+    window: AnyWindowHandle,
+    cx: &mut AsyncApp,
+) {
+    use gpui_macos::webview::NativeWebView;
+    use std::time::Duration;
+
+    gpui_macos::webview::set_callbacks(|_| {}, |_, _| true);
+    let (host, wv) = cx
+        .update_window(window, |_, window, cx| {
+            // Paint one frame on the hidden test window so Scene's GPUI hitbox and
+            // on_pinch listener are active before dispatching AppKit magnifyWithEvent:.
+            let _ = window.draw(cx);
+            let host = gpui_macos::webview::host_ns_view(window).expect("GPUIView NSView pointer");
+            let wv = NativeWebView::new(9010, host, "", true).expect("create gesture test webview");
+            let rect = (0.0, 0.0, 480.0, 320.0);
+            wv.set_layout(rect, rect, true);
+            assert!(
+                wv.allows_magnification(),
+                "KavexWKWebView must enable native allowsMagnification for trackpad pinch gestures"
+            );
+            assert!(wv.focus(), "focus gesture test webview");
+            wv.load_html(
+                r#"<!doctype html><html><body style="margin:0;width:2000px;height:2000px"><script>
+                window.__wheel = [];
+                window.__keys = [];
+                window.__preventWheel = true;
+                window.__preventKeys = true;
+                window.addEventListener('wheel', (e) => {
+                  window.__wheel.push({ ctrl: e.ctrlKey, dy: e.deltaY, dx: e.deltaX });
+                  if (window.__preventWheel) e.preventDefault();
+                }, { passive: false });
+                window.addEventListener('keydown', (e) => {
+                  window.__keys.push({ key: e.key, meta: e.metaKey, shift: e.shiftKey });
+                  if (window.__preventKeys) e.preventDefault();
+                });
+                </script>Canvas</body></html>"#,
+            );
+            (host, wv)
+        })
+        .expect("setup gesture webview");
+
+    // Wait for HTML document and script listeners to load.
+    let mut loaded = false;
+    for _ in 0..40 {
+        cx.background_executor().timer(Duration::from_millis(50)).await;
+        let ready = eval_webview_js(&wv, "Array.isArray(window.__wheel) ? 'yes' : 'no'").await;
+        if ready == "yes" {
+            loaded = true;
+            break;
+        }
+    }
+    assert!(loaded, "gesture test webview HTML should finish loading");
+
+    // 1. Trackpad pinch-to-zoom through GPUIView -> GPUI PinchEvent -> KavexWKWebView
+    //    on a canvas calling wheel.preventDefault(): must deliver ctrlKey wheel zoom
+    //    without double-magnifying the webview itself.
+    assert!(wv.send_test_magnify(true, 0.3));
+    assert!(wv.send_test_magnify(true, -0.2));
+    cx.background_executor().timer(Duration::from_millis(250)).await;
+    let wheel_json = eval_webview_js(&wv, "JSON.stringify(window.__wheel)").await;
+    let wheels: serde_json::Value = serde_json::from_str(&wheel_json).expect("parse wheel events");
+    let arr = wheels.as_array().expect("wheel array");
+    assert!(
+        arr.iter().any(|e| e["ctrl"] == true && e["dy"].as_f64().unwrap_or(0.0) < 0.0),
+        "pinch-in must deliver wheel(ctrlKey=true, deltaY<0) to canvas; got {wheel_json}"
+    );
+    assert!(
+        arr.iter().any(|e| e["ctrl"] == true && e["dy"].as_f64().unwrap_or(0.0) > 0.0),
+        "pinch-out must deliver wheel(ctrlKey=true, deltaY>0) to canvas; got {wheel_json}"
+    );
+    assert!(
+        (wv.magnification() - 1.0).abs() < 0.01,
+        "canvas preventDefault() must prevent native page double-magnification; got {}",
+        wv.magnification()
+    );
+
+    // 2. Trackpad pinch on a regular webpage (no preventDefault): native WKWebView magnification zooms.
+    let _ = eval_webview_js(&wv, "window.__preventWheel = false; window.__wheel = []; 'ok'").await;
+    assert!(wv.send_test_magnify(true, 0.25));
+    cx.background_executor().timer(Duration::from_millis(250)).await;
+    assert!(
+        wv.magnification() > 1.1,
+        "unprevented trackpad pinch must zoom regular webpage natively; got {}",
+        wv.magnification()
+    );
+
+    // 3. Canvas shortcuts via performKeyEquivalent: must reach WebContent FIRST.
+    for (key, shift) in [
+        ("=", false),
+        ("-", false),
+        ("0", false),
+        ("1", false),
+        ("k", false),
+        ("/", false),
+        ("d", false),
+        ("g", false),
+    ] {
+        assert!(
+            wv.send_test_key_equivalent(key, true, shift, false, false),
+            "performKeyEquivalent should accept Cmd+{key}"
+        );
+    }
+    cx.background_executor().timer(Duration::from_millis(250)).await;
+    let keys_json = eval_webview_js(&wv, "JSON.stringify(window.__keys)").await;
+    let keys: serde_json::Value = serde_json::from_str(&keys_json).expect("parse key events");
+    let key_names: Vec<String> = keys
+        .as_array()
+        .expect("keys array")
+        .iter()
+        .filter_map(|e| e["key"].as_str().map(str::to_owned))
+        .collect();
+    for expected in ["=", "-", "0", "1", "k", "/", "d", "g"] {
+        assert!(
+            key_names.iter().any(|k| k == expected),
+            "canvas must receive Cmd+{expected} before any fallback; got {keys_json}"
+        );
+    }
+    assert!(
+        (wv.page_zoom() - 1.0).abs() < 0.01,
+        "prevented canvas Cmd+/-/0 must not alter WKWebView pageZoom; got {}",
+        wv.page_zoom()
+    );
+
+    // 4. Unhandled browser zoom shortcuts (WebKit2 re-dispatch to keyDown:) zoom pageZoom
+    //    and Cmd+0 resets BOTH pageZoom and trackpad magnification back to 1.0.
+    wv.send_test_key_down("=", true, false, false, false);
+    assert!(
+        wv.page_zoom() > 1.05,
+        "unhandled Cmd+= must zoom WKWebView pageZoom in; got {}",
+        wv.page_zoom()
+    );
+    let zoomed_in = wv.page_zoom();
+    wv.send_test_key_down("-", true, false, false, false);
+    assert!(
+        wv.page_zoom() < zoomed_in,
+        "unhandled Cmd+- must zoom WKWebView pageZoom out"
+    );
+    wv.send_test_key_down("=", true, false, false, false);
+    wv.send_test_key_down("0", true, false, false, false);
+    assert!(
+        (wv.page_zoom() - 1.0).abs() < 0.01,
+        "unhandled Cmd+0 must reset pageZoom to 1.0; got {}",
+        wv.page_zoom()
+    );
+    assert!(
+        (wv.magnification() - 1.0).abs() < 0.01,
+        "unhandled Cmd+0 must reset magnification to 1.0; got {}",
+        wv.magnification()
+    );
+
+    drop(wv);
+    assert!(
+        gpui_macos::webview::host_is_first_responder(host),
+        "dropping test webview returns focus to GPUIView"
+    );
+    println!("macos webview trackpad gesture and shortcut tests passed");
+}
+
+#[cfg(target_os = "macos")]
 fn macos_webview_focus_guards() {
     gpui_platform::application().run(|cx| {
         let window = cx
@@ -284,6 +464,7 @@ fn macos_webview_focus_guards() {
                 check_macos_webview_focus_guards(window);
             })
             .expect("window update");
+            check_macos_webview_gestures_and_shortcuts(window.into(), cx).await;
             cx.update(|cx| cx.quit());
         })
         .detach();

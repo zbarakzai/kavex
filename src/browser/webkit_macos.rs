@@ -238,6 +238,10 @@ impl WebKitTab {
         }
     }
 
+    fn sync_native_gestures(&self) {
+        self.webview.set_allows_gestures(!self.inspecting || self.space_held);
+    }
+
     fn sync_dock_visibility(&mut self) {
         if let Some(ref dv) = self.dock_webview
             && self.visible != self.last_dock_visible
@@ -645,6 +649,7 @@ fn handle_visibility(key: &str, visible: bool) {
         tab.visible = visible;
         if !visible {
             tab.space_held = false;
+            tab.sync_native_gestures();
             tab.webview.unfocus();
             if let Some(ref dv) = tab.dock_webview {
                 dv.unfocus();
@@ -1608,6 +1613,7 @@ async fn dispatch_request(
                 let mut t = tab.borrow_mut();
                 t.inspecting = enabled;
                 t.space_held = false;
+                t.sync_native_gestures();
                 if enabled {
                     t.webview.unfocus();
                 } else {
@@ -1861,10 +1867,14 @@ async fn handle_key(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<Value
     if inspecting {
         match (kind, key.as_str()) {
             ("down", " ") | ("down", "space") => {
-                tab.borrow_mut().space_held = true;
+                let mut t = tab.borrow_mut();
+                t.space_held = true;
+                t.sync_native_gestures();
             }
             ("up", " ") | ("up", "space") => {
-                tab.borrow_mut().space_held = false;
+                let mut t = tab.borrow_mut();
+                t.space_held = false;
+                t.sync_native_gestures();
             }
             ("down" | "press", "escape") => {
                 let mut t = tab.borrow_mut();
@@ -1873,6 +1883,7 @@ async fn handle_key(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<Value
                     t.session.clear_highlight();
                 } else {
                     t.inspecting = false;
+                    t.sync_native_gestures();
                     t.session.clear_highlight();
                     emit_tab_state(&t);
                 }
@@ -2034,52 +2045,98 @@ fn refresh_dock_html(tab: &mut WebKitTab, force: bool) {
 #[cfg(test)]
 mod tests {
     use super::rewrite_webkit_url;
-    use gpui_macos::webview::{is_kavex_macos_shortcut, should_return_focus_on_macos_shortcut};
+    use gpui_macos::webview::{
+        is_browser_fallback_macos_shortcut, is_kavex_macos_shortcut,
+        is_pre_webview_macos_shortcut, should_return_focus_on_macos_shortcut,
+    };
 
     #[test]
-    fn macos_shortcut_bridge_preserves_clipboard_and_editing() {
-        assert!(!is_kavex_macos_shortcut("c", true, false, false, false));
-        assert!(!is_kavex_macos_shortcut("x", true, false, false, false));
-        assert!(!is_kavex_macos_shortcut("v", true, false, false, false));
-        assert!(!is_kavex_macos_shortcut("v", true, true, false, false));
-        assert!(!is_kavex_macos_shortcut("a", true, false, false, false));
-        assert!(!is_kavex_macos_shortcut("z", true, false, false, false));
-        assert!(!is_kavex_macos_shortcut("z", true, true, false, false));
-        assert!(!is_kavex_macos_shortcut("f", true, false, false, false));
-        assert!(!is_kavex_macos_shortcut(" ", false, false, false, false));
-        assert!(is_kavex_macos_shortcut("l", true, false, false, false));
-        assert!(is_kavex_macos_shortcut("r", true, false, false, false));
-        assert!(is_kavex_macos_shortcut("i", true, false, true, false));
-        assert!(is_kavex_macos_shortcut("p", true, true, false, false));
-        assert!(is_kavex_macos_shortcut("p", true, false, false, false));
-        assert!(is_kavex_macos_shortcut("d", true, true, false, false));
-        assert!(is_kavex_macos_shortcut("d", true, false, false, false));
-        // Agent, tab, space, and panel navigation shortcuts must escape WKWebView.
-        assert!(is_kavex_macos_shortcut("[", true, false, false, false));
-        assert!(is_kavex_macos_shortcut("]", true, false, false, false));
-        assert!(is_kavex_macos_shortcut("[", true, true, false, false));
-        assert!(is_kavex_macos_shortcut("]", true, true, false, false));
-        assert!(is_kavex_macos_shortcut("[", true, false, true, false));
-        assert!(is_kavex_macos_shortcut("]", true, false, true, false));
-        assert!(is_kavex_macos_shortcut("b", true, true, false, false));
-        assert!(is_kavex_macos_shortcut("b", true, false, false, false));
-        assert!(is_kavex_macos_shortcut("1", false, false, false, true));
-        assert!(is_kavex_macos_shortcut("\t", false, false, false, true));
-        assert!(is_kavex_macos_shortcut("\u{0019}", false, true, false, true));
-        assert!(is_kavex_macos_shortcut("f2", false, false, false, false));
-        assert!(is_kavex_macos_shortcut("f12", false, false, false, false));
+    fn macos_shortcut_bridge_preserves_web_apps_and_browser_shortcuts() {
+        // Clipboard, text editing, find-in-page, and plain typing always go to WebContent first.
+        assert!(!is_pre_webview_macos_shortcut("c", true, false, false, false));
+        assert!(!is_pre_webview_macos_shortcut("x", true, false, false, false));
+        assert!(!is_pre_webview_macos_shortcut("v", true, false, false, false));
+        assert!(!is_pre_webview_macos_shortcut("v", true, true, false, false));
+        assert!(!is_pre_webview_macos_shortcut("a", true, false, false, false));
+        assert!(!is_pre_webview_macos_shortcut("z", true, false, false, false));
+        assert!(!is_pre_webview_macos_shortcut("z", true, true, false, false));
+        assert!(!is_pre_webview_macos_shortcut("f", true, false, false, false));
+        assert!(!is_pre_webview_macos_shortcut(" ", false, false, false, false));
 
-        // Navigation/UI shortcuts return AppKit firstResponder to GPUIView; reload/zoom keep webview focus.
+        // Canvas & web-app shortcuts must NEVER be stolen before WebContent gets keydown.
+        for (key, shift) in [
+            ("=", false), ("+", false), ("+", true), ("-", false), ("0", false),
+            ("1", false), ("2", false), ("d", false), ("d", true),
+            ("g", false), ("g", true), ("k", false), ("/", false),
+            ("b", false), ("p", false), ("r", false), ("r", true),
+            ("[", false), ("]", false), ("l", true),
+        ] {
+            assert!(
+                !is_pre_webview_macos_shortcut(key, true, shift, false, false),
+                "Cmd+{}{key} must reach WebContent before any fallback",
+                if shift { "Shift+" } else { "" }
+            );
+        }
+
+        // Standard browser shortcuts run natively on WKWebView when WebContent doesn't preventDefault.
+        assert!(is_browser_fallback_macos_shortcut("=", true, false, false, false));
+        assert!(is_browser_fallback_macos_shortcut("+", true, true, false, false));
+        assert!(is_browser_fallback_macos_shortcut("-", true, false, false, false));
+        assert!(is_browser_fallback_macos_shortcut("0", true, false, false, false));
+        assert!(is_browser_fallback_macos_shortcut("r", true, false, false, false));
+        assert!(is_browser_fallback_macos_shortcut("r", true, true, false, false));
+        assert!(is_browser_fallback_macos_shortcut("[", true, false, false, false));
+        assert!(is_browser_fallback_macos_shortcut("]", true, false, false, false));
+        assert!(is_browser_fallback_macos_shortcut("\u{F702}", true, false, false, false));
+        assert!(is_browser_fallback_macos_shortcut("\u{F703}", true, false, false, false));
+        assert!(is_browser_fallback_macos_shortcut(".", true, false, false, false));
+        // Browser zoom & history shortcuts must not leak to Kavex app zoom / agent switch.
+        assert!(!is_kavex_macos_shortcut("=", true, false, false, false));
+        assert!(!is_kavex_macos_shortcut("-", true, false, false, false));
+        assert!(!is_kavex_macos_shortcut("0", true, false, false, false));
+        assert!(!is_kavex_macos_shortcut("[", true, false, false, false));
+        assert!(!is_kavex_macos_shortcut("]", true, false, false, false));
+        assert!(!is_kavex_macos_shortcut("k", true, false, false, false));
+
+        // Reserved app/browser-chrome/workspace shortcuts stay Tier-1 (pre-WebContent).
+        assert!(is_pre_webview_macos_shortcut("q", true, false, false, false));
+        assert!(is_pre_webview_macos_shortcut("h", true, false, false, false));
+        assert!(is_pre_webview_macos_shortcut("h", true, false, true, false));
+        assert!(is_pre_webview_macos_shortcut(",", true, false, false, false));
+        assert!(is_pre_webview_macos_shortcut("l", true, false, false, false));
+        assert!(is_pre_webview_macos_shortcut("t", true, false, false, false));
+        assert!(is_pre_webview_macos_shortcut("w", true, false, false, false));
+        assert!(is_pre_webview_macos_shortcut("i", true, false, true, false));
+        assert!(is_pre_webview_macos_shortcut("i", true, true, false, false));
+        assert!(is_pre_webview_macos_shortcut("f12", false, false, false, false));
+        assert!(is_pre_webview_macos_shortcut("b", true, true, false, false));
+        assert!(is_pre_webview_macos_shortcut("p", true, true, false, false));
+        assert!(is_pre_webview_macos_shortcut("[", true, true, false, false));
+        assert!(is_pre_webview_macos_shortcut("{", true, true, false, false));
+        assert!(is_pre_webview_macos_shortcut("]", true, true, false, false));
+        assert!(is_pre_webview_macos_shortcut("}", true, true, false, false));
+        assert!(is_pre_webview_macos_shortcut("[", true, false, true, false));
+        assert!(is_pre_webview_macos_shortcut("]", true, false, true, false));
+        assert!(is_pre_webview_macos_shortcut("1", false, false, false, true));
+        assert!(is_pre_webview_macos_shortcut("\t", false, false, false, true));
+        assert!(is_pre_webview_macos_shortcut("\u{0019}", false, true, false, true));
+
+        // Fallback Kavex shortcuts still fire when WebContent does not preventDefault.
+        assert!(is_kavex_macos_shortcut("d", true, true, false, false));
+        assert!(is_kavex_macos_shortcut("b", true, false, false, false));
+        assert!(is_kavex_macos_shortcut("p", true, false, false, false));
+        assert!(is_kavex_macos_shortcut("/", true, false, false, false));
+        assert!(is_kavex_macos_shortcut("?", true, true, false, false));
+
+        // Navigation/UI shortcuts return AppKit firstResponder to GPUIView; sidebar toggle keeps focus.
         assert!(should_return_focus_on_macos_shortcut("l", true, false, false, false));
+        assert!(should_return_focus_on_macos_shortcut("t", true, false, false, false));
+        assert!(should_return_focus_on_macos_shortcut("w", true, false, false, false));
         assert!(should_return_focus_on_macos_shortcut("d", true, true, false, false));
-        assert!(should_return_focus_on_macos_shortcut("]", true, false, false, false));
         assert!(should_return_focus_on_macos_shortcut("]", true, false, true, false));
         assert!(should_return_focus_on_macos_shortcut("1", false, false, false, true));
         assert!(should_return_focus_on_macos_shortcut("b", true, true, false, false));
-        assert!(!should_return_focus_on_macos_shortcut("r", true, false, false, false));
-        assert!(!should_return_focus_on_macos_shortcut("=", true, false, false, false));
-        assert!(!should_return_focus_on_macos_shortcut("-", true, false, false, false));
-        assert!(!should_return_focus_on_macos_shortcut("0", true, false, false, false));
+        assert!(!should_return_focus_on_macos_shortcut("b", true, false, false, false));
     }
 
     #[test]

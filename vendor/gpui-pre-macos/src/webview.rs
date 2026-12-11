@@ -32,6 +32,11 @@ unsafe extern "C" {}
 const TAB_ID_IVAR: &str = "kavexTabId";
 const HOST_VIEW_IVAR: &str = "kavexHostView";
 const ALLOWS_FOCUS_IVAR: &str = "kavexAllowsFocus";
+const ALLOWS_GESTURES_IVAR: &str = "kavexAllowsGestures";
+const NS_EVENT_TYPE_SMART_MAGNIFY: u64 = 32;
+const PAGE_ZOOM_LEVELS: &[f64] = &[
+    0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
+];
 const NS_BITMAP_IMAGE_FILE_TYPE_PNG: NSUInteger = 4;
 const WK_USER_SCRIPT_INJECTION_TIME_AT_DOCUMENT_START: NSInteger = 0;
 const WK_NAVIGATION_ACTION_POLICY_CANCEL: NSInteger = 0;
@@ -75,8 +80,15 @@ unsafe fn current_forward_event(kind: &str) -> id {
             return nil;
         }
         let ty: NSEventType = msg_send![event, type];
+        let ty_raw = ty as u64;
         let ok = match kind {
             "wheel" => matches!(ty, NSEventType::NSScrollWheel),
+            "magnify" => matches!(ty, NSEventType::NSEventTypeMagnify),
+            "smart_magnify" => ty_raw == NS_EVENT_TYPE_SMART_MAGNIFY,
+            "rotate" => matches!(ty, NSEventType::NSEventTypeRotate),
+            "swipe" => matches!(ty, NSEventType::NSEventTypeSwipe),
+            "begin_gesture" => matches!(ty, NSEventType::NSEventTypeBeginGesture),
+            "end_gesture" => matches!(ty, NSEventType::NSEventTypeEndGesture),
             "down" | "up" | "move" => matches!(
                 ty,
                 NSEventType::NSLeftMouseDown
@@ -218,20 +230,22 @@ unsafe fn webview_title_string(wv: id) -> String {
     }
 }
 
-/// Returns true for Kavex app-level shortcuts that should route to GPUI
-/// instead of being swallowed by WKWebView. Never intercepts clipboard/editing
-/// or in-page find shortcuts (Cmd+C/X/V/A/Z/F).
-pub fn is_kavex_macos_shortcut(key: &str, cmd: bool, shift: bool, alt: bool, ctrl: bool) -> bool {
-    // AppKit sends Unicode private-use scalars for function/arrow/backtab keys,
-    // while tests may pass symbolic names ("f2", "f12").
+/// Returns true for reserved app/browser-chrome shortcuts that must be handled
+/// BEFORE WebContent sees `keydown` (non-overridable in Safari/Chrome or core
+/// Kavex workspace navigation chords that don't collide with web apps).
+pub fn is_pre_webview_macos_shortcut(
+    key: &str,
+    cmd: bool,
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
+) -> bool {
     let first_u16 = key.chars().next().map(|c| c as u16);
     if !cmd && !ctrl && !alt {
         if key.eq_ignore_ascii_case("f12") || first_u16 == Some(0xF70F) {
             return !shift;
         }
-        if key.eq_ignore_ascii_case("f2") || first_u16 == Some(0xF705) {
-            return true; // F2 / Shift+F2 rename
-        }
+        return false;
     }
     if ctrl && !cmd && !alt {
         if key == "\t" || first_u16 == Some(0x0019) {
@@ -246,10 +260,6 @@ pub fn is_kavex_macos_shortcut(key: &str, cmd: bool, shift: bool, alt: bool, ctr
         return false;
     }
     let lower = key.to_ascii_lowercase();
-    // Preserve native clipboard, text editing, and find-in-page in WKWebView.
-    if !alt && matches!(lower.as_str(), "c" | "x" | "v" | "a" | "z" | "f") {
-        return false;
-    }
     if alt {
         if !shift && matches!(lower.as_str(), "i" | "h" | "[" | "]") {
             return true; // Cmd+Opt+I DevTools, Cmd+Opt+H hide others, Cmd+Opt+[/] spaces
@@ -263,14 +273,74 @@ pub fn is_kavex_macos_shortcut(key: &str, cmd: bool, shift: bool, alt: bool, ctr
     if shift {
         return matches!(
             lower.as_str(),
-            "b" | "d" | "g" | "i" | "l" | "p" | "w" | "[" | "]" | "/" | "\r" | "\u{0003}"
+            "b" | "i" | "p" | "w" | "[" | "{" | "]" | "}" | "\r" | "\u{0003}"
         );
+    }
+    matches!(lower.as_str(), "h" | "l" | "q" | "t" | "w" | ",")
+}
+
+/// Returns true for standard macOS browser shortcuts (page zoom, history
+/// navigation, reload/stop) that execute natively on `WKWebView` AFTER
+/// WebContent gets a chance to `preventDefault()` them (so web canvases like
+/// Figma / Bloom Studio still own Cmd+/-/0, Cmd+Shift+R, etc.).
+pub fn is_browser_fallback_macos_shortcut(
+    key: &str,
+    cmd: bool,
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
+) -> bool {
+    if !cmd || ctrl || alt {
+        return false;
+    }
+    let first_u16 = key.chars().next().map(|c| c as u16);
+    let lower = key.to_ascii_lowercase();
+    // Cmd+= / Cmd++ (with or without Shift) zooms in; Cmd+- zooms out; Cmd+0 resets.
+    if matches!(lower.as_str(), "=" | "+" | "-") {
+        return true;
+    }
+    if !shift && lower == "0" {
+        return true;
+    }
+    // Cmd+R reload, Cmd+Shift+R hard reload.
+    if lower == "r" {
+        return true;
+    }
+    // Cmd+[ / Cmd+] and Cmd+Left / Cmd+Right back/forward, Cmd+. stop loading.
+    if !shift
+        && (matches!(lower.as_str(), "[" | "]" | ".")
+            || matches!(first_u16, Some(0xF702 | 0xF703)))
+    {
+        return true;
+    }
+    false
+}
+
+/// Returns true for Kavex app-level shortcuts that should route to GPUI
+/// (either pre-WebContent via `is_pre_webview_macos_shortcut` or as a fallback
+/// after WebContent declines to `preventDefault()`). Never intercepts
+/// clipboard/editing, find-in-page, or browser-native shortcuts.
+pub fn is_kavex_macos_shortcut(key: &str, cmd: bool, shift: bool, alt: bool, ctrl: bool) -> bool {
+    if is_pre_webview_macos_shortcut(key, cmd, shift, alt, ctrl) {
+        return true;
+    }
+    if is_browser_fallback_macos_shortcut(key, cmd, shift, alt, ctrl) {
+        return false;
+    }
+    if !cmd || ctrl || alt {
+        return false;
+    }
+    let lower = key.to_ascii_lowercase();
+    // Preserve native clipboard, text editing, and find-in-page in WKWebView.
+    if matches!(lower.as_str(), "c" | "x" | "v" | "a" | "z" | "f") {
+        return false;
+    }
+    if shift {
+        return matches!(lower.as_str(), "d" | "g" | "l" | "/" | "?");
     }
     matches!(
         lower.as_str(),
-        "b" | "d" | "g" | "h" | "k" | "l" | "n" | "p" | "q" | "r" | "t" | "w"
-            | "[" | "]" | "," | "/" | "=" | "+" | "-" | "0"
-            | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+        "b" | "d" | "g" | "n" | "p" | "/" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
     )
 }
 
@@ -287,11 +357,8 @@ pub fn should_return_focus_on_macos_shortcut(
     if !is_kavex_macos_shortcut(key, cmd, shift, alt, ctrl) {
         return false;
     }
-    if cmd && !ctrl && !alt && !shift {
-        let lower = key.to_ascii_lowercase();
-        if matches!(lower.as_str(), "r" | "b" | "=" | "+" | "-" | "0") {
-            return false;
-        }
+    if cmd && !ctrl && !alt && !shift && key.eq_ignore_ascii_case("b") {
+        return false;
     }
     true
 }
@@ -404,7 +471,7 @@ extern "C" fn wk_become_first_responder(this: &Object, _sel: Sel) -> BOOL {
     }
 }
 
-unsafe fn forward_kavex_shortcut(this: &Object, event: id) -> bool {
+unsafe fn forward_kavex_shortcut(this: &Object, event: id, pre_only: bool) -> bool {
     unsafe {
         let flags: NSEventModifierFlags = msg_send![event, modifierFlags];
         let cmd = flags.contains(NSEventModifierFlags::NSCommandKeyMask);
@@ -413,7 +480,12 @@ unsafe fn forward_kavex_shortcut(this: &Object, event: id) -> bool {
         let ctrl = flags.contains(NSEventModifierFlags::NSControlKeyMask);
         let chars_obj: id = msg_send![event, charactersIgnoringModifiers];
         let key = from_nsstring(chars_obj);
-        if !is_kavex_macos_shortcut(&key, cmd, shift, alt, ctrl) {
+        let matched = if pre_only {
+            is_pre_webview_macos_shortcut(&key, cmd, shift, alt, ctrl)
+        } else {
+            is_kavex_macos_shortcut(&key, cmd, shift, alt, ctrl)
+        };
+        if !matched {
             return false;
         }
         let host_ptr: usize = *this.get_ivar(HOST_VIEW_IVAR);
@@ -430,6 +502,114 @@ unsafe fn forward_kavex_shortcut(this: &Object, event: id) -> bool {
         }
         let _: () = msg_send![host, keyDown: event];
         true
+    }
+}
+
+unsafe fn adjust_wk_page_zoom(wv: id, delta: i32) {
+    unsafe {
+        let has_zoom: BOOL = msg_send![wv, respondsToSelector: sel!(setPageZoom:)];
+        if has_zoom != YES {
+            return;
+        }
+        if delta == 0 {
+            let _: () = msg_send![wv, setPageZoom: 1.0f64];
+            let has_mag: BOOL = msg_send![wv, respondsToSelector: sel!(setMagnification:)];
+            if has_mag == YES {
+                let _: () = msg_send![wv, setMagnification: 1.0f64];
+            }
+            return;
+        }
+        let cur: f64 = msg_send![wv, pageZoom];
+        let next = if delta > 0 {
+            PAGE_ZOOM_LEVELS
+                .iter()
+                .copied()
+                .find(|&lvl| lvl > cur + 0.01)
+                .unwrap_or(*PAGE_ZOOM_LEVELS.last().unwrap())
+        } else {
+            PAGE_ZOOM_LEVELS
+                .iter()
+                .rev()
+                .copied()
+                .find(|&lvl| lvl < cur - 0.01)
+                .unwrap_or(PAGE_ZOOM_LEVELS[0])
+        };
+        let _: () = msg_send![wv, setPageZoom: next];
+    }
+}
+
+unsafe fn dispatch_wk_browser_shortcut(wv: id, event: id) -> bool {
+    unsafe {
+        let flags: NSEventModifierFlags = msg_send![event, modifierFlags];
+        let cmd = flags.contains(NSEventModifierFlags::NSCommandKeyMask);
+        let shift = flags.contains(NSEventModifierFlags::NSShiftKeyMask);
+        let alt = flags.contains(NSEventModifierFlags::NSAlternateKeyMask);
+        let ctrl = flags.contains(NSEventModifierFlags::NSControlKeyMask);
+        let chars_obj: id = msg_send![event, charactersIgnoringModifiers];
+        let key = from_nsstring(chars_obj);
+        if !is_browser_fallback_macos_shortcut(&key, cmd, shift, alt, ctrl) {
+            return false;
+        }
+        let first_u16 = key.chars().next().map(|c| c as u16);
+        let lower = key.to_ascii_lowercase();
+        match lower.as_str() {
+            "=" | "+" => {
+                adjust_wk_page_zoom(wv, 1);
+                true
+            }
+            "-" => {
+                adjust_wk_page_zoom(wv, -1);
+                true
+            }
+            "0" if !shift => {
+                adjust_wk_page_zoom(wv, 0);
+                true
+            }
+            "r" => {
+                if shift {
+                    let _: id = msg_send![wv, reloadFromOrigin];
+                } else {
+                    let _: id = msg_send![wv, reload];
+                }
+                true
+            }
+            "[" if !shift => {
+                let can: BOOL = msg_send![wv, canGoBack];
+                if can == YES {
+                    let _: id = msg_send![wv, goBack];
+                }
+                true
+            }
+            "]" if !shift => {
+                let can: BOOL = msg_send![wv, canGoForward];
+                if can == YES {
+                    let _: id = msg_send![wv, goForward];
+                }
+                true
+            }
+            "." if !shift => {
+                let loading: BOOL = msg_send![wv, isLoading];
+                if loading == YES {
+                    let _: () = msg_send![wv, stopLoading];
+                }
+                true
+            }
+            _ if !shift && first_u16 == Some(0xF702) => {
+                let can: BOOL = msg_send![wv, canGoBack];
+                if can == YES {
+                    let _: id = msg_send![wv, goBack];
+                }
+                true
+            }
+            _ if !shift && first_u16 == Some(0xF703) => {
+                let can: BOOL = msg_send![wv, canGoForward];
+                if can == YES {
+                    let _: id = msg_send![wv, goForward];
+                }
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -534,18 +714,22 @@ extern "C" fn wk_perform_key_equivalent(this: &Object, _sel: Sel, event: id) -> 
         if !webview_owns_focus(this_id) {
             return NO;
         }
-        if forward_kavex_shortcut(this, event) {
+        // Only intercept reserved app/browser-chrome shortcuts before WebContent;
+        // everything else goes to the web page first so canvas/app shortcuts win.
+        if forward_kavex_shortcut(this, event, true) {
             return YES;
         }
         // Let WKWebView forward the key equivalent to WebContent first so pages
         // with custom keydown preventDefault() handlers still win. If WebKit
-        // declines synchronously or re-dispatches via performKeyEquivalent:,
-        // fall back to AppKit editing selectors.
+        // declines synchronously, run editing, browser, or fallback Kavex handlers.
         let handled: BOOL = msg_send![super(this, class!(WKWebView)), performKeyEquivalent: event];
         if handled == YES {
             return YES;
         }
-        if dispatch_wk_editing_shortcut(this_id, event) {
+        if dispatch_wk_editing_shortcut(this_id, event)
+            || dispatch_wk_browser_shortcut(this_id, event)
+            || forward_kavex_shortcut(this, event, false)
+        {
             return YES;
         }
         NO
@@ -555,15 +739,24 @@ extern "C" fn wk_perform_key_equivalent(this: &Object, _sel: Sel, event: id) -> 
 extern "C" fn wk_key_down(this: &Object, _sel: Sel, event: id) {
     unsafe {
         let this_id = this as *const Object as id;
-        // Kavex installs an app menu without a macOS Edit menu. When WebContent
-        // does not preventDefault() on Cmd+A/C/X/V/Z, WebKit2 checks mainMenu
-        // (finding no Edit item) and re-dispatches the event to WKWebView.keyDown:.
-        // Execute the native editing selector here so standard macOS shortcuts work.
+        // Non-Cmd reserved shortcuts (F12, Ctrl+Tab, Ctrl+1..9) arrive directly
+        // at keyDown:. Cmd shortcuts arrive here only AFTER WebContent received
+        // keydown via performKeyEquivalent: and declined to preventDefault(),
+        // so we can safely run native editing, browser zoom/navigation, or
+        // Kavex fallback shortcuts without ever stealing keys from web apps.
         if webview_owns_focus(this_id) {
-            if forward_kavex_shortcut(this, event) {
+            let flags: NSEventModifierFlags = msg_send![event, modifierFlags];
+            let cmd = flags.contains(NSEventModifierFlags::NSCommandKeyMask);
+            if !cmd && forward_kavex_shortcut(this, event, true) {
                 return;
             }
             if dispatch_wk_editing_shortcut(this_id, event) {
+                return;
+            }
+            if dispatch_wk_browser_shortcut(this_id, event) {
+                return;
+            }
+            if cmd && forward_kavex_shortcut(this, event, false) {
                 return;
             }
         }
@@ -1025,6 +1218,7 @@ fn ensure_classes() {
             .expect("register KavexWKWebView");
         wv_decl.add_ivar::<usize>(HOST_VIEW_IVAR);
         wv_decl.add_ivar::<BOOL>(ALLOWS_FOCUS_IVAR);
+        wv_decl.add_ivar::<BOOL>(ALLOWS_GESTURES_IVAR);
         wv_decl.add_method(
             sel!(canBecomeKeyView),
             wk_can_become_key_view as extern "C" fn(&Object, Sel) -> BOOL,
@@ -1282,6 +1476,19 @@ impl NativeWebView {
             let webview: id = msg_send![webview, initWithFrame: initial configuration: config];
             (*webview).set_ivar(HOST_VIEW_IVAR, host_view_ptr);
             (*webview).set_ivar(ALLOWS_FOCUS_IVAR, NO);
+            (*webview).set_ivar(ALLOWS_GESTURES_IVAR, YES);
+            let can_magnify: BOOL =
+                msg_send![webview, respondsToSelector: sel!(setAllowsMagnification:)];
+            if can_magnify == YES {
+                let _: () = msg_send![webview, setAllowsMagnification: YES];
+            }
+            let can_bf_gestures: BOOL = msg_send![
+                webview,
+                respondsToSelector: sel!(setAllowsBackForwardNavigationGestures:)
+            ];
+            if can_bf_gestures == YES {
+                let _: () = msg_send![webview, setAllowsBackForwardNavigationGestures: YES];
+            }
             let _: () = msg_send![webview, setNavigationDelegate: delegate];
             let _: () = msg_send![webview, setUIDelegate: delegate];
             for key_name in ["title", "loading"] {
@@ -1577,6 +1784,297 @@ impl NativeWebView {
         }
     }
 
+    pub fn set_allows_gestures(&self, allows: bool) {
+        unsafe {
+            (*(self.webview as *mut Object))
+                .set_ivar(ALLOWS_GESTURES_IVAR, if allows { YES } else { NO });
+        }
+    }
+
+    pub fn allows_magnification(&self) -> bool {
+        unsafe {
+            let can: BOOL = msg_send![self.webview, respondsToSelector: sel!(allowsMagnification)];
+            if can != YES {
+                return false;
+            }
+            let val: BOOL = msg_send![self.webview, allowsMagnification];
+            val == YES
+        }
+    }
+
+    pub fn page_zoom(&self) -> f64 {
+        unsafe {
+            let can: BOOL = msg_send![self.webview, respondsToSelector: sel!(pageZoom)];
+            if can != YES {
+                return 1.0;
+            }
+            msg_send![self.webview, pageZoom]
+        }
+    }
+
+    pub fn magnification(&self) -> f64 {
+        unsafe {
+            let can: BOOL = msg_send![self.webview, respondsToSelector: sel!(magnification)];
+            if can != YES {
+                return 1.0;
+            }
+            msg_send![self.webview, magnification]
+        }
+    }
+
+    /// Dispatches a synthetic macOS key event through `performKeyEquivalent:`
+    /// (for native integration tests).
+    pub fn send_test_key_equivalent(&self, key: &str, cmd: bool, shift: bool, alt: bool, ctrl: bool) -> bool {
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let win: id = msg_send![self.webview, window];
+            if win.is_null() {
+                pool.drain();
+                return false;
+            }
+            let win_num: NSInteger = msg_send![win, windowNumber];
+            let mut flags = NSEventModifierFlags::empty();
+            if cmd {
+                flags |= NSEventModifierFlags::NSCommandKeyMask;
+            }
+            if shift {
+                flags |= NSEventModifierFlags::NSShiftKeyMask;
+            }
+            if alt {
+                flags |= NSEventModifierFlags::NSAlternateKeyMask;
+            }
+            if ctrl {
+                flags |= NSEventModifierFlags::NSControlKeyMask;
+            }
+            let key_code: u16 = match key.to_ascii_lowercase().as_str() {
+                "a" => 0,
+                "d" => 2,
+                "g" => 5,
+                "z" => 6,
+                "c" => 8,
+                "v" => 9,
+                "b" => 11,
+                "r" => 15,
+                "t" => 17,
+                "1" => 18,
+                "2" => 19,
+                "=" | "+" => 24,
+                "-" => 27,
+                "0" => 29,
+                "]" => 30,
+                "[" => 33,
+                "k" => 40,
+                "/" | "?" => 44,
+                "\u{001b}" => 53,
+                _ => 0,
+            };
+            let chars = nsstring(key);
+            let ev: id = msg_send![
+                class!(NSEvent),
+                keyEventWithType: cocoa::appkit::NSEventType::NSKeyDown
+                location: NSPoint::new(50.0, 50.0)
+                modifierFlags: flags
+                timestamp: 1.0f64
+                windowNumber: win_num
+                context: nil
+                characters: chars
+                charactersIgnoringModifiers: chars
+                isARepeat: NO
+                keyCode: key_code
+            ];
+            let _: () = msg_send![chars, release];
+            let res: BOOL = if !ev.is_null() {
+                msg_send![self.webview, performKeyEquivalent: ev]
+            } else {
+                NO
+            };
+            pool.drain();
+            res == YES
+        }
+    }
+
+    /// Dispatches a raw macOS `keyDown:` event directly to `KavexWKWebView`
+    /// (simulating WebKit2's unhandled-key re-dispatch after WebContent declines
+    /// `preventDefault()`, for native integration tests).
+    pub fn send_test_key_down(&self, key: &str, cmd: bool, shift: bool, alt: bool, ctrl: bool) {
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let win: id = msg_send![self.webview, window];
+            if win.is_null() {
+                pool.drain();
+                return;
+            }
+            let win_num: NSInteger = msg_send![win, windowNumber];
+            let mut flags = NSEventModifierFlags::empty();
+            if cmd {
+                flags |= NSEventModifierFlags::NSCommandKeyMask;
+            }
+            if shift {
+                flags |= NSEventModifierFlags::NSShiftKeyMask;
+            }
+            if alt {
+                flags |= NSEventModifierFlags::NSAlternateKeyMask;
+            }
+            if ctrl {
+                flags |= NSEventModifierFlags::NSControlKeyMask;
+            }
+            let key_code: u16 = match key.to_ascii_lowercase().as_str() {
+                "a" => 0,
+                "d" => 2,
+                "g" => 5,
+                "z" => 6,
+                "c" => 8,
+                "v" => 9,
+                "b" => 11,
+                "r" => 15,
+                "t" => 17,
+                "1" => 18,
+                "2" => 19,
+                "=" | "+" => 24,
+                "-" => 27,
+                "0" => 29,
+                "]" => 30,
+                "[" => 33,
+                "k" => 40,
+                "/" | "?" => 44,
+                "\u{001b}" => 53,
+                _ => 0,
+            };
+            let chars = nsstring(key);
+            let ev: id = msg_send![
+                class!(NSEvent),
+                keyEventWithType: cocoa::appkit::NSEventType::NSKeyDown
+                location: NSPoint::new(50.0, 50.0)
+                modifierFlags: flags
+                timestamp: 1.0f64
+                windowNumber: win_num
+                context: nil
+                characters: chars
+                charactersIgnoringModifiers: chars
+                isARepeat: NO
+                keyCode: key_code
+            ];
+            let _: () = msg_send![chars, release];
+            if !ev.is_null() {
+                let _: () = msg_send![self.webview, keyDown: ev];
+            }
+            pool.drain();
+        }
+    }
+
+    /// Synthesizes a macOS AppKit trackpad pinch sequence (`NSEventTypeMagnify`:
+    /// Began -> Changed(delta) -> Ended) at the center of this webview's clip
+    /// frame and dispatches it to either `GPUIView` (`to_host = true`, exercising
+    /// the full `GPUIView` -> GPUI `PinchEvent` -> `KavexWKWebView` path) or
+    /// directly to `KavexWKWebView` (`to_host = false`).
+    pub fn send_test_magnify(&self, to_host: bool, delta: f64) -> bool {
+        use cocoa::appkit::{NSEventPhase, NSEventType};
+        static FAKE_MAG_CLASS: OnceLock<usize> = OnceLock::new();
+        let cls_ptr = *FAKE_MAG_CLASS.get_or_init(|| unsafe {
+            let mut decl = ClassDecl::new("KavexTestMagnifyEvent", class!(NSEvent))
+                .expect("register KavexTestMagnifyEvent");
+            decl.add_ivar::<u64>("kPhase");
+            decl.add_ivar::<f64>("kMag");
+            decl.add_ivar::<f64>("kLocX");
+            decl.add_ivar::<f64>("kLocY");
+            decl.add_ivar::<NSInteger>("kWinNum");
+            decl.add_ivar::<usize>("kWin");
+
+            extern "C" fn ev_type(_: &Object, _: Sel) -> NSUInteger {
+                NSEventType::NSEventTypeMagnify as NSUInteger
+            }
+            extern "C" fn ev_phase(this: &Object, _: Sel) -> NSUInteger {
+                let raw: u64 = unsafe { *this.get_ivar("kPhase") };
+                match raw {
+                    1 => NSEventPhase::NSEventPhaseBegan.bits(),
+                    4 => NSEventPhase::NSEventPhaseChanged.bits(),
+                    8 => NSEventPhase::NSEventPhaseEnded.bits(),
+                    _ => NSEventPhase::NSEventPhaseNone.bits(),
+                }
+            }
+            extern "C" fn ev_momentum(_: &Object, _: Sel) -> NSUInteger {
+                NSEventPhase::NSEventPhaseNone.bits()
+            }
+            extern "C" fn ev_mag(this: &Object, _: Sel) -> f64 {
+                unsafe { *this.get_ivar("kMag") }
+            }
+            extern "C" fn ev_loc(this: &Object, _: Sel) -> NSPoint {
+                unsafe { NSPoint::new(*this.get_ivar("kLocX"), *this.get_ivar("kLocY")) }
+            }
+            extern "C" fn ev_win_num(this: &Object, _: Sel) -> NSInteger {
+                unsafe { *this.get_ivar("kWinNum") }
+            }
+            extern "C" fn ev_win(this: &Object, _: Sel) -> id {
+                unsafe { (*this.get_ivar::<usize>("kWin")) as id }
+            }
+            extern "C" fn ev_ts(_: &Object, _: Sel) -> f64 {
+                1.0
+            }
+            extern "C" fn ev_mods(_: &Object, _: Sel) -> NSUInteger {
+                0
+            }
+            extern "C" fn ev_cg(_: &Object, _: Sel) -> *mut c_void {
+                ptr::null_mut()
+            }
+            extern "C" fn ev_rot(_: &Object, _: Sel) -> f32 {
+                0.0
+            }
+            decl.add_method(sel!(type), ev_type as extern "C" fn(&Object, Sel) -> NSUInteger);
+            decl.add_method(sel!(phase), ev_phase as extern "C" fn(&Object, Sel) -> NSUInteger);
+            decl.add_method(
+                sel!(momentumPhase),
+                ev_momentum as extern "C" fn(&Object, Sel) -> NSUInteger,
+            );
+            decl.add_method(sel!(magnification), ev_mag as extern "C" fn(&Object, Sel) -> f64);
+            decl.add_method(sel!(locationInWindow), ev_loc as extern "C" fn(&Object, Sel) -> NSPoint);
+            decl.add_method(sel!(windowNumber), ev_win_num as extern "C" fn(&Object, Sel) -> NSInteger);
+            decl.add_method(sel!(window), ev_win as extern "C" fn(&Object, Sel) -> id);
+            decl.add_method(sel!(timestamp), ev_ts as extern "C" fn(&Object, Sel) -> f64);
+            decl.add_method(
+                sel!(modifierFlags),
+                ev_mods as extern "C" fn(&Object, Sel) -> NSUInteger,
+            );
+            decl.add_method(sel!(CGEvent), ev_cg as extern "C" fn(&Object, Sel) -> *mut c_void);
+            decl.add_method(sel!(rotation), ev_rot as extern "C" fn(&Object, Sel) -> f32);
+            decl.register() as *const Class as usize
+        });
+
+        unsafe {
+            let pool = NSAutoreleasePool::new(nil);
+            let win: id = msg_send![self.webview, window];
+            let content_view: id = msg_send![self.host_view, superview];
+            if win.is_null() || content_view.is_null() {
+                pool.drain();
+                return false;
+            }
+            let win_num: NSInteger = msg_send![win, windowNumber];
+            let clip_frame: NSRect = NSView::frame(self.clip_view);
+            let center_in_content = NSPoint::new(
+                clip_frame.origin.x + clip_frame.size.width * 0.5,
+                clip_frame.origin.y + clip_frame.size.height * 0.5,
+            );
+            let center_in_win: NSPoint =
+                msg_send![content_view, convertPoint: center_in_content toView: nil];
+            let target = if to_host { self.host_view } else { self.webview };
+            let cls = cls_ptr as *const Class;
+
+            for (phase_raw, mag) in [(1u64, 0.0f64), (4u64, delta), (8u64, 0.0f64)] {
+                let ev: id = msg_send![cls, alloc];
+                let ev: id = msg_send![ev, init];
+                (*ev).set_ivar("kPhase", phase_raw);
+                (*ev).set_ivar("kMag", mag);
+                (*ev).set_ivar("kLocX", center_in_win.x);
+                (*ev).set_ivar("kLocY", center_in_win.y);
+                (*ev).set_ivar("kWinNum", win_num);
+                (*ev).set_ivar("kWin", win as usize);
+                let _: () = msg_send![target, magnifyWithEvent: ev];
+                let _: () = msg_send![ev, release];
+            }
+            pool.drain();
+            true
+        }
+    }
+
     pub fn forward_current_mouse_or_scroll(&self, kind: &str, button: Option<gpui::MouseButton>) -> bool {
         unsafe {
             let event = current_forward_event(kind);
@@ -1597,6 +2095,30 @@ impl NativeWebView {
             match (kind, button) {
                 ("wheel", _) => {
                     let _: () = msg_send![target, scrollWheel: event];
+                    true
+                }
+                ("magnify", _) => {
+                    let _: () = msg_send![self.webview, magnifyWithEvent: event];
+                    true
+                }
+                ("smart_magnify", _) => {
+                    let _: () = msg_send![self.webview, smartMagnifyWithEvent: event];
+                    true
+                }
+                ("rotate", _) => {
+                    let _: () = msg_send![self.webview, rotateWithEvent: event];
+                    true
+                }
+                ("swipe", _) => {
+                    let _: () = msg_send![self.webview, swipeWithEvent: event];
+                    true
+                }
+                ("begin_gesture", _) => {
+                    let _: () = msg_send![self.webview, beginGestureWithEvent: event];
+                    true
+                }
+                ("end_gesture", _) => {
+                    let _: () = msg_send![self.webview, endGestureWithEvent: event];
                     true
                 }
                 ("move", Some(gpui::MouseButton::Left)) => {
@@ -1837,6 +2359,88 @@ pub fn return_focus_to_host(host_view_ptr: usize) {
     }
 }
 
+pub(crate) unsafe fn forward_host_gesture_event(host_view_ptr: usize, event: id) -> bool {
+    use cocoa::appkit::NSEventType;
+    if host_view_ptr == 0 || event.is_null() {
+        return false;
+    }
+    let wvs: Vec<usize> = webview_map().lock().values().copied().collect();
+    if wvs.is_empty() {
+        return false;
+    }
+    unsafe {
+        let host_view = host_view_ptr as id;
+        let content_view: id = msg_send![host_view, superview];
+        if content_view.is_null() {
+            return false;
+        }
+        let pt_in_win: NSPoint = msg_send![event, locationInWindow];
+        let pt_in_content: NSPoint =
+            msg_send![content_view, convertPoint: pt_in_win fromView: nil];
+        let mut target_wv: id = nil;
+        for ptr in wvs {
+            let wv = ptr as id;
+            if wv.is_null() {
+                continue;
+            }
+            let obj = &*(wv as *const Object);
+            let hv: usize = *obj.get_ivar(HOST_VIEW_IVAR);
+            if hv != host_view_ptr {
+                continue;
+            }
+            let allows_gestures: BOOL = *obj.get_ivar(ALLOWS_GESTURES_IVAR);
+            if allows_gestures != YES {
+                continue;
+            }
+            let hidden: BOOL = msg_send![wv, isHiddenOrHasHiddenAncestor];
+            if hidden == YES {
+                continue;
+            }
+            let clip_view: id = msg_send![wv, superview];
+            if clip_view.is_null() {
+                continue;
+            }
+            let frame: NSRect = NSView::frame(clip_view);
+            if pt_in_content.x >= frame.origin.x
+                && pt_in_content.x <= frame.origin.x + frame.size.width
+                && pt_in_content.y >= frame.origin.y
+                && pt_in_content.y <= frame.origin.y + frame.size.height
+            {
+                target_wv = wv;
+                break;
+            }
+        }
+        if target_wv.is_null() {
+            return false;
+        }
+        let ty: NSEventType = msg_send![event, type];
+        let ty_raw = ty as u64;
+        if ty_raw == NS_EVENT_TYPE_SMART_MAGNIFY {
+            let _: () = msg_send![target_wv, smartMagnifyWithEvent: event];
+            return true;
+        }
+        match ty {
+            NSEventType::NSEventTypeRotate => {
+                let _: () = msg_send![target_wv, rotateWithEvent: event];
+                true
+            }
+            NSEventType::NSEventTypeBeginGesture => {
+                let _: () = msg_send![target_wv, beginGestureWithEvent: event];
+                true
+            }
+            NSEventType::NSEventTypeEndGesture => {
+                let _: () = msg_send![target_wv, endGestureWithEvent: event];
+                true
+            }
+            NSEventType::NSEventTypeMagnify => {
+                let _: () = msg_send![target_wv, magnifyWithEvent: event];
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
 pub fn forward_event_for_tab(
     tab_id: u64,
     kind: &str,
@@ -1869,6 +2473,30 @@ pub fn forward_event_for_tab(
         match (kind, button) {
             ("wheel", _) => {
                 let _: () = msg_send![target, scrollWheel: event];
+                true
+            }
+            ("magnify", _) => {
+                let _: () = msg_send![wv, magnifyWithEvent: event];
+                true
+            }
+            ("smart_magnify", _) => {
+                let _: () = msg_send![wv, smartMagnifyWithEvent: event];
+                true
+            }
+            ("rotate", _) => {
+                let _: () = msg_send![wv, rotateWithEvent: event];
+                true
+            }
+            ("swipe", _) => {
+                let _: () = msg_send![wv, swipeWithEvent: event];
+                true
+            }
+            ("begin_gesture", _) => {
+                let _: () = msg_send![wv, beginGestureWithEvent: event];
+                true
+            }
+            ("end_gesture", _) => {
+                let _: () = msg_send![wv, endGestureWithEvent: event];
                 true
             }
             ("move", Some(gpui::MouseButton::Left)) => {
