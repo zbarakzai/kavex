@@ -2089,7 +2089,10 @@ export default class Browser extends View {
     }
     if (mode === "settings") parts.push([menuSeparator(k), MENU_SEPARATOR], this.recipientRow(k, tab, id, all, target));
     const feedback = this.captureError ? { error: true, text: this.captureError } : context.feedback;
-    if (feedback?.text) parts.push([feedbackLine(k, feedback, context.sending), FEEDBACK]);
+    if (feedback?.text) {
+      const feedbackHeight = Math.max(FEEDBACK, Math.ceil(feedback.text.length / 32) * 18 + 6);
+      parts.push([feedbackLine(k, feedback, context.sending), feedbackHeight]);
+    }
     // Padding and the 1 px border that shows keyboard focus on Browser options.
     const fill = popoverOn(k, this.tab.devicePreview ? k.well : k.panel);
     const height = 14 + parts.reduce((sum, [, h]) => sum + h, 0) + MENU_GAP * (parts.length - 1);

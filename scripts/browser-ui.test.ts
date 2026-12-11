@@ -2283,3 +2283,21 @@ test("annotation composer starts compact and immediately expands with organized 
   const tallHeight = parseFloat(String(renderedSizing.get("browser-anchored-editor")?.h)) / 100 * view.previewSize.height;
   expect(tallHeight).toBeGreaterThan(expandedHeight);
 });
+
+test("queue menu grows to keep multi-line send error messages readable without clipping", async () => {
+  const view = open();
+  view.bodyHeight = 600;
+  draftNote(view, "First queued note.");
+  queueDraft(view);
+  openMenu(view, "queue");
+  render(view);
+  const before = Number(renderedSizing.get("browser-annotation-menu")?.h ?? 0);
+  sendCode = 1;
+  view.noteContext().feedback = {
+    error: true,
+    text: "Couldn't send to Claude Code. The bound agent is not at an idle prompt. Your notes are still here.",
+  };
+  render(view);
+  const after = Number(renderedSizing.get("browser-annotation-menu")?.h ?? 0);
+  expect(after - before).toBeGreaterThanOrEqual(60);
+});
