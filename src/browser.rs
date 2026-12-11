@@ -272,6 +272,23 @@ pub fn focus(copy: u64, id: &str, window: &mut Window, cx: &mut App) {
     }
 }
 
+pub(crate) fn return_focus_to_host(window: &Window) {
+    #[cfg(target_os = "macos")]
+    if webkit_macos::is_enabled()
+        && let Some(host_view) = webkit_macos::window_host_view(window)
+    {
+        webkit_macos::return_focus_to_host(host_view);
+    }
+    #[cfg(target_os = "windows")]
+    if webview2::is_enabled()
+        && let Some(hwnd) = webview2::window_hwnd(window)
+    {
+        webview2::return_focus_to_host(hwnd);
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let _ = window;
+}
+
 fn view(copy: u64, args: ComponentArgs<'_>, cx: &mut App) -> AnyElement {
     let dock_id = args.id().strip_suffix(DEVTOOLS_SUFFIX);
     let dock = dock_id.is_some();

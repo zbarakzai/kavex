@@ -507,15 +507,74 @@ impl Surface {
         }
     }
 
-    pub(super) fn focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+    #[cfg(target_os = "macos")]
+    fn ensure_blur_hook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(h) = super::webkit_macos::window_host_view(window) {
+            self.native_host_view = h;
+        }
+        if !self.blur_hooked {
+            self.blur_hooked = true;
+            cx.on_blur(&self.focus, window, |this, _, _| {
+                if std::mem::take(&mut this.browsing) {
+                    this.session
+                        .input("key", json!({"kind":"up","key":"space"}));
+                }
+                this.had_native_focus = false;
+                super::webkit_macos::return_focus_to_host(this.native_host_view);
+            })
+            .detach();
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn ensure_blur_hook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(h) = super::webview2::window_hwnd(window) {
+            self.native_hwnd = h;
+        }
+        if !self.blur_hooked {
+            self.blur_hooked = true;
+            cx.on_blur(&self.focus, window, |this, _, _| {
+                if std::mem::take(&mut this.browsing) {
+                    this.session
+                        .input("key", json!({"kind":"up","key":"space"}));
+                }
+                this.had_native_focus = false;
+                super::webview2::return_focus_to_host(this.native_hwnd);
+            })
+            .detach();
+        }
+    }
+
+    pub(super) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        self.ensure_blur_hook(window, cx);
         self.focus.focus(window, cx);
+        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        let can_native_focus = self.session.shown.load(Relaxed)
+            && window.is_window_active()
+            && (self.dock
+                || (!self.session.inspecting()
+                    && !self.session.region.load(Relaxed)
+                    && !self.browsing));
         #[cfg(target_os = "windows")]
-        if super::webview2::is_enabled() && (self.dock || (!self.session.inspecting() && !self.session.region.load(Relaxed))) {
-            super::webview2::focus_surface(&self.session.key, self.dock);
+        if super::webview2::is_enabled() {
+            if can_native_focus {
+                super::webview2::focus_surface(&self.session.key, self.dock);
+                self.had_native_focus = true;
+            } else {
+                self.had_native_focus = false;
+                super::webview2::return_focus_to_host(self.native_hwnd);
+            }
         }
         #[cfg(target_os = "macos")]
-        if super::webkit_macos::is_enabled() && (self.dock || (!self.session.inspecting() && !self.session.region.load(Relaxed))) {
-            super::webkit_macos::focus_surface(&self.session.key, self.dock);
+        if super::webkit_macos::is_enabled() {
+            if can_native_focus {
+                self.had_native_focus =
+                    super::webkit_macos::focus_surface(&self.session.key, self.dock);
+            } else {
+                self.had_native_focus = false;
+                super::webkit_macos::return_focus_to_host(self.native_host_view);
+            }
         }
         cx.notify();
     }
@@ -1019,6 +1078,21 @@ fn devtools_shortcut(stroke: &Keystroke) -> bool {
         }
 }
 
+impl Drop for Surface {
+    fn drop(&mut self) {
+        #[cfg(target_os = "windows")]
+        if self.had_native_focus {
+            self.had_native_focus = false;
+            super::webview2::return_focus_to_host(self.native_hwnd);
+        }
+        #[cfg(target_os = "macos")]
+        if self.had_native_focus {
+            self.had_native_focus = false;
+            super::webkit_macos::return_focus_to_host(self.native_host_view);
+        }
+    }
+}
+
 impl Render for Surface {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         super::note_display_scale(window.scale_factor());
@@ -1067,47 +1141,32 @@ impl Render for Surface {
         let native_mode = false;
         #[cfg(target_os = "macos")]
         let native_host_view = {
-            if let Some(h) = super::webkit_macos::window_host_view(window) {
-                self.native_host_view = h;
-            }
-            if !self.blur_hooked {
-                self.blur_hooked = true;
-                cx.on_blur(&self.focus, window, |this, _, _| {
-                    this.had_native_focus = false;
-                    super::webkit_macos::return_focus_to_host(this.native_host_view);
-                })
-                .detach();
-            }
+            self.ensure_blur_hook(window, cx);
             let native_focused = native_mode
                 && focused
+                && self.session.shown.load(Relaxed)
                 && !inspecting
                 && !selecting_region
+                && !self.browsing
                 && window.is_window_active();
             if self.had_native_focus && !native_focused {
                 super::webkit_macos::return_focus_to_host(self.native_host_view);
+                self.had_native_focus = false;
             } else if !self.had_native_focus && native_focused {
-                super::webkit_macos::focus_surface(&self.session.key, self.dock);
+                self.had_native_focus =
+                    super::webkit_macos::focus_surface(&self.session.key, self.dock);
             }
-            self.had_native_focus = native_focused;
             self.native_host_view
         };
         #[cfg(target_os = "windows")]
         let native_hwnd = {
-            if let Some(h) = super::webview2::window_hwnd(window) {
-                self.native_hwnd = h;
-            }
-            if !self.blur_hooked {
-                self.blur_hooked = true;
-                cx.on_blur(&self.focus, window, |this, _, _| {
-                    this.had_native_focus = false;
-                    super::webview2::return_focus_to_host(this.native_hwnd);
-                })
-                .detach();
-            }
+            self.ensure_blur_hook(window, cx);
             let native_focused = native_mode
                 && focused
+                && self.session.shown.load(Relaxed)
                 && !inspecting
                 && !selecting_region
+                && !self.browsing
                 && window.is_window_active();
             if self.had_native_focus && !native_focused {
                 super::webview2::return_focus_to_host(self.native_hwnd);

@@ -1894,6 +1894,7 @@ impl AppWindow {
         let no_dialog = !self.overlays.iter().any(|o| o.kind.modal_keys());
         if terminal_block(&self.chrome, focused.as_deref()).is_some() {
             if pane_changed && no_dialog && let Some(f) = focused.as_deref().and_then(|p| self.pane_focus(p)) {
+                crate::browser::return_focus_to_host(window);
                 f.focus(window, cx);
             }
         } else if let Some(block) = self.agent_block() {
@@ -1901,6 +1902,7 @@ impl AppWindow {
             if shown != self.agent_focused || pane_changed {
                 self.agent_focused = shown.clone();
                 if no_dialog && let Some(t) = shown.and_then(|a| self.agent_view(&block, &a)) {
+                    crate::browser::return_focus_to_host(window);
                     t.focus.focus(window, cx);
                 }
             }
@@ -1910,6 +1912,7 @@ impl AppWindow {
             // A mod pane takes the keyboard on a click; until then the window holds
             // it, so another tab's terminal can't keep it (and pull its tab back).
             if no_dialog {
+                crate::browser::return_focus_to_host(window);
                 focused.and_then(|p| self.pane_focus(&p)).unwrap_or_else(|| self.focus.clone()).focus(window, cx);
             }
         }
@@ -1937,6 +1940,7 @@ impl AppWindow {
         } else {
             None
         };
+        crate::browser::return_focus_to_host(window);
         dialog.or(shown).unwrap_or_else(|| self.focus.clone()).focus(window, cx);
     }
 
@@ -3460,7 +3464,10 @@ impl AppWindow {
                     self.model.spaces.get(i.checked_sub(1)?).map(|p| p.id.clone())
                 });
                 match id.filter(|id| self.model.space(id).is_some()) {
-                    Some(id) => self.model.active = Some(id),
+                    Some(id) => {
+                        self.model.active = Some(id);
+                        self.focused_pane = None;
+                    }
                     None => return self.fail("no such space"),
                 }
             }
@@ -3469,6 +3476,7 @@ impl AppWindow {
                 if let Some(i) = self.model.active_index().filter(|_| n > 0) {
                     let j = if name == "space.next" { (i + 1) % n } else { (i + n - 1) % n };
                     self.model.active = Some(self.model.spaces[j].id.clone());
+                    self.focused_pane = None;
                 }
             }
             // ---- tabs
@@ -3528,6 +3536,7 @@ impl AppWindow {
                 if !id.is_some_and(|id| self.model.select_tab(&id)) {
                     return self.fail("no such tab");
                 }
+                self.focused_pane = None;
             }
             "tab.next" | "tab.prev" => {
                 if let Some(p) = self.model.active_space()
@@ -3537,6 +3546,7 @@ impl AppWindow {
                     let step = |k: usize| if name == "tab.next" { (i + k) % n } else { (i + n * k - k) % n };
                     if let Some(id) = (1..n).map(|k| &p.tabs[step(k)]).find(|c| c.settled.is_none()).map(|c| c.id.clone()) {
                         self.model.select_tab(&id);
+                        self.focused_pane = None;
                     }
                 }
             }
@@ -3591,6 +3601,7 @@ impl AppWindow {
                     self.focused_pane = Some(id.clone());
                     self.synced_model_pane = self.model.focused_pane();
                     if !self.overlays.iter().any(|o| o.kind.modal_keys()) && let Some(f) = self.pane_focus(&id) {
+                        crate::browser::return_focus_to_host(window);
                         f.focus(window, cx);
                     }
                     self.publish(cx);
@@ -3833,8 +3844,32 @@ impl AppWindow {
                     _ => true,
                 };
                 let hidden = n.hidden;
+                let had_browser = hidden
+                    && !was
+                    && n.walk().into_iter().any(|node| {
+                        matches!(node.content(), Some(Content::Mod { name, .. }) if name == "browser")
+                    });
                 if hidden != was && matches!(n.size, Some(Span::Px { .. })) && !cx.reduce_motion() {
                     self.start_slide(id, !hidden);
+                }
+                if hidden && !was {
+                    self.sync(window, cx);
+                    if had_browser {
+                        crate::browser::return_focus_to_host(window);
+                    }
+                    // A closing slide keeps its mod in the render tree until settled (~650ms),
+                    // so `on_focus_lost` would not return keyboard focus right away. Restore
+                    // focus to the active terminal/pane immediately when hiding a panel.
+                    let no_dialog = !self.overlays.iter().any(|o| o.kind.modal_keys());
+                    let term_focused = self.terms.values().any(|t| t.focus.is_focused(window));
+                    let mod_pane_focused =
+                        self.focused_pane.as_deref().is_some_and(|p| self.pane_focus(p).is_none());
+                    let other_panel_open =
+                        id != "panel" && self.chrome.find("panel").is_some_and(|p| !p.hidden);
+                    if no_dialog && !term_focused && !mod_pane_focused && !other_panel_open {
+                        self.restore_focus(window, cx);
+                    }
+                    return;
                 }
             }
             "layout.resize" => {
@@ -4146,6 +4181,7 @@ impl AppWindow {
         // The frame takes the keyboard first, so a mod that focuses itself while loading wins.
         let focus = cx.focus_handle();
         if kind.modal_keys() {
+            crate::browser::return_focus_to_host(window);
             focus.focus(window, cx);
         }
         if layout.is_none() {
@@ -4201,6 +4237,7 @@ impl AppWindow {
             if kind.modal_keys()
                 && let Some(t) = first_term.and_then(|b| self.terms.get(&b))
             {
+                crate::browser::return_focus_to_host(window);
                 t.focus.focus(window, cx);
             }
         } else {
@@ -4835,6 +4872,7 @@ impl AppWindow {
                                 && let Some(f) = this.focused_pane.as_ref().and_then(|p| this.pane_focus(p))
                                 && !f.is_focused(window)
                             {
+                                crate::browser::return_focus_to_host(window);
                                 f.focus(window, cx);
                             }
                         });
