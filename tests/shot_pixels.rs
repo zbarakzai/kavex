@@ -122,8 +122,168 @@ fn native() {
             )
             .unwrap();
         cx.spawn(async move |cx| {
-            cx.update_window(window.into(), |_, window, cx| check(window, cx))
-                .unwrap();
+            cx.update_window(window.into(), |_, window, cx| {
+                check(window, cx);
+                #[cfg(target_os = "macos")]
+                check_macos_webview_focus_guards(window);
+            })
+            .unwrap();
+            cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+}
+
+#[cfg(target_os = "macos")]
+fn check_macos_webview_focus_guards(window: &mut Window) {
+    use gpui_macos::webview::{
+        NativeWebView, host_is_first_responder, host_ns_view, return_focus_to_host,
+    };
+
+    let host = host_ns_view(window).expect("GPUIView NSView pointer");
+    assert!(
+        host_is_first_responder(host),
+        "GPUIView should start as firstResponder"
+    );
+
+    let wv1 = NativeWebView::new(9001, host, "", true).expect("create wv1");
+    assert!(
+        host_is_first_responder(host),
+        "creating hidden WKWebView must not steal firstResponder"
+    );
+    assert!(
+        !wv1.focus(),
+        "focus() on a hidden WKWebView must be rejected"
+    );
+    assert!(host_is_first_responder(host));
+
+    // Showing the webview must not steal focus, and unsolicited raw focus
+    // attempts (JS el.focus(), autofocus, Design Mode forwarded mouseDown)
+    // must be blocked while unauthorized.
+    let rect = (10.0, 10.0, 200.0, 200.0);
+    wv1.set_layout(rect, rect, true);
+    assert!(host_is_first_responder(host));
+    assert!(
+        !wv1.request_raw_first_responder(),
+        "unauthorized visible WKWebView must not steal firstResponder"
+    );
+    assert!(host_is_first_responder(host));
+
+    // Authorized focus on a visible webview succeeds.
+    assert!(wv1.focus(), "authorized focus on visible WKWebView should succeed");
+    assert!(wv1.owns_focus());
+    assert!(!host_is_first_responder(host));
+
+    // Hiding via set_visible(false) must return firstResponder to GPUIView
+    // (never stranding it on NSWindow or the hidden webview).
+    wv1.set_visible(false);
+    assert!(!wv1.owns_focus());
+    assert!(
+        host_is_first_responder(host),
+        "set_visible(false) must return firstResponder to GPUIView"
+    );
+    assert!(
+        !wv1.request_raw_first_responder(),
+        "hidden WKWebView must not reclaim firstResponder"
+    );
+    assert!(host_is_first_responder(host));
+
+    // Hiding via set_layout(..., false) must also return firstResponder to GPUIView.
+    wv1.set_layout(rect, rect, true);
+    assert!(wv1.focus());
+    assert!(wv1.owns_focus());
+    wv1.set_layout(rect, rect, false);
+    assert!(!wv1.owns_focus());
+    assert!(
+        host_is_first_responder(host),
+        "set_layout(..., false) must return firstResponder to GPUIView"
+    );
+
+    // unfocus() (used when entering Design Mode) returns firstResponder to GPUIView
+    // and blocks raw WebKit mouseDown focus steals while Space-browsing.
+    wv1.set_layout(rect, rect, true);
+    assert!(wv1.focus());
+    assert!(wv1.owns_focus());
+    wv1.unfocus();
+    assert!(!wv1.owns_focus());
+    assert!(host_is_first_responder(host));
+    assert!(
+        !wv1.request_raw_first_responder(),
+        "after unfocus(), unsolicited WKWebView focus must stay blocked"
+    );
+    assert!(host_is_first_responder(host));
+
+    // return_focus_to_host must revoke authorization so a later unsolicited
+    // focus attempt from the visible page cannot steal focus back.
+    wv1.set_layout(rect, rect, true);
+    assert!(wv1.focus());
+    return_focus_to_host(host);
+    assert!(host_is_first_responder(host));
+    assert!(
+        !wv1.request_raw_first_responder(),
+        "after return_focus_to_host, unsolicited WKWebView focus must stay blocked"
+    );
+    assert!(host_is_first_responder(host));
+
+    // Focusing a second webview revokes authorization on the first without
+    // disturbing the second when the first attempts an unsolicited steal.
+    let wv2 = NativeWebView::new(9002, host, "", true).expect("create wv2");
+    wv2.set_layout(rect, rect, true);
+    assert!(wv1.focus());
+    assert!(wv2.focus());
+    assert!(wv2.owns_focus());
+    assert!(!wv1.owns_focus());
+    assert!(
+        !wv1.request_raw_first_responder(),
+        "focusing wv2 must revoke authorization on wv1"
+    );
+    assert!(wv2.owns_focus());
+
+    // Forwarding pointer/wheel events with no matching current mouse event
+    // must return false safely rather than throwing an AppKit NSException.
+    assert!(!gpui_macos::webview::forward_event_for_tab(
+        9001,
+        "down",
+        Some(MouseButton::Left),
+    ));
+    assert!(!gpui_macos::webview::forward_event_for_tab(9001, "wheel", None));
+
+    // Dropping a focused webview must return firstResponder to GPUIView,
+    // never stranding it on NSWindow.
+    drop(wv2);
+    assert!(
+        host_is_first_responder(host),
+        "dropping focused WKWebView must return firstResponder to GPUIView"
+    );
+    drop(wv1);
+    assert!(host_is_first_responder(host));
+    println!("macos webview focus responder tests passed");
+}
+
+#[cfg(target_os = "macos")]
+fn macos_webview_focus_guards() {
+    gpui_platform::application().run(|cx| {
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(0.), px(0.)),
+                        size(px(480.), px(320.)),
+                    ))),
+                    show: false,
+                    focus: false,
+                    titlebar: None,
+                    ..Default::default()
+                },
+                |_, cx| cx.new(|_| Scene),
+            )
+            .expect("open hidden GPUIWindow");
+
+        cx.spawn(async move |cx| {
+            cx.update_window(window.into(), |_, window, _| {
+                check_macos_webview_focus_guards(window);
+            })
+            .expect("window update");
             cx.update(|cx| cx.quit());
         })
         .detach();
@@ -133,7 +293,10 @@ fn native() {
 fn main() {
     #[cfg(not(windows))]
     if std::env::var_os("HERDR_SHOT_NATIVE_TEST").is_none() {
-        return headless();
+        headless();
+        #[cfg(target_os = "macos")]
+        macos_webview_focus_guards();
+        return;
     }
     native();
 }

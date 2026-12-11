@@ -364,3 +364,150 @@ test("assists swallowed Enter while hc send is still waiting on Codex so it conf
   await expect(submit(target, notes)).resolves.toEqual({ screenshots: "files" });
   expect(calls.filter(([command]) => command === "keys")).toEqual([["keys", "--json", "t7", "enter"]]);
 });
+
+test("delivers to Session Recovery wrapped Claude Code resting in done state without --if idle", async () => {
+  const { target, host, live, calls } = setup("claude");
+  const runtime = "/Users/me/.config/kavex/recovery-runtimes/c380c9ed228e21d6/runtime.mjs";
+  Object.assign(live, {
+    pid: 16196, turn: 8,
+    argv: ["/bin/zsh", "-lic", 'kavex_recovery_program=$(command -v "$6"); ...; exec "$0" -li', "/bin/zsh", "/opt/homebrew/bin/node", runtime, "start", "claude", "--", "claude"],
+    foreground: { pid: 16689, name: "node", argv: ["/opt/homebrew/bin/node", runtime, "start", "claude", "--", "/Users/me/.local/bin/claude"] },
+    status: { app: "claude-code", state: "done" }, report: undefined,
+    labels: { "kavex.recovery-enrollment": "0c9778446962376a444799bd78f86892" },
+  });
+  // Mirror window.rs's `terminals()` transform (string `status` + object `report`).
+  host.terminals = () => [{ ...live, status: "done", report: { app: "claude-code", state: "done" } } as any];
+  host.hc = async (args) => {
+    calls.push(args);
+    if (args[0] === "get") return { code: 0, stdout: JSON.stringify(live), stderr: "" };
+    if (args[0] === "send") {
+      // Real herdr-core rejects `--if idle` when status is `done`.
+      if (args.includes("--if")) {
+        return { code: 10, stdout: JSON.stringify({ error: { kind: "status_mismatch", message: "t7 is done, not idle" } }), stderr: "" };
+      }
+      return { code: 0, stdout: JSON.stringify({ started: true, status: "done", turn: 8 }), stderr: "" };
+    }
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+  const submit = createBrowserNoteDelivery(host, { wait: async () => {} });
+  await expect(submit(target, notes)).resolves.toEqual({ screenshots: "files" });
+  const sends = calls.filter(([command]) => command === "send");
+  expect(sends).toHaveLength(1);
+  expect(sends[0].slice(0, 3)).toEqual(["send", "--json", "t7"]);
+  expect(sends[0]).not.toContain("--if");
+});
+
+test("recognizes recovery modes, direct sh -c recovery, versioned Claude, npm/interpreter agents, and custom agents", async () => {
+  const runtime = "/Users/me/.config/kavex/recovery-runtimes/794cbc4b2a976ddf/runtime.mjs";
+  const cases: { key: string; app?: string; fg: { pid: number; name: string; argv: string[] }; state?: string }[] = [
+    { key: "claude", fg: { pid: 501, name: "node", argv: ["/usr/bin/node", runtime, "resume-start", "/tmp/db", "ticket"] }, state: "done" },
+    { key: "claude", fg: { pid: 502, name: "node.exe", argv: ["C:\\node\\node.exe", "-e", "const payload=process.env.KAVEX_RECOVERY_START_ARGV;\nimport(x)"] }, state: "done" },
+    { key: "claude", fg: { pid: 503, name: "bash", argv: ["sh", "-c", 'kavex_recovery_program=$(command -v "$6"); case "$kavex_recovery_program" in /*) "$1" "$2" ;; esac', "sh", "/usr/bin/node", runtime, "start", "claude", "--", "claude"] }, state: "done" },
+    { key: "claude", fg: { pid: 504, name: "2.1.345", argv: ["/Users/me/.local/share/claude/versions/2.1.345"] }, state: "done" },
+    { key: "claude", fg: { pid: 505, name: "node", argv: ["/usr/local/bin/node", "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js"] }, state: "done" },
+    { key: "kimi", app: "kimi", fg: { pid: 506, name: "python3", argv: ["/usr/bin/python3", "/Users/me/.local/bin/kimi"] }, state: "idle" },
+    { key: "agent", app: "custom-agent", fg: { pid: 507, name: "custom-agent", argv: ["/opt/bin/custom-agent"] }, state: "idle" },
+  ];
+  for (const item of cases) {
+    const { target, host, live } = setup(item.key);
+    const app = item.app ?? (item.key === "claude" ? "claude-code" : item.key);
+    (target as any).app = app;
+    live.labels = {};
+    live.foreground = item.fg;
+    live.status = { app, state: item.state ?? "idle" } as any;
+    live.report = undefined as any;
+    const submit = createBrowserNoteDelivery(host, { wait: async () => {} });
+    await expect(submit(target, notes)).resolves.toEqual({ screenshots: "files" });
+  }
+});
+
+test("rejects shells, mismatched recovery agents, and unrelated scripts even with a stale agent report", async () => {
+  const runtime = "/Users/me/.config/kavex/recovery-runtimes/794cbc4b2a976ddf/runtime.mjs";
+  const badForegrounds = [
+    { pid: 601, name: "zsh", argv: ["-zsh"] },
+    { pid: 602, name: "zsh", argv: ["/bin/zsh", "-lic", 'kavex_recovery_program=$(command -v "$6"); exec "$0" -li', "/bin/zsh", "/usr/bin/node", runtime, "start", "claude", "--", "claude"] },
+    { pid: 603, name: "node", argv: ["/usr/bin/node", runtime, "start", "codex", "--", "/usr/bin/codex"] },
+    { pid: 604, name: "node", argv: ["/usr/bin/node", "/Users/me/projects/claude/server.js"] },
+    { pid: 605, name: "node", argv: ["/usr/bin/node", "-e", "console.log('claude')"] },
+    { pid: 606, name: "node", argv: ["/usr/bin/node", "server.js", "claude"] },
+    { pid: 607, name: "vim", argv: ["vim", "claude.md"] },
+  ];
+  for (const fg of badForegrounds) {
+    const { target, host, live, calls } = setup("claude");
+    live.foreground = fg;
+    live.status = { app: "claude-code", state: "done" } as any;
+    live.report = undefined as any;
+    const submit = createBrowserNoteDelivery(host, { wait: async () => {} });
+    await expect(submit(target, notes)).rejects.toThrow(/prompt|changed/);
+    expect(calls.filter(([command]) => command === "send")).toEqual([]);
+  }
+});
+
+test("unwraps recovery-wrapped Codex for inline delivery and tolerates Antigravity session metrics and stale cached foreground", async () => {
+  // Recovery-wrapped Codex uses the unwrapped codex binary and recovery Node fallback.
+  const codex = setup("codex");
+  const runtime = "/Users/me/.config/kavex/recovery-runtimes/794cbc4b2a976ddf/runtime.mjs";
+  codex.live.foreground = {
+    pid: 777, name: "node",
+    argv: ["/opt/homebrew/bin/node", runtime, "start", "codex", "--", "/Users/me/.local/bin/codex"],
+  };
+  codex.live.status = { app: "codex", state: "idle" } as any;
+  codex.live.report = undefined as any;
+  codex.host.exec = async (command, args) => {
+    codex.calls.push([command, ...args]);
+    return { code: 0, stdout: '{"status":"sent"}', stderr: "" };
+  };
+  await expect(codex.submit(codex.target, notes)).resolves.toEqual({ screenshots: "inline" });
+  const execCall = codex.calls.find(([cmd]) => cmd === "/opt/homebrew/bin/node")!;
+  expect(execCall).toBeDefined();
+  expect(JSON.parse(execCall[2]).executable).toBe("/Users/me/.local/bin/codex");
+
+  // Antigravity token-count updates in `kavex.session` keep the same session identity.
+  const agy = setup("antigravity");
+  (agy.target as any).app = "antigravity";
+  agy.live.foreground = {
+    pid: 888, name: "node",
+    argv: ["/opt/homebrew/bin/node", runtime, "start", "antigravity", "--", "/Users/me/.local/bin/agy"],
+  };
+  agy.live.status = { app: "antigravity", state: "idle" } as any;
+  agy.live.report = undefined as any;
+  agy.live.labels = { "kavex.session": 'antigravity:{"session":"36c34cf6-b1d3-44a5-8c63-f681549b14cf","input":129900}' };
+  agy.host.terminals = () => [{
+    ...agy.live, status: "idle", report: { app: "antigravity", state: "idle" },
+    labels: { "kavex.session": 'antigravity:{"session":"36c34cf6-b1d3-44a5-8c63-f681549b14cf","input":129807}' },
+  } as any];
+  await expect(agy.submit(agy.target, notes)).resolves.toEqual({ screenshots: "files" });
+
+  // Cached `terminals()` still showing parent shell (before foreground poll) verifies live via `hc get`.
+  const stale = setup("claude");
+  stale.live.pid = 3000;
+  stale.live.foreground = { pid: 3001, name: "claude", argv: ["claude"] };
+  stale.live.status = { app: "claude-code", state: "done" } as any;
+  stale.live.report = undefined as any;
+  stale.host.terminals = () => [{
+    ...stale.live, status: "done", report: { app: "claude-code", state: "done" },
+    foreground: { pid: 3000, name: "zsh", argv: ["/bin/zsh", "-l"] },
+  } as any];
+  await expect(stale.submit(stale.target, notes)).resolves.toEqual({ screenshots: "files" });
+});
+
+test("confirmSwallowedEnter on a done agent requires working or higher turn before succeeding", async () => {
+  const { target, host, live, calls } = setup("claude");
+  (live as { turn?: number }).turn = 8;
+  live.status = { app: "claude-code", state: "done" } as any;
+  live.report = undefined as any;
+  let state = "done";
+  host.hc = async (args) => {
+    calls.push(args);
+    if (args[0] === "get") return { code: 0, stdout: JSON.stringify({ ...live, status: { app: "claude-code", state } }), stderr: "" };
+    if (args[0] === "send") return { code: 0, stdout: JSON.stringify({ started: false, status: "done", turn: 8 }), stderr: "" };
+    if (args[0] === "keys" && args.includes("enter")) {
+      state = "working";
+      return { code: 0, stdout: "{}", stderr: "" };
+    }
+    return { code: 0, stdout: "{}", stderr: "" };
+  };
+  const submit = createBrowserNoteDelivery(host, { wait: async () => {} });
+  await expect(submit(target, notes)).resolves.toEqual({ screenshots: "files" });
+  expect(calls.map(([command]) => command)).toEqual(["get", "send", "get", "keys", "get"]);
+});

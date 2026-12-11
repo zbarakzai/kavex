@@ -81,6 +81,10 @@ use std::{
 };
 
 const WINDOW_STATE_IVAR: &str = "windowState";
+// HERDR: cached host GPUIView pointer and closed flag on GPUIWindow/GPUIPanel so
+// `makeFirstResponder:` can enforce responder ownership without locking `MacWindowState`.
+const HOST_VIEW_IVAR: &str = "gpuiHostView";
+const WINDOW_CLOSED_IVAR: &str = "gpuiWindowClosed";
 
 static RESTORES_WORKSPACE_AT_LAUNCH_DEFAULT: Once = Once::new();
 
@@ -429,7 +433,13 @@ unsafe fn build_window_class(name: &'static str, superclass: &Class) -> *const C
     unsafe {
         let mut decl = ClassDecl::new(name, superclass).unwrap();
         decl.add_ivar::<*mut c_void>(WINDOW_STATE_IVAR);
+        decl.add_ivar::<usize>(HOST_VIEW_IVAR);
+        decl.add_ivar::<BOOL>(WINDOW_CLOSED_IVAR);
         decl.add_method(sel!(dealloc), dealloc_window as extern "C" fn(&Object, Sel));
+        decl.add_method(
+            sel!(makeFirstResponder:),
+            window_make_first_responder as extern "C" fn(&Object, Sel, id) -> BOOL,
+        );
 
         decl.add_method(
             sel!(canBecomeMainWindow),
@@ -1162,6 +1172,8 @@ impl MacWindow {
                 WINDOW_STATE_IVAR,
                 Arc::into_raw(window.0.clone()) as *const c_void,
             );
+            (*native_window).set_ivar(HOST_VIEW_IVAR, native_view as usize);
+            (*native_window).set_ivar(WINDOW_CLOSED_IVAR, NO);
             native_window.setDelegate_(native_window);
             (*native_view).set_ivar(
                 WINDOW_STATE_IVAR,
@@ -2495,6 +2507,72 @@ extern "C" fn yes(_: &Object, _: Sel) -> BOOL {
     YES
 }
 
+thread_local! {
+    static IN_MAKE_FIRST_RESPONDER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct MakeFirstResponderGuard;
+impl Drop for MakeFirstResponderGuard {
+    fn drop(&mut self) {
+        IN_MAKE_FIRST_RESPONDER.with(|active| active.set(false));
+    }
+}
+
+// HERDR: Keep native WKWebView subviews from stealing or stranding AppKit firstResponder.
+// Hidden or unauthorized WKWebViews (including internal WebKit subviews) are rejected
+// without disturbing a currently valid responder (GPUIView or another authorized webview),
+// and nil/NSWindow clearances from a WKWebView redirect straight back to GPUIView while
+// the window is open. Re-entrant AppKit calls pass straight through to super.
+extern "C" fn window_make_first_responder(this: &Object, _sel: Sel, responder: id) -> BOOL {
+    unsafe {
+        let this_id = this as *const Object as id;
+        let is_panel = !PANEL_CLASS.is_null() && {
+            let kind: BOOL = msg_send![this_id, isKindOfClass: PANEL_CLASS];
+            kind == YES
+        };
+        let call_super = |target: id| -> BOOL {
+            if is_panel {
+                msg_send![super(this, class!(NSPanel)), makeFirstResponder: target]
+            } else {
+                msg_send![super(this, class!(NSWindow)), makeFirstResponder: target]
+            }
+        };
+
+        let reentrant = IN_MAKE_FIRST_RESPONDER.with(|active| active.replace(true));
+        if reentrant {
+            return call_super(responder);
+        }
+        let _guard = MakeFirstResponderGuard;
+
+        let mut target = responder;
+        let current: id = msg_send![this_id, firstResponder];
+        if let Some(host_view) = crate::webview::denied_webview_host_view(target) {
+            let current_valid = !current.is_null()
+                && current != this_id
+                && crate::webview::denied_webview_host_view(current).is_none();
+            if current_valid {
+                return NO;
+            }
+            target = host_view;
+        }
+        let closed: BOOL = *this.get_ivar(WINDOW_CLOSED_IVAR);
+        if closed != YES
+            && (target.is_null() || target == this_id)
+            && crate::webview::is_webview_responder(current)
+        {
+            let host_ptr: usize = *this.get_ivar(HOST_VIEW_IVAR);
+            if host_ptr != 0 {
+                let host_view = host_ptr as id;
+                let host_win: id = msg_send![host_view, window];
+                if host_win == this_id {
+                    target = host_view;
+                }
+            }
+        }
+        call_super(target)
+    }
+}
+
 extern "C" fn dealloc_window(this: &Object, _: Sel) {
     unsafe {
         drop_window_state(this);
@@ -2945,9 +3023,18 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
             _ => {}
         }
 
+        let is_mouse_down = matches!(event, PlatformInput::MouseDown(_));
         if let Some(mut callback) = lock.event_callback.take() {
             drop(lock);
+            let prev_event = crate::webview::set_current_host_event(native_event);
+            if is_mouse_down {
+                crate::webview::begin_host_mouse_down();
+            }
             callback(event);
+            crate::webview::restore_current_host_event(prev_event);
+            if is_mouse_down && !crate::webview::end_host_mouse_down() {
+                crate::webview::return_focus_to_host(this as *const Object as usize);
+            }
             window_state.lock().event_callback = Some(callback);
         }
     }
@@ -3182,6 +3269,22 @@ extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) 
     // path is properly established. Without this guard, the focus state would remain unset until
     // the first mouse click, causing keybindings to be non-functional.
     if selector == sel!(windowDidBecomeKey:) && is_active {
+        // HERDR: If AppKit restored firstResponder to the window itself or to a
+        // hidden/unauthorized WKWebView on activation, restore GPUIView immediately.
+        unsafe {
+            let this_id = this as *const Object as id;
+            let host_ptr: usize = *this.get_ivar(HOST_VIEW_IVAR);
+            let closed: BOOL = *this.get_ivar(WINDOW_CLOSED_IVAR);
+            if closed != YES && host_ptr != 0 {
+                let fr: id = msg_send![this_id, firstResponder];
+                if fr.is_null()
+                    || fr == this_id
+                    || crate::webview::denied_webview_host_view(fr).is_some()
+                {
+                    crate::webview::return_focus_to_host(host_ptr);
+                }
+            }
+        }
         let window_state = unsafe { get_window_state(this) };
         let mut lock = window_state.lock();
 
@@ -3237,6 +3340,7 @@ extern "C" fn window_should_close(this: &Object, _: Sel, _: id) -> BOOL {
 
 extern "C" fn close_window(this: &Object, _: Sel) {
     unsafe {
+        (*(this as *const Object as *mut Object)).set_ivar(WINDOW_CLOSED_IVAR, YES);
         let (close_callback, simple_fullscreen_state) = {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();

@@ -511,75 +511,91 @@ pub(super) fn sync_surface_layout(
     viewport: Viewport,
     scale: f32,
 ) {
-    HOST.with(|slot| {
+    let layout = SurfaceLayout {
+        fit: (
+            f32::from(fit.origin.x) as f64,
+            f32::from(fit.origin.y) as f64,
+            f32::from(fit.size.width) as f64,
+            f32::from(fit.size.height) as f64,
+        ),
+        clip: (
+            f32::from(clip.origin.x) as f64,
+            f32::from(clip.origin.y) as f64,
+            f32::from(clip.size.width) as f64,
+            f32::from(clip.size.height) as f64,
+        ),
+        scale,
+    };
+    let tab_rc = HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else {
-            return;
+            return None;
         };
         if host_view != 0 && host.host_view == 0 {
             host.host_view = host_view;
         }
-        let layout = SurfaceLayout {
-            fit: (
-                f32::from(fit.origin.x) as f64,
-                f32::from(fit.origin.y) as f64,
-                f32::from(fit.size.width) as f64,
-                f32::from(fit.size.height) as f64,
-            ),
-            clip: (
-                f32::from(clip.origin.x) as f64,
-                f32::from(clip.origin.y) as f64,
-                f32::from(clip.size.width) as f64,
-                f32::from(clip.size.height) as f64,
-            ),
-            scale,
-        };
-        let Some(tab_rc) = host.tabs.get(key).cloned() else {
-            host.pending_layouts.insert((key.to_owned(), dock), layout);
-            return;
-        };
-        let mut tab = tab_rc.borrow_mut();
-        if dock {
-            if tab.dock_layout != Some(layout) || tab.last_dock_visible != tab.visible {
-                tab.dock_layout = Some(layout);
-                tab.last_dock_visible = tab.visible;
-                if let Some(ref dv) = tab.dock_webview {
-                    dv.set_layout(layout.fit, layout.clip, tab.visible);
-                }
+        match host.tabs.get(key).cloned() {
+            Some(tab_rc) => Some(tab_rc),
+            None => {
+                host.pending_layouts.insert((key.to_owned(), dock), layout);
+                None
             }
-        } else {
-            tab.viewport = viewport;
-            if !tab.emulation.enabled {
-                tab.desktop_viewport = viewport;
+        }
+    });
+    let Some(tab_rc) = tab_rc else {
+        return;
+    };
+    let mut tab = tab_rc.borrow_mut();
+    if dock {
+        if tab.dock_layout != Some(layout) || tab.last_dock_visible != tab.visible {
+            let was_visible = tab.last_dock_visible;
+            tab.dock_layout = Some(layout);
+            tab.last_dock_visible = tab.visible;
+            if (tab.visible || was_visible)
+                && let Some(ref dv) = tab.dock_webview
+            {
+                dv.set_layout(layout.fit, layout.clip, tab.visible);
             }
-            let show = tab.should_show();
-            if tab.layout != Some(layout) || tab.last_visible != show {
-                tab.layout = Some(layout);
-                tab.last_visible = show;
+        }
+    } else {
+        tab.viewport = viewport;
+        if !tab.emulation.enabled {
+            tab.desktop_viewport = viewport;
+        }
+        let show = tab.should_show();
+        if tab.layout != Some(layout) || tab.last_visible != show {
+            let was_visible = tab.last_visible;
+            tab.layout = Some(layout);
+            tab.last_visible = show;
+            if show || was_visible {
                 tab.webview.set_layout(layout.fit, layout.clip, show);
             }
         }
-    });
+    }
 }
 
-pub(super) fn focus_surface(key: &str, dock: bool) {
-    HOST.with(|slot| {
-        let borrow = slot.borrow();
-        let Some(host) = borrow.as_ref() else {
-            return;
-        };
-        let Some(tab_rc) = host.tabs.get(key) else {
-            return;
-        };
-        let tab = tab_rc.borrow();
-        if dock {
-            if let Some(ref dv) = tab.dock_webview {
-                dv.focus();
-            }
-        } else {
-            tab.webview.focus();
-        }
+pub(super) fn focus_surface(key: &str, dock: bool) -> bool {
+    let tab_rc = HOST.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|host| host.tabs.get(key).cloned())
     });
+    let Some(tab_rc) = tab_rc else {
+        return false;
+    };
+    let tab = tab_rc.borrow();
+    if dock {
+        if let Some(ref dv) = tab.dock_webview
+            && tab.visible
+        {
+            return dv.focus();
+        }
+        false
+    } else if tab.should_show() && !tab.inspecting {
+        tab.webview.focus()
+    } else {
+        false
+    }
 }
 
 pub(super) fn return_focus_to_host(host_view: usize) {
@@ -619,39 +635,47 @@ fn update_visible_count(host: &HostState) {
 }
 
 fn handle_visibility(key: &str, visible: bool) {
-    HOST.with(|slot| {
-        let borrow = slot.borrow();
-        let Some(host) = borrow.as_ref() else {
-            return;
-        };
-        if let Some(tab_rc) = host.tabs.get(key) {
-            let mut tab = tab_rc.borrow_mut();
-            tab.visible = visible;
-            tab.sync_native_visibility();
-            tab.sync_dock_visibility();
-            if !visible && tab.inspecting {
-                tab.selected.clear();
-                tab.pins.clear();
-                tab.point = None;
-                tab.session.clear_highlight();
+    let tab_rc = HOST.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .and_then(|host| host.tabs.get(key).cloned())
+    });
+    if let Some(tab_rc) = tab_rc {
+        let mut tab = tab_rc.borrow_mut();
+        tab.visible = visible;
+        if !visible {
+            tab.space_held = false;
+            tab.webview.unfocus();
+            if let Some(ref dv) = tab.dock_webview {
+                dv.unfocus();
             }
-            let _ = tab.session.frames.0.force_send(FrameUpdate::Redraw);
         }
-        update_visible_count(host);
+        tab.sync_native_visibility();
+        tab.sync_dock_visibility();
+        if !visible && tab.inspecting {
+            tab.selected.clear();
+            tab.pins.clear();
+            tab.point = None;
+            tab.session.clear_highlight();
+        }
+        let _ = tab.session.frames.0.force_send(FrameUpdate::Redraw);
+    }
+    HOST.with(|slot| {
+        if let Some(host) = slot.borrow().as_ref() {
+            update_visible_count(host);
+        }
     });
 }
 
 fn close_tab(key: &str) {
-    HOST.with(|slot| {
+    let removed = HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else {
-            return;
+            return None;
         };
-        if let Some(tab_rc) = host.tabs.remove(key) {
-            let mut tab = tab_rc.borrow_mut();
-            for w in std::mem::take(&mut tab.nav_waiters) {
-                let _ = w.try_send(Err("Browser tab closed".into()));
-            }
+        let tab_rc = host.tabs.remove(key);
+        if let Some(ref tab_rc) = tab_rc {
+            let tab = tab_rc.borrow();
             host.tab_by_id.remove(&tab.tab_id);
             if let Some(dock_id) = tab.dock_tab_id {
                 host.tab_by_id.remove(&dock_id);
@@ -665,7 +689,19 @@ fn close_tab(key: &str) {
         host.pending_layouts.remove(&(key.to_owned(), false));
         host.pending_layouts.remove(&(key.to_owned(), true));
         update_visible_count(host);
+        tab_rc
     });
+    if let Some(tab_rc) = removed {
+        let mut tab = tab_rc.borrow_mut();
+        tab.space_held = false;
+        tab.webview.unfocus();
+        if let Some(ref dv) = tab.dock_webview {
+            dv.unfocus();
+        }
+        for w in std::mem::take(&mut tab.nav_waiters) {
+            let _ = w.try_send(Err("Browser tab closed".into()));
+        }
+    }
 }
 
 fn emit_tab_state(tab: &WebKitTab) {
@@ -1571,12 +1607,14 @@ async fn dispatch_request(
             {
                 let mut t = tab.borrow_mut();
                 t.inspecting = enabled;
-                if !enabled {
+                t.space_held = false;
+                if enabled {
+                    t.webview.unfocus();
+                } else {
                     t.selected.clear();
                     t.pins.clear();
                     t.point = None;
                     t.walked = false;
-                    t.space_held = false;
                     t.session.clear_highlight();
                 }
                 emit_tab_state(&t);
@@ -1946,6 +1984,9 @@ fn open_dock(tab: &Rc<RefCell<WebKitTab>>) -> Result<(), String> {
 
 fn close_dock(tab: &Rc<RefCell<WebKitTab>>) {
     let mut t = tab.borrow_mut();
+    if let Some(ref dv) = t.dock_webview {
+        dv.unfocus();
+    }
     t.dock_webview = None;
     t.dock_tab_id = None;
     t.dock_layout = None;
@@ -1993,7 +2034,7 @@ fn refresh_dock_html(tab: &mut WebKitTab, force: bool) {
 #[cfg(test)]
 mod tests {
     use super::rewrite_webkit_url;
-    use gpui_macos::webview::is_kavex_macos_shortcut;
+    use gpui_macos::webview::{is_kavex_macos_shortcut, should_return_focus_on_macos_shortcut};
 
     #[test]
     fn macos_shortcut_bridge_preserves_clipboard_and_editing() {
@@ -2004,11 +2045,41 @@ mod tests {
         assert!(!is_kavex_macos_shortcut("a", true, false, false, false));
         assert!(!is_kavex_macos_shortcut("z", true, false, false, false));
         assert!(!is_kavex_macos_shortcut("z", true, true, false, false));
+        assert!(!is_kavex_macos_shortcut("f", true, false, false, false));
+        assert!(!is_kavex_macos_shortcut(" ", false, false, false, false));
         assert!(is_kavex_macos_shortcut("l", true, false, false, false));
         assert!(is_kavex_macos_shortcut("r", true, false, false, false));
         assert!(is_kavex_macos_shortcut("i", true, false, true, false));
         assert!(is_kavex_macos_shortcut("p", true, true, false, false));
+        assert!(is_kavex_macos_shortcut("p", true, false, false, false));
         assert!(is_kavex_macos_shortcut("d", true, true, false, false));
+        assert!(is_kavex_macos_shortcut("d", true, false, false, false));
+        // Agent, tab, space, and panel navigation shortcuts must escape WKWebView.
+        assert!(is_kavex_macos_shortcut("[", true, false, false, false));
+        assert!(is_kavex_macos_shortcut("]", true, false, false, false));
+        assert!(is_kavex_macos_shortcut("[", true, true, false, false));
+        assert!(is_kavex_macos_shortcut("]", true, true, false, false));
+        assert!(is_kavex_macos_shortcut("[", true, false, true, false));
+        assert!(is_kavex_macos_shortcut("]", true, false, true, false));
+        assert!(is_kavex_macos_shortcut("b", true, true, false, false));
+        assert!(is_kavex_macos_shortcut("b", true, false, false, false));
+        assert!(is_kavex_macos_shortcut("1", false, false, false, true));
+        assert!(is_kavex_macos_shortcut("\t", false, false, false, true));
+        assert!(is_kavex_macos_shortcut("\u{0019}", false, true, false, true));
+        assert!(is_kavex_macos_shortcut("f2", false, false, false, false));
+        assert!(is_kavex_macos_shortcut("f12", false, false, false, false));
+
+        // Navigation/UI shortcuts return AppKit firstResponder to GPUIView; reload/zoom keep webview focus.
+        assert!(should_return_focus_on_macos_shortcut("l", true, false, false, false));
+        assert!(should_return_focus_on_macos_shortcut("d", true, true, false, false));
+        assert!(should_return_focus_on_macos_shortcut("]", true, false, false, false));
+        assert!(should_return_focus_on_macos_shortcut("]", true, false, true, false));
+        assert!(should_return_focus_on_macos_shortcut("1", false, false, false, true));
+        assert!(should_return_focus_on_macos_shortcut("b", true, true, false, false));
+        assert!(!should_return_focus_on_macos_shortcut("r", true, false, false, false));
+        assert!(!should_return_focus_on_macos_shortcut("=", true, false, false, false));
+        assert!(!should_return_focus_on_macos_shortcut("-", true, false, false, false));
+        assert!(!should_return_focus_on_macos_shortcut("0", true, false, false, false));
     }
 
     #[test]

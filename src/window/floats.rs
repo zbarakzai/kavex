@@ -309,6 +309,7 @@ impl AppWindow {
             None => self.focused_pane.as_ref().and_then(|p| self.terms.get(p)),
         };
         if let Some(t) = term {
+            crate::browser::return_focus_to_host(window);
             t.focus.focus(window, cx);
         }
     }

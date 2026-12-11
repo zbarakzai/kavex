@@ -31,6 +31,7 @@ unsafe extern "C" {}
 
 const TAB_ID_IVAR: &str = "kavexTabId";
 const HOST_VIEW_IVAR: &str = "kavexHostView";
+const ALLOWS_FOCUS_IVAR: &str = "kavexAllowsFocus";
 const NS_BITMAP_IMAGE_FILE_TYPE_PNG: NSUInteger = 4;
 const WK_USER_SCRIPT_INJECTION_TIME_AT_DOCUMENT_START: NSInteger = 0;
 const WK_NAVIGATION_ACTION_POLICY_CANCEL: NSInteger = 0;
@@ -49,6 +50,80 @@ thread_local! {
     static SHARED_PROCESS_POOL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static SHARED_NON_PERSISTENT_STORE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static PREWARM_VIEW: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HOST_MOUSE_DOWN_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static WEBVIEW_CLAIMED_MOUSE_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CURRENT_HOST_EVENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+pub(crate) fn set_current_host_event(event: id) -> usize {
+    CURRENT_HOST_EVENT.with(|slot| slot.replace(event as usize))
+}
+
+pub(crate) fn restore_current_host_event(prev: usize) {
+    CURRENT_HOST_EVENT.with(|slot| slot.set(prev));
+}
+
+unsafe fn current_forward_event(kind: &str) -> id {
+    use cocoa::appkit::NSEventType;
+    unsafe {
+        let mut event = CURRENT_HOST_EVENT.with(|slot| slot.get() as id);
+        if event.is_null() {
+            let app = NSApplication::sharedApplication(nil);
+            event = msg_send![app, currentEvent];
+        }
+        if event.is_null() {
+            return nil;
+        }
+        let ty: NSEventType = msg_send![event, type];
+        let ok = match kind {
+            "wheel" => matches!(ty, NSEventType::NSScrollWheel),
+            "down" | "up" | "move" => matches!(
+                ty,
+                NSEventType::NSLeftMouseDown
+                    | NSEventType::NSLeftMouseUp
+                    | NSEventType::NSRightMouseDown
+                    | NSEventType::NSRightMouseUp
+                    | NSEventType::NSOtherMouseDown
+                    | NSEventType::NSOtherMouseUp
+                    | NSEventType::NSMouseMoved
+                    | NSEventType::NSLeftMouseDragged
+                    | NSEventType::NSRightMouseDragged
+                    | NSEventType::NSOtherMouseDragged
+            ),
+            _ => false,
+        };
+        if ok { event } else { nil }
+    }
+}
+
+pub(crate) fn begin_host_mouse_down() {
+    HOST_MOUSE_DOWN_DEPTH.with(|depth| {
+        let d = depth.get();
+        if d == 0 {
+            WEBVIEW_CLAIMED_MOUSE_DOWN.with(|claimed| claimed.set(false));
+        }
+        depth.set(d.saturating_add(1));
+    });
+}
+
+pub(crate) fn end_host_mouse_down() -> bool {
+    HOST_MOUSE_DOWN_DEPTH.with(|depth| {
+        let d = depth.get().saturating_sub(1);
+        depth.set(d);
+        if d == 0 {
+            WEBVIEW_CLAIMED_MOUSE_DOWN.with(|claimed| claimed.replace(false))
+        } else {
+            WEBVIEW_CLAIMED_MOUSE_DOWN.with(|claimed| claimed.get())
+        }
+    })
+}
+
+fn mark_webview_claimed_mouse_down() {
+    HOST_MOUSE_DOWN_DEPTH.with(|depth| {
+        if depth.get() > 0 {
+            WEBVIEW_CLAIMED_MOUSE_DOWN.with(|claimed| claimed.set(true));
+        }
+    });
 }
 
 const NS_KEY_VALUE_OBSERVING_OPTION_NEW: NSUInteger = 1;
@@ -143,37 +218,219 @@ unsafe fn webview_title_string(wv: id) -> String {
     }
 }
 
-/// Returns true for Kavex app-level Cmd shortcuts that should route to GPUI
+/// Returns true for Kavex app-level shortcuts that should route to GPUI
 /// instead of being swallowed by WKWebView. Never intercepts clipboard/editing
-/// shortcuts (Cmd+C/X/V/A/Z).
+/// or in-page find shortcuts (Cmd+C/X/V/A/Z/F).
 pub fn is_kavex_macos_shortcut(key: &str, cmd: bool, shift: bool, alt: bool, ctrl: bool) -> bool {
-    if key.eq_ignore_ascii_case("f12") {
-        return true;
+    // AppKit sends Unicode private-use scalars for function/arrow/backtab keys,
+    // while tests may pass symbolic names ("f2", "f12").
+    let first_u16 = key.chars().next().map(|c| c as u16);
+    if !cmd && !ctrl && !alt {
+        if key.eq_ignore_ascii_case("f12") || first_u16 == Some(0xF70F) {
+            return !shift;
+        }
+        if key.eq_ignore_ascii_case("f2") || first_u16 == Some(0xF705) {
+            return true; // F2 / Shift+F2 rename
+        }
     }
-    if ctrl && !cmd && !alt && key == "\t" {
-        return true;
+    if ctrl && !cmd && !alt {
+        if key == "\t" || first_u16 == Some(0x0019) {
+            return true; // Ctrl+Tab / Ctrl+Shift+Tab
+        }
+        if !shift && matches!(key, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9") {
+            return true; // Ctrl+1..9 space.select
+        }
+        return false;
     }
     if !cmd || ctrl {
         return false;
     }
     let lower = key.to_ascii_lowercase();
-    // Preserve native clipboard & text editing in WKWebView.
-    if !alt && matches!(lower.as_str(), "c" | "x" | "v" | "a" | "z") {
+    // Preserve native clipboard, text editing, and find-in-page in WKWebView.
+    if !alt && matches!(lower.as_str(), "c" | "x" | "v" | "a" | "z" | "f") {
         return false;
     }
-    if alt && !shift && lower == "i" {
-        return true; // Cmd+Opt+I DevTools
+    if alt {
+        if !shift && matches!(lower.as_str(), "i" | "h" | "[" | "]") {
+            return true; // Cmd+Opt+I DevTools, Cmd+Opt+H hide others, Cmd+Opt+[/] spaces
+        }
+        // Cmd+Opt(+Shift)+Arrow pane navigation / swap
+        if matches!(first_u16, Some(0xF700..=0xF703)) {
+            return true;
+        }
+        return false;
     }
-    if shift && !alt && matches!(lower.as_str(), "d" | "p" | "i" | "[" | "]") {
-        return true;
-    }
-    if !shift && !alt {
+    if shift {
         return matches!(
             lower.as_str(),
-            "l" | "r" | "w" | "t" | "n" | "k" | "," | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+            "b" | "d" | "g" | "i" | "l" | "p" | "w" | "[" | "]" | "/" | "\r" | "\u{0003}"
         );
     }
-    false
+    matches!(
+        lower.as_str(),
+        "b" | "d" | "g" | "h" | "k" | "l" | "n" | "p" | "q" | "r" | "t" | "w"
+            | "[" | "]" | "," | "/" | "=" | "+" | "-" | "0"
+            | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
+    )
+}
+
+/// Returns true when forwarding a Kavex shortcut should immediately return
+/// AppKit firstResponder to GPUIView so the resulting GPUI pane/input/palette
+/// owns keyboard focus without waiting for a deferred blur.
+pub fn should_return_focus_on_macos_shortcut(
+    key: &str,
+    cmd: bool,
+    shift: bool,
+    alt: bool,
+    ctrl: bool,
+) -> bool {
+    if !is_kavex_macos_shortcut(key, cmd, shift, alt, ctrl) {
+        return false;
+    }
+    if cmd && !ctrl && !alt && !shift {
+        let lower = key.to_ascii_lowercase();
+        if matches!(lower.as_str(), "r" | "b" | "=" | "+" | "-" | "0") {
+            return false;
+        }
+    }
+    true
+}
+
+/// Returns true if `responder` is a `KavexWKWebView` or a descendant inside one.
+pub(crate) unsafe fn is_webview_responder(responder: id) -> bool {
+    unsafe {
+        if responder.is_null() {
+            return false;
+        }
+        let wk_cls = WK_WEBVIEW_SUBCLASS;
+        if wk_cls.is_null() {
+            return false;
+        }
+        let is_view: BOOL = msg_send![responder, isKindOfClass: class!(NSView)];
+        if is_view != YES {
+            return false;
+        }
+        let mut cur = responder;
+        while !cur.is_null() {
+            let is_wk: BOOL = msg_send![cur, isKindOfClass: wk_cls];
+            if is_wk == YES {
+                return true;
+            }
+            cur = msg_send![cur, superview];
+        }
+        false
+    }
+}
+
+/// If `responder` is a `KavexWKWebView` (or a descendant inside one, such as
+/// WebKit's internal `WKContentView`), checks whether that webview is currently
+/// visible and explicitly authorized to own native keyboard focus.
+/// Returns `Some(host_view)` when the responder must be rejected so focus stays
+/// on / returns to `GPUIView`.
+pub(crate) unsafe fn denied_webview_host_view(responder: id) -> Option<id> {
+    unsafe {
+        if responder.is_null() {
+            return None;
+        }
+        let wk_cls = WK_WEBVIEW_SUBCLASS;
+        if wk_cls.is_null() {
+            return None;
+        }
+        let is_view: BOOL = msg_send![responder, isKindOfClass: class!(NSView)];
+        if is_view != YES {
+            return None;
+        }
+        let mut cur = responder;
+        while !cur.is_null() {
+            let is_wk: BOOL = msg_send![cur, isKindOfClass: wk_cls];
+            if is_wk == YES {
+                let obj = &*(cur as *const Object);
+                let allows: BOOL = *obj.get_ivar(ALLOWS_FOCUS_IVAR);
+                let hidden: BOOL = msg_send![cur, isHiddenOrHasHiddenAncestor];
+                let host_ptr: usize = *obj.get_ivar(HOST_VIEW_IVAR);
+                if allows != YES || hidden == YES {
+                    return (host_ptr != 0).then_some(host_ptr as id);
+                }
+                return None;
+            }
+            cur = msg_send![cur, superview];
+        }
+        None
+    }
+}
+
+unsafe fn revoke_allows_focus_for_host(host_view_ptr: usize, except_webview: Option<id>) {
+    let wvs: Vec<usize> = webview_map().lock().values().copied().collect();
+    unsafe {
+        for ptr in wvs {
+            let wv = ptr as id;
+            if wv.is_null() || except_webview.is_some_and(|keep| keep == wv) {
+                continue;
+            }
+            let obj = &mut *(wv as *mut Object);
+            let hv: usize = *obj.get_ivar(HOST_VIEW_IVAR);
+            if hv == host_view_ptr {
+                obj.set_ivar(ALLOWS_FOCUS_IVAR, NO);
+            }
+        }
+    }
+}
+
+extern "C" fn wk_can_become_key_view(_this: &Object, _sel: Sel) -> BOOL {
+    NO
+}
+
+extern "C" fn wk_accepts_first_responder(this: &Object, _sel: Sel) -> BOOL {
+    unsafe {
+        let allows: BOOL = *this.get_ivar(ALLOWS_FOCUS_IVAR);
+        let this_id = this as *const Object as id;
+        let hidden: BOOL = msg_send![this_id, isHiddenOrHasHiddenAncestor];
+        if allows != YES || hidden == YES {
+            return NO;
+        }
+        msg_send![super(this, class!(WKWebView)), acceptsFirstResponder]
+    }
+}
+
+extern "C" fn wk_become_first_responder(this: &Object, _sel: Sel) -> BOOL {
+    unsafe {
+        let allows: BOOL = *this.get_ivar(ALLOWS_FOCUS_IVAR);
+        let this_id = this as *const Object as id;
+        let hidden: BOOL = msg_send![this_id, isHiddenOrHasHiddenAncestor];
+        if allows != YES || hidden == YES {
+            return NO;
+        }
+        msg_send![super(this, class!(WKWebView)), becomeFirstResponder]
+    }
+}
+
+unsafe fn forward_kavex_shortcut(this: &Object, event: id) -> bool {
+    unsafe {
+        let flags: NSEventModifierFlags = msg_send![event, modifierFlags];
+        let cmd = flags.contains(NSEventModifierFlags::NSCommandKeyMask);
+        let shift = flags.contains(NSEventModifierFlags::NSShiftKeyMask);
+        let alt = flags.contains(NSEventModifierFlags::NSAlternateKeyMask);
+        let ctrl = flags.contains(NSEventModifierFlags::NSControlKeyMask);
+        let chars_obj: id = msg_send![event, charactersIgnoringModifiers];
+        let key = from_nsstring(chars_obj);
+        if !is_kavex_macos_shortcut(&key, cmd, shift, alt, ctrl) {
+            return false;
+        }
+        let host_ptr: usize = *this.get_ivar(HOST_VIEW_IVAR);
+        if host_ptr == 0 {
+            return false;
+        }
+        if should_return_focus_on_macos_shortcut(&key, cmd, shift, alt, ctrl) {
+            return_focus_to_host(host_ptr);
+        }
+        let host = host_ptr as id;
+        let handled: BOOL = msg_send![host, performKeyEquivalent: event];
+        if handled == YES {
+            return true;
+        }
+        let _: () = msg_send![host, keyDown: event];
+        true
+    }
 }
 
 unsafe fn webview_owns_focus(wv: id) -> bool {
@@ -277,24 +534,8 @@ extern "C" fn wk_perform_key_equivalent(this: &Object, _sel: Sel, event: id) -> 
         if !webview_owns_focus(this_id) {
             return NO;
         }
-        let flags: NSEventModifierFlags = msg_send![event, modifierFlags];
-        let cmd = flags.contains(NSEventModifierFlags::NSCommandKeyMask);
-        let shift = flags.contains(NSEventModifierFlags::NSShiftKeyMask);
-        let alt = flags.contains(NSEventModifierFlags::NSAlternateKeyMask);
-        let ctrl = flags.contains(NSEventModifierFlags::NSControlKeyMask);
-        let chars_obj: id = msg_send![event, charactersIgnoringModifiers];
-        let key = from_nsstring(chars_obj);
-        if is_kavex_macos_shortcut(&key, cmd, shift, alt, ctrl) {
-            let host_ptr: usize = *this.get_ivar(HOST_VIEW_IVAR);
-            if host_ptr != 0 {
-                let host = host_ptr as id;
-                let handled: BOOL = msg_send![host, performKeyEquivalent: event];
-                if handled == YES {
-                    return YES;
-                }
-                let _: () = msg_send![host, keyDown: event];
-                return YES;
-            }
+        if forward_kavex_shortcut(this, event) {
+            return YES;
         }
         // Let WKWebView forward the key equivalent to WebContent first so pages
         // with custom keydown preventDefault() handlers still win. If WebKit
@@ -318,8 +559,13 @@ extern "C" fn wk_key_down(this: &Object, _sel: Sel, event: id) {
         // does not preventDefault() on Cmd+A/C/X/V/Z, WebKit2 checks mainMenu
         // (finding no Edit item) and re-dispatches the event to WKWebView.keyDown:.
         // Execute the native editing selector here so standard macOS shortcuts work.
-        if webview_owns_focus(this_id) && dispatch_wk_editing_shortcut(this_id, event) {
-            return;
+        if webview_owns_focus(this_id) {
+            if forward_kavex_shortcut(this, event) {
+                return;
+            }
+            if dispatch_wk_editing_shortcut(this_id, event) {
+                return;
+            }
         }
         let _: () = msg_send![super(this, class!(WKWebView)), keyDown: event];
     }
@@ -778,6 +1024,19 @@ fn ensure_classes() {
         let mut wv_decl = ClassDecl::new("KavexWKWebView", wk_super)
             .expect("register KavexWKWebView");
         wv_decl.add_ivar::<usize>(HOST_VIEW_IVAR);
+        wv_decl.add_ivar::<BOOL>(ALLOWS_FOCUS_IVAR);
+        wv_decl.add_method(
+            sel!(canBecomeKeyView),
+            wk_can_become_key_view as extern "C" fn(&Object, Sel) -> BOOL,
+        );
+        wv_decl.add_method(
+            sel!(acceptsFirstResponder),
+            wk_accepts_first_responder as extern "C" fn(&Object, Sel) -> BOOL,
+        );
+        wv_decl.add_method(
+            sel!(becomeFirstResponder),
+            wk_become_first_responder as extern "C" fn(&Object, Sel) -> BOOL,
+        );
         wv_decl.add_method(
             sel!(performKeyEquivalent:),
             wk_perform_key_equivalent as extern "C" fn(&Object, Sel, id) -> BOOL,
@@ -1022,6 +1281,7 @@ impl NativeWebView {
             let webview: id = msg_send![WK_WEBVIEW_SUBCLASS, alloc];
             let webview: id = msg_send![webview, initWithFrame: initial configuration: config];
             (*webview).set_ivar(HOST_VIEW_IVAR, host_view_ptr);
+            (*webview).set_ivar(ALLOWS_FOCUS_IVAR, NO);
             let _: () = msg_send![webview, setNavigationDelegate: delegate];
             let _: () = msg_send![webview, setUIDelegate: delegate];
             for key_name in ["title", "loading"] {
@@ -1095,6 +1355,9 @@ impl NativeWebView {
                 NSPoint::new(fx - cx, (cy + ch) - (fy + fh)),
                 NSSize::new(fw, fh),
             );
+            if !visible {
+                self.unfocus();
+            }
             let _: () = msg_send![self.clip_view, setFrame: clip_rect];
             let _: () = msg_send![self.webview, setFrame: wv_rect];
             let _: () = msg_send![self.clip_view, setHidden: if visible { NO } else { YES }];
@@ -1103,6 +1366,9 @@ impl NativeWebView {
 
     pub fn set_visible(&self, visible: bool) {
         unsafe {
+            if !visible {
+                self.unfocus();
+            }
             let _: () = msg_send![self.clip_view, setHidden: if visible { NO } else { YES }];
         }
     }
@@ -1256,19 +1522,64 @@ impl NativeWebView {
         }
     }
 
-    pub fn focus(&self) {
+    pub fn focus(&self) -> bool {
+        unsafe {
+            let hidden: BOOL = msg_send![self.webview, isHiddenOrHasHiddenAncestor];
+            if hidden == YES {
+                return false;
+            }
+            let win: id = msg_send![self.host_view, window];
+            if win.is_null() {
+                return false;
+            }
+            revoke_allows_focus_for_host(self.host_view as usize, Some(self.webview));
+            (*(self.webview as *mut Object)).set_ivar(ALLOWS_FOCUS_IVAR, YES);
+            if !webview_owns_focus(self.webview) {
+                let _: BOOL = msg_send![win, makeFirstResponder: self.webview];
+            }
+            if webview_owns_focus(self.webview) {
+                mark_webview_claimed_mouse_down();
+                true
+            } else {
+                (*(self.webview as *mut Object)).set_ivar(ALLOWS_FOCUS_IVAR, NO);
+                false
+            }
+        }
+    }
+
+    pub fn owns_focus(&self) -> bool {
+        unsafe { webview_owns_focus(self.webview) }
+    }
+
+    /// Requests raw AppKit `makeFirstResponder:` for this webview without
+    /// authorizing focus first (simulating WebKit autofocus / JS `el.focus()`
+    /// / forwarded `mouseDown:` during Design Mode).
+    pub fn request_raw_first_responder(&self) -> bool {
         unsafe {
             let win: id = msg_send![self.host_view, window];
-            if !win.is_null() {
-                let _: BOOL = msg_send![win, makeFirstResponder: self.webview];
+            if win.is_null() {
+                return false;
+            }
+            let _: BOOL = msg_send![win, makeFirstResponder: self.webview];
+            webview_owns_focus(self.webview)
+        }
+    }
+
+    pub fn unfocus(&self) {
+        unsafe {
+            (*(self.webview as *mut Object)).set_ivar(ALLOWS_FOCUS_IVAR, NO);
+            if webview_owns_focus(self.webview) {
+                let win: id = msg_send![self.host_view, window];
+                if !win.is_null() {
+                    let _: BOOL = msg_send![win, makeFirstResponder: self.host_view];
+                }
             }
         }
     }
 
     pub fn forward_current_mouse_or_scroll(&self, kind: &str, button: Option<gpui::MouseButton>) -> bool {
         unsafe {
-            let app = NSApplication::sharedApplication(nil);
-            let event: id = msg_send![app, currentEvent];
+            let event = current_forward_event(kind);
             if event.is_null() {
                 return false;
             }
@@ -1463,6 +1774,7 @@ impl NativeWebView {
 
 impl Drop for NativeWebView {
     fn drop(&mut self) {
+        self.unfocus();
         webview_map().lock().remove(&self.tab_id);
         unsafe {
             let pool = NSAutoreleasePool::new(nil);
@@ -1493,15 +1805,34 @@ impl Drop for NativeWebView {
     }
 }
 
+pub fn host_is_first_responder(host_view_ptr: usize) -> bool {
+    if host_view_ptr == 0 {
+        return false;
+    }
+    unsafe {
+        let host_view = host_view_ptr as id;
+        let win: id = msg_send![host_view, window];
+        if win.is_null() {
+            return false;
+        }
+        let fr: id = msg_send![win, firstResponder];
+        fr == host_view
+    }
+}
+
 pub fn return_focus_to_host(host_view_ptr: usize) {
     if host_view_ptr == 0 {
         return;
     }
     unsafe {
+        revoke_allows_focus_for_host(host_view_ptr, None);
         let host_view = host_view_ptr as id;
         let win: id = msg_send![host_view, window];
         if !win.is_null() {
-            let _: BOOL = msg_send![win, makeFirstResponder: host_view];
+            let fr: id = msg_send![win, firstResponder];
+            if fr != host_view {
+                let _: BOOL = msg_send![win, makeFirstResponder: host_view];
+            }
         }
     }
 }
@@ -1524,8 +1855,7 @@ pub fn forward_event_for_tab(
         if content_view.is_null() {
             return false;
         }
-        let app = NSApplication::sharedApplication(nil);
-        let event: id = msg_send![app, currentEvent];
+        let event = current_forward_event(kind);
         if event.is_null() {
             return false;
         }
