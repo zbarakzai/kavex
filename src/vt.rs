@@ -2,6 +2,7 @@
 //! read back as frames to draw, and asked to encode keys and mouse input.
 
 mod note_marks;
+mod program_selection;
 
 use ghostty_sys::*;
 use std::cell::RefCell;
@@ -350,6 +351,8 @@ pub struct Frame {
     pub rows: Vec<Rc<Vec<Cell>>>,
     /// Whether each row's text carries on in the next.
     pub wraps: Vec<bool>,
+    /// Inclusive column bounds for each selected viewport row.
+    selection: Spans,
     /// Every row changed (output scrolled, a resize, new colors): none is kept.
     pub all: bool,
     pub cursor: Option<Cursor>,
@@ -775,6 +778,7 @@ pub struct Vt {
     press: GhosttySelectionGestureEvent,
     drag: GhosttySelectionGestureEvent,
     release: GhosttySelectionGestureEvent,
+    program_selection: Option<program_selection::Selection>,
     note_marks: note_marks::Marks,
     /// The cursor, the kitty images and the colors as last drawn: changes to
     /// them don't mark the render state dirty.
@@ -929,6 +933,7 @@ impl Vt {
                 press,
                 drag,
                 release,
+                program_selection: None,
                 note_marks: Default::default(),
                 drawn: Default::default(),
                 seen: HashMap::new(),
@@ -1168,6 +1173,7 @@ impl Vt {
     /// Feeds one mouse step of a selection gesture (cell + pixel position in the grid).
     /// Applies the resulting selection; a plain click clears it.
     pub fn select(&mut self, step: Select, col: u16, row: u16, x: f32, y: f32, cell_w: f32, height: f32) {
+        self.program_selection = None;
         let last_row = self.history_rows().saturating_sub(1);
         unsafe {
             let mut r = GhosttyGridRef { size: std::mem::size_of::<GhosttyGridRef>(), ..Default::default() };
@@ -1220,10 +1226,16 @@ impl Vt {
                 _ => {}
             }
         }
+        if matches!(step, Select::Release) && (self.alt_screen() || self.mouse_tracking()) {
+            self.program_selection = program_selection::Selection::capture(self);
+        }
     }
 
     /// The selected text, if anything is selected.
     pub fn selection_text(&self) -> Option<String> {
+        if let Some(saved) = &self.program_selection {
+            return Some(saved.text.clone());
+        }
         selection_text(self.term, None)
     }
 
@@ -1235,6 +1247,7 @@ impl Vt {
         if !self.note_marks.reveal(self.term, anchor, text) {
             return false;
         }
+        self.program_selection = None;
         self.placements_cache.get_mut().take();
         true
     }
@@ -1348,6 +1361,7 @@ impl Vt {
     }
 
     pub fn clear_selection(&mut self) {
+        self.program_selection = None;
         unsafe { ghostty_terminal_set(self.term, GHOSTTY_TERMINAL_OPT_SELECTION, std::ptr::null()) };
     }
 
@@ -1356,6 +1370,13 @@ impl Vt {
         self.agent_input_dirty = true;
         self.win32.watch(bytes);
         unsafe { ghostty_terminal_vt_write(self.term, bytes.as_ptr(), bytes.len()) };
+        if let Some(saved) = &mut self.program_selection {
+            saved.dirty = true;
+            let alternate = saved.alternate;
+            if alternate != self.alt_screen() || (!alternate && !self.mouse_tracking()) {
+                self.program_selection = None;
+            }
+        }
     }
 
     pub fn allow_clipboard_write(&mut self, allow: bool) {
@@ -1373,6 +1394,9 @@ impl Vt {
         self.placements_cache.get_mut().take();
         self.agent_input = None;
         self.agent_input_dirty = true;
+        if (cols, rows) != (self.cols, self.rows) {
+            self.program_selection = None;
+        }
         self.cols = cols;
         self.rows = rows;
         unsafe { ghostty_terminal_resize(self.term, cols, rows, cell_w.max(1), cell_h.max(1)) };
@@ -1530,6 +1554,14 @@ impl Vt {
             self.capture_agent_input();
         }
         let mut frame = self.viewport_frame();
+        if self.shared.held_since.is_none()
+            && let Some(saved) = &mut self.program_selection
+            && std::mem::take(&mut saved.dirty)
+            && let Some(change) = saved.relocate(&frame)
+        {
+            self.set_visible_selection(change);
+            frame = self.viewport_frame();
+        }
         if in_history && let Some(input) = &self.agent_input {
             input.pin(&mut frame);
         }
@@ -1559,6 +1591,7 @@ impl Vt {
             let mut seen = HashMap::with_capacity(self.rows as usize);
             let mut rows = Vec::with_capacity(self.rows as usize);
             let mut wraps = Vec::with_capacity(self.rows as usize);
+            let mut selected_rows = Spans::new();
             let mut continued_prompt = false;
             let agent_bar = self.theme.agent_bar.filter(|_| self.agent);
             ghostty_render_state_get(state, GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR, &mut self.rows_it as *mut _ as *mut c_void);
@@ -1574,6 +1607,9 @@ impl Vt {
                 let selected = ghostty_render_state_row_get(self.rows_it, GHOSTTY_RENDER_STATE_ROW_DATA_SELECTION, &mut sel as *mut _ as *mut c_void)
                     == GHOSTTY_SUCCESS;
                 let selection = selected.then_some((sel.start_x, sel.end_x));
+                if selected {
+                    selected_rows.push((rows.len() as u16, sel.start_x, sel.end_x));
+                }
                 let mut id = GhosttyRenderStateRowId::default();
                 let known = ghostty_render_state_row_get(self.rows_it, GHOSTTY_RENDER_STATE_ROW_DATA_ID, &mut id as *mut _ as *mut c_void) == GHOSTTY_SUCCESS;
                 // Everything changed: no row is kept (but each is remembered).
@@ -1640,7 +1676,7 @@ impl Vt {
             self.drawn = drawable;
             ghostty_render_state_clean(state);
             let cursor_cell = cur.viewport_has_value.then_some((cur.viewport_x, cur.viewport_y));
-            Frame { rows, wraps, all, cursor, cursor_cell, bg: bg_default }
+            Frame { rows, wraps, selection: selected_rows, all, cursor, cursor_cell, bg: bg_default }
         }
     }
 
@@ -2219,6 +2255,120 @@ mod tests {
         assert_eq!(text(&open(true, &format!("{short}\r\n> hi\r\n{short}")).frame().rows[0]), short, "short rules stay");
         let rows = open(true, &format!("{rule}\r\nold\r\n{rule}\r\nnew\r\n{rule}")).frame().rows;
         assert!(!rows[1].iter().any(|c| c.bar) && rows[3].iter().all(|c| c.bar), "only the lowest two rules");
+    }
+
+    fn drag(vt: &mut Vt, (x0, y0): (u16, u16), (x1, y1): (u16, u16)) {
+        let height = f32::from(vt.rows) * 20.0;
+        vt.select(Select::Press, x0, y0, f32::from(x0) * 10.0 + 1.0, f32::from(y0) * 20.0 + 5.0, 10.0, height);
+        for step in [Select::Drag, Select::Release] {
+            vt.select(step, x1, y1, f32::from(x1) * 10.0 + 9.0, f32::from(y1) * 20.0 + 5.0, 10.0, height);
+        }
+    }
+
+    fn highlighted(vt: &mut Vt) -> Vec<(usize, String)> {
+        let bg = vt.theme.selection_bg;
+        vt.frame().rows.iter().enumerate().filter_map(|(y, row)| {
+            let mut cells = row.iter().filter(|c| c.bg == Some(bg)).peekable();
+            cells.peek()?;
+            Some((y, cells.map(|c| c.text.as_str()).collect()))
+        }).collect()
+    }
+
+    #[test]
+    fn selection_follows_scrollback_and_new_output() {
+        for agent in [false, true] {
+            let mut vt = Vt::new(24, 8);
+            vt.set_agent(agent);
+            for line in 0..30 {
+                vt.write(format!("output {line:02}\r\n").as_bytes());
+            }
+            vt.frame();
+            drag(&mut vt, (7, 2), (8, 2));
+            for (delta, row) in [(0, Some(2)), (-1, Some(3)), (-2, Some(5)), (-5, None), (4, Some(6)), (200, Some(2))] {
+                vt.scroll_viewport(delta);
+                assert_eq!(highlighted(&mut vt), row.map(|y| (y, "25".into())).into_iter().collect::<Vec<_>>());
+                assert_eq!(vt.selection_text().as_deref(), Some("25"));
+            }
+            vt.write(b"more output\r\n");
+            assert_eq!(highlighted(&mut vt), [(1, "25".into())]);
+        }
+    }
+
+    #[test]
+    fn selection_follows_program_scroll() {
+        for mode in ["\x1b[?1049h", "\x1b[?1000h", "\x1b[?1049h\x1b[?1000h"] {
+            let mut vt = Vt::new(24, 8);
+            vt.write(mode.as_bytes());
+            vt.write(b"first\r\nsecond\r\nthird\r\nfourth");
+            vt.frame();
+            drag(&mut vt, (0, 2), (4, 2));
+            assert_eq!(highlighted(&mut vt), [(2, "third".into())]);
+            vt.write(b"\x1b[Hsecond\r\nthird \r\nfourth\r\nfifth ");
+            assert_eq!(highlighted(&mut vt), [(1, "third".into())]);
+            assert_eq!(selection_text(vt.term, None).as_deref(), Some("third"));
+            vt.write(b"\x1b[2J\x1b[Hother output");
+            assert!(highlighted(&mut vt).is_empty());
+            assert_eq!(vt.selection_text().as_deref(), Some("third"));
+            vt.write(b"\x1b[4;1H\x1b[32mthird");
+            assert_eq!(highlighted(&mut vt), [(3, "third".into())]);
+            vt.clear_selection();
+            vt.write(b"\x1b[Hthird");
+            assert!(highlighted(&mut vt).is_empty());
+            assert_eq!(vt.selection_text(), None);
+        }
+    }
+
+    #[test]
+    fn selection_follows_partial_program_scroll_and_keeps_the_whole_copy() {
+        let mut vt = Vt::new(24, 5);
+        vt.write(b"\x1b[?1049hone\r\ntwo\r\nthree\r\nfour\r\nfive");
+        vt.frame();
+        drag(&mut vt, (1, 1), (2, 3));
+        let text = "wo\nthree\nfou";
+        assert_eq!(vt.selection_text().as_deref(), Some(text));
+        for (lines, visible) in [
+            ("three\r\nfour\r\nfive", vec![(0, "three".into()), (1, "fou".into())]),
+            ("zero\r\none\r\ntwo\r\nthree\r\nfour", vec![(2, "wo".into()), (3, "three".into()), (4, "fou".into())]),
+            ("before\r\nzero\r\none\r\ntwo\r\nthree", vec![(3, "wo".into()), (4, "three".into())]),
+            ("header\r\nthree\r\nfour\r\nfive\r\nstatus", vec![(1, "three".into()), (2, "fou".into())]),
+            ("header\r\none\r\ntwo\r\nthree\r\nstatus", vec![(2, "wo".into()), (3, "three".into())]),
+        ] {
+            vt.write(format!("\x1b[2J\x1b[H{lines}").as_bytes());
+            assert_eq!(highlighted(&mut vt), visible);
+            assert_eq!(vt.selection_text().as_deref(), Some(text));
+        }
+    }
+
+    #[test]
+    fn selection_follows_wide_text_after_a_synchronized_redraw() {
+        let mut vt = Vt::new(24, 6);
+        vt.write("\x1b[?1049hfirst\r\nA中B\r\nlast".as_bytes());
+        vt.frame();
+        drag(&mut vt, (0, 1), (3, 1));
+        assert_eq!(highlighted(&mut vt), [(1, "A中B".into())]);
+        vt.write(b"\x1b[?2026h\x1b[2J");
+        assert_eq!(highlighted(&mut vt), [(1, "A中B".into())]);
+        vt.write("\x1b[4;1HA中B\x1b[?2026l".as_bytes());
+        assert_eq!(highlighted(&mut vt), [(3, "A中B".into())]);
+        assert_eq!(vt.frame().selection, [(3, 0, 3)]);
+        assert_eq!(vt.selection_text().as_deref(), Some("A中B"));
+    }
+
+    #[test]
+    fn selection_follows_a_repeated_line_using_its_neighbours() {
+        let mut vt = Vt::new(24, 8);
+        vt.write(b"\x1b[?1049hzero\r\none\r\nrepeat\r\ntwo\r\nrepeat\r\nthree");
+        vt.frame();
+        drag(&mut vt, (0, 2), (5, 2));
+        vt.write(b"\x1b[2J\x1b[Hone\r\nrepeat\r\ntwo\r\nrepeat\r\nthree");
+        assert_eq!(highlighted(&mut vt), [(1, "repeat".into())]);
+        vt.write(b"\x1b[2J\x1b[Hrepeat\r\nrepeat");
+        assert!(highlighted(&mut vt).is_empty(), "two equally likely matches");
+        assert_eq!(vt.selection_text().as_deref(), Some("repeat"));
+        vt.write(b"\x1b[2J\x1b[Hrepeat this\r\nsomething else");
+        assert!(highlighted(&mut vt).is_empty());
+        vt.write(b"\x1b[?1049l");
+        assert_eq!(vt.selection_text(), None);
     }
 
     #[test]
