@@ -219,21 +219,39 @@ on this screen in `shared("spaces.recent")`.
   file or URL goes to the system (on Windows a program or script is shown in Explorer, not run). Bare addresses refer to the machine of the terminal showing them;
   use `machine/address` for another machine. Names and non-live addresses aren't links.
 - **The Agents list** (the `agents` mod, under Spaces) groups agents by space, Pinned first; click a
-  group's name to fold it to a count, amber when one needs you. Its sort button orders the groups by
-  urgency (Priority) or keeps their order (Grouped by space); the same menu’s **This space only** filter shows just the current space,
-  kept in `shared("agents.scope")` (`"space"` or `"all"`). A row spells out only "Needs you" and
-  "Failed"; idle and working are a small dot that opens into its word when clicked. Hover offers Pin.
+  group's name to fold it to a count, amber when one needs you. **Sort agents** offers **Priority**
+  (urgent first), **Grouped by space** (space and tab order) and **Manual** (saved drag order).
+  Drag an agent by its title to reorder it within its space. Nested workers stay with their parent.
+  Drag a space heading to move its entire group. Rows slide apart to show where you'll drop.
+  Release an agent over a different space to cancel. Dropping into a new position selects Manual.
+  Pinned stays first. Pinned agents can swap with other pins from the same space.
+  This changes the Agents list and agent navigation only. The sort menu's **This space only**
+  filter shows just the current space, kept in `shared("agents.scope")` (`"space"` or `"all"`).
+  The first line shows a manually named tab,
+  otherwise the conversation title when available. The mod follows Claude Code and Pi session names,
+  matches Codex thread IDs in `session_index.jsonl` beside the sessions folder, and falls back to
+  titles reported by the agent or terminal. The logo identifies the provider.
+  While a title is unavailable, the row reads "Untitled conversation".
+  Automatic titles stay in the sidebar and never rename tabs. Hover the title to read it in full.
+  Hover the row to pin or unpin it. The pulse, checkmark and hollow circle indicate Working, Done and Idle.
+  The Working pulse follows **Settings → Look → Accent colour**.
+  The time beside each icon shows how long that agent or nested worker has been in its current state.
+  Hover the icon to read the status or click to keep the word visible. "Needs you" and "Failed"
+  stay visible. When space is tight, hover the icon or title to see the elapsed time.
+  The branch button beside the title counts all live sub-agents, including nested ones.
+  Click it or press Enter or Space while focused to fold or expand the list. When folded,
+  the button turns amber for "Needs you" or red for "Failed".
   A space row shows an amber dot when one of its agents needs you, else a spinner while one works.
 - **Session context**: a Claude Code, Codex, Pi or Antigravity row in the agents list, and such a sub-agent's, on
-  any machine, shows how full its session's context is as a small percent between the name and the
-  time, amber from 80%. An agent's logo shows a spinning ring only while the agent is actively
+  any machine, shows how full its session's context is on the second line when space allows.
+  The row shows the percentage in amber from 80%. The full bar is in the session dropdown.
+  An agent's logo shows a spinning ring only while the agent is actively
   working (no ring when idle, done, needs you, or failed). Its tab in the right-hand Tabs panel shows the same context percent, the fullest agent if the
   tab has several, read from `shared("agents.contexts")`, `{ address: percent or "–" }`, which the
-  agents list keeps. Clicking its logo opens a dropdown that follows the session: the model running
+  agents list keeps. Clicking the logo or context percentage opens a dropdown that follows the session: the model running
   now, a context bar with tokens used, the total and the percent, the API cost, and input, output and
-  cached tokens. It neither focuses the agent nor folds anything; the sub-agent count pill opens and
-  closes the sub-agents. Any
-  other agent shows no percent, and its logo acts like its row.
+  cached tokens. Opening it leaves focus and the sub-agent list unchanged.
+  Any other agent shows no percent, and its logo acts like its row.
   - **States:** a new agent shows no percent and "No usage yet". `–` is an agent that hasn't reported
     its session, with what to do in its dropdown. A session that can't be read shows no percent and no
     error, and its logo acts like its row.

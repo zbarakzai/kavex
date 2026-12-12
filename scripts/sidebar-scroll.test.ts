@@ -27,7 +27,8 @@ const arg = (e: El, name: string) => e.calls.findLast(([k]) => k === name)?.[1][
 const byId = (root: El, id: string) => all(root).find((e) => arg(e, "id") === id)!;
 
 const colors = JSON.parse(readFileSync(new URL("../defaults/themes/kavex.json", import.meta.url), "utf8")).colors;
-let state: { spaces: any[]; agents: any[]; terminals: any[]; sidebar: number; notified: number };
+let state: { spaces: any[]; agents: any[]; terminals: any[]; sidebar: number; accent?: string; zoom?: number; notified: number };
+let shared: Record<string, any>, navigation: string[];
 mock.module("gpui-kit", () => ({ View: class {}, div: make, image: make, svg: (path: string) => make().path(path) }));
 mock.module("gpui-base", () => ({ h_flex: make, v_flex: make, HoverCard: { new: (id: string) => make().id(id) } }));
 mock.module("herdr", () => ({
@@ -40,14 +41,14 @@ mock.module("herdr", () => ({
   panes: () => [],
   terminals: () => state.terminals,
   focused: () => null,
-  theme: () => colors,
+  theme: () => ({ ...colors, accent: state.accent ?? colors.accent }),
   layout: () => ({ id: "root", children: [{ id: "sidebar", size: { px: state.sidebar } }, { id: "spaces", size: { px: 200 } }] }),
   window: () => ({ platform: "windows", active: false }),
-  settings: () => ({ zoom: 1 }),
+  settings: () => ({ zoom: state.zoom ?? 1 }),
   props: () => ({}),
-  shared: () => undefined,
-  setShared: () => {},
-  setAgentOrder: () => {},
+  shared: (key: string) => shared[key],
+  setShared: (key: string, value: any) => { shared[key] = value; },
+  setAgentOrder: (order: string[]) => { navigation = order; },
   run: () => {},
   openOverlay: () => "overlay",
   closeOverlay: () => {},
@@ -74,6 +75,8 @@ const space = (n: number) => ({ id: `s${n}`, name: `s${n}`, named: true, active:
 const agent = (n: number) => ({ address: `a${n}`, pane: `p${n}`, space: "s0", space_name: "s0", tab: "t0", tab_index: 1, status: "idle", program: { key: "claude", name: "Claude Code" }, seq: n, focused: false });
 
 beforeEach(() => {
+  shared = {};
+  navigation = [];
   state = { spaces: Array.from({ length: 12 }, (_, i) => space(i)), agents: Array.from({ length: 12 }, (_, i) => agent(i)), terminals: [], sidebar: 230, notified: 0 };
   const store = new Map<string, string>();
   (globalThis as any).localStorage = { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v) };
@@ -227,4 +230,461 @@ test("the loading ring appears only while an agent is actively working, never wh
     expect(arg(svgs[1], "spin")).toBe(1000);
     expect(arg(svgs[1], "text_color")).toBe(colors.agent_ring_arc_working);
   }
+});
+
+test("expanded agent states, the sub-agent count and pins use the Kavex outline style", () => {
+  const states = ["working", "idle", "done", "blocked", "failed"];
+  state.agents = states.map((status, i) => ({ ...agent(i), status: status === "failed" ? "blocked" : status }));
+  state.terminals = [
+    { address: "a4", state: "live", status: "error" },
+    { address: "child", parent: "a0", state: "live", status: "idle" },
+  ];
+  const { draw, view } = mount(Agents);
+  const root = draw();
+  const outline = (row: El, path: string) => {
+    const icon = all(row).find(el => arg(el, "path") === path)!;
+    expect(icon).toBeDefined();
+    const asset = readFileSync(new URL("../defaults/" + path, import.meta.url), "utf8");
+    expect(asset).toContain('fill="none"');
+    expect(asset).not.toMatch(/fill="(?!none")/);
+    expect(asset).toContain('stroke="currentColor"');
+    expect(asset).toContain('stroke-width="1.9"');
+    return icon;
+  };
+  const palette = [colors.accent, colors.status_idle_fg, colors.status_done_fg, colors.status_needs_fg, colors.status_failed_fg];
+  states.forEach((status, i) => {
+    const icon = outline(byId(root, `meta-a${i}`), `mods/agents/icons/${status}.svg`);
+    expect(arg(icon, "text_color")).toBe(palette[i]);
+  });
+  expect(arg(byId(root, "status-a1"), "tooltip")).toBe("Idle");
+  outline(byId(root, "fold-a0"), "mods/agents/icons/sub-agents.svg");
+  view.hovered = "a4";
+  outline(byId(draw(), "pin-a4"), "mods/workspace-chrome/icons/kx/pin.svg");
+  view.pins = ["a4"];
+  outline(byId(draw(), "pin-a4"), "mods/agents/icons/unpin.svg");
+});
+
+test("changing the accent recolors the working pulse and leaves the done icon green", () => {
+  state.agents = [{ ...agent(0), status: "working" }, { ...agent(1), status: "done" }];
+  const { draw } = mount(Agents);
+  for (const accent of [colors.accent, "#5ee6ff", "#b18cff"]) {
+    state.accent = accent;
+    const root = draw();
+    const mark = (id: string) => all(byId(root, `status-${id}`)).find(el => arg(el, "path"))!;
+    expect(arg(mark("a0"), "text_color")).toBe(accent);
+    expect(arg(mark("a1"), "text_color")).toBe(colors.status_done_fg);
+  }
+});
+
+test("manual tab names win, and a long native title stays on one line with its full text on hover", () => {
+  const title = "Fix the browser annotation dropdown after a refresh with several pending annotations";
+  state.agents = [{ ...agent(0), title: "✳ " + title }];
+  const { view, draw } = mount(Agents);
+  view.sessions.contextOf = () => 42;
+  const root = draw();
+  const primary = byId(root, "title-a0");
+  expect(primary.kids).toEqual([title]);
+  expect(primary.calls.some(([method]) => method === "truncate")).toBe(true);
+  expect(arg(primary, "tooltip")).toContain(title);
+  expect(arg(byId(root, "ag-a0"), "h")).toBe(40);
+  const meta = all(byId(root, "meta-a0")).flatMap(el => el.kids.filter(k => typeof k === "string"));
+  expect(meta).toContain("42%");
+  state.spaces[0].tabs[0] = { id: "t0", name: "My tab", named: true };
+  view.sessions.titleOf = () => "Session title";
+  expect(byId(draw(), "title-a0").kids).toEqual(["My tab"]);
+  state.spaces[0].tabs[0].named = false;
+  expect(byId(draw(), "title-a0").kids).toEqual(["Session title"]);
+  state.sidebar = 48;
+  expect(arg(byId(draw(), "ag-a0"), "accessibility_label")).toContain("Session title");
+});
+
+test("generic titles and paths never produce a numbered provider label", () => {
+  state.agents = [{ ...agent(0), program: { name: "Antigravity", key: "antigravity" }, title: "agy", tab_index: 3 }];
+  const { draw } = mount(Agents);
+  for (const title of ["agy", "Antigravity", "/home/user/project", "Working…", "a0", ""]) {
+    state.agents[0].title = title;
+    const root = draw();
+    expect(byId(root, "title-a0").kids).toEqual(["Untitled conversation"]);
+    expect(arg(byId(root, "title-a0"), "tooltip")).toContain("Antigravity · Idle");
+    expect(all(byId(root, "ag-a0")).some(el => el.kids.includes("3"))).toBe(false);
+  }
+  state.terminals = [{ address: "a0", report: { conversation_title: "Refine\n the sidebar" } }];
+  expect(byId(draw(), "title-a0").kids).toEqual(["Refine the sidebar"]);
+});
+
+test("context and status stay together under the title at every expanded width", () => {
+  state.agents = [{ ...agent(0), title: "Review spacing", status: "working" }];
+  const { draw, view } = mount(Agents);
+  view.sessions.contextOf = () => 38;
+  for (const width of [200, 272, 480]) {
+    state.sidebar = width;
+    const root = draw();
+    const meta = byId(root, "meta-a0");
+    expect(arg(meta, "gap")).toBe(10);
+    expect(meta.kids).toHaveLength(2);
+    expect(meta.kids.map(kid => arg(mine(kid)!, "h"))).toEqual([16, 16]);
+    expect(all(meta).some(el => arg(el, "bg") || arg(el, "w") === 1)).toBe(false);
+    expect(mine(meta.kids[0])!.kids).toEqual(["38%"]);
+    expect(mine(meta.kids[1])).toBe(byId(root, "status-a0"));
+    expect(meta.kids.every(kid => mine(kid)!.calls.some(([method]) => method === "flex_none"))).toBe(true);
+    const text = all(byId(root, "ag-a0")).flatMap(el => el.kids.filter(k => typeof k === "string"));
+    expect(text).toEqual(["Review spacing", "38%", "now"]);
+  }
+});
+
+test("hover and pin controls never obscure an urgent status, and the status icon toggles its label", () => {
+  state.agents = [{ ...agent(0), status: "blocked", title: "Run checks" }];
+  const { draw } = mount(Agents);
+  arg(byId(draw(), "ag-a0"), "on_hover")(true, cx);
+  expect(byId(draw(), "pin-a0")).toBeDefined();
+  expect(all(byId(draw(), "meta-a0")).some(el => el.kids.includes("Needs you"))).toBe(true);
+  state.agents[0].status = "idle";
+  for (const open of [true, false]) {
+    arg(byId(draw(), "status-a0"), "on_click")({}, cx);
+    expect(Boolean(byId(draw(), "status-a0-word"))).toBe(open);
+  }
+});
+
+test("pin appears before the fold control and leaves the status and context percentage in place", () => {
+  state.sidebar = 272;
+  state.agents = [{ ...agent(0), title: "Review the sidebar", status: "working" }];
+  state.terminals = [{ address: "child", parent: "a0", name: "Check icons", state: "live", status: "idle" }];
+  const { draw, view } = mount(Agents);
+  view.sessions.contextOf = () => 38;
+  const initial = draw();
+  arg(byId(initial, "ag-a0"), "on_hover")(true, cx);
+  const hover = draw();
+  const ids = all(byId(hover, "ag-a0")).map(el => arg(el, "id"));
+  expect(ids).toContain("pin-a0");
+  expect(ids.indexOf("pin-a0")).toBeLessThan(ids.indexOf("fold-a0"));
+  for (const root of [initial, hover]) {
+    const meta = all(byId(root, "meta-a0"));
+    expect(meta.some(el => el.kids.includes("38%"))).toBe(true);
+    expect(meta.some(el => arg(el, "w") === "38%")).toBe(false);
+    expect(meta.some(el => el.kids.includes("now"))).toBe(true);
+  }
+  arg(byId(hover, "fold-a0"), "on_click")({}, cx);
+  expect(byId(draw(), "sub-child")).toBeUndefined();
+});
+
+test("the branch counts live descendants and signals hidden alerts until reopened", () => {
+  state.accent = "#5ee6ff";
+  state.agents = [agent(0), agent(1)];
+  state.terminals = [
+    { address: "child", parent: "a0", state: "live", status: "working" },
+    { address: "helper", parent: "child", state: "live", status: "blocked" },
+    { address: "gone", parent: "a0", state: "exited", status: "error" },
+  ];
+  const { draw } = mount(Agents);
+  const button = () => byId(draw(), "fold-a0");
+  const branch = (el: El) => all(el).find(k => arg(k, "path") === "mods/agents/icons/sub-agents.svg")!;
+  const initial = button();
+  expect(byId(draw(), "fold-a1")).toBeUndefined();
+  expect(arg(initial, "role")).toBe("button");
+  expect(arg(initial, "accessibility_label")).toBe("Collapse 2 sub-agents");
+  expect(all(initial).some(k => k.kids.includes("2"))).toBe(true);
+  expect(arg(branch(initial), "text_color")).toBe(state.accent);
+  arg(initial, "on_key_down")({ key: "enter" }, cx);
+  expect(byId(draw(), "sub-helper")).toBeUndefined();
+  expect(arg(button(), "tooltip")).toBe("Expand 2 sub-agents · Needs you");
+  expect(arg(branch(button()), "text_color")).toBe(colors.status_needs_fg);
+  state.terminals[1].status = "error";
+  expect(arg(branch(button()), "text_color")).toBe(colors.status_failed_fg);
+  state.terminals[1].state = "exited";
+  expect(arg(button(), "accessibility_label")).toBe("Expand 1 sub-agent");
+  expect(arg(branch(button()), "text_color")).toBe(state.accent);
+  arg(button(), "on_key_down")({ key: "space" }, cx);
+  expect(byId(draw(), "sub-child")).toBeDefined();
+  state.sidebar = 44;
+  expect(button()).toBeUndefined();
+});
+
+test("nested timers follow each worker independently, including while folded", () => {
+  state.agents = [{ ...agent(0), status: "working" }];
+  state.terminals = [
+    { address: "child", parent: "a0", state: "live", status: "working" },
+    { address: "helper", parent: "child", state: "live", status: "idle" },
+  ];
+  const { draw, view } = mount(Agents);
+  const meta = (root: El, id: string) => all(byId(root, "meta-" + id)).flatMap(el => el.kids.filter(k => typeof k === "string"));
+  const first = draw();
+  expect(meta(first, "child")).toContain("now");
+  expect(meta(first, "helper")).toContain("now");
+  const start = Date.now();
+  view.changed.a0.at = start - 15 * 60000;
+  view.changed.child.at = start - 7 * 60000;
+  view.changed.helper.at = start - 3 * 60000;
+  const next = draw();
+  expect(meta(next, "a0")).toContain("15m");
+  expect(meta(next, "child")).toContain("7m");
+  expect(meta(next, "helper")).toContain("3m");
+
+  view.folded.add("a0");
+  state.terminals[0].status = "idle";
+  draw();
+  expect(view.changed.child.at).toBeGreaterThanOrEqual(start);
+  view.folded.delete("a0");
+  const reopened = draw();
+  expect(meta(reopened, "child")).toContain("now");
+  expect(meta(reopened, "helper")).toContain("3m");
+  expect(meta(reopened, "a0")).toContain("15m");
+  state.terminals[1].status = "blocked";
+  const blocked = draw();
+  expect(meta(blocked, "helper")).toContain("Needs you");
+  expect(meta(blocked, "helper")).toContain("now");
+  expect(all(byId(blocked, "meta-helper")).some(el => arg(el, "bg") || arg(el, "w") === 1)).toBe(false);
+  state.sidebar = 200;
+  const narrow = draw();
+  expect(meta(narrow, "helper")).toContain("Needs you");
+  expect(meta(narrow, "helper")).not.toContain("now");
+  expect(arg(byId(narrow, "title-helper"), "tooltip")).toContain("Needs you · now");
+  expect(arg(byId(narrow, "status-helper"), "tooltip")).toBe("Needs you · now");
+});
+
+function sortableAgents() {
+  shared["agents.sort"] = "grouped";
+  state.agents = [agent(0), agent(1), ...[2, 3].map(i => ({ ...agent(i), space: "s1", space_name: "Remote" }))];
+  state.terminals = [
+    ...state.agents.map(a => ({ ...a, state: "live" })),
+    { address: "child", parent: "a1", state: "live", status: "working" },
+    { address: "helper", parent: "child", state: "live", status: "idle" },
+  ];
+  const { draw, view } = mount(Agents);
+  const ids = () => byId(draw(), "ag-rows").kids.map(k => arg(mine(k)!, "id"));
+  const timers: (() => void)[] = [];
+  const clock = { ...cx, timer: { ...cx.timer, after(ms: number, fn: (cx: any) => void) {
+    expect(ms).toBe(170);
+    timers.push(() => fn(clock));
+  } } };
+  const settle = () => { while (timers.length) timers.shift()!(); };
+  const tops = new Map<string, number>();
+  const send = (id: string, event: string, offset = 12, x = 80) => {
+    const root = draw(), list = byId(root, "ag-rows");
+    const down = event === "on_mouse_down";
+    if (down) {
+      let y = 0;
+      for (const kid of list.kids) {
+        const el = mine(kid)!;
+        y += arg(el, "mt") ?? 0;
+        tops.set(arg(el, "id"), y);
+        y += arg(el, "h") + arg(list, "gap");
+      }
+    }
+    const handler = (down ? byId(root, id) : list).calls.find(([key]) => key === event)![1].at(-1);
+    const y = tops.get(id)! + offset;
+    const zoom = state.zoom ?? 1;
+    handler({ position: { x, y: 100 + y * zoom }, local_position: { x, y: (down ? offset : y) * zoom } }, clock);
+  };
+  const drag = (from: string, to: string) => {
+    send(from, "on_mouse_down");
+    send(to, "on_mouse_move");
+    const over = draw();
+    send(to, "on_mouse_up");
+    settle();
+    return over;
+  };
+  return { view, draw, ids, send, drag, settle, clock };
+}
+
+test("a drag reorders one space, carries descendants and updates navigation and saved manual order", () => {
+  const { ids, draw, drag } = sortableAgents();
+  const original = ids();
+  expect(all(draw()).some(el => arg(el, "on_mouse_move"))).toBe(false);
+  expect(arg(byId(draw(), "sub-child"), "on_mouse_down")).toBeUndefined();
+  const over = drag("ag-a0", "sub-child");
+  const lifted = byId(over, "agent-drag-1");
+  expect(byId(lifted, "ag-a0")).toBeDefined();
+  expect(lifted.calls.some(([key]) => key === "shadow_md")).toBe(true);
+  for (const id of ["ag-a1", "sub-child", "sub-helper"]) {
+    const row = byId(over, id);
+    expect(arg(row, "top")).toBe(-41);
+    expect(arg(row, "spring")).toBe("top");
+  }
+  expect(shared["agents.sort"]).toBe("manual");
+  expect(ids()).toEqual(["sp-s0", "ag-a1", "sub-child", "sub-helper", "ag-a0", "sp-s1", "ag-a2", "ag-a3"]);
+  expect(navigation).toEqual(["a1", "a0", "a2", "a3"]);
+  shared["agents.sort"] = "grouped";
+  expect(ids()).toEqual(original);
+  shared["agents.sort"] = "manual";
+  state.agents.push({ ...agent(4), status: "blocked" });
+  mount(Agents).draw();
+  expect(navigation).toEqual(["a1", "a0", "a4", "a2", "a3"]);
+});
+
+test("the lifted tree tracks the grab point and settles before the saved order changes", () => {
+  state.zoom = 1.5;
+  const { draw, send, settle, ids } = sortableAgents();
+  const spring = (el: El) => el.calls.find(([key]) => key === "spring")![1];
+  send("ag-a1", "on_mouse_down");
+  send("ag-a0", "on_mouse_move", 24);
+  const frame = draw(), lifted = byId(frame, "agent-drag-1");
+  expect(lifted.kids.map(k => arg(mine(k)!, "id"))).toEqual(["ag-a1", "sub-child", "sub-helper"]);
+  expect(arg(lifted, "top")).toBe(37);
+  expect(spring(lifted)).toEqual(["top", { response: 0 }]);
+  expect(arg(byId(frame, "ag-a0"), "top")).toBe(123);
+  expect(spring(byId(frame, "ag-a0"))).toEqual(["top", { response: 150, damping: 1 }]);
+  send("ag-a0", "on_mouse_up", 24);
+  const landing = byId(draw(), "agent-drag-1");
+  expect(arg(landing, "top")).toBe(25);
+  expect(spring(landing)).toEqual(["top", { response: 170, damping: 0.82 }]);
+  expect(shared["agents.order"]).toBeUndefined();
+  settle();
+  expect(ids().slice(1, 5)).toEqual(["ag-a1", "sub-child", "sub-helper", "ag-a0"]);
+});
+
+test("dragging an expanded parent over Docs never paints its children over that space", () => {
+  const { draw, send, ids, settle } = sortableAgents();
+  state.agents.splice(0, 2, agent(1), agent(0), agent(4));
+  const before = ids();
+  send("ag-a1", "on_mouse_down");
+  send("ag-a4", "on_mouse_move");
+  send("sp-s1", "on_mouse_move");
+  const frame = draw(), lifted = byId(frame, "agent-drag-1");
+  const bottom = arg(lifted, "top") + 3 * 40 + 2;
+  expect(bottom).toBeLessThanOrEqual(25 + 5 * 40 + 4);
+  expect(arg(lifted, "opacity") ?? 1).toBe(1);
+  expect(arg(byId(frame, "ag-a0"), "top")).toBe(0);
+  send("ag-a2", "on_mouse_up");
+  settle();
+  expect(ids()).toEqual(before);
+  expect(shared["agents.order"]).toBeUndefined();
+});
+
+test("the gap follows direction changes across uneven rows and closes on an invalid drop", () => {
+  const { draw, send, settle } = sortableAgents();
+  state.agents.push(agent(4));
+  send("ag-a0", "on_mouse_down");
+  send("ag-a4", "on_mouse_move");
+  expect(arg(byId(draw(), "ag-a4"), "top")).toBe(-41);
+  send("sub-helper", "on_mouse_move");
+  expect(arg(byId(draw(), "ag-a4"), "top")).toBe(0);
+  expect(arg(byId(draw(), "ag-a1"), "top")).toBe(-41);
+  send("ag-a2", "on_mouse_move");
+  expect(arg(byId(draw(), "ag-a1"), "top")).toBe(0);
+  expect(arg(byId(draw(), "agent-drag-1"), "top")).toBe(25);
+  send("ag-a2", "on_mouse_up");
+  expect(arg(byId(draw(), "agent-drag-1"), "top")).toBe(25);
+  settle();
+  expect(shared["agents.order"]).toBeUndefined();
+});
+
+test("space headers can land on another space or its children, even with a folded group", () => {
+  const { drag, ids, view } = sortableAgents();
+  view.folded.add("sp-s1");
+  drag("sp-s1", "sub-helper");
+  expect(ids()).toEqual(["sp-s1", "sp-s0", "ag-a0", "ag-a1", "sub-child", "sub-helper"]);
+  expect(navigation).toEqual(["a2", "a3", "a0", "a1"]);
+  view.folded.clear();
+  expect(ids().slice(0, 3)).toEqual(["sp-s1", "ag-a2", "ag-a3"]);
+  shared["agents.scope"] = "space";
+  drag("ag-a0", "ag-a1");
+  expect(ids()).toEqual(["sp-s0", "ag-a1", "sub-child", "sub-helper", "ag-a0"]);
+  expect(navigation).toEqual(["a1", "a0"]);
+  shared["agents.scope"] = "all";
+  expect(ids().slice(0, 3)).toEqual(["sp-s1", "ag-a2", "ag-a3"]);
+  expect(navigation).toEqual(["a2", "a3", "a1", "a0"]);
+  const frame = drag("sp-s1", "sp-s0");
+  const lifted = byId(frame, "agent-drag-3");
+  expect(lifted.kids.map(k => arg(mine(k)!, "id"))).toEqual(["sp-s1", "ag-a2", "ag-a3"]);
+  expect(ids()[0]).toBe("sp-s0");
+});
+
+test("dragging a tall space onto a folded middle heading never skips to the last space", () => {
+  const { view, ids, drag } = sortableAgents();
+  state.agents.push({ ...agent(4), space: "s2", space_name: "Third" });
+  view.folded.add("sp-s1");
+  drag("sp-s0", "sp-s1");
+  expect(ids().filter(id => id.startsWith("sp-"))).toEqual(["sp-s1", "sp-s0", "sp-s2"]);
+  drag("sp-s0", "sp-s1");
+  expect(ids().filter(id => id.startsWith("sp-"))).toEqual(["sp-s0", "sp-s1", "sp-s2"]);
+});
+
+test("scrolling at a fixed pointer updates the gap at both limits and the scrollbar rejects drops", () => {
+  const { draw, send, settle, clock } = sortableAgents();
+  send("sp-s0", "on_mouse_down");
+  const viewport = { x: 0, y: 100, width: 230, height: 148 };
+  arg(byId(draw(), "ag-viewport"), "on_mouse_move")({ bounds: viewport }, clock);
+  send("sp-s0", "on_mouse_move", 22);
+  const wheel = (top: number, delta: number) => arg(byId(draw(), "ag-rows"), "on_scroll_wheel")({
+    bounds: { ...viewport, y: top, height: 302 }, delta: { x: 0, y: delta },
+  }, clock);
+  wheel(100, -500);
+  expect(arg(byId(draw(), "agent-drag-1"), "top")).toBe(114);
+  wheel(-54, 500);
+  expect(arg(byId(draw(), "agent-drag-1"), "top")).toBe(10);
+  send("sp-s1", "on_mouse_move");
+  send("sp-s1", "on_mouse_up", 12, 225);
+  settle();
+  expect(shared["agents.order"]).toBeUndefined();
+});
+
+test("the first filtered drag in a later space leaves earlier spaces in place", () => {
+  const { drag, ids, draw } = sortableAgents();
+  state.spaces[0].active = false;
+  state.spaces[1].active = true;
+  shared["agents.scope"] = "space";
+  expect(arg(byId(draw(), "sp-s1"), "on_mouse_down")).toBeUndefined();
+  drag("ag-a3", "ag-a2");
+  expect(ids()).toEqual(["sp-s1", "ag-a3", "ag-a2"]);
+  shared["agents.scope"] = "all";
+  expect(ids()[0]).toBe("sp-s0");
+  expect(navigation).toEqual(["a0", "a1", "a3", "a2"]);
+});
+
+test("invalid drops, short presses and leaving the list never switch sort or move agents", () => {
+  const { drag, ids, draw, send, clock, settle } = sortableAgents();
+  const before = ids();
+  drag("ag-a0", "ag-a2");
+  drag("ag-a2", "sp-s0");
+  drag("ag-a1", "sub-child");
+  send("ag-a0", "on_mouse_down", 39);
+  send("ag-a1", "on_mouse_up", 1);
+  send("ag-a0", "on_mouse_down");
+  send("ag-a1", "on_mouse_move");
+  arg(byId(draw(), "ag-viewport"), "on_hover")(false, clock);
+  send("ag-a1", "on_mouse_up");
+  settle();
+  expect(ids()).toEqual(before);
+  expect(shared["agents.sort"]).toBe("grouped");
+  expect(shared["agents.order"]).toBeUndefined();
+  state.sidebar = 48;
+  expect(arg(byId(draw(), "ag-a1"), "on_mouse_down")).toBeUndefined();
+});
+
+test("a worker exiting during the drop cancels the pending reorder", () => {
+  const { draw, send, settle, ids } = sortableAgents();
+  send("ag-a0", "on_mouse_down");
+  send("sub-child", "on_mouse_move");
+  send("sub-child", "on_mouse_up");
+  expect(byId(draw(), "agent-drag-1")).toBeDefined();
+  state.terminals.pop();
+  expect(ids().slice(1, 4)).toEqual(["ag-a0", "ag-a1", "sub-child"]);
+  settle();
+  expect(shared["agents.order"]).toBeUndefined();
+});
+
+test("a priority change during a drag does not move the target under the pointer", () => {
+  const { ids, send, settle } = sortableAgents();
+  shared["agents.sort"] = "priority";
+  const before = ids();
+  send("ag-a0", "on_mouse_down");
+  state.agents[2].status = "blocked";
+  expect(ids()).toEqual(before);
+  send("ag-a1", "on_mouse_move");
+  send("ag-a1", "on_mouse_up");
+  settle();
+  expect(ids()[0]).toBe("sp-s0");
+  expect(navigation.slice(0, 2)).toEqual(["a0", "a1"]);
+});
+
+test("pins stay at the top and can only swap with pins from their own space", () => {
+  const { ids, drag, view, draw } = sortableAgents();
+  view.setPins(["a0", "a2", "a1"]);
+  expect(arg(byId(draw(), "pinned"), "on_mouse_down")).toBeUndefined();
+  drag("ag-a0", "ag-a2");
+  expect(arg(byId(draw(), "ag-a2"), "on_mouse_down")).toBeUndefined();
+  expect(view.pins).toEqual(["a0", "a2", "a1"]);
+  drag("ag-a0", "ag-a1");
+  expect(view.pins).toEqual(["a1", "a2", "a0"]);
+  expect(ids().slice(0, 2)).toEqual(["pinned", "ag-a1"]);
 });

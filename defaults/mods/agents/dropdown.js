@@ -2,7 +2,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { look, MONO } from "./look.js";
 
-// From here the context is nearly full: the bar turns amber, as the row's ring and percent do.
+// From here the context is nearly full: the bar turns amber, just like the sidebar percentage.
 const HIGH = 80;
 
 function count(n) {

@@ -94,7 +94,9 @@ the exit code and last output lines.
 A terminal started with hc opts into the window with `kavex.space=<id>`. Add `kavex.group=<name>` to land its tab in that tab group, made if it's new.
 `kavex.tab=<id>` chooses its tab; without it, Kavex creates a tab in that space.
 Use unlabeled `hc run` for a background worker. Live sub-agents appear under
-their parent in the Agents sidebar. A worker with a pane that reports status
+their parent in the Agents sidebar. The branch button beside the title shows the
+total number of nested workers. Click it or press Enter or Space when focused
+to fold or expand the list. A worker with a pane that reports status
 gets its own row. Use app commands when the user wants a new tab or split.
 
 ## Session recovery
@@ -242,9 +244,21 @@ Use the back button to return to the list. **History** groups saved readings by
 date. **Accounts** shows provider status and access controls. Use **More actions**
 for Add machine and Customize.
 
+The Agents list shows the provider logo beside the conversation title. Until a title is
+available, the row reads "Untitled conversation". A manual tab name takes priority.
+Automatic titles leave tab names unchanged. Hover to read the full title or pin the agent.
+The lower line shows the context percentage when available. Each agent and nested worker
+shows the time since its last observed status change. Click the status icon or elapsed time
+to show the status word. "Needs you" and "Failed" are always spelled out. If the time
+doesn't fit, hover the icon or title to see it.
+
 Claude Code, Codex, Pi and Antigravity CLI (`agy`) can show session context and API cost in the
-Agents list. Open **Sort agents** to choose **Priority**, **Grouped by space**, or toggle **This space only**.
-Click an agent's logo for its numbers. Antigravity's title bridge needs Node.js 18+ or
+Agents list. Open **Sort agents** to choose **Priority**, **Grouped by space** or **Manual**,
+or toggle **This space only**. Drag an agent by its title within its space, or drag the space
+heading to move the whole group. Nested workers follow their parent. Rows slide apart to show
+the destination. Release an agent over another space to cancel. Reordering selects Manual and
+saves the order for this list and agent navigation. Terminal tabs keep their own order.
+Click an agent's logo or context percentage for its numbers. Antigravity's title bridge needs Node.js 18+ or
 Bun on that machine; when setup can't finish, its dropdown says why. Enable titles with `/title on` and restart
 agy after Kavex sets it up. Its current-token and cached-token figures stay unknown when the CLI
 does not document them. The installed guide describes the files and settings the bridge writes.

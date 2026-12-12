@@ -62,7 +62,7 @@ export const pi = {
     return true;
   },
 
-  filter: ['"cacheRead":', '"type":"compaction"', '"type":"model_change"'].join("\n"),
+  filter: ['"cacheRead":', '"type":"compaction"', '"type":"model_change"', '"type":"session_info"'].join("\n"),
 
   reports: true,
 
@@ -83,6 +83,7 @@ export const pi = {
     if (!line.id || facts.seen.has(line.id)) return;
     facts.seen.add(line.id);
     const { type, usage, message } = line;
+    if (type === "session_info") facts.title = line.name;
     if (type === "model_change") facts.model = line.modelId ?? facts.model;
     if (type === "compaction") facts.used = null;
     if (type === "compaction" || type === "branch_summary" || type === "usage") count(facts, usage);

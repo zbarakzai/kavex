@@ -158,6 +158,7 @@ mock.module("herdr", () => ({
   window: () => (state.noWindow ? null : { platform: state.platform }),
   machines: () => [{ name: null, layout: "ready" }, ...Object.entries(state.away).map(([name, m]: any) => ({ name, layout: m.offline ? "unavailable" : "ready" }))],
   layout: () => state.layout,
+  settings: () => ({ zoom: 1 }),
   home: () => state.home ?? home,
   readTextFile: async (path: string, options?: { on?: string | null }) => {
     const on = options?.on ?? null;
@@ -314,6 +315,9 @@ test("the Agents menu can change a saved space filter and sort independently", a
   clicks(scope());
   expect(state.shared["agents.scope"]).toBe("space");
   expect(state.shared["agents.sort"]).toBe("grouped");
+  clicks(byId(menu(), "sort-manual")!);
+  expect(state.shared["agents.sort"]).toBe("manual");
+  expect(state.shared["agents.scope"]).toBe("space");
 });
 
 test("a Claude row shows how full its session is", async () => {
@@ -400,7 +404,7 @@ test("two agents in one folder never show each other's numbers", async () => {
   expect(rowPercents(draw, "t2")).toEqual(["30%"]);
 });
 
-test("the logo opens the dropdown, without focusing the agent or folding its sub-agents", async () => {
+test("the logo and percentage open the same dropdown without focusing or folding the agent", async () => {
   const parent = running("t1", 101), kid = running("t1b", 102, CLAUDE, { parent: "t1" });
   state.terminals = [parent, kid];
   state.agents = [listed(parent)];
@@ -414,6 +418,11 @@ test("the logo opens the dropdown, without focusing the agent or folding its sub
   expect(view.folded.has("t1")).toBe(false);
   expect(state.opened).toHaveLength(1);
   expect(state.opened[0]).toMatchObject({ mod: "agents", kind: "popup", props: { session: "t1" } });
+  clicks(byId(draw(), "context-t1")!);
+  expect(state.stopped).toBe(2);
+  expect(state.opened[1]).toEqual(state.opened[0]);
+  expect(state.ran).toEqual([]);
+  expect(view.folded.has("t1")).toBe(false);
 
   clicks(byId(draw(), "fold-t1")!);
   expect(view.folded.has("t1")).toBe(true);
@@ -462,6 +471,10 @@ test("a sub-agent's row shows its own percent, and its logo opens its own dropdo
   expect(state.stopped).toBe(1);
   expect(state.ran).toEqual([]);
   expect(state.opened.at(-1).props.session).toBe("t1b");
+  clicks(byId(draw(), "context-t1b")!);
+  expect(state.stopped).toBe(2);
+  expect(state.ran).toEqual([]);
+  expect(state.opened.at(-1).props.session).toBe("t1b");
   expect(words((await dropdown()).draw())).toContain("250k / 1M");
 });
 
@@ -494,7 +507,8 @@ test("keeping a sub-agent moves its row and its workers out of the parent's tree
   expect(parked.filter((id) => id === "sub-t3")).toHaveLength(1);
 });
 
-const realReads = () => state.execs.filter(([cmd, , script]: string[]) => cmd === "sh" && script.includes("dd if=")).length;
+// Count session and helper reads separately from the optional thread-name index.
+const realReads = () => state.execs.filter(([cmd, , script, , file]: string[]) => cmd === "sh" && script.includes("dd if=") && !file.endsWith("session_index.jsonl")).length;
 const changed = (path: string) => { for (const wake of state.watchers.splice(0)) wake([path]); };
 const changes = async (id: string, lines: string[]) => {
   writes(id, lines);
@@ -764,24 +778,36 @@ test("a new Claude in the same terminal starts over", async () => {
   expect(rowPercents(draw, "t1")).toEqual(["4%"]);
 });
 
-test("the percent sits between the name and the time, and stays when hovering swaps the time for the pin", async () => {
-  const { view, draw } = await one([said({ id: "m1", read: 100000 })]);
+test("Claude names arrive before usage and a custom name survives later automatic titles", async () => {
+  const title = (aiTitle: string, more = {}) => JSON.stringify({ type: "ai-title", sessionId: "one", aiTitle, ...more });
+  const { draw } = await one([title("Follow the cursor"), title("Other thread", { sessionId: "two" }), title("Helper", { isSidechain: true })]);
+  const name = () => words(byId(draw(), "title-t1")!);
+  expect(name()).toEqual(["Follow the cursor"]);
+  await changes("one", [JSON.stringify({ type: "custom-title", customTitle: "Cursor fixes" }), title("Auto")]);
+  expect(name()).toEqual(["Cursor fixes"]);
+  state.terminals = [running("t1", 202)];
+  expect(name()).toEqual(["Untitled conversation"]);
+});
+
+test("only the percent and time sit beneath the title when hovering to pin", async () => {
+  const { view, draw } = await one([JSON.stringify({ type: "ai-title", aiTitle: "Inspect sessions" }), said({ id: "m1", read: 100000 })]);
   view.changed.t1 = { s: "idle", at: Date.now() - 300000 };
-  expect(shows(draw, "t1").slice(0, 4)).toEqual(["Claude Code", "1", "10%", "5m"]);
   const row = byId(draw(), "ag-t1")!;
+  expect(words(byId(row, "title-t1")!)).toEqual(["Inspect sessions"]);
+  expect(words(byId(row, "meta-t1")!)).toEqual(["10%", "5m"]);
   const percent = all(row).find((e) => e.kids.includes("10%"))!;
-  const time = all(row).find((e) => e.kids.includes("5m"))!;
-  // Both muted: the percent in mono at 11 px, the time at 12.
+  const time = byId(row, "status-t1")!;
+  // Matching secondary text, with tabular percentages.
   expect(arg(percent, "font_family")).toBeDefined();
   expect(arg(time, "font_family")).toBeUndefined();
-  expect([arg(percent, "text_size"), arg(percent, "text_color")]).toEqual([11, arg(time, "text_color")]);
-  expect(arg(time, "text_size")).toBe(12);
+  expect([arg(percent, "text_size"), arg(percent, "text_color")]).toEqual([10.5, arg(time, "text_color")]);
+  expect(arg(time, "text_size")).toBe(11);
 
   row.calls.find(([k]) => k === "on_hover")![1][0](true, cx);
   const hovered = byId(draw(), "ag-t1")!;
   expect(byId(hovered, "pin-t1")).toBeDefined();
   expect(words(hovered)).toContain("10%");
-  expect(words(hovered)).not.toContain("5m");
+  expect(words(hovered)).toContain("5m");
 });
 
 test("from 80% the percent turns the theme's needs-you amber", async () => {
@@ -795,7 +821,7 @@ test("from 80% the percent turns the theme's needs-you amber", async () => {
 test("the name shortens before the percent goes", async () => {
   const { draw } = await one([said({ id: "m1", read: 100000 })]);
   const row = byId(draw(), "ag-t1")!;
-  const name = all(row).find((e) => e.kids.includes("Claude Code"))!;
+  const name = byId(row, "title-t1")!;
   const percent = all(row).find((e) => e.kids.includes("10%"))!;
   expect(name.calls.some(([k]) => k === "truncate")).toBe(true);
   expect(percent.calls.some(([k]) => k === "flex_none")).toBe(true);
@@ -1319,6 +1345,26 @@ const codexRow = async (id: string, lines: string[], address = "t1") => {
   return list;
 };
 
+test("Codex picks up a late title and renames by thread ID without showing another session's title", async () => {
+  const { draw } = await codexRow(uuid(1), [metaOf(uuid(1))]);
+  const name = () => words(byId(draw(), "title-t1")!);
+  const index = join(home, ".codex", "session_index.jsonl");
+  const title = (n: number, thread_name: string) => appendFileSync(index, JSON.stringify({ id: uuid(n), thread_name }) + "\n");
+  expect(name()).toEqual(["Untitled conversation"]);
+  title(1, "Read the logs");
+  title(2, "Other thread");
+  await ticks();
+  expect(name()).toEqual(["Read the logs"]);
+  title(1, "Trace the crash");
+  await ticks();
+  expect(name()).toEqual(["Trace the crash"]);
+  codexWrites(uuid(2), [metaOf(uuid(2))]);
+  state.terminals[0].labels = labelled(uuid(2));
+  expect(name()).toEqual(["Untitled conversation"]);
+  await ticks();
+  expect(name()).toEqual(["Other thread"]);
+});
+
 test("a Codex row shows its session from the terminal's label, with Codex's own sum", async () => {
   // Codex leaves a 12,000 token base out of both sides: 61,600 of 246,400 is 25% used.
   const { draw } = await codexRow(uuid(1), [metaOf(uuid(1)), turn(), spent(uuid(1), { input: 73600 })]);
@@ -1405,7 +1451,8 @@ test("the dash is in the time's small text and stays on hover", async () => {
   view.changed.t1 = { s: "idle", at: Date.now() - 300000 };
   const row = byId(draw(), "ag-t1")!;
   const dash = all(row).find((e) => e.kids.includes("–"))!;
-  const time = all(row).find((e) => e.kids.includes("5m"))!;
+  const time = byId(row, "status-t1")!;
+  expect(words(time)).toContain("5m");
   expect([arg(dash, "font_family"), arg(dash, "text_size"), arg(dash, "text_color")]).toEqual([arg(time, "font_family"), arg(time, "text_size"), arg(time, "text_color")]);
   row.calls.find(([k]) => k === "on_hover")![1][0](true, cx);
   expect(words(byId(draw(), "ag-t1")!)).toContain("–");
@@ -2291,6 +2338,14 @@ const piChanges = async (id: string, lines: string[]) => {
   changed(piFile(id));
   await ticks();
 };
+
+test("Pi updates the row when the user names the session", async () => {
+  const id = piId(1);
+  const { draw } = await piRow(id, [piStart(id), entry("session_info", { name: "First name" })]);
+  expect(shows(draw, "t1")).toContain("First name");
+  await piChanges(id, [entry("session_info", { name: "Renamed" })]);
+  expect(words(byId(draw(), "title-t1")!)).toEqual(["Renamed"]);
+});
 
 test("a Pi row shows its session from the terminal's labels", async () => {
   const { draw } = await piRow(piId(1), [piStart(piId(1)), piAsks(), piSaid({ input: 10, read: 49000, output: 990 })]);

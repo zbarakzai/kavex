@@ -6,9 +6,11 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, focused, spaces, machines, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, layout } from "herdr";
-import { look, duration, sectionLabel, agentLogo, agentRing, spinner, statusPill, iconButton, menuItem, menuCaption, menuSeparator, kx, MONO } from "./look.js";
+import { look, soft, duration, sectionLabel, agentLogo, agentRing, spinner, iconButton, menuItem, menuCaption, menuSeparator, kx, MONO } from "./look.js";
 import { tooltip, railTooltip } from "./tooltip.js";
-import { fitRow } from "./fit.js";
+import { DETAIL_GAP, STATUS_GAP, STATUS_SIZE, fitRow } from "./fit.js";
+import { AgentDrag, manualOrder, ROW, ROW_GAP, HEADING, GROUP_GAP, SETTLE_MS, BAR } from "./order.js";
+import { conversationTitle } from "./titles.js";
 import { dropdown } from "./dropdown.js";
 import { EMPTY_ART_MIN_HEIGHT, emptyState } from "./empty.js";
 import { Sessions, hasSession } from "./sessions.js";
@@ -27,12 +29,8 @@ function find(node, id) {
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
 const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 
-// The scrollbar's lane (gpui-kit's 16 px track) at the list's right edge. The rows always stop
-// short of it, so the bar never covers their percent, time and status; the narrow rail keeps the whole width.
-const BAR = 16;
-
 const RANK = { failed: 4, blocked: 4, done: 3, working: 2, idle: 1 };
-// "Needs you" and "Failed" are always spelled out; any other state is a dot until it's clicked.
+// "Needs you" and "Failed" are always spelled out; the other icons expand on click.
 const LOUD = new Set(["blocked", "failed"]);
 // The rail's agent: a 26 px coin in a 32 px slot, whose ring (the orbit) clears the coin by 2 px.
 const RAIL_SLOT = 32, RAIL_COIN = 26, RAIL_GLYPH = 16;
@@ -40,12 +38,25 @@ const RAIL_ICONS = "mods/workspace-chrome/icons";
 const RAIL_TRACK = `${RAIL_ICONS}/ring/track.svg`, RAIL_TERMINAL = `${RAIL_ICONS}/terminal.svg`;
 // From here a context is nearly full: its percent turns amber.
 const HIGH = 80;
-// How a clicked status dot opens into its word, and closes again.
-const SAY = { duration: 180, easing: "ease-out" };
-// The sub-agent rail: 17 px in under the parent's logo, each level below one logo further, and
-// the rows 12 px past it.
-const RAIL = 17, LEVEL = 26, HANG = 12;
+const agentIcon = name => `mods/agents/icons/${name}.svg`;
+// Center child rails under the 24 px logo. A child starts 10 px past its rail.
+const RAIL = 17, LEVEL = 24, HANG = 10;
 const ICON = (name) => `mods/workspace-chrome/icons/${name}.svg`;
+
+// Keep the row's own click (focus or peek) separate from the controls inside it.
+const stopPress = (_e, cx) => cx.stop_propagation();
+function rowButton(el, label, activate) {
+  const press = (_event, cx) => {
+    cx.stop_propagation();
+    activate(cx);
+  };
+  return el.role("button").tab_index(0).cursor_pointer().accessibility_label(label)
+    .on_mouse_down("left", stopPress)
+    .on_click(press)
+    .on_key_down((event, cx) => {
+      if (event.key === "enter" || event.key === "space") press(event, cx);
+    });
+}
 
 // agents() folds a program's own "error" into blocked; terminals() still has the word.
 const failed = (a, words) => (words.get(a.address) === "error" ? "failed" : a.status);
@@ -57,16 +68,13 @@ const kidStatus = (k) => {
 const SORTS = [
   { id: "priority", label: "Priority", icon: "heroicons/clock" },
   { id: "grouped", label: "Grouped by space", icon: "heroicons/square-3-stack-3d" },
+  { id: "manual", label: "Manual", icon: "heroicons/bars-3" },
 ];
 const sortOf = () => SORTS.find((s) => s.id === shared("agents.sort")) ?? SORTS[0];
 // Padding, caption, sort rows, separator, and the space filter.
 const SORT_HEIGHT = 2 * 6 + 26 + SORTS.length * 30 + 11 + 30;
 const SCOPE = "agents.scope";
 const scopedOf = () => shared(SCOPE) === "space";
-
-// A status word's width at 12 px medium, so its pill can slide open to it.
-const LETTER = { narrow: 3.6, wide: 10, other: 6.7 };
-const wordWidth = (word) => Math.ceil([...word].reduce((w, c) => w + (/[iljtfrI]/.test(c) ? LETTER.narrow : /[mwMW]/.test(c) ? LETTER.wide : LETTER.other), 0)) + 2;
 
 export default class Agents extends View {
   init(_props, cx) {
@@ -77,7 +85,8 @@ export default class Agents extends View {
     if (props()?.sortMenu) return;
     if (props()?.session) return this.initDropdown(cx);
     this.folded = new Set();
-    this.said = new Set(); // agents whose status dot is open to its word
+    this.drags = 0;
+    this.said = new Set(); // agents whose status icon is open to its word
     this.showEmptyArt = false;
     // Each agent's last state and when it changed (ms), kept across restarts.
     this.changed = JSON.parse(localStorage.getItem("changed") ?? "{}");
@@ -107,14 +116,22 @@ export default class Agents extends View {
     return dropdown(t, shown.state === "none" || rowKnows ? first : shown);
   }
 
-  // The context in mono, muted, amber from 80%. An agent yet to report has a dash, in the time's text.
-  percent(k, context) {
-    if (typeof context !== "number") return this.time(k, context);
-    return div().flex_none().font_family(MONO).text_size(11).text_color(context >= HIGH ? k.status.blocked.fg : k.muted).child(`${context}%`);
+  openSession(session) {
+    openOverlay({ mod: "agents", kind: "popup", width: 300, height: 200, props: { session, first: this.sessions.shown(session) } });
   }
 
-  time(k, text) {
-    return div().flex_none().text_size(12).text_color(k.muted).child(text);
+  percent(k, id, context) {
+    const measured = typeof context === "number", high = measured && context >= HIGH;
+    const text = measured ? `${context}%` : context;
+    const label = measured ? `${text} of context used` : "Waiting for session usage";
+    const value = h_flex().id(`context-${id}`).h(16).flex_none().items_center()
+      .text_color(high ? k.status.blocked.fg : k.text_secondary)
+      .text_size(measured ? 10.5 : 11).font_medium()
+      .when(measured, el => el.font_family(MONO))
+      .hover(el => el.text_color(k.foreground))
+      .focus(el => el.text_color(k.foreground))
+      .tooltip(label).child(text);
+    return rowButton(value, `Session details · ${label}`, () => this.openSession(id));
   }
 
   // The logo in its working ring, which spins while the agent works. `none` has nothing true to
@@ -123,100 +140,76 @@ export default class Agents extends View {
   logo(a, k, working, sub = false) {
     const glyph = sub && !a.program?.icon
       ? h_flex().size(18).flex_none().items_center().justify_center().rounded(9).bg(k.pill).text_size(11).text_color(k.text_secondary).child("›")
-      : agentLogo(a.program, 18, k);
+      : agentLogo(a.program, sub ? 15 : 17, k);
     return div()
       .id(`logo-${a.address}`)
       .flex_none()
-      .when(hasSession(a) && this.sessions.shown(a.address).state !== "none", (el) => el.cursor_pointer().on_click((_e, cx) => {
+      .when(hasSession(a) && this.sessions.shown(a.address).state !== "none", (el) => el.cursor_pointer().on_mouse_down("left", stopPress).on_click((_e, cx) => {
         cx.stop_propagation();
-        openOverlay({ mod: "agents", kind: "popup", width: 300, height: 200, props: { session: a.address, first: this.sessions.shown(a.address) } });
+        this.openSession(a.address);
       }))
-      .child(agentRing(k, glyph, { working, size: 26 }));
+      .child(agentRing(k, glyph, { working, size: 24 }));
   }
 
-  // Needs you and Failed are spelled out. Any other state is a dot; a click opens it into its word
-  // ("Idle", "Working") and a second one closes it.
-  status(k, id, status) {
-    if (LOUD.has(status)) return statusPill(k, status);
-    const s = k.status[status] ?? k.status.idle, open = this.said.has(id);
-    return h_flex()
-      .id(`status-${id}`)
-      .h(20)
-      .pl(open ? 6 : 4)
-      .pr(open ? 8 : 4)
-      .flex_none()
-      .items_center()
-      .rounded(10)
-      .cursor_pointer()
-      .when(open, (el) => el.bg(k.pill))
-      .accessibility_label(`Status: ${s.word}`)
-      .on_click((_e, cx) => {
-        cx.stop_propagation();
-        open ? this.said.delete(id) : this.said.add(id);
-        cx.notify();
-      })
-      .child(div().size(6).flex_none().rounded(3).bg(s.dot))
-      .child(h_flex().id(`status-${id}-word`).h_full().flex_none().items_center().overflow_hidden()
-        .w(open ? wordWidth(s.word) + 6 : 0).opacity(open ? 1 : 0).transition("width", SAY).transition("opacity", SAY)
-        .child(div().ml(6).flex_none().whitespace_nowrap().text_size(12).font_medium().text_color(k.text_secondary).child(s.word)));
+  // Keep the time close to a lone icon and give a visible status word some breathing room.
+  status(k, id, status, time, fit) {
+    const s = k.status[status] ?? k.status.idle;
+    const loud = LOUD.has(status), open = loud || this.said.has(id);
+    const color = status === "working" ? k.accent : s.fg;
+    const icon = Object.hasOwn(RANK, status) ? status : "idle";
+    const label = time ? `${s.word} · ${time}` : s.word;
+    const line = h_flex().id(`status-${id}`).h(16).gap(STATUS_GAP).flex_none().items_center()
+      .text_size(11).font_medium().text_color(k.text_secondary)
+      .child(svg(agentIcon(icon)).size(STATUS_SIZE).flex_none().text_color(color))
+      .when(open, el => el.child(div().id(`status-${id}-word`).flex_none()
+        .text_color(loud || status === "done" ? color : k.text_secondary).child(s.word)))
+      .when(fit.time, el => el.child(div().flex_none().when(open, t => t.ml(DETAIL_GAP - STATUS_GAP)).child(time)))
+      .when(!fit.time || !open, el => el.tooltip(fit.time ? s.word : label));
+    if (loud) return line.accessibility_label(label);
+    line.hover(el => el.text_color(k.foreground)).focus(el => el.text_color(k.foreground));
+    return rowButton(line, label, cx => {
+      open ? this.said.delete(id) : this.said.add(id);
+      cx.notify();
+    });
   }
 
-  // On a hovered row, in place of the time and the status.
   pin(a, k) {
     const pinned = this.pins.includes(a.address);
-    return h_flex()
-      .id(`pin-${a.address}`)
-      .h(20)
-      .px(8)
-      .gap(4)
-      .flex_none()
-      .items_center()
-      .rounded(10)
-      .bg(k.pill)
-      .text_size(11)
-      .text_color(k.text_secondary)
-      .cursor_pointer()
-      .hover((s) => s.text_color(k.foreground))
-      .accessibility_label(pinned ? "Unpin" : "Pin to the top")
-      .on_click((_e, cx) => {
+    return iconButton(k, `pin-${a.address}`, pinned ? agentIcon("unpin") : kx("pin"), {
+      size: 20, tooltip: pinned ? "Unpin" : "Pin to the top",
+      onClick: (_e, cx) => {
         cx.stop_propagation();
         this.setPins(pinned ? this.pins.filter((p) => p !== a.address) : [...this.pins, a.address]);
         // The row moves away from under the pointer, and no hover-out comes.
         this.hovered = null;
         cx.notify();
-      })
-      .child(svg(ICON(pinned ? "unpin" : "pin")).size(16).flex_none())
-      .child(pinned ? "Unpin" : "Pin");
+      },
+    }).on_mouse_down("left", stopPress);
   }
 
-  // How many sub-agents, opening and closing their list. Closed, it takes the color of one that
-  // needs you or failed.
+  // The little branch repeats the rails below. A folded branch carries its hidden alert.
   count(a, subs, k) {
     const open = !this.folded.has(a.address);
-    const loud = subs.map((s) => kidStatus(s.t)).find((s) => LOUD.has(s));
-    return h_flex()
+    const alert = !open && subs.find(({ t }) => LOUD.has(kidStatus(t)));
+    const status = alert && k.status[kidStatus(alert.t)];
+    const color = status ? status.fg : k.accent;
+    const action = `${open ? "Collapse" : "Expand"} ${subs.length} sub-agent${subs.length === 1 ? "" : "s"}`;
+    const label = status ? `${action} · ${status.word}` : action;
+    const button = h_flex()
       .id(`fold-${a.address}`)
-      .h(18)
-      .ml(-2)
-      .pl(6)
-      .pr(4)
-      .gap(2)
-      .flex_none()
-      .items_center()
-      .rounded(9)
-      .bg(k.card)
-      .text_size(11)
-      .text_color(!open && loud ? k.status[loud].fg : k.text_secondary)
-      .cursor_pointer()
-      .hover((s) => s.text_color(k.foreground))
-      .accessibility_label(`${subs.length} sub-agents`)
-      .on_click((_e, cx) => {
-        cx.stop_propagation();
-        open ? this.folded.add(a.address) : this.folded.delete(a.address);
-        cx.notify();
-      })
-      .child(String(subs.length))
-      .child(svg(ICON(`chevron-${open ? "down" : "right"}`)).size(12).flex_none());
+      .h(18).px(3).gap(2).flex_none().items_center().rounded(6)
+      .bg(soft(color, "1c")).border_1().border_color(k.clear)
+      .text_color(status ? color : k.text_secondary)
+      .tooltip(label)
+      .hover(el => el.bg(soft(color, "30")).text_color(status ? color : k.foreground))
+      .focus(el => el.border_color(color))
+      .child(svg(agentIcon("sub-agents")).size(14).flex_none().text_color(color))
+      .child(div().flex_none().font_family(MONO).font_semibold().text_size(10.5).child(String(subs.length)))
+      .child(svg(ICON(`heroicons/chevron-${open ? "down" : "right"}`)).size(11).flex_none());
+    return rowButton(button, label, cx => {
+      open ? this.folded.add(a.address) : this.folded.delete(a.address);
+      cx.notify();
+    });
   }
 
   // Stamps agents whose state changed. Done and idle count as one: looking at a
@@ -224,7 +217,7 @@ export default class Agents extends View {
   track(list, now) {
     let dirty = false;
     for (const a of list) {
-      const s = a.status === "done" ? "idle" : a.status;
+      const s = a.status === "done" ? "idle" : (a.status ?? "idle");
       if (this.changed[a.address]?.s === s) continue;
       this.changed[a.address] = { s, at: now };
       dirty = true;
@@ -345,105 +338,109 @@ export default class Agents extends View {
     const loud = g.members.some((a) => LOUD.has(a.status));
     return h_flex()
       .id(g.id)
-      .h(24)
+      .h(HEADING)
       .px(9)
       .gap(6)
       .flex_none()
       .items_center()
       .rounded(8)
-      .when(!first, (el) => el.mt(7))
+      .when(!first, (el) => el.mt(GROUP_GAP))
       .text_size(12)
       .text_color(k.muted)
       .cursor_pointer()
       .hover((s) => s.text_color(k.foreground))
       .on_click((_e, cx) => {
+        if (this.drag?.moved) return;
         open ? this.folded.add(g.id) : this.folded.delete(g.id);
         cx.notify();
       })
+      .child(svg(ICON(`chevron-${open ? "down" : "right"}`)).size(12).flex_none())
       .child(div().min_w(0).truncate().child(g.label))
       .child(div().flex_1())
-      .when(!open, (el) => el.child(div().flex_none().text_color(loud ? k.status.blocked.fg : k.muted).child(String(g.members.length))));
+      .child(div().flex_none().text_size(11).text_color(!open && loud ? k.status.blocked.fg : k.muted).child(String(g.members.length)));
   }
 
-  // icon in its ring · name and number · sub-agent count · context % · time · status.
-  row(a, subs, k, now, words) {
-    // An agent on another machine (`vps/t7`) says which.
-    const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
-    const status = failed(a, words), context = this.sessions.contextOf(a.address);
-    const hovered = this.hovered === a.address, when = this.since(a), loud = LOUD.has(status);
-    const name = a.program?.name || a.tab_name || "Agent", word = (k.status[status] ?? k.status.idle).word;
+  // The provider logo identifies the agent. Keep the details together under its title.
+  details(a, k, { title, status, selected, now, indent = 0, subs = [] }) {
+    const when = this.since(a);
+    const time = !when ? null : now - when < 60000 ? "now" : duration(now - when);
+    const sub = indent > 0, loud = LOUD.has(status);
+    const machine = !sub && a.address.includes("/") ? a.address.split("/")[0] : null;
+    const context = this.sessions.contextOf(a.address);
+    const word = (k.status[status] ?? k.status.idle).word;
     const fit = fitRow(this.rowWidth(), {
-      name, number: a.tab_index, machine, kids: subs.length,
-      percent: context === null ? null : typeof context === "number" ? `${context}%` : context,
-      time: when ? duration(now - when) : null, loud: loud ? word : null, open: !loud && this.said.has(a.address) ? word : null,
-      hovered, pin: this.pins.includes(a.address) ? "Unpin" : "Pin",
+      indent, machine, context, time, word: loud || this.said.has(a.address) ? word : null,
     });
-    const strong = a.focused || status === "working" || loud;
+    const primary = title || "Untitled conversation";
+    const label = [primary, a.program?.name, machine, word, fit.time ? null : time].filter(Boolean).join(" · ");
+    return v_flex().id(`details-${a.address}`).flex_1().min_w(0).gap(1).accessibility_label(label)
+      .child(h_flex().h(17).min_w(0).gap(4).items_center()
+        .child(div().id(`title-${a.address}`).flex_1().min_w(0).truncate().tooltip(label).text_size(sub ? 12.5 : 13)
+          .text_color(sub && !selected && !loud && status !== "working" ? k.text_secondary : k.foreground)
+          .when(selected, el => el.font_semibold()).child(primary))
+        // Pin appears inside the fold control so the latter never moves under the pointer.
+        .when(!sub && !this.drag?.moved && this.hovered === a.address, el => el.child(this.pin(a, k)))
+        .when(subs.length > 0, el => el.child(this.count(a, subs, k))))
+      .child(h_flex().id(`meta-${a.address}`).h(16).min_w(0).gap(DETAIL_GAP).items_center().text_color(k.muted).text_size(11)
+        .when(fit.percent, el => el.child(this.percent(k, a.address, context)))
+        .child(this.status(k, a.address, status, time, fit))
+        .when(Boolean(machine), el => el.child(h_flex().min_w(0).gap(2).items_center()
+          .child(svg(kx("server")).size(13).flex_none()).child(div().min_w(0).truncate().child(machine)))));
+  }
+
+  row(a, subs, k, now, words, title) {
+    const status = failed(a, words);
     return h_flex()
       .id(`ag-${a.address}`)
-      .h(30)
+      .h(ROW)
       .pl(5)
-      .pr(6)
-      .gap(8)
+      .pr(8)
+      .gap(6)
       .flex_none()
       .items_center()
       .rounded(9)
       .overflow_hidden()
       .when(a.focused, (el) => el.bg(k.selected))
-      .when(!a.focused, (el) => el.hover((s) => s.bg(k.hover)))
+      .when(!a.focused && !this.drag?.moved, (el) => el.hover((s) => s.bg(k.hover)))
       .cursor_pointer()
       .on_hover((on, cx) => {
+        if (this.drag?.moved) return;
         if (on) this.hovered = a.address;
         else if (this.hovered === a.address) this.hovered = null;
         cx.notify();
       })
-      .on_click(() => run("pane.focus", { pane: a.pane }))
+      .on_click(() => { if (!this.drag?.moved) run("pane.focus", { pane: a.pane }); })
       .child(this.logo(a, k, status === "working"))
-      // The name gives way last, after the percent and the time; its number never covers what follows.
-      .child(h_flex().flex_1().min_w(0).gap(8).items_center()
-        .child(h_flex().min_w(0).gap(4).items_center()
-          .child(div().min_w(0).truncate().text_color(strong ? k.foreground : k.text_secondary).child(name))
-          .child(div().flex_none().text_color(k.muted).child(String(a.tab_index)))
-          .when(Boolean(machine), (el) => el.child(div().min_w(0).truncate().text_size(11).text_color(k.muted).child(machine))))
-        .when(subs.length > 0, (el) => el.child(this.count(a, subs, k))))
-      .when(fit.percent, (el) => el.child(this.percent(k, context)))
-      .when(hovered, (el) => el.child(this.pin(a, k)))
-      .when(!hovered && fit.time, (el) => el.child(this.time(k, duration(now - when))))
-      .when(!hovered, (el) => el.child(this.status(k, a.address, status)));
+      .child(this.details(a, k, { title, status, selected: a.focused, subs, now }));
   }
 
-  // A sub-agent: the row without a number or time, hanging off its parent's rail by an 11 px tick.
-  subRow(s, k, shown) {
-    const t = s.t, status = kidStatus(t), on = t.address === shown, loud = LOUD.has(status);
+  // A sub-agent hangs off its parent's rail.
+  subRow(s, k, shown, now) {
+    const t = s.t, status = kidStatus(t), on = t.address === shown;
     const x = RAIL + (s.lines.length - 1) * LEVEL, top = s.first ? -4 : -1;
-    const context = this.sessions.contextOf(t.address), word = (k.status[status] ?? k.status.idle).word;
-    const name = t.name || t.template || t.program?.name || t.address;
-    const fit = fitRow(this.rowWidth() - x - HANG, {
-      name, number: null, machine: null, kids: 0,
-      percent: context === null ? null : typeof context === "number" ? `${context}%` : context,
-      time: null, loud: loud ? word : null, open: !loud && this.said.has(t.address) ? word : null, hovered: false,
-    });
+    const title = conversationTitle(t, t, t.name, this.sessions.titleOf(t)) || t.template || t.address;
     // The rails of ancestors that carry on below, then its own: down to its tick if it's the last.
     const rails = s.lines.slice(0, -1).flatMap((l, i) => (l === "│" ? [div().absolute().left(RAIL + i * LEVEL).top(-1).bottom(0).w(1).bg(k.rail)] : []));
-    const own = div().absolute().left(x).top(top).w(1).bg(k.rail);
+    const last = s.lines.at(-1) === "└";
+    const own = div().absolute().left(x).top(top);
     return h_flex()
       .id(`sub-${t.address}`)
       .relative()
-      .h(30)
+      .h(ROW)
       .pl(x + HANG)
       .flex_none()
       .cursor_pointer()
       .on_click(() => this.peek(t.address))
       .children(rails)
-      .child(s.lines.at(-1) === "└" ? own.h(15 - top) : own.bottom(0))
-      .child(div().absolute().left(x).top(15).w(11).h(1).bg(k.rail))
-      .child(h_flex().flex_1().min_w(0).h_full().pl(2).pr(6).gap(8).items_center().rounded(9)
+      .child(last
+        ? own.h(ROW / 2 - top).w(HANG).border_l_1().border_b_1().rounded_bl(6).border_color(k.rail)
+        : own.w(1).bg(k.rail).bottom(0))
+      .when(!last, el => el.child(div().absolute().left(x).top(ROW / 2).w(HANG).h(1).bg(k.rail)))
+      .child(h_flex().flex_1().min_w(0).h_full().pl(2).pr(8).gap(6).items_center().rounded(8)
         .when(on, (el) => el.bg(k.selected))
-        .when(!on, (el) => el.hover((st) => st.bg(k.hover)))
+        .when(!on && !this.drag?.moved, (el) => el.hover((st) => st.bg(k.hover)))
         .child(this.logo(t, k, status === "working", true))
-        .child(div().flex_1().min_w(0).truncate().text_color(on || status === "working" || loud ? k.foreground : k.text_secondary).child(name))
-        .when(fit.percent, (el) => el.child(this.percent(k, context)))
-        .child(this.status(k, t.address, status)));
+        .child(this.details(t, k, { title, status, selected: on, now, indent: s.lines.length * LEVEL })));
   }
 
   // The rail's agent: a round coin with its logo, every one the same size. Around it, an orbit
@@ -451,7 +448,7 @@ export default class Agents extends View {
   // works. The shown one's coin steps a tone off the rail, as
   // the shown space's tile does, never the solid white or black. A dot at the corner when it needs
   // you or failed.
-  railAgent(a, k, words) {
+  railAgent(a, k, words, title) {
     const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
     const name = a.program?.name || a.tab_name || "Agent";
     const label = [...new Set([name, a.space_name, machine].filter(Boolean))].join(" · ");
@@ -465,13 +462,14 @@ export default class Agents extends View {
       .when(!on, (el) => el.hover((s) => s.bg(k.hover_strong)))
       .child(glyph);
     const button = h_flex().id(`ag-${a.address}`).size(RAIL_SLOT).flex_none().relative().items_center().justify_center().rounded(RAIL_SLOT / 2)
-      .accessibility_label(label).cursor_pointer()
+      .accessibility_label(title ? `${title} · ${label}` : label).cursor_pointer()
       .on_click(() => run("pane.focus", { pane: a.pane }))
       .when(on && !working, (el) => el.child(svg(RAIL_TRACK).size(RAIL_SLOT).absolute().top(0).left(0).text_color(k.text_faint)))
       .when(working, (el) => el.child(spinner(k, RAIL_SLOT).absolute().top(0).left(0)))
       .child(coin)
       .when(LOUD.has(status), (el) => el.child(div().absolute().right(0).bottom(0).size(10).rounded(5).border_2().border_color(k.canvas).bg(k.status[status].dot)));
-    return railTooltip(`agent-${a.address}`, label, button, k);
+    return title ? tooltip(`agent-${a.address}`, label, button, k, { anchor: "left_center", sub: title })
+      : railTooltip(`agent-${a.address}`, label, button, k);
   }
 
   header(k, sort, scoped) {
@@ -484,6 +482,58 @@ export default class Agents extends View {
     return h_flex().h(28).flex_none().gap(1).items_center()
       .child(div().flex_1().min_w(0).px(9).child(sectionLabel(k, "Agents")))
       .child(tooltip("ag-sort", `Sort agents: ${sort.label}`, sorting, k));
+  }
+
+  endDrag(cx, event, groups) {
+    const d = this.drag;
+    if (!d || d.landing) return;
+    if (event) d.follow(event, cx);
+    else d.over = null;
+    if (!d.moved) {
+      this.drag = null;
+      cx.notify();
+      return;
+    }
+    this.hovered = null;
+    d.landing = true;
+    cx.timer.after(SETTLE_MS, cx => {
+      if (this.drag !== d) return;
+      if (groups) d.drop(groups, this);
+      this.drag = null;
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  sortable(rows, groups, k) {
+    // A worker may start or exit mid-drag. Never animate or commit against stale positions.
+    if (this.drag && !this.drag.matches(rows)) this.drag = null;
+    const spaces = rows.filter(r => !r.agent && r.group.id !== "pinned").length;
+    for (const { el, group, agent, nested } of rows) {
+      if (this.drag?.moved && !this.drag.landing) {
+        if (this.drag.over) el.cursor_grabbing();
+        else el.cursor_not_allowed();
+        continue;
+      }
+      const movable = agent
+        ? !nested && group.members.some(a => a.space === agent.space && a.address !== agent.address)
+        : group.id !== "pinned" && spaces > 1;
+      if (movable) el.cursor_grab().on_mouse_down("left", (e, cx) => {
+        // During a spring two rows can share a hit area. Only pick up the top one.
+        cx.stop_propagation();
+        // A second press can arrive while the last drop is still settling.
+        // Pick up the visible order immediately. Its old timer will do nothing.
+        const last = this.drag;
+        let current = rows;
+        if (last?.landing) {
+          last.drop(groups, this);
+          current = last.preview().flatMap(b => rows.slice(b.first, b.first + b.count));
+        }
+        this.drag = new AgentDrag(group, agent, e, groups, current, ++this.drags);
+        cx.notify();
+      });
+    }
+    return this.drag ? this.drag.paint(rows, k) : rows.map(row => row.el);
   }
 
   render(cx) {
@@ -512,15 +562,29 @@ export default class Agents extends View {
     };
     const shown = focused()?.agent;
     const now = Date.now();
-    this.track(everyone, now);
+    // Track workers even while their parent is folded or outside the current filter.
+    this.track(everyone.flatMap(a => [a, ...treeOf(a.address).map(s => s.t)]), now);
     this.hold(everyone);
     this.prunePins(all);
-    const here = spaces().find((s) => s.active)?.id;
-    let list = scoped ? everyone.filter((a) => a.space === here) : everyone;
-    const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...treeOf(a.address).map((s) => RANK[kidStatus(s.t)] ?? 0))]));
-    const rankOf = (a) => urgency.get(a.address);
-    if (sort.id === "priority") list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
-    const groups = this.groups(list);
+    const projects = spaces(), here = projects.find((s) => s.active)?.id;
+    const named = new Map(projects.flatMap(s => (s.tabs ?? []).filter(tab => tab.named).map(tab => [tab.id, tab.name])));
+    const byAddress = new Map(all.map(t => [t.address, t]));
+    const titleOf = a => {
+      const term = byAddress.get(a.address);
+      return conversationTitle(a, term, named.get(a.tab), this.sessions.titleOf(term));
+    };
+    if (collapsed) this.drag = null;
+    let list = everyone;
+    if (sort.id === "priority" && !this.drag) {
+      const urgency = new Map(list.map((a) => [a.address, Math.max(this.rank(a), ...treeOf(a.address).map((s) => RANK[kidStatus(s.t)] ?? 0))]));
+      const rankOf = a => urgency.get(a.address);
+      list = [...list].sort((x, y) => rankOf(y) - rankOf(x) || this.since(y) - this.since(x) || y.seq - x.seq);
+    }
+    const allGroups = this.groups(list);
+    // Activity can change the priority order between a press and its release.
+    if (this.drag || sort.id === "manual") manualOrder(allGroups, this.drag?.order);
+    // Filter the display only. A drag in "This space only" must keep the other spaces in place.
+    const groups = scoped ? allGroups.map(g => ({ ...g, members: g.members.filter(a => a.space === here) })).filter(g => g.members.length) : allGroups;
     const order = groups.flatMap((g) => g.members);
     const orderAddrs = order.map((a) => a.address);
     const orderKey = orderAddrs.join("\0");
@@ -529,20 +593,55 @@ export default class Agents extends View {
       setAgentOrder(orderAddrs);
     }
 
-    const withKids = (a) => {
+    const withKids = (group, a) => {
       const subs = treeOf(a.address);
-      const r = this.row(a, subs, k, now, words);
-      return this.folded.has(a.address) ? [r] : [r, ...subs.map((s) => this.subRow(s, k, shown))];
+      const row = { group, agent: a, el: this.row(a, subs, k, now, words, titleOf(a)) };
+      return this.folded.has(a.address) ? [row] : [row, ...subs.map(s => ({ group, agent: a, nested: true, el: this.subRow(s, k, shown, now) }))];
     };
     const rows = collapsed
-      ? order.map((a) => this.railAgent(a, k, words))
-      : groups.flatMap((g, i) => [this.label(g, k, i === 0), ...(this.folded.has(g.id) ? [] : g.members.flatMap(withKids))]);
+      ? order.map((a) => this.railAgent(a, k, words, titleOf(a)))
+      : this.sortable(groups.flatMap((group, i) => [
+          { group, el: this.label(group, k, i === 0) },
+          ...(this.folded.has(group.id) ? [] : group.members.flatMap(a => withKids(group, a))),
+        ]), allGroups, k);
     // Nothing to list: still loading a machine's agents, none here, or none at all.
     const empty = order.length === 0 && !collapsed;
     const waiting = !everyone.length && machines().some((m) => m.layout === "loading");
     const nothing = waiting
       ? div().id("agents-loading").px(9).py(8).text_size(12).text_color(k.text_faint).child("Loading…")
       : emptyState(k, this.showEmptyArt, scoped && everyone.length ? "No agents in this space" : "No agents yet");
+
+    const scroller = v_flex().id("ag-list").flex_1().min_h(0)
+      .when(collapsed, el => el.overflow_y_scroll())
+      .when(!collapsed, el => el.overflow_y_scrollbar().mode("always"))
+      .on_size_change((size, cx) => {
+        const width = Math.round(size.width);
+        const showEmptyArt = size.height >= EMPTY_ART_MIN_HEIGHT;
+        if (width === this.listWidth && showEmptyArt === this.showEmptyArt) return;
+        this.listWidth = width;
+        this.showEmptyArt = showEmptyArt;
+        cx.notify();
+      })
+      .when(empty, (el) => el.child(nothing))
+      .child(v_flex().id("ag-rows").relative().flex_none().gap(collapsed ? 6 : ROW_GAP)
+        .when(collapsed, (el) => el.items_center())
+        .when(!collapsed, (el) => el.pr(BAR)
+          .on_hover((on, cx) => { if (!on) this.drag?.withdraw(cx); })
+          .on_mouse_up("left", (e, cx) => this.endDrag(cx, e, allGroups)))
+        .when(this.drag && !this.drag.landing, el => el
+          .on_mouse_move((e, cx) => this.drag?.follow(e, cx))
+          .on_scroll_wheel((e, cx) => this.drag?.scroll(e, cx)))
+        .children(rows));
+
+    // Scrollbar callbacks measure the scrolling content, even offscreen. Keep
+    // the visible bounds and outside-release handling on a stationary parent.
+    const viewport = collapsed ? scroller : v_flex().id("ag-viewport").flex_1().min_h(0).mt(1)
+      .when(this.drag && !this.drag.viewport, el => el.on_mouse_move(e => {
+        if (this.drag) this.drag.viewport = e.bounds;
+      }))
+      .on_mouse_up("left", (_e, cx) => this.endDrag(cx))
+      .on_hover((on, cx) => { if (!on) this.endDrag(cx); })
+      .child(scroller);
 
     return v_flex()
       .size_full()
@@ -552,21 +651,6 @@ export default class Agents extends View {
       .when(collapsed, (el) => el.child(h_flex().w_full().py(6).flex_none().justify_center()
         .child(div().id("agent-rail-rule").w(22).h(1).bg(k.border))))
       .when(!collapsed, (el) => el.child(this.header(k, sort, scoped)))
-      .child(v_flex().id("ag-list").flex_1().min_h(0)
-        .when(collapsed, (el) => el.overflow_y_scroll())
-        .when(!collapsed, (el) => el.mt(1).overflow_y_scrollbar().mode("always"))
-        .on_size_change((size, cx) => {
-          const width = Math.round(size.width);
-          const showEmptyArt = size.height >= EMPTY_ART_MIN_HEIGHT;
-          if (width === this.listWidth && showEmptyArt === this.showEmptyArt) return;
-          this.listWidth = width;
-          this.showEmptyArt = showEmptyArt;
-          cx.notify();
-        })
-        .when(empty, (el) => el.child(nothing))
-        .child(v_flex().id("ag-rows").flex_none().gap(collapsed ? 6 : 1)
-          .when(collapsed, (el) => el.items_center())
-          .when(!collapsed, (el) => el.pr(BAR))
-          .children(rows)));
+      .child(viewport);
   }
 }
