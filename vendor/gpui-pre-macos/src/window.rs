@@ -193,6 +193,22 @@ unsafe fn build_classes() {
                 handle_view_event as extern "C" fn(&Object, Sel, id),
             );
             decl.add_method(
+                sel!(smartMagnifyWithEvent:),
+                handle_gesture_event as extern "C" fn(&Object, Sel, id),
+            );
+            decl.add_method(
+                sel!(rotateWithEvent:),
+                handle_gesture_event as extern "C" fn(&Object, Sel, id),
+            );
+            decl.add_method(
+                sel!(beginGestureWithEvent:),
+                handle_gesture_event as extern "C" fn(&Object, Sel, id),
+            );
+            decl.add_method(
+                sel!(endGestureWithEvent:),
+                handle_gesture_event as extern "C" fn(&Object, Sel, id),
+            );
+            decl.add_method(
                 sel!(mouseDragged:),
                 handle_view_event as extern "C" fn(&Object, Sel, id),
             );
@@ -3037,6 +3053,15 @@ extern "C" fn handle_view_event(this: &Object, _: Sel, native_event: id) {
             }
             window_state.lock().event_callback = Some(callback);
         }
+    }
+}
+
+extern "C" fn handle_gesture_event(this: &Object, _: Sel, native_event: id) {
+    unsafe {
+        let _ = crate::webview::forward_host_gesture_event(
+            this as *const Object as usize,
+            native_event,
+        );
     }
 }
 

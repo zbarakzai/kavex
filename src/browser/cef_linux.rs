@@ -1196,6 +1196,7 @@ struct CefTab {
     dock_open: bool,
     visible: bool,
     inspecting: bool,
+    passing: bool,
     url: String,
     title: String,
     loading: bool,
@@ -2289,6 +2290,7 @@ fn ensure_tab_entry(
             dock_open: false,
             visible,
             inspecting: false,
+            passing: false,
             url: String::new(),
             title: String::new(),
             loading: false,
@@ -2571,7 +2573,7 @@ fn handle_host_fire(session: &str, method: &str, params: Value) {
             let work = with_host(|host| {
                 let tab = host.tabs.get_mut(session)?;
                 let kind = params["kind"].as_str().unwrap_or("");
-                if tab.inspecting {
+                if tab.inspecting && !tab.passing {
                     if kind == "move" {
                         let x = params["x"].as_f64()?;
                         let y = params["y"].as_f64()?;
@@ -2654,6 +2656,19 @@ fn handle_host_fire(session: &str, method: &str, params: Value) {
             }
         }
         "key" => {
+            // In Design mode "space" is the app's pass-through signal (held Ctrl), not a key.
+            let passing = with_host(|host| {
+                let tab = host.tabs.get_mut(session)?;
+                if !tab.inspecting || !matches!(params["key"].as_str(), Some("space" | " ")) {
+                    return None;
+                }
+                tab.passing = params["kind"] != "up";
+                Some(())
+            })
+            .flatten();
+            if passing.is_some() {
+                return;
+            }
             let b = with_host(|host| take_browser_ref(host, session, false)).unwrap_or(ptr::null_mut());
             if !b.is_null() {
                 dispatch_key_to_browser(b, &params);
@@ -2977,6 +2992,7 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
                 if let Some(tab) = host.tabs.get_mut(session) {
                     let enabled = params["enabled"].as_bool().unwrap_or(!tab.inspecting);
                     tab.inspecting = enabled;
+                    tab.passing = false;
                     emit_state(&host.writer, tab);
                     if !enabled {
                         host.writer.send_json(&json!({
