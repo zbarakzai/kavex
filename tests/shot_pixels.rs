@@ -10,7 +10,7 @@ impl Render for Scene {
             .bg(rgb(0x123456));
         #[cfg(target_os = "macos")]
         let root = root.on_pinch(|_, _, cx| {
-            if gpui_macos::webview::forward_event_for_tab(9010, "magnify", None) {
+            if gpui_macos::webview::forward_event_for_tab(9010, "magnify", None, false) {
                 cx.stop_propagation();
             }
         });
@@ -253,8 +253,9 @@ fn check_macos_webview_focus_guards(window: &mut Window) {
         9001,
         "down",
         Some(MouseButton::Left),
+        false,
     ));
-    assert!(!gpui_macos::webview::forward_event_for_tab(9001, "wheel", None));
+    assert!(!gpui_macos::webview::forward_event_for_tab(9001, "wheel", None, false));
 
     // Dropping a focused webview must return firstResponder to GPUIView,
     // never stranding it on NSWindow.
