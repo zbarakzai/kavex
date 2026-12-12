@@ -648,7 +648,7 @@ pub struct AppWindow {
     /// The OS tells us when files change (`files.rs`); else the disk is polled.
     file_events: Option<async_channel::Receiver<crate::files::Changed>>,
     last_disk_poll: Instant,
-    /// The downloaded update the frame's pill offers, and the one closed for now.
+    /// The update offered by the frame and the one dismissed for now.
     /// What's waiting, in words (`update_label`).
     update_ready: Option<String>,
     update_dismissed: Option<String>,
@@ -4158,7 +4158,7 @@ impl AppWindow {
         props["overlay"] = json!(id);
         let num = |k: &str, d: f32| spec.get(k).and_then(Value::as_f64).map_or(d, |v| v as f32);
         let size = match kind {
-            OverlayKind::Toast => size(340.0, num("height", 72.0)),
+            OverlayKind::Toast => size(TOAST_WIDTH, num("height", 144.0)),
             // No size: as big as its content (0 = unset).
             OverlayKind::Window => size(num("width", 0.0), num("height", 0.0)),
             // No height: as tall as the content, up to most of the window.
@@ -4169,7 +4169,7 @@ impl AppWindow {
             _ => self.pointer,
         };
         let top = (spec.get("at").and_then(Value::as_str) == Some("top")).then(|| num("offset", 0.0));
-        let fit = layout.is_none() && (matches!(kind, OverlayKind::Popup | OverlayKind::Selection) || (matches!(kind, OverlayKind::Dialog | OverlayKind::Window) && spec.get("height").is_none()));
+        let fit = layout.is_none() && (matches!(kind, OverlayKind::Popup | OverlayKind::Selection) || spec.get("height").is_none());
         if kind == OverlayKind::Window && place.is_none() && spec.get("at").is_some_and(|v| v.get("x").is_some()) {
             place = Some(at);
         }
@@ -4186,7 +4186,7 @@ impl AppWindow {
         }
         if layout.is_none() {
             let copy = self.load(Instance { name, props }, window, cx);
-            // Popups (menus) are as tall as what's in them; `height` is the most.
+            // Fit these overlays to their content up to the height limit.
             if fit
                 && let Some(root) = &copy.root
             {
@@ -4544,6 +4544,18 @@ impl AppWindow {
         if disk {
             self.reload_config(window, cx);
             self.check_layout_file(window, cx);
+        }
+        // Leave time to read or use a notification while the pointer rests on it.
+        if self.window_active {
+            let bounds = self.bounds.borrow();
+            let pointer = window.mouse_position();
+            for o in &mut self.overlays {
+                if let Some(end) = &mut o.expires
+                    && bounds.get(&o.slot).is_some_and(|b| b.contains(&pointer))
+                {
+                    *end = (*end).max(now + Duration::from_secs(1));
+                }
+            }
         }
         let expired: Vec<String> = self.overlays.iter().filter(|o| o.expires.is_some_and(|e| e <= now)).map(|o| o.id.clone()).collect();
         for id in expired {
@@ -5054,22 +5066,26 @@ impl AppWindow {
         let mut out = Vec::new();
         let mut toast_y = 16.0;
         // Drawn last, so it stays clickable over an open dialog.
-        let pill = self.render_update_pill(cx);
-        if pill.is_some() {
-            toast_y += UPDATE_PILL_HEIGHT + 8.0;
+        let update = self.render_update_notice(viewport, cx);
+        if update.is_some() {
+            toast_y += UPDATE_NOTICE_HEIGHT + 8.0;
         }
         // Reserve the title bar. Notifications waiting for room get their full
         // reading time when an earlier toast is dismissed or expires.
-        let mut next_y = toast_y;
+        let mut available = viewport.height - settings::z(toast_y + 48.0);
         let now = Instant::now();
+        let mut toast_slots = Vec::new();
         let mut full = false;
         for toast in self.overlays.iter_mut().filter(|o| o.kind == OverlayKind::Toast) {
-            full |= settings::z(next_y + toast.size.height + 48.0) > viewport.height;
+            let height = self.bounds.borrow().get(&toast.slot).map_or(settings::z(toast.size.height), |b| b.size.height);
+            full |= toast_slots.len() + usize::from(update.is_some()) >= MAX_VISIBLE_NOTICES
+                || (!toast_slots.is_empty() && height > available);
             if full {
                 toast.expires = None;
             } else {
                 toast.expires.get_or_insert_with(|| now + toast.toast_timeout);
-                next_y += toast.size.height + 8.0;
+                available -= height + settings::z(8.0);
+                toast_slots.push(toast.slot.clone());
             }
         }
         // Windows under dialogs, popups and toasts; each kind in the order opened
@@ -5077,6 +5093,7 @@ impl AppWindow {
         let order = self.overlays.iter().filter(|o| o.kind == OverlayKind::Window)
             .chain(self.overlays.iter().filter(|o| !matches!(o.kind, OverlayKind::Window | OverlayKind::Toast)))
             .chain(self.overlays.iter().filter(|o| o.kind == OverlayKind::Toast && o.expires.is_some()));
+        let mut toasts = Vec::new();
         for o in order {
             let id = o.id.clone();
             // Up to 1: a share of the window (terminals in overlays want room, not px).
@@ -5107,14 +5124,11 @@ impl AppWindow {
                 // Scroll, hover and cursor stop here, not on the pane behind.
                 .occlude()
                 .when(o.kind != OverlayKind::Window, |d| d.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation()))
-                .when(o.kind == OverlayKind::Toast, |d| d.items_center())
-                .child(if o.kind == OverlayKind::Toast { div().min_w_0().flex_1().h_full().child(content).into_any_element() } else { content })
-                .when(o.kind == OverlayKind::Toast, |d| {
+                .map(|d| {
+                    if o.kind != OverlayKind::Toast { return d.child(content); }
                     let id = o.id.clone();
-                    d.child(div().id("dismiss-toast").aria_label("Dismiss notification").flex_none().mr(settings::z(8.0)).size(settings::z(26.0))
-                        .rounded(settings::z(8.0)).flex().items_center().justify_center().cursor_pointer()
-                        .text_color(c("text_secondary")).hover(|s| s.bg(c("card"))).child("×")
-                        .on_click(cx.listener(move |this, _, w, cx| this.close_overlay(&id, w, cx))))
+                    let dismiss = toast_dismiss("dismiss-toast").on_click(cx.listener(move |this, _, w, cx| this.close_overlay(&id, w, cx)));
+                    toast_row(d, viewport, content, dismiss)
                 });
             match o.kind {
                 OverlayKind::Window => out.push(self.render_window(o, body, viewport, cx)),
@@ -5156,22 +5170,54 @@ impl AppWindow {
                             .into_any_element(),
                     );
                 }
-                OverlayKind::Toast => {
-                    out.push(div().absolute().right(settings::z(16.0)).bottom(settings::z(toast_y)).child(body).into_any_element());
-                    toast_y += o.size.height + 8.0;
-                }
+                OverlayKind::Toast => toasts.push(body),
             }
         }
-        out.extend(pill);
+        if !toasts.is_empty() {
+            let bounds = self.bounds.clone();
+            // Stack by rendered height, so wrapped messages never cover a neighbour.
+            // Once measured, the next frame can admit more waiting notifications.
+            out.push(div().absolute().right(settings::z(16.0)).bottom(settings::z(toast_y))
+                .flex().flex_col_reverse().gap(settings::z(8.0)).children(toasts)
+                .on_children_prepainted(move |cards, window, _| {
+                    let mut bounds = bounds.borrow_mut();
+                    let mut changed = false;
+                    for (slot, card) in toast_slots.iter().zip(cards) {
+                        changed |= bounds.insert(slot.clone(), card).is_none_or(|old| old.size != card.size);
+                    }
+                    if changed && (full || toast_slots.len() > 1) { window.refresh(); }
+                }).into_any_element());
+        }
+        out.extend(update);
         out
     }
 }
 
-const UPDATE_PILL_HEIGHT: f32 = 40.0;
+const MAX_VISIBLE_NOTICES: usize = 3;
+const TOAST_WIDTH: f32 = 364.0;
+const UPDATE_NOTICE_HEIGHT: f32 = 80.0;
+
+// Keep dismissal outside the content, so clicking it never runs the action.
+fn toast_row(frame: Stateful<Div>, viewport: Size<Pixels>, content: impl IntoElement, dismiss: Stateful<Div>) -> Stateful<Div> {
+    frame.flex().flex_none().items_start()
+        .max_w((viewport.width - settings::z(32.0)).max(px(0.0)))
+        .border_1().border_color(c("border"))
+        .child(div().min_w_0().flex_1().child(content))
+        .child(dismiss)
+}
+
+fn toast_dismiss(id: &'static str) -> Stateful<Div> {
+    div().id(id).group(id).aria_label("Dismiss notification")
+        .flex_none().mt(settings::z(10.0)).mr(settings::z(10.0)).size(settings::z(28.0))
+        .rounded(settings::z(9.0)).flex().items_center().justify_center().cursor_pointer()
+        .hover(|s| s.bg(c("card")))
+        .child(svg().path("mods/workspace-chrome/icons/kx/x.svg").size(settings::z(16.0))
+            .text_color(c("text_secondary")).group_hover(id, |s| s.text_color(c("foreground"))))
+}
 
 impl AppWindow {
     /// "Kavex 0.2.0 is ready · Restart": the frame's, so no layout or mod can hide it.
-    /// What's waiting, in words: the pill shows it until clicked or dismissed.
+    /// The notice stays until clicked or dismissed.
     fn update_label() -> Option<String> {
         let core = crate::update::core();
         let core = core.ready.filter(|_| !core.updating);
@@ -5183,71 +5229,50 @@ impl AppWindow {
         }
     }
 
-    fn render_update_pill(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_update_notice(&self, viewport: Size<Pixels>, cx: &mut Context<Self>) -> Option<AnyElement> {
         let app_version = crate::update::ready();
         let app_ready = app_version.is_some();
         let success = self.update_ready.is_none() && self.update_success;
         let label = self.update_ready.clone().or_else(|| success.then(|| format!("Updated to {}", env!("CARGO_PKG_VERSION"))))?;
         let dismissal = app_version.map(|v| format!("app:{v}")).unwrap_or_else(|| label.clone());
         if self.update_dismissed.as_ref() == Some(&dismissal) { return None; }
-        let pill = div()
-            .absolute()
-            .right(settings::z(16.0))
-            .bottom(settings::z(16.0))
-            .h(settings::z(UPDATE_PILL_HEIGHT))
-            .pl(settings::z(16.0))
-            .pr(settings::z(6.0))
-            .flex()
-            .items_center()
-            .gap(settings::z(10.0))
-            .bg(c("popover"))
-            .rounded_full()
-            .shadow_md()
-            .occlude()
-            .text_size(settings::z(13.0))
-            .child(div().flex_none().size(settings::z(7.0)).rounded_full().bg(c("accent")))
-            .child(div().text_color(c("foreground")).child(label.clone()))
-            // Primary buttons are solid; the accent only marks state.
-            .when(app_ready, |pill| pill.child(
-                div()
-                    .id("update-restart")
-                    .h(settings::z(26.0))
-                    .px(settings::z(11.0))
-                    .flex()
-                    .items_center()
-                    .rounded_full()
-                    .cursor_pointer()
-                    .bg(c("solid"))
-                    .text_color(c("solid_foreground"))
-                    .font_weight(FontWeight::SEMIBOLD)
+        let actions = div().flex().items_center().gap(settings::z(14.0))
+            .when(app_ready, |row| row.child(
+                div().id("update-restart").h(settings::z(26.0)).px(settings::z(11.0))
+                    .flex().items_center().rounded_full().cursor_pointer()
+                    .bg(c("solid")).text_color(c("solid_foreground")).font_weight(FontWeight::SEMIBOLD)
                     .hover(|s| s.opacity(0.9))
                     .child("Restart")
                     .on_click(cx.listener(|this, _, w, cx| this.run("app.update", json!({}), w, cx))),
             ))
-            .child(div().id("update-notes").px(settings::z(4.0)).cursor_pointer().text_color(c("accent_text"))
+            .child(div().id("update-notes").cursor_pointer().flex().items_center().gap(settings::z(4.0))
+                .h(settings::z(26.0)).text_color(c("accent_text")).font_weight(FontWeight::SEMIBOLD)
+                .hover(|s| s.underline())
                 .child(if app_ready || success { "What changed" } else { "Open Updates" })
+                .child(svg().path("mods/workspace-chrome/icons/kx/chev.svg").size(settings::z(14.0)).text_color(c("accent_text")))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     if success { this.update_success = false; }
                     this.run("app.settings", json!({ "section": "updates" }), w, cx);
-                })))
-            .child(
-                div()
-                    .id("update-dismiss")
-                    .size(settings::z(24.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(settings::z(8.0))
-                    .cursor_pointer()
-                    .text_color(c("text_secondary"))
-                    .hover(|s| s.bg(c("card")).text_color(c("foreground")))
-                    .child("×")
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.update_dismissed = Some(dismissal.clone());
-                        cx.notify();
-                    })),
-            );
-        Some(pill.into_any_element())
+                })));
+        let icon = if success { "check" } else { "download" };
+        let content = div().flex().w_full().items_start().pl(settings::z(13.0)).gap(settings::z(10.0)).text_size(settings::z(12.0))
+            .child(div().flex_none().flex().items_center().justify_center().mt(settings::z(12.0))
+                .size(settings::z(28.0)).rounded(settings::z(9.0))
+                .bg(c(if success { "status_done_bg" } else { "accent_text_soft" }))
+                .child(svg().path(format!("mods/workspace-chrome/icons/kx/{icon}.svg")).size(settings::z(18.0))
+                    .text_color(c(if success { "status_done_fg" } else { "accent_text" }))))
+            .child(div().flex_1().min_w_0().pt(settings::z(16.0)).flex().flex_col().gap(settings::z(5.0))
+                .child(div().truncate().text_color(c("foreground")).text_size(settings::z(13.5))
+                    .line_height(settings::z(20.0)).font_weight(FontWeight::SEMIBOLD).child(label))
+                .child(actions));
+        let dismiss = toast_dismiss("update-dismiss").on_click(cx.listener(move |this, _, _, cx| {
+            this.update_dismissed = Some(dismissal.clone());
+            cx.notify();
+        }));
+        let frame = div().id("update-notice").absolute().right(settings::z(16.0)).bottom(settings::z(16.0))
+            .w(settings::z(TOAST_WIDTH)).h(settings::z(UPDATE_NOTICE_HEIGHT))
+            .bg(c("popover")).rounded(settings::z(OVERLAY_RADIUS)).shadow_md().occlude().overflow_hidden();
+        Some(toast_row(frame, viewport, content, dismiss).into_any_element())
     }
 }
 
@@ -5981,6 +6006,46 @@ mod tests {
         }
         layout.traffic_lights = None;
         assert_eq!(super::traffic_light_divider_inset(&layout, crate::layout::Axis::Row, 0, true, 1.0), 0.0);
+    }
+
+    #[gpui::test]
+    fn toast_close_stays_in_the_top_corner_and_never_runs_the_action(cx: &mut TestAppContext) {
+        struct Toast {
+            height: f32,
+            width: f32,
+            events: Vec<&'static str>,
+        }
+        impl Render for Toast {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let frame = div().id("frame").w(px(super::TOAST_WIDTH)).debug_selector(|| "frame".into());
+                let content = div().id("body").w_full().h(px(self.height))
+                    .on_click(cx.listener(|this, _, _, _| this.events.push("action")));
+                let close = super::toast_dismiss("dismiss-toast").debug_selector(|| "close".into())
+                    .on_click(cx.listener(|this, _, _, _| this.events.push("dismiss")));
+                div().size_full().child(super::toast_row(frame, size(px(self.width), px(480.0)), content, close))
+            }
+        }
+        let (view, cx) = cx.add_window_view(|_, _| Toast { height: 52.0, width: 600.0, events: Vec::new() });
+        for (height, width) in [(52.0, 600.0), (132.0, 600.0), (132.0, 300.0)] {
+            view.update(cx, |this, cx| {
+                this.height = height;
+                this.width = width;
+                this.events.clear();
+                cx.notify();
+            });
+            cx.run_until_parked();
+            let frame = cx.debug_bounds("frame").unwrap();
+            let close = cx.debug_bounds("close").unwrap();
+            assert_eq!(frame.size.width, px(super::TOAST_WIDTH).min(px(width) - super::settings::z(32.0)));
+            assert_eq!(frame.size.height, px(height + 2.0));
+            assert_eq!(close.size, size(super::settings::z(28.0), super::settings::z(28.0)));
+            let inset = px(1.0) + super::settings::z(10.0);
+            assert_eq!(close.top() - frame.top(), inset);
+            assert_eq!(frame.right() - close.right(), inset);
+            cx.simulate_click(close.center(), gpui::Modifiers::default());
+            cx.simulate_click(frame.center(), gpui::Modifiers::default());
+            view.update(cx, |this, _| assert_eq!(this.events, ["dismiss", "action"]));
+        }
     }
 
     #[gpui::test]

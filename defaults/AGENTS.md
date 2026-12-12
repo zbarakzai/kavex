@@ -1386,7 +1386,8 @@ All of it is in `herdr.d.ts`. In short:
   A framed overlay gets its background, rounded corners, border and shadow from Kavex, and
   dialogs and popups fade in by themselves: its mod paints no background of its own, or
   square corners show over the rounded frame.
-  `notify({ title, body, level, icon, timeout })` posts a notification, drawn by the `toast` mod. Use the close button to dismiss it without running its action. View errors appear here too. Click the error text to copy its details.
+  `notify({ title, body, level, icon, timeout })` posts a notification, drawn by the `toast` mod. Up to three notices fit in the bottom-right stack, including any update notice. Others wait for space before their timeout starts.
+  Hover to keep a toast visible and scroll longer messages. The top-right close button dismisses it without running its action. Click a view error or **Copy details** to copy its details.
 - Windows (`kind: "window"`): stay open until closed, over the layout and
   under dialogs; a press the mod doesn't stop drags it (stop it on your
   controls, like a title bar's buttons), it stays where dropped, and the one

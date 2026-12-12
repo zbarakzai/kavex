@@ -239,6 +239,27 @@ impl gpui::Render for Empty {
     }
 }
 
+#[gpui::test]
+fn toast_shows_the_status_and_the_action_that_will_run(cx: &mut TestAppContext) {
+    let staged = Staged::new();
+    for (props, icon, label) in [
+        (json!({"title":"Saved","level":"success"}), "check", None),
+        (json!({"title":"Needs input","level":"error","action":{"name":"agent.focus"}}), "bell", Some("View agent")),
+        (json!({"title":"View error","body":"Failed to render","level":"error","details":"trace"}), "warn", Some("Copy details")),
+        (json!({"title":"Update","action":{"name":"app.settings","args":{"section":"updates"}}}), "info", Some("Open Updates")),
+    ] {
+        let tree = describe(cx, &staged, "mods/toast", true, props.clone(), updates("current", "current"), None).unwrap();
+        assert!(tree.contains(&format!("mods/workspace-chrome/icons/kx/{icon}.svg")), "{tree}");
+        assert_eq!(tree.contains("toast-action"), label.is_some(), "{tree}");
+        if let Some(label) = label {
+            assert!(tree.contains(label), "{tree}");
+        }
+        if let Some(body) = props["body"].as_str() {
+            assert!(tree.contains(body) && tree.contains("overflow_y_scroll"), "{tree}");
+        }
+    }
+}
+
 fn describe(
     cx: &mut TestAppContext,
     staged: &Staged,
