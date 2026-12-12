@@ -92,18 +92,25 @@ agent. **Shift+Enter** adds a line. A new tab uses the active eligible agent
 until you choose or bind a recipient. The send arrow names its destination in
 the tooltip. Use annotation settings to choose a different agent for this tab.
 A page-opened tab inherits its opener's bound recipient, but not its notes.
-Turn on **Batch** to queue the draft without sending, and press Esc to discard it. If no eligible
-recipient is available, start a local agent in the same space or select another
-one. A failed send keeps your comment and page evidence for a retry.
+If no eligible recipient is available, start a local agent in the same space or
+select another one. A failed send keeps your comment and page evidence for a retry.
 
 Turn on **Batch** in the comment to make **Enter** and
 **+** add a numbered pin to the current page instead. Kavex remembers the
 setting. A comment with several chips is still one note. Click a pin to reopen
 the comment with its chips in order, or click the chevron beside the counted
 **Send** button in either browsing or Design Mode to see pending annotations.
-There you can edit, remove, review, copy, or assign notes before sending. The
-main **Send** button sends
-eligible queued notes for the current tab and recipient. Changing recipients
+There you can edit, remove, review, copy, or assign notes before sending.
+
+Press **Esc** from the page or the comment, click **×** on the comment, or
+choose **Cancel annotation** from the **Send** dropdown. The dropdown stays
+available for a draft even after a reload or when Design Mode is off.
+**Cancel edit** discards changes to a saved note and keeps the original.
+Use **×** on the note's row in the dropdown to remove it, even while editing.
+Closing the editor or removing a note cannot recall a message already sent.
+
+The main **Send** button sends eligible queued notes for the current tab
+and recipient. Changing recipients
 doesn't move queued notes. Explicitly assign them before sending to a different
 agent. You can queue up to ten notes per space and still send directly when
 the queue is full.
