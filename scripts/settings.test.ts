@@ -26,7 +26,7 @@ const handler = (e: El, name: string) => e.calls.find(([k]) => k === name)?.[1].
 
 const file = JSON.parse(readFileSync(new URL("../defaults/themes/kavex.json", import.meta.url), "utf8"));
 const colors = { background: file.background, ...file.colors };
-let state: { shared: Record<string, any>; file: string };
+let state: { shared: Record<string, any>; file: string; platform?: string };
 const input = { on: () => {}, value: () => "", focus: () => {}, set_value: () => {}, set_selected_range: () => {} };
 mock.module("gpui-kit", () => ({ View: class {}, div: make, svg: (path: string) => make().path(path), image: make }));
 mock.module("gpui-base", () => ({ h_flex: make, v_flex: make, InputState: { new: () => input }, Input: { new: make } }));
@@ -46,7 +46,7 @@ mock.module("herdr", () => ({
   spaces: () => [],
   terminals: () => [],
   panes: () => [],
-  window: () => ({ platform: "linux" }),
+  window: () => ({ platform: state.platform ?? "linux" }),
   readTextFile: async () => state.file,
   writeTextFile: async (_path: string, text: string) => { state.file = text; },
   playSound: () => {},
@@ -95,6 +95,21 @@ test("Settings navigation shows Back and the five pages with their icons", () =>
     expect(arg(glyph!, "path")).toBe(`mods/workspace-chrome/icons/${path}.svg`);
   }
   expect(words(byId(tree, "st-close")!)).toContain("Back");
+});
+
+test("Back starts at the panel top and the first section lines up with the heading", () => {
+  for (const platform of ["macos", "linux", "windows"]) {
+    state.platform = platform;
+    const root = open().draw(), nav = mine(root.kids[0])!;
+    const back = byId(nav, "st-close")!, first = byId(nav, "st-s-look")!;
+    expect(mine(nav.kids[0])).toBe(back);
+    expect(mine(nav.kids[1])).toBe(first);
+    expect((arg(nav, "pt") ?? 0) + (arg(back, "mt") ?? 0)).toBe(0);
+    const content = mine(byId(root, "st-body")!.kids[0])!;
+    const firstTop = arg(back, "h") + arg(back, "mb") + arg(nav, "gap") + (arg(first, "mt") ?? 0);
+    // GPUI gives the 21 px heading a 34 px line.
+    expect(firstTop + arg(first, "h") / 2).toBe(arg(content, "pt") + 34 / 2);
+  }
 });
 
 test("the shown page is marked with the selected fill", () => {

@@ -3,7 +3,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { hc, run, theme, fonts, updates, settings, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, window } from "herdr";
+import { hc, run, theme, fonts, updates, settings, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay } from "herdr";
 import { look, kx, MONO } from "./look.js";
 import { button, card, doing, note, pageTitle, result, row, section, segmented, stepper, toggle } from "./parts.js";
 import SessionRecovery from "./recovery.js";
@@ -626,11 +626,9 @@ export default class Settings extends View {
   nav(t) {
     const u = updates();
     const waiting = Boolean(u.app.ready || (u.core.ready && !u.core.managed));
-    const mac = window()?.platform === "macos";
-    return v_flex().w(272).flex_none().h_full().px(4).pt(6).gap(1)
-      // The window's own buttons sit over the top left on macOS.
-      .when(mac, (el) => el.child(div().h(30).flex_none()))
-      .child(this.navRow(t, "st-close", kx("back"), "Back", false, () => this.dismiss()).mt(8).mb(14).tooltip("Close settings (Esc)"))
+    // The dialog already clears the title bar. Align the first section with the page title and keep Back above it.
+    return v_flex().w(272).flex_none().h_full().px(4).gap(1)
+      .child(this.navRow(t, "st-close", kx("back"), "Back", false, () => this.dismiss()).mb(15).tooltip("Close settings (Esc)"))
       .children(SECTIONS.map((s) => this.navRow(t, `st-s-${s.id}`, s.icon, s.title, s.id === this.section, (_e, cx) => this.show(s.id, cx), s.id === "updates" && waiting)));
   }
 
