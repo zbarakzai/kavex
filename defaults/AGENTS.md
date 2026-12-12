@@ -997,7 +997,8 @@ The main ones:
   right-click targeting follow keyboard focus, including peek and floating terminals;
   with no terminal holding keyboard focus, they use the focused pane or block.
   Dragging a text selection past the terminal's top or bottom scrolls while held;
-  releasing stops it. Programs that track the mouse still get their mouse events
+  releasing stops it. The highlight follows selected lines as you scroll. Copy keeps
+  the entire selection even when part of it is offscreen. Programs that track the mouse still get their mouse events
   (hold Alt to send a drag to the program; ordinary drags select text). A drag stays with the terminal where it
   started, including its release outside the pane; other panes don't receive it.
   Terminals display Kitty graphics, including Unicode placeholder images used by
