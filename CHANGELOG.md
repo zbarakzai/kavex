@@ -1,5 +1,20 @@
 # Kavex changelog
 
+## [0.9.7] - 2026-12-12
+
+### New
+
+- In Browser Design Mode, hold Cmd on macOS or Ctrl on Windows and Linux to click through to the page. Release the key to annotate inside an open menu. (#75)
+- Kavex no longer sends app usage reports or collects feedback. The Privacy page and Send feedback button are gone. (#76)
+- Notifications now show up to three at a time. Hover to keep one open, scroll long messages, or use the top-right close button to dismiss it without running its action. (#77)
+- The Agents panel now estimates API costs for GPT-6.3 Astra sessions. (#79)
+
+### Fixed
+
+- On macOS, Browser passes trackpad gestures and keyboard shortcuts to web pages, including canvas apps that handle their own zoom. (#75)
+- The first Settings menu item lines up with the page title. (#76)
+- Terminal highlights follow selected text as you scroll, and Copy keeps the entire selection even when part of it moves offscreen. (#78)
+
 ## [0.9.6] - 2026-12-11
 
 ### Fixed

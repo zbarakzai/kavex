@@ -1526,6 +1526,7 @@ test("each model's prices are the page's, short and long", async () => {
   const short = { input: 240000, cached: 200000, output: 120000 };
   const long = { input: 400000, cached: 100000, output: 100000, window: 2000000 };
   const rows: [string, string, string][] = [
+    ["gpt-6.3-astra", "$5.20", "$10.88"],
     ["gpt-6-astra", "$6.60", "$13.70"],
     ["gpt-6.1-sol", "$1.30", "$2.72"],
     ["gpt-6.1-terra", "$0.65", "$1.36"],
