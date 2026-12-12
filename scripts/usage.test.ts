@@ -122,7 +122,6 @@ mock.module("herdr", () => ({
   hc: async () => ({ code: 0, stdout: '{"machines":[]}', stderr: "" }),
   fonts: () => ["Geist"],
   keys: () => [],
-  telemetry: () => null,
   layouts: () => ["main"],
   playSound: () => {},
   closeOverlay: (id: string) => void state.closedOverlays.push(id),

@@ -451,15 +451,6 @@ Show what this release brought (it opens once by itself after an update).
 
 No arguments.
 
-## `app.feedback`
-
-Draft feedback for the person to review and send (from: person or agent).
-
-| Argument | Required |
-|---|---|
-| `message` | no |
-| `from` | no |
-
 ## `app.palette`
 
 Open the command palette: every command by name, with its key.
@@ -468,7 +459,7 @@ No arguments.
 
 ## `app.settings`
 
-Open the settings (section: look, machines, alerts, updates, privacy).
+Open Settings to a section (look, machines, recovery, alerts or updates).
 
 | Argument | Required |
 |---|---|

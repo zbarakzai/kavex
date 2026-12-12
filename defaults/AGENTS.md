@@ -1016,16 +1016,16 @@ The main ones:
   `layout.reset {name?}` (reset a shipped layout and its clicks),
   `layout.clone {name, as?}` (duplicate, then switch; default `<name>-copy`).
 - App: `mod.clone {name, as?}` (duplicate; default `<name>-copy`), `mod.open {name}`, `overlay.close {id?}`, `app.help`, `app.palette`, `app.settings {section?}`
-  (sections include `look`, `machines`, `alerts`, `recovery`, `updates`, `privacy`).
+  (sections are `look`, `machines`, `recovery`, `alerts`, `updates`).
   Settings is a full page over the window, with its own list of Look, Machines,
-  Recovery, Alerts, Updates and Privacy; its Back row or Esc closes it.
+  Recovery, Alerts and Updates. Use Back or Esc to close it.
   Settings edits the app's files for you. Machines lists, updates, renames and
   removes ssh machines. Recovery stays inside Settings and loads on entry and
   after actions, without polling or a Refresh button. Open it from any layout
   with `app.settings {section:"recovery"}`; the existing
   `mod.open {name:"session-recovery"}` shortcut redirects there.
   `app.check_updates`, `app.update_core` (a newer herdr-core of this generation, terminals kept;
-  never one a package manager owns), `app.welcome`, `app.whats_new`, `app.feedback {message?, from?}` (from `"person"` or `"agent"`; opens a review window, where the person can paste up to 3 screenshots; never sends until the person clicks Send), `app.reset`,
+  never one a package manager owns), `app.welcome`, `app.whats_new`, `app.reset`,
   `app.zoom_in`, `app.zoom_out`, `app.zoom_reset`,
   `app.update` (restart into a downloaded update).
   Add machine lists all named ssh-config hosts in a scrollable list. Setup
@@ -1135,14 +1135,6 @@ What's about the user, never a look:
   `p` writes Linux primary selection. `s` is ignored; cut buffers `0`–`7`
   are treated as the system clipboard.
   Clipboard reads (`?`) are never allowed.
-- `telemetry`: `false` stops anonymous usage data and deletes what wasn't
-  sent (on when absent; Settings → Privacy shows each report word for
-  word, and `telemetry()` in mods). Once a day the app sends counts:
-  version, OS, which known agents ran, how many spaces, tabs and
-  terminals, which layouts, shipped mods and commands were used. Never
-  terminal content, names of files, folders, spaces or the person's own
-  mods; nothing from herdr-core. `DO_NOT_TRACK=1` or `HERDR_TELEMETRY=0`
-  turns it off for one run. Kavex has no telemetry server yet, so no build sends.
 
 ## Programs: `programs.json`
 
@@ -1330,8 +1322,7 @@ Chained builders with GPUI's snake_case names: `div()`, `h_flex()`,
 `.hover((s) => s.bg(c))`, `.on_scroll_wheel(...)`; keyboard: `this.h = cx.focus_handle()`
 in init, `.track_focus(this.h).on_key_down((e, cx) => …)`, `this.h.focus()`.
 `.on_drop((event, cx) => …)` on a plain layout element receives external files as
-`event.paths` (absolute paths). The feedback form accepts dropped images with
-the same limits, previews and removal as picked images.
+`event.paths` (absolute paths).
 `.drag_paths(path, …)` on a plain layout element drags those absolute paths:
 a terminal types them in, as it does for files from outside, and `.on_drop`
 receives them. Files and folders on this machine in the Files panel drag this way.

@@ -19,7 +19,8 @@ const plain = Object.fromEntries(["background", "canvas", "chrome", "surface", "
   "accent", "accent_foreground", "working", "blocked", "done", "idle", "unknown", ...Array.from({ length: 16 }, (_, i) => `ansi${i}`)].map((name) => [name, "#123456"]));
 
 test("every mod's look.js is the same file", () => {
-  const copies = [...readdirSync(join(root, "mods")).map((mod) => join(root, "mods", mod, "look.js")), join(root, "frame/settings/look.js"), join(root, "frame/palette/look.js"), join(root, "frame/welcome/look.js"), join(root, "frame/whatsnew/look.js"), join(root, "frame/feedback/look.js")].filter(existsSync).map((path) => readFileSync(path, "utf8"));
+  const copies = ["mods", "frame"].flatMap((folder) => readdirSync(join(root, folder))
+    .map((mod) => join(root, folder, mod, "look.js")).filter(existsSync).map((path) => readFileSync(path, "utf8")));
   expect(copies.length).toBeGreaterThan(1);
   expect(new Set(copies).size).toBe(1);
 });
@@ -93,7 +94,7 @@ test("the picker and Add a machine take every color from the theme", () => {
 });
 
 test("no framed overlay paints its own background over the rounded frame", () => {
-  const screens = ["mods/picker", "mods/machine-add", "mods/tab-menu", "mods/file-menu", "mods/new-menu", "mods/confirm", "mods/menu", "mods/worktree", "mods/agents", "mods/help", "mods/toast", "mods/prompt", "mods/usage", "frame/palette", "frame/settings", "frame/whatsnew", "frame/feedback"];
+  const screens = ["mods/picker", "mods/machine-add", "mods/tab-menu", "mods/file-menu", "mods/new-menu", "mods/confirm", "mods/menu", "mods/worktree", "mods/agents", "mods/help", "mods/toast", "mods/prompt", "mods/usage", "frame/palette", "frame/settings", "frame/whatsnew"];
   for (const screen of screens) expect(readFileSync(join(root, screen, "main.js"), "utf8"), screen).not.toContain(".bg(t.popover)");
 });
 

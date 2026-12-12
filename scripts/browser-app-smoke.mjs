@@ -132,7 +132,7 @@ async function smoke(kavex, hc) {
         }
       }`)
     await writeFile(join(env.XDG_CONFIG_HOME, 'herdr-core/config.toml'), 'notes = false\n')
-    await writeFile(join(home, 'settings.json'), JSON.stringify({ core: hc, telemetry: false }))
+    await writeFile(join(home, 'settings.json'), JSON.stringify({ core: hc }))
     await writeFile(join(home, 'shared.json'), JSON.stringify({
       layout: 'main', 'frame.welcomed': 'skipped', 'usage.enabled': false, 'skills.checks': false,
     }))
@@ -172,7 +172,7 @@ async function smoke(kavex, hc) {
 
     const firstOwner = await json('do', 'space.new', JSON.stringify({ name: 'Browser ownership', folder: root, argv: codexFixture() }))
     for (const appearance of ['light', 'dark']) {
-      await writeFile(join(home, 'settings.json'), JSON.stringify({ core: hc, telemetry: false, appearance }))
+      await writeFile(join(home, 'settings.json'), JSON.stringify({ core: hc, appearance }))
       await until('rounded prompt bars in ' + appearance, async () => assertRoundedPromptBars(await captureWindow(), appearance))
     }
     console.log('Verified rounded submitted messages and input pixels in light and dark')
@@ -276,6 +276,7 @@ async function smoke(kavex, hc) {
     await until('the diagnostic expires without reopening', async () => {
       assert(!(await json('status')).overlays.includes('toast'))
     })
+    await assert.rejects(access(join(home, 'telemetry')), { code: 'ENOENT' })
     console.log('Browser ownership: distinct sessions, retained documents, no switch reloads, local visibility')
   } catch (error) {
     failure = error

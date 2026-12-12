@@ -36,7 +36,6 @@ mock.module("herdr", () => ({
   theme: () => colors,
   fonts: () => ["Geist"],
   updates: () => ({ app: { version: "0.4.0", updates: true }, core: { version: "0.1.15" }, checks: true }),
-  telemetry: () => null,
   settings: () => ({ zoom: 1, font_family: "Geist Mono", font_size: 13, ui_font_family: "Geist", theme: "kavex" }),
   layouts: () => ["main"],
   shared: (k: string) => state.shared[k],
@@ -71,7 +70,7 @@ const knob = (root: El, id: string) => arg(byId(root, `${id}-knob`)!, "left");
 beforeEach(() => { state = { shared: { layout: "main" }, file: "{}" }; });
 
 test("every page draws", () => {
-  for (const page of ["look", "machines", "alerts", "updates", "privacy"]) expect(all(open(page).draw()).length).toBeGreaterThan(10);
+  for (const page of ["look", "machines", "recovery", "alerts", "updates"]) expect(all(open(page).draw()).length).toBeGreaterThan(10);
 });
 
 test("it's a full page: the canvas behind, and the page on a card", () => {
@@ -83,12 +82,15 @@ test("it's a full page: the canvas behind, and the page on a card", () => {
   expect(words(root)).toContain("Look");
 });
 
-test("Settings navigation: Back, the six pages and Send feedback, each with its icon", () => {
+test("Settings navigation shows Back and the five pages with their icons", () => {
   const tree = open("look").draw();
-  for (const [id, path] of [
+  const rows = [
     ["st-close", "kx/back"], ["st-s-look", "kx/look"], ["st-s-machines", "heroicons/server-stack"], ["st-s-recovery", "kx/refresh"],
-    ["st-s-alerts", "heroicons/bell"], ["st-s-updates", "heroicons/arrow-down-tray"], ["st-s-privacy", "kx/shield"], ["st-feedback", "kx/chat"],
-  ]) {
+    ["st-s-alerts", "heroicons/bell"], ["st-s-updates", "heroicons/arrow-down-tray"],
+  ];
+  const nav = mine(tree.kids[0])!;
+  expect(all(nav).map((el) => arg(el, "id")).filter(Boolean)).toEqual(rows.map(([id]) => id));
+  for (const [id, path] of rows) {
     const glyph = all(byId(tree, id)!).find((el) => arg(el, "path"));
     expect(arg(glyph!, "path")).toBe(`mods/workspace-chrome/icons/${path}.svg`);
   }
