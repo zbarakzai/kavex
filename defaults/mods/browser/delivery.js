@@ -398,9 +398,10 @@ export function createBrowserNoteDelivery(host, { wait: defaultWait = pause } = 
     }
     const bound = { address: chosen.address, space: chosen.space, pane: chosen.pane, tab: chosen.tab, app, program: { key } };
     let expected = snapshot(observed);
+    const session = typeof options?.session === "string" ? options.session : undefined;
     const images = screenshotPaths(notes);
-    const references = noteMessage(notes);
-    const inline = images.length ? noteMessage(notes, { screenshots: "inline" }) : null;
+    const references = noteMessage(notes, { session });
+    const inline = images.length ? noteMessage(notes, { screenshots: "inline", session }) : null;
     const keysFor = (snap) => notes.map(note => JSON.stringify([bound.address, snap, note.id ?? note.note]));
     let noteKeys = keysFor(expected);
     let batch = JSON.stringify([noteKeys, references]);

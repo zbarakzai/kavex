@@ -168,9 +168,9 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
             if !allowed {
                 return Err(HostError::new("Browser is available to the Browser mod."));
             }
-            let session = get(copy, args.string(0)?).map_err(HostError::new)?;
-            select(&session, crate::mods::copy_is_shown(copy));
-            Ok(HostValue::Null)
+            activate_session(copy, args.string(0)?, crate::mods::copy_is_shown(copy))
+                .map(HostValue::Str)
+                .map_err(HostError::new)
         })
         .function("browserRelease", move |args| {
             if !allowed {
@@ -315,6 +315,12 @@ fn view(copy: u64, args: ComponentArgs<'_>, cx: &mut App) -> AnyElement {
         });
         entity.clone().into_any_element()
     })
+}
+
+fn activate_session(copy: u64, id: &str, shown: bool) -> Result<String, String> {
+    let session = get(copy, id)?;
+    select(&session, shown);
+    Ok(session.key.clone())
 }
 
 fn session_key(copy: u64, id: &str) -> Result<String, String> {

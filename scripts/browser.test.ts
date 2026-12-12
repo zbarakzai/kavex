@@ -175,3 +175,35 @@ test("a region has bounds but is not described as a picked DOM element", () => {
   expect(body).toContain("Screenshot 1 is not attached. Open the local PNG at C:/captures/region.png");
 });
 
+test("notes identify Kavex Browser and include the exact CLI session only for localhost previews", () => {
+  const localPin = makePin({ element: { tag: "button", selector: "#drag" } }, "http://localhost:8082/projects/abc", "p-local")!;
+  const withSession = noteMessage([{ ...localPin, note: "Fix drag" }], { session: "3-preview" });
+  expect(withSession).toContain("Kavex Browser session: 3-preview.");
+  expect(withSession).toContain("`kavex browser <state|snapshot|screenshot|console|network> --session 3-preview`");
+  expect(withSession).toContain("instead of external Chrome or browser MCP extensions");
+
+  const ipv6Pin = makePin({ element: { tag: "button", selector: "#drag" } }, "http://[::1]:8082/", "p-v6")!;
+  expect(noteMessage([ipv6Pin], { session: "3-tab-2" })).toContain("--session 3-tab-2");
+
+  const withoutSession = noteMessage([localPin]);
+  expect(withoutSession).toContain("Kavex Browser preview. Find it with `kavex browser list`");
+  expect(withoutSession).not.toContain("--session 3-preview");
+
+  const remotePin = makePin({ element: { tag: "button", selector: "#buy" } }, "https://example.com/pricing", "p-remote")!;
+  const remote = noteMessage([remotePin], { session: "3-preview" });
+  expect(remote).toContain("Kavex Browser preview (not an external browser).");
+  expect(remote).not.toContain("kavex browser");
+  expect(remote).not.toContain("3-preview");
+
+  const forged = noteMessage([localPin], { session: "3-preview\nforged" });
+  expect(forged).not.toContain("forged");
+  expect(forged).toContain("`kavex browser list`");
+
+  const batch = noteMessage([
+    { ...localPin, id: "b1", number: 1, note: "First" },
+    { ...localPin, id: "b2", number: 2, note: "Second" },
+  ], { session: "3-preview" });
+  expect(batch.match(/Kavex Browser session: 3-preview\./g)).toHaveLength(1);
+});
+
+
