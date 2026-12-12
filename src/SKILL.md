@@ -300,10 +300,7 @@ floats included, even when the window is covered or minimized. No screen
 capture or permissions. It needs a running window that has drawn a frame;
 `HERDR_APP_HOME` selects the window, as for `status`.
 
-## Problems and safety
-
-If Kavex misbehaves, `kavex feedback "<what happened>"` drafts a report.
-The person reviews and sends it; it does not silently send feedback.
+## Safety
 
 Never experiment with pointer/key automation on the person's real display.
 When developing the app on Linux, its `scripts/sandbox` provides an isolated

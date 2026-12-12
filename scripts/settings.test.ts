@@ -26,7 +26,7 @@ const handler = (e: El, name: string) => e.calls.find(([k]) => k === name)?.[1].
 
 const file = JSON.parse(readFileSync(new URL("../defaults/themes/kavex.json", import.meta.url), "utf8"));
 const colors = { background: file.background, ...file.colors };
-let state: { shared: Record<string, any>; file: string };
+let state: { shared: Record<string, any>; file: string; platform?: string };
 const input = { on: () => {}, value: () => "", focus: () => {}, set_value: () => {}, set_selected_range: () => {} };
 mock.module("gpui-kit", () => ({ View: class {}, div: make, svg: (path: string) => make().path(path), image: make }));
 mock.module("gpui-base", () => ({ h_flex: make, v_flex: make, InputState: { new: () => input }, Input: { new: make } }));
@@ -36,7 +36,6 @@ mock.module("herdr", () => ({
   theme: () => colors,
   fonts: () => ["Geist"],
   updates: () => ({ app: { version: "0.4.0", updates: true }, core: { version: "0.1.15" }, checks: true }),
-  telemetry: () => null,
   settings: () => ({ zoom: 1, font_family: "Geist Mono", font_size: 13, ui_font_family: "Geist", theme: "kavex" }),
   layouts: () => ["main"],
   shared: (k: string) => state.shared[k],
@@ -47,7 +46,7 @@ mock.module("herdr", () => ({
   spaces: () => [],
   terminals: () => [],
   panes: () => [],
-  window: () => ({ platform: "linux" }),
+  window: () => ({ platform: state.platform ?? "linux" }),
   readTextFile: async () => state.file,
   writeTextFile: async (_path: string, text: string) => { state.file = text; },
   playSound: () => {},
@@ -71,7 +70,7 @@ const knob = (root: El, id: string) => arg(byId(root, `${id}-knob`)!, "left");
 beforeEach(() => { state = { shared: { layout: "main" }, file: "{}" }; });
 
 test("every page draws", () => {
-  for (const page of ["look", "machines", "alerts", "updates", "privacy"]) expect(all(open(page).draw()).length).toBeGreaterThan(10);
+  for (const page of ["look", "machines", "recovery", "alerts", "updates"]) expect(all(open(page).draw()).length).toBeGreaterThan(10);
 });
 
 test("it's a full page: the canvas behind, and the page on a card", () => {
@@ -83,16 +82,34 @@ test("it's a full page: the canvas behind, and the page on a card", () => {
   expect(words(root)).toContain("Look");
 });
 
-test("Settings navigation: Back, the six pages and Send feedback, each with its icon", () => {
+test("Settings navigation shows Back and the five pages with their icons", () => {
   const tree = open("look").draw();
-  for (const [id, path] of [
+  const rows = [
     ["st-close", "kx/back"], ["st-s-look", "kx/look"], ["st-s-machines", "heroicons/server-stack"], ["st-s-recovery", "kx/refresh"],
-    ["st-s-alerts", "heroicons/bell"], ["st-s-updates", "heroicons/arrow-down-tray"], ["st-s-privacy", "kx/shield"], ["st-feedback", "kx/chat"],
-  ]) {
+    ["st-s-alerts", "heroicons/bell"], ["st-s-updates", "heroicons/arrow-down-tray"],
+  ];
+  const nav = mine(tree.kids[0])!;
+  expect(all(nav).map((el) => arg(el, "id")).filter(Boolean)).toEqual(rows.map(([id]) => id));
+  for (const [id, path] of rows) {
     const glyph = all(byId(tree, id)!).find((el) => arg(el, "path"));
     expect(arg(glyph!, "path")).toBe(`mods/workspace-chrome/icons/${path}.svg`);
   }
   expect(words(byId(tree, "st-close")!)).toContain("Back");
+});
+
+test("Back starts at the panel top and the first section lines up with the heading", () => {
+  for (const platform of ["macos", "linux", "windows"]) {
+    state.platform = platform;
+    const root = open().draw(), nav = mine(root.kids[0])!;
+    const back = byId(nav, "st-close")!, first = byId(nav, "st-s-look")!;
+    expect(mine(nav.kids[0])).toBe(back);
+    expect(mine(nav.kids[1])).toBe(first);
+    expect((arg(nav, "pt") ?? 0) + (arg(back, "mt") ?? 0)).toBe(0);
+    const content = mine(byId(root, "st-body")!.kids[0])!;
+    const firstTop = arg(back, "h") + arg(back, "mb") + arg(nav, "gap") + (arg(first, "mt") ?? 0);
+    // GPUI gives the 21 px heading a 34 px line.
+    expect(firstTop + arg(first, "h") / 2).toBe(arg(content, "pt") + 34 / 2);
+  }
 });
 
 test("the shown page is marked with the selected fill", () => {

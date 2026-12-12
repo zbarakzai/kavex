@@ -102,7 +102,6 @@ mock.module("herdr", () => ({
   theme: () => colors,
   fonts: () => [],
   updates: () => ({ app: {}, core: {} }),
-  telemetry: () => null,
   settings: () => ({}),
   layouts: () => [],
   layout: () => ({ name: layoutName }),

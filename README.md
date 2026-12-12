@@ -83,7 +83,7 @@ Ctrl+Shift+P shows every command and its key (Cmd+Shift+P on macOS). Change any 
 Installed releases check for updates in the background and download a new app beside the running one. It takes over when you quit and reopen, or choose the update action. Your terminals keep running in the core.
 Settings → Updates shows what is available. Builds from source do not update themselves.
 
-Kavex sends no telemetry, and no feedback unless you send it.
+Kavex does not collect app usage reports or send feedback to the Kavex or Herdr teams.
 
 Usage shows subscription limits from supported agents in the workspace footer. It uses agent commands and provider usage services. Credential-backed checks use the account access you grant in **Usage → Manage Accounts**, on the machine that holds the login. **Settings → Look → Usage limits** turns it off. [What Usage reads and sends](docs/security.md#usage-limits)
 

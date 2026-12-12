@@ -56,9 +56,8 @@ export default class WhatsNew extends View {
         .child(div().id("wn-body").size_full().overflow_y_scroll()
           .child(div().px(22).pt(6).pb(18).child(this.releaseNotes(k))))
         .child(Scrollbar.vertical("wn-body").mode("always").absolute().inset_0()))
-      .child(h_flex().flex_none().pl(22).pr(18).pt(12).pb(16).gap(8).items_center()
+      .child(h_flex().flex_none().pr(18).pt(12).pb(16).justify_end()
         .on_mouse_down("left", keep)
-        .child(div().flex_1().min_w(0).text_color(k.muted).child("Something off or missing? Settings › Send feedback."))
         .child(button(k, "wn-done", "Got it", "primary", { onClick: () => this.done() }).font_semibold()));
   }
 }

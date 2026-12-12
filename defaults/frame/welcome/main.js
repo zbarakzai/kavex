@@ -331,8 +331,7 @@ export default class Welcome extends View {
       .child(this.copyLine(k, ASK))
       .child(this.para(k, "Then ask for anything: “move the sidebar to the right”, “a panel with my pull requests”."))
       .child(section("Your terminals, outside this window too", "hc is herdr-core's command line. In any terminal, hc ls lists everything running and hc attach t3 jumps into one. Your agents can use it to start and watch other agents for you. Tell them to read hc's help, or make it a skill."))
-      .child(section("More examples in Settings", "Settings › Look offers Kavex and Terminals as layouts to try or start from. Your agent can copy either and change anything."))
-      .child(div().text_color(k.muted).child("Something off or missing? Settings › Send feedback. We read every one."));
+      .child(section("More examples in Settings", "Settings › Look offers Kavex and Terminals as layouts to try or start from. Your agent can copy either and change anything."));
   }
 
   render() {

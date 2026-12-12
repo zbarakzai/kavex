@@ -32,8 +32,6 @@ mod sound;
 mod spawn;
 mod sprites;
 mod system_snapshot;
-mod telemetry;
-mod feedback;
 mod terminal;
 mod update;
 mod update_notes;
@@ -53,7 +51,6 @@ Usage:
   kavex ls                     spaces, their tabs and terminals, in the open window
   kavex do <command> [args]    run a command: --name api --argv '[\"pi\"]', or one JSON object
   kavex browser <step> [args]  drive a visible local Browser preview, with JSON results
-  kavex feedback <text>        draft feedback for the person to review and send
   kavex commands               every command, its arguments, what it does
   kavex status                 what the window shows, and any errors
   kavex shot [file.png]        save the last window frame (default: kavex-shot.png)
@@ -97,7 +94,7 @@ fn main() {
         gpui_shell::host::main_with_components(gpui_shell::FrozenComponentRegistry::default());
         return;
     }
-    if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot" | "browser")) {
+    if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "shot" | "browser")) {
         std::process::exit(control::client(&args[1..]));
     }
     // Anything else from a shell answers in the shell; only a bare launch opens the window.
@@ -133,12 +130,10 @@ fn main() {
     // core and the platform's start, and waited for before anything reads them.
     let installs = start_installs(mods::app_dir());
 
-    telemetry::clock();
     // A first start sizes the app to the screen and the system's text size.
     let fresh = !settings::path().exists();
     // The core people installed; without one, the setup screen installs it.
-    let person = settings::load_person();
-    let configured = person.as_ref().ok().and_then(|p| p.core.clone());
+    let configured = settings::load_person().ok().and_then(|p| p.core);
     let home_dir = mods::app_dir();
     // Connecting (about 80 ms, longer when the core has to start) runs beside
     // the platform's start, and is waited for just before the window needs it.
@@ -187,7 +182,6 @@ fn main() {
     #[cfg(target_os = "macos")]
     core_bin::install_cli_link();
     update::start();
-    telemetry::start(settings::telemetry_setting(&person));
     bench::start();
 
     bench::mark("start:platform");
@@ -232,7 +226,6 @@ fn main() {
                     }
                 }
                 mods::finish_shared();
-                telemetry::quit();
                 update::apply_on_quit();
                 async {}
             })

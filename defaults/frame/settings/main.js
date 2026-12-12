@@ -1,9 +1,9 @@
-// App-owned settings: a full page over the window, its six pages listed on the left and the shown
+// App-owned settings: a full page over the window, its pages listed on the left and the shown
 // one on a card. Writes changes immediately; no Save step. Esc or Back closes it.
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { hc, run, theme, fonts, updates, telemetry, settings, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay, window } from "herdr";
+import { hc, run, theme, fonts, updates, settings, layouts, shared, setShared, appHome, readTextFile, writeTextFile, playSound, props, closeOverlay } from "herdr";
 import { look, kx, MONO } from "./look.js";
 import { button, card, doing, note, pageTitle, result, row, section, segmented, stepper, toggle } from "./parts.js";
 import SessionRecovery from "./recovery.js";
@@ -16,7 +16,6 @@ const SECTIONS = [
   { id: "recovery", title: "Recovery", icon: kx("refresh") },
   { id: "alerts", title: "Alerts", icon: I("heroicons/bell") },
   { id: "updates", title: "Updates", icon: I("heroicons/arrow-down-tray") },
-  { id: "privacy", title: "Privacy", icon: kx("shield") },
 ];
 
 const LOOKS = { main: "Kavex", terminals: "Terminals" };
@@ -66,7 +65,6 @@ export default class Settings extends View {
     this.raw = null;
     this.previews = {}; // layout name -> its "preview" picture
     this.previewsOf = "";
-    this.showData = false;
     this.machineList = null;
     this.machineLoading = false;
     this.machineError = null;
@@ -612,46 +610,6 @@ export default class Settings extends View {
         note(t, "Kavex looks for both every hour and tells you in the corner. herdr-core runs your terminals, so they keep running through its updates.")));
   }
 
-  // Privacy --------------------------------------------------------------
-
-  // A report as it goes out, one line per line of JSON.
-  report(t, id, title, about, report) {
-    const lines = JSON.stringify(report, null, 2).split("\n");
-    return v_flex().id(id).w_full().p(12).gap(6).rounded(12).overflow_hidden().bg(t.well)
-      .child(div().text_size(13).font_medium().text_color(t.foreground).child(title))
-      .when(Boolean(about), (el) => el.child(div().text_size(12).text_color(t.muted).child(about)))
-      .child(v_flex().w_full().children(lines.map((l) =>
-        div().font_family(MONO).text_size(11.5).line_height("18px").text_color(t.terminal_foreground ?? t.text_secondary).whitespace_nowrap().child(l || " "))));
-  }
-
-  privacy(t) {
-    const s = telemetry();
-    const on = s ? s.setting : this.person.telemetry !== false;
-    const at = (secs) => new Date(secs * 1000).toLocaleString();
-    const why = s?.off_because ? `Off for now: ${s.off_because} is set where Kavex started.` : null;
-    const reports = !this.showData || !s?.enabled ? [] : [
-      ...s.queued.map((r, i) => this.report(t, `st-tq-${i}`, `Waiting to send: ${r.day}`, "Sent as is, soon.", r)),
-      s.draft ? this.report(t, "st-td", "Today so far", "A draft: it changes until the day ends (UTC), then goes out once.", s.draft) : null,
-      s.last_sent ? this.report(t, "st-tl", `Last sent: ${s.last_sent.report.day}`, `Sent ${at(s.last_sent.at)}.`, s.last_sent.report) : null,
-    ].filter(Boolean);
-    return section(t, "Usage data",
-      card(t,
-        row(t, "Share anonymous usage data",
-          why ?? "Once a day: which agents and features you use, how many spaces and tabs, your system and Kavex's version. Never what's in your terminals, never names of files, folders or projects.",
-          toggle(t, "st-telemetry", on, (_e, cx) =>
-            this.change((p) => {
-              if (on) p.telemetry = false;
-              else delete p.telemetry;
-            }, cx))),
-        row(t, "What we send", s && !s.sends ? "Kavex never sends this. It's only shown here." : "Exactly what leaves your computer, word for word.",
-          button(t, "st-telemetry-show", this.showData ? "Hide" : "Show", "secondary", { onClick: (_e, cx) => {
-            this.showData = !this.showData;
-            cx.notify();
-          } })),
-        reports.length ? v_flex().w_full().px(12).pb(12).gap(8).children(reports) : null),
-      this.showData && !s?.enabled ? note(t, "Nothing is collected or sent while it's off.") : null);
-  }
-
   // ----------------------------------------------------------------------
 
   navRow(t, id, icon, title, on, onClick, mark = false) {
@@ -668,14 +626,10 @@ export default class Settings extends View {
   nav(t) {
     const u = updates();
     const waiting = Boolean(u.app.ready || (u.core.ready && !u.core.managed));
-    const mac = window()?.platform === "macos";
-    return v_flex().w(272).flex_none().h_full().px(4).pt(6).gap(1)
-      // The window's own buttons sit over the top left on macOS.
-      .when(mac, (el) => el.child(div().h(30).flex_none()))
-      .child(this.navRow(t, "st-close", kx("back"), "Back", false, () => this.dismiss()).mt(8).mb(14).tooltip("Close settings (Esc)"))
-      .children(SECTIONS.map((s) => this.navRow(t, `st-s-${s.id}`, s.icon, s.title, s.id === this.section, (_e, cx) => this.show(s.id, cx), s.id === "updates" && waiting)))
-      .child(div().flex_1())
-      .child(this.navRow(t, "st-feedback", kx("chat"), "Send feedback", false, () => { closeOverlay(props()?.overlay); run("app.feedback"); }).mb(6));
+    // The dialog already clears the title bar. Align the first section with the page title and keep Back above it.
+    return v_flex().w(272).flex_none().h_full().px(4).gap(1)
+      .child(this.navRow(t, "st-close", kx("back"), "Back", false, () => this.dismiss()).mb(15).tooltip("Close settings (Esc)"))
+      .children(SECTIONS.map((s) => this.navRow(t, `st-s-${s.id}`, s.icon, s.title, s.id === this.section, (_e, cx) => this.show(s.id, cx), s.id === "updates" && waiting)));
   }
 
   page(t, cx) {
@@ -683,7 +637,6 @@ export default class Settings extends View {
     if (this.section === "machines") return this.machines(t);
     if (this.section === "recovery") return this.recoveryPage?.render() ?? div();
     if (this.section === "alerts") return this.alerts(t);
-    if (this.section === "privacy") return this.privacy(t);
     return this.updates(t);
   }
 

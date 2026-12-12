@@ -6,6 +6,6 @@ Include the Kavex version, OS, what you found, steps to reproduce it, and the im
 
 Only the latest release is supported.
 
-For how Kavex handles trusted mods, updates and telemetry, see [security and privacy](docs/security.md).
+For how Kavex handles trusted mods and updates, see [security and privacy](docs/security.md).
 
 Usage limits calls agent usage commands and account endpoints. Credential-backed checks require the person to authorize that provider on the machine holding the login. [Usage limits](docs/security.md#usage-limits) lists what it reads, runs and sends.
