@@ -553,9 +553,9 @@ impl Surface {
         let can_native_focus = self.session.shown.load(Relaxed)
             && window.is_window_active()
             && (self.dock
-                || (!self.session.inspecting()
-                    && !self.session.region.load(Relaxed)
-                    && !self.browsing));
+                || (!self.session.region.load(Relaxed)
+                    && (cfg!(target_os = "macos")
+                        || !self.session.inspecting() && !self.browsing)));
         #[cfg(target_os = "windows")]
         if super::webview2::is_enabled() {
             if can_native_focus {
@@ -795,6 +795,12 @@ impl Surface {
         let Some((bounds, clip, viewport)) = self.target.get() else {
             return;
         };
+        let passing = !self.dock && self.browsing;
+        let mut state = state;
+        if passing {
+            state.platform &= !cfg!(target_os = "macos");
+            state.control &= cfg!(target_os = "macos");
+        }
         if clip.contains(&position) {
             self.in_page = true;
         } else {
@@ -852,6 +858,7 @@ impl Surface {
                 self.dock,
                 kind,
                 button,
+                passing,
             )
         {
             return;
@@ -891,6 +898,29 @@ impl Surface {
             params["deltaY"] = json!(wheel.1 / scale_y);
         }
         self.session.surface_input(self.dock, "pointer", params);
+    }
+
+    /// Holding Cmd (Ctrl on Windows and Linux) in Design mode hands the pointer to the page.
+    fn set_browsing(&mut self, held: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let held = held
+            && !self.dock
+            && self.session.inspecting()
+            && !self.session.region.load(Relaxed);
+        if held == self.browsing {
+            return;
+        }
+        if held {
+            self.leave_page();
+        }
+        self.browsing = held;
+        // The native layers know pass-through by its old key, Space.
+        self.session
+            .input("key", json!({"kind": if held { "down" } else { "up" }, "key": "space"}));
+        if !held {
+            self.last_move = None;
+            self.pointer("move", window.mouse_position(), None, Modifiers::default(), 0, (0., 0.));
+        }
+        cx.notify();
     }
 
     fn leave_page(&mut self) {
@@ -1140,6 +1170,7 @@ impl Render for Surface {
         let entity = cx.entity();
         let selecting_region = !dock && self.session.region.load(Relaxed);
         let inspecting = !dock && self.session.inspecting();
+        let browsing = self.browsing;
         #[cfg(target_os = "windows")]
         let native_mode = super::webview2::is_enabled();
         #[cfg(target_os = "macos")]
@@ -1151,12 +1182,12 @@ impl Render for Surface {
         #[cfg(target_os = "macos")]
         let native_host_view = {
             self.ensure_blur_hook(window, cx);
+            // Design mode keeps the page focused (its keys still come here), so a menu
+            // open on the page doesn't close on blur.
             let native_focused = native_mode
                 && focused
                 && self.session.shown.load(Relaxed)
-                && !inspecting
                 && !selecting_region
-                && !self.browsing
                 && window.is_window_active();
             if self.had_native_focus && !native_focused {
                 super::webkit_macos::return_focus_to_host(self.native_host_view);
@@ -1201,7 +1232,7 @@ impl Render for Surface {
             );
         }
         self.was_inspecting = inspecting;
-        if self.browsing && (!focused || !inspecting || !window.is_window_active()) {
+        if self.browsing && (!inspecting || !window.is_window_active()) {
             self.browsing = false;
             if inspecting {
                 self.session
@@ -1233,6 +1264,7 @@ impl Render for Surface {
             .track_focus(&self.focus)
             .key_context("Browser")
             .on_any_mouse_down(cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                this.set_browsing(pass_through_held(ev.modifiers), window, cx);
                 if !this.dock
                     && (!this.session.inspecting() || this.browsing)
                     && !this.session.region.load(Relaxed)
@@ -1279,7 +1311,11 @@ impl Render for Surface {
                     (0., 0.),
                 );
             }))
-            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, window, cx| {
+                // A drag keeps the mode it started in.
+                if ev.pressed_button.is_none() {
+                    this.set_browsing(pass_through_held(ev.modifiers), window, cx);
+                }
                 if ev.pressed_button == Some(MouseButton::Left) && this.ruler_move(ev.position) {
                     this.leave_page();
                     cx.notify();
@@ -1341,6 +1377,7 @@ impl Render for Surface {
                         this.dock,
                         "wheel",
                         None,
+                        false,
                     )
                 {
                     cx.stop_propagation();
@@ -1366,6 +1403,7 @@ impl Render for Surface {
                         this.dock,
                         "magnify",
                         None,
+                        false,
                     )
                 {
                     cx.stop_propagation();
@@ -1380,6 +1418,9 @@ impl Render for Surface {
                     }
                 }
                 cx.stop_propagation();
+            }))
+            .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+                this.set_browsing(pass_through_held(ev.modifiers), window, cx);
             }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let stroke = &ev.keystroke;
@@ -1426,13 +1467,10 @@ impl Render for Surface {
                     this.session.event("shortcut", json!({"key": key}));
                     cx.stop_propagation();
                 } else if this.session.inspecting() {
+                    // Space would reach the native layers as pass-through, which only Cmd/Ctrl starts.
                     if !this.session.region.load(Relaxed)
-                        && matches!(stroke.key.as_str(), "space" | " ")
+                        && !matches!(stroke.key.as_str(), "space" | " ")
                     {
-                        this.browsing = true;
-                        cx.notify();
-                    }
-                    if !this.session.region.load(Relaxed) {
                         this.session
                             .input("key", json!({"kind":"down","key":stroke.key,"modifiers":modifiers(stroke.modifiers)}));
                     }
@@ -1458,10 +1496,6 @@ impl Render for Surface {
                     return;
                 }
                 if this.session.inspecting() && matches!(stroke.key.as_str(), "space" | " ") {
-                    this.browsing = false;
-                    this.session
-                        .input("key", json!({"kind":"up","key":"space"}));
-                    cx.notify();
                     cx.stop_propagation();
                     return;
                 }
@@ -1738,7 +1772,7 @@ impl Render for Surface {
                             if let Some(hover) = highlight
                                 .hover
                                 .as_ref()
-                                .filter(|target| matches_viewport(target.viewport, viewport))
+                                .filter(|target| !browsing && matches_viewport(target.viewport, viewport))
                             {
                                 // A hover over a selected element contributes only its label.
                                 let already_outlined = highlight
@@ -2059,6 +2093,14 @@ fn weighted_label_line(text: String, font_size: Pixels, color: Hsla, weight: Fon
     window
         .text_system()
         .shape_line(text.into(), font_size, &[run], None)
+}
+
+fn pass_through_held(modifiers: Modifiers) -> bool {
+    if cfg!(target_os = "macos") {
+        modifiers.platform
+    } else {
+        modifiers.control
+    }
 }
 
 fn paint_hover_label(

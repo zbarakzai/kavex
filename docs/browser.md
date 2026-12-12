@@ -131,7 +131,10 @@ file references when Kavex can safely send text to their prompt. If it cannot,
 use **Copy draft** and paste into the agent yourself. Sending never switches
 recipients or opens an extra agent session.
 
-Hold **Space** to temporarily use the live page. Up and Down move between a
+Hold **Cmd** (**Ctrl** on Windows and Linux) and click to use the live page:
+open a menu, let go, and annotate what is inside it. It works while a note is
+open too. On macOS, **Cmd+Shift+D** turns Design Mode on
+without closing a menu that is already open. Up and Down move between a
 hovered element and its parent, and Enter on the page selects the highlight.
 **Esc** closes the open menu or draft first, then exits Design Mode. Console,
 Network, reload, and restart are available from annotation settings.

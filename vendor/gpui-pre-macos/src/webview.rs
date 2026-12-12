@@ -33,6 +33,7 @@ const TAB_ID_IVAR: &str = "kavexTabId";
 const HOST_VIEW_IVAR: &str = "kavexHostView";
 const ALLOWS_FOCUS_IVAR: &str = "kavexAllowsFocus";
 const ALLOWS_GESTURES_IVAR: &str = "kavexAllowsGestures";
+const KEYS_TO_HOST_IVAR: &str = "kavexKeysToHost";
 const NS_EVENT_TYPE_SMART_MAGNIFY: u64 = 32;
 const PAGE_ZOOM_LEVELS: &[f64] = &[
     0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
@@ -358,6 +359,10 @@ pub fn should_return_focus_on_macos_shortcut(
         return false;
     }
     if cmd && !ctrl && !alt && !shift && key.eq_ignore_ascii_case("b") {
+        return false;
+    }
+    // Design mode keeps the page focused, so an open menu on the page stays open.
+    if cmd && !ctrl && !alt && shift && key.eq_ignore_ascii_case("d") {
         return false;
     }
     true
@@ -714,6 +719,9 @@ extern "C" fn wk_perform_key_equivalent(this: &Object, _sel: Sel, event: id) -> 
         if !webview_owns_focus(this_id) {
             return NO;
         }
+        if let Some(host) = keys_host(this) {
+            return msg_send![host, performKeyEquivalent: event];
+        }
         // Only intercept reserved app/browser-chrome shortcuts before WebContent;
         // everything else goes to the web page first so canvas/app shortcuts win.
         if forward_kavex_shortcut(this, event, true) {
@@ -736,8 +744,40 @@ extern "C" fn wk_perform_key_equivalent(this: &Object, _sel: Sel, event: id) -> 
     }
 }
 
+unsafe fn keys_host(this: &Object) -> Option<id> {
+    unsafe {
+        let on: BOOL = *this.get_ivar(KEYS_TO_HOST_IVAR);
+        let host: usize = *this.get_ivar(HOST_VIEW_IVAR);
+        (on == YES && host != 0).then_some(host as id)
+    }
+}
+
+extern "C" fn wk_key_up(this: &Object, _sel: Sel, event: id) {
+    unsafe {
+        if let Some(host) = keys_host(this) {
+            let _: () = msg_send![host, keyUp: event];
+        } else {
+            let _: () = msg_send![super(this, class!(WKWebView)), keyUp: event];
+        }
+    }
+}
+
+extern "C" fn wk_flags_changed(this: &Object, _sel: Sel, event: id) {
+    unsafe {
+        if let Some(host) = keys_host(this) {
+            let _: () = msg_send![host, flagsChanged: event];
+        } else {
+            let _: () = msg_send![super(this, class!(WKWebView)), flagsChanged: event];
+        }
+    }
+}
+
 extern "C" fn wk_key_down(this: &Object, _sel: Sel, event: id) {
     unsafe {
+        if let Some(host) = keys_host(this) {
+            let _: () = msg_send![host, keyDown: event];
+            return;
+        }
         let this_id = this as *const Object as id;
         // Non-Cmd reserved shortcuts (F12, Ctrl+Tab, Ctrl+1..9) arrive directly
         // at keyDown:. Cmd shortcuts arrive here only AFTER WebContent received
@@ -1219,6 +1259,7 @@ fn ensure_classes() {
         wv_decl.add_ivar::<usize>(HOST_VIEW_IVAR);
         wv_decl.add_ivar::<BOOL>(ALLOWS_FOCUS_IVAR);
         wv_decl.add_ivar::<BOOL>(ALLOWS_GESTURES_IVAR);
+        wv_decl.add_ivar::<BOOL>(KEYS_TO_HOST_IVAR);
         wv_decl.add_method(
             sel!(canBecomeKeyView),
             wk_can_become_key_view as extern "C" fn(&Object, Sel) -> BOOL,
@@ -1238,6 +1279,14 @@ fn ensure_classes() {
         wv_decl.add_method(
             sel!(keyDown:),
             wk_key_down as extern "C" fn(&Object, Sel, id),
+        );
+        wv_decl.add_method(
+            sel!(keyUp:),
+            wk_key_up as extern "C" fn(&Object, Sel, id),
+        );
+        wv_decl.add_method(
+            sel!(flagsChanged:),
+            wk_flags_changed as extern "C" fn(&Object, Sel, id),
         );
         WK_WEBVIEW_SUBCLASS = wv_decl.register();
 
@@ -1477,6 +1526,7 @@ impl NativeWebView {
             (*webview).set_ivar(HOST_VIEW_IVAR, host_view_ptr);
             (*webview).set_ivar(ALLOWS_FOCUS_IVAR, NO);
             (*webview).set_ivar(ALLOWS_GESTURES_IVAR, YES);
+            (*webview).set_ivar(KEYS_TO_HOST_IVAR, NO);
             let can_magnify: BOOL =
                 msg_send![webview, respondsToSelector: sel!(setAllowsMagnification:)];
             if can_magnify == YES {
@@ -1781,6 +1831,13 @@ impl NativeWebView {
                     let _: BOOL = msg_send![win, makeFirstResponder: self.host_view];
                 }
             }
+        }
+    }
+
+    /// While set, the page keeps its focus but every key goes to the app (Design mode).
+    pub fn set_keys_to_host(&self, on: bool) {
+        unsafe {
+            (*(self.webview as *mut Object)).set_ivar(KEYS_TO_HOST_IVAR, if on { YES } else { NO });
         }
     }
 
@@ -2441,10 +2498,52 @@ pub(crate) unsafe fn forward_host_gesture_event(host_view_ptr: usize, event: id)
     }
 }
 
+/// The page gets a click held with Cmd as a plain click: Cmd there means "use the page", not
+/// "open in a new tab".
+unsafe fn without_command(event: id) -> id {
+    use cocoa::appkit::NSEventType;
+    unsafe {
+        let flags: NSEventModifierFlags = msg_send![event, modifierFlags];
+        if !flags.contains(NSEventModifierFlags::NSCommandKeyMask) {
+            return event;
+        }
+        let ty: NSEventType = msg_send![event, type];
+        if !matches!(
+            ty,
+            NSEventType::NSLeftMouseDown
+                | NSEventType::NSLeftMouseUp
+                | NSEventType::NSLeftMouseDragged
+                | NSEventType::NSRightMouseDown
+                | NSEventType::NSRightMouseUp
+                | NSEventType::NSRightMouseDragged
+        ) {
+            return event;
+        }
+        let location: NSPoint = msg_send![event, locationInWindow];
+        let timestamp: f64 = msg_send![event, timestamp];
+        let window_number: NSInteger = msg_send![event, windowNumber];
+        let number: NSInteger = msg_send![event, eventNumber];
+        let clicks: NSInteger = msg_send![event, clickCount];
+        let pressure: f32 = msg_send![event, pressure];
+        let copy: id = msg_send![class!(NSEvent),
+            mouseEventWithType: ty
+            location: location
+            modifierFlags: flags & !NSEventModifierFlags::NSCommandKeyMask
+            timestamp: timestamp
+            windowNumber: window_number
+            context: nil
+            eventNumber: number
+            clickCount: clicks
+            pressure: pressure];
+        if copy.is_null() { event } else { copy }
+    }
+}
+
 pub fn forward_event_for_tab(
     tab_id: u64,
     kind: &str,
     button: Option<gpui::MouseButton>,
+    strip_command: bool,
 ) -> bool {
     let Some(wv_ptr) = webview_map().lock().get(&tab_id).copied() else {
         return false;
@@ -2463,6 +2562,7 @@ pub fn forward_event_for_tab(
         if event.is_null() {
             return false;
         }
+        let event = if strip_command { without_command(event) } else { event };
         let pt_in_win: NSPoint = msg_send![event, locationInWindow];
         let pt_in_content: NSPoint =
             msg_send![content_view, convertPoint: pt_in_win fromView: nil];

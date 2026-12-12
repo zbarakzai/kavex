@@ -1060,7 +1060,7 @@ test("design mode replaces browsing chrome with a compact one-line editor", () =
     element: { selector: "main > section > p", tag: "p", rect: { x: 35, y: 70, width: 200, height: 35 } },
   } }, cx);
   // The hint is drawn in runs, its key words bold.
-  expect([...render(view)].join("")).toContain("Hold Space to use page · Esc to cancel");
+  expect([...render(view)].join("")).toContain("Hold Ctrl to use page · Esc to cancel");
   expect(renderedText.has("Describe the change")).toBe(true);
   // The prompt holds Batch and its send button, and no options menu of its own.
   expect(renderedIds.has("browser-batch-edits")).toBe(true);
@@ -1362,7 +1362,7 @@ test("compact Design Mode resolves a named local recipient without interposing a
   entries.push({ address: "remote/t3", space: "project", tab_name: "Remote", program: { name: "Remote" } });
   const view = open();
   view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
-  expect([...render(view)].join("")).toContain("Click or drag to select · Hold Space to use page · ↑↓ to adjust");
+  expect([...render(view)].join("")).toContain("Click or drag to select · Hold Ctrl to use page · ↑↓ to adjust");
   expect(renderedIds.has("browser-recipient")).toBe(false);
   draftNote(view, "Use a stronger border.");
   render(view);

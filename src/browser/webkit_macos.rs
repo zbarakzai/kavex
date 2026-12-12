@@ -240,6 +240,7 @@ impl WebKitTab {
 
     fn sync_native_gestures(&self) {
         self.webview.set_allows_gestures(!self.inspecting || self.space_held);
+        self.webview.set_keys_to_host(self.inspecting);
     }
 
     fn sync_dock_visibility(&mut self) {
@@ -595,7 +596,7 @@ pub(super) fn focus_surface(key: &str, dock: bool) -> bool {
             return dv.focus();
         }
         false
-    } else if tab.should_show() && !tab.inspecting {
+    } else if tab.should_show() {
         tab.webview.focus()
     } else {
         false
@@ -611,6 +612,7 @@ pub(super) fn forward_pointer_or_wheel(
     dock: bool,
     kind: &str,
     button: Option<MouseButton>,
+    strip_command: bool,
 ) -> bool {
     let tab_id = HOST.with(|slot| {
         let borrow = slot.borrow();
@@ -624,7 +626,7 @@ pub(super) fn forward_pointer_or_wheel(
         }
     });
     match tab_id {
-        Some(id) => webview::forward_event_for_tab(id, kind, button),
+        Some(id) => webview::forward_event_for_tab(id, kind, button, strip_command),
         None => false,
     }
 }
@@ -1614,9 +1616,7 @@ async fn dispatch_request(
                 t.inspecting = enabled;
                 t.space_held = false;
                 t.sync_native_gestures();
-                if enabled {
-                    t.webview.unfocus();
-                } else {
+                if !enabled {
                     t.selected.clear();
                     t.pins.clear();
                     t.point = None;
@@ -2132,7 +2132,9 @@ mod tests {
         assert!(should_return_focus_on_macos_shortcut("l", true, false, false, false));
         assert!(should_return_focus_on_macos_shortcut("t", true, false, false, false));
         assert!(should_return_focus_on_macos_shortcut("w", true, false, false, false));
-        assert!(should_return_focus_on_macos_shortcut("d", true, true, false, false));
+        // Design mode toggle keeps the page focused so an open menu on it stays open.
+        assert!(!should_return_focus_on_macos_shortcut("d", true, true, false, false));
+        assert!(should_return_focus_on_macos_shortcut("d", true, false, false, false));
         assert!(should_return_focus_on_macos_shortcut("]", true, false, true, false));
         assert!(should_return_focus_on_macos_shortcut("1", false, false, false, true));
         assert!(should_return_focus_on_macos_shortcut("b", true, true, false, false));

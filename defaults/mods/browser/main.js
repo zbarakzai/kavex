@@ -1833,10 +1833,11 @@ export default class Browser extends View {
   // The design bar: leave, the hint with its keys in bold, Send, then device view, console and more.
   annotationHeader(k) {
     const context = this.noteContext(), tab = this.tab;
+    const pass = window()?.platform === "macos" ? "⌘" : "Ctrl";
     const runs = this.region ? [["Drag"], " a region · ", ["Esc"], " to cancel"]
       : this.capture ? ["Capturing region…"]
-      : this.draft ? ["Hold ", ["Space"], " to use page · ", ["Esc"], " to cancel"]
-      : [["Click"], " or ", ["drag"], " to select · Hold ", ["Space"], " to use page · ↑↓ to adjust"];
+      : this.draft ? ["Hold ", [pass], " to use page · ", ["Esc"], " to cancel"]
+      : [["Click"], " or ", ["drag"], " to select · Hold ", [pass], " to use page · ↑↓ to adjust"];
     return h_flex().id("browser-annotation-bar").h(44).pl(6).pr(8).gap(10).flex_none().min_w(0)
       .items_center().bg(k.accent_text_soft)
       .child(iconControl(k, "browser-exit-design", "Exit Design Mode", hero("x-mark"), cx => this.exitDesign(cx), { color: k.accent_text }))
