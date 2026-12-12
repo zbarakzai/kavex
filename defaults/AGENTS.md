@@ -382,7 +382,8 @@ element saves the comment as a numbered pin and starts a new one there.
 Shift-click toggles an element in the open comment; Alt/Option-click adds
 without removing.
 New chips appear at the caret. Click a chip and press Backspace or Delete to
-remove it. Hold Space to use the page. Escape closes the active menu or draft
+remove it. Hold Cmd (Ctrl on Windows and Linux) and click to use the page, such
+as opening a menu; let go to annotate inside it. Escape closes the active menu or draft
 before leaving Design Mode.
 
 Enter or the send arrow sends the comment to the named local agent.

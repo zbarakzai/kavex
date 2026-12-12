@@ -190,7 +190,9 @@ beside it, or drag to capture a region. Plain click replaces an empty pick; in a
 typed comment it saves the comment as a numbered pin and starts a new one on the
 clicked element. Shift-click toggles an element in the open comment and Alt/Option
 adds without removing. The chip goes at the caret. Click a
-chip and press Backspace or Delete to remove it. Hold Space to use the page.
+chip and press Backspace or Delete to remove it. Hold Cmd (Ctrl on Windows and
+Linux) and click to use the page, such as opening a menu; let go to annotate
+inside it.
 Escape closes the active menu or draft before leaving Design Mode.
 
 Enter or the send arrow sends the comment to the named local agent.
