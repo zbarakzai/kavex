@@ -9,6 +9,7 @@
 import { agents, hc, machines, setShared, shared, terminals, watchFolder } from "herdr";
 import { AGENTS } from "./adapters.js";
 import { codexTitles } from "./codex.js";
+import { titleKey } from "./titles.js";
 import { BLOCK, NO_FILE, due, machineOn } from "./machine.js";
 
 const LABEL = "kavex.session";
@@ -99,11 +100,7 @@ export class Sessions {
   titleOf(term) {
     if (!term) return null;
     const session = this.live.get(term.address);
-    if (!session?.file || session.program !== term.program?.key) return null;
-    if (session.program === "claude") {
-      if (session.pid !== term.foreground?.pid) return null;
-    } else if (session.file !== term.labels?.[LABEL]) return null;
-    return session.title;
+    return session?.title && session.titleKey === titleKey(term) ? session.title : null;
   }
 
   // A pass that's still reading is left alone. `reading` holds a time because a stopped script
@@ -150,6 +147,18 @@ export class Sessions {
     const said = [...this.live.keys()].sort().map((address) => [address, this.contextOf(address)]);
     const contexts = Object.fromEntries(said.filter(([, context]) => context !== null));
     if (JSON.stringify(contexts) !== JSON.stringify(shared(CONTEXTS) ?? {})) setShared(CONTEXTS, contexts);
+    // Consult the current panes after async reads. A slow remote pass can outlive a local tab.
+    // Live terminal reports are already visible to both tab layouts.
+    const titles = {};
+    for (const a of agents()) {
+      const session = this.live.get(a.address);
+      if (session?.title && session.titleKey) titles[session.titleKey] = session.title;
+    }
+    const previous = shared("agents.titles") ?? {};
+    const keys = Object.keys(titles);
+    if (keys.length !== Object.keys(previous).length || keys.some(key => titles[key] !== previous[key])) {
+      setShared("agents.titles", titles);
+    }
   }
 
   async machine(on) {
@@ -198,14 +207,14 @@ export class Sessions {
       }
       if (found && (found.file !== session?.file || session.program !== term.program.key)) {
         if (session?.title) cx.notify();
-        session = { ...found, program: term.program.key, pid: term.foreground?.pid, facts: agent.facts(), files: new Map(), torn: new Set(), changes: 1, done: 0 };
+        session = { ...found, program: term.program.key, facts: agent.facts(), files: new Map(), torn: new Set(), changes: 1, done: 0 };
         this.live.set(term.address, session);
       } else if (found && found.total !== session.total) {
         session.total = found.total;
         session.changes++;
       }
       if (agent.reports && !session?.file) return this.unreported(term, agent, cx);
-      if (found) session.pid = term.foreground?.pid;
+      if (found) session.titleKey = titleKey(term);
       if (!session || (session.done === session.changes && this.folders.has(session.folder) && !agent.keepsOpen)) return;
       const { changes } = session;
       const had = JSON.stringify(session.result);

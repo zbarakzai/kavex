@@ -25,10 +25,12 @@ export const stoppedGroup = (stop) => (stop?.startsWith("group:") ? stop.slice("
 export const failed = (c, ps, words) => (ps.some((p) => p.tab === c.id && words.get(p.terminal) === "error") ? "failed" : c.status);
 
 // How a tab shows: the agent in it, else its first pane's program.
-export function shows(c, ps) {
+export function shows(c, ps, agents) {
   const mine = ps.filter((p) => p.tab === c.id);
-  const program = mine.find((p) => p.program?.agent)?.program ?? mine[0]?.program;
-  return { program, cwd: mine.find((p) => p.cwd)?.cwd, name: /^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name };
+  const agent = agents?.get(c.id);
+  const program = agent?.program ?? mine.find((p) => p.program?.agent)?.program ?? mine[0]?.program;
+  const fallback = /^tb\d+$/.test(c.name) ? program?.name ?? "Terminal" : c.name;
+  return { program, cwd: mine.find((p) => p.cwd)?.cwd, name: c.named ? c.name : agent?.title ?? fallback };
 }
 
 // `tabs.color`: the tab's next color, then none, which a filled group's tab has to say out loud.

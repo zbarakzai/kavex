@@ -10,7 +10,7 @@ import { look, tabHue, soft, duration, sectionLabel, agentLogo, agentRing, spinn
 import { tooltip, railTooltip } from "./tooltip.js";
 import { DETAIL_GAP, STATUS_GAP, STATUS_SIZE, fitRow } from "./fit.js";
 import { AgentDrag, manualOrder, ROW, ROW_GAP, HEADING, GROUP_GAP, SETTLE_MS, BAR } from "./order.js";
-import { conversationTitle } from "./titles.js";
+import { conversationTitle, UNTITLED } from "./titles.js";
 import { workerKey, workerStyles } from "./worker.js";
 import { dropdown } from "./dropdown.js";
 import { EMPTY_ART_MIN_HEIGHT, emptyState } from "./empty.js";
@@ -371,13 +371,12 @@ export default class Agents extends View {
     const fit = fitRow(this.rowWidth(), {
       indent, machine, context, time, icon: Boolean(icon), word: open ? word : null,
     });
-    const primary = title || "Untitled conversation";
-    const label = [primary, a.program?.name, machine, word, fit.time ? null : time].filter(Boolean).join(" · ");
+    const label = [title, a.program?.name, machine, word, fit.time ? null : time].filter(Boolean).join(" · ");
     return v_flex().id(`details-${a.address}`).flex_1().min_w(0).gap(1).accessibility_label(label)
       .child(h_flex().h(17).min_w(0).gap(4).items_center()
         .child(div().id(`title-${a.address}`).flex_1().min_w(0).truncate().tooltip(label).text_size(sub ? 12.5 : 13)
           .text_color(sub && !selected && !loud && status !== "working" ? k.text_secondary : k.foreground)
-          .when(selected, el => el.font_semibold()).child(primary))
+          .when(selected, el => el.font_semibold()).child(title))
         // Pin appears inside the fold control so the latter never moves under the pointer.
         .when(!sub && !this.drag?.moved && this.hovered === a.address, el => el.child(this.pin(a, k)))
         .when(subs.length > 0, el => el.child(this.count(a, subs, k))))
@@ -409,7 +408,7 @@ export default class Agents extends View {
       .when(a.focused || Boolean(hue), (el) => el.bg(a.focused ? hue?.row ?? k.selected : hue.tint))
       .when(!a.focused && !this.drag?.moved, (el) => el.hover((s) => s.bg(hue ? soft(hue.text, "32") : k.hover)))
       .cursor_pointer()
-      .on_mouse_down("right", (_e, cx) => this.agentMenu({ tabs: [a.tab], space: a.space }, cx))
+      .on_mouse_down("right", (_e, cx) => this.agentMenu({ tabs: [a.tab], space: a.space, title }, cx))
       .on_hover((on, cx) => {
         if (this.drag?.moved) return;
         if (on) this.hovered = a.address;
@@ -438,7 +437,7 @@ export default class Agents extends View {
       .pl(x + HANG)
       .flex_none()
       .cursor_pointer()
-      .on_mouse_down("right", (_e, cx) => this.agentMenu({ worker }, cx))
+      .on_mouse_down("right", (_e, cx) => this.agentMenu({ worker, title }, cx))
       .on_click(() => this.peek(t.address))
       .children(rails)
       .child(last
@@ -610,7 +609,7 @@ export default class Agents extends View {
     const withKids = (group, a) => {
       const subs = treeOf(a.address);
       const hue = tabHue(k, colors[a.tab], fills.get(a.tab));
-      const row = { group, agent: a, el: this.row(a, subs, k, now, words, titleOf(a), hue) };
+      const row = { group, agent: a, el: this.row(a, subs, k, now, words, titleOf(a) || UNTITLED, hue) };
       return this.folded.has(a.address) ? [row] : [row, ...subs.map(s => ({ group, agent: a, nested: true, el: this.subRow(s, k, shown, now, styles) }))];
     };
     const rows = collapsed

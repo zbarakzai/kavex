@@ -6,6 +6,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { spaces, panes, terminals, theme, run, openOverlay, closeOverlay, shared, setShared, settings, nextCommand, window } from "herdr";
 import { look, duration, groupHue, tabHue, agentLogo, iconButton, MONO } from "./look.js";
 import { loader } from "./loader.js";
+import { tabAgents } from "./titles.js";
 import { COLUMN, clicked, columnHome, columnRuns, columnSlots, columnStops, failed, groupOf, groupStop, landed, moves, nearestY, reopening, sectionHeight, shownIn, shows, slotKey, stoppedGroup } from "./groups.js";
 
 const SLIDE = { response: 150, damping: 1 }; // room opening and shutting
@@ -254,7 +255,7 @@ export default class TabsColumn extends View {
 
   // `carried`: "row" when it's what's being dragged, "group" inside a dragged group.
   row(c, v, inGroup, carried) {
-    const { k, ps, words, space, picks } = v, { program, cwd, name } = shows(c, ps);
+    const { k, ps, words, space, picks } = v, { program, cwd, name } = shows(c, ps, v.agents);
     const status = failed(c, ps, words), context = contextOf(c, ps, v.contexts);
     const since = c.working_since ?? c.changed_at, picked = picks.length > 1 && picks.includes(c.id);
     const over = !this.drag && this.over === c.id, down = !this.drag && this.press?.anchor === c.id;
@@ -280,7 +281,7 @@ export default class TabsColumn extends View {
         .child(sheet(`column-active-${c.id}`, shade.active, state === "active"))
         .child(sheet(`column-active-hover-${c.id}`, shade.lit, state === "active_hover")))
       .child(glyph(program, k, status))
-      .child(div().flex_1().min_w(0).truncate().text_size(13).font_weight(c.active ? 500 : 400).text_color(state === "default" && !carried ? k.text_secondary : k.foreground).child(name))
+      .child(div().flex_1().min_w(0).truncate().tooltip(name).text_size(13).font_weight(c.active ? 500 : 400).text_color(state === "default" && !carried ? k.text_secondary : k.foreground).child(name))
       .when(context !== null, (el) => el.child(div().flex_none().font_family(MONO).text_size(10).text_color(context >= 80 ? k.status.blocked.fg : k.label).child(typeof context === "number" ? `${context}%` : context)))
       .when(Boolean(since), (el) => el.child(div().flex_none().font_family(MONO).text_size(10).text_color(k.label).child(duration(v.now - since))))
       .when(Boolean(edge), (el) => el.child(ring(edge, 1, 9)))
@@ -340,7 +341,8 @@ export default class TabsColumn extends View {
     const groups = shared("tab.groups") ?? {}, order = list.map((c) => c.id), active = list.find((c) => c.active);
     if (this.drag?.next && same(order, this.drag.next)) this.drag = null;
     const d = this.drag, picks = list.filter((c) => c.active || (shared("tabs.picked") ?? []).includes(c.id)).map((c) => c.id);
-    const v = { k, groups, colors: shared("tab.colors") ?? {}, contexts: shared("agents.contexts") ?? {}, space, list, picks, ps: panes(), words: new Map(terminals().map((x) => [x.address, x.status])), now: Date.now() };
+    const ps = panes(), terms = terminals(), agents = tabAgents(space, ps, terms, shared("agents.titles"));
+    const v = { k, groups, colors: shared("tab.colors") ?? {}, contexts: shared("agents.contexts") ?? {}, space, list, picks, ps, agents, words: new Map(terms.map((x) => [x.address, x.status])), now: Date.now() };
     const { loose, sections } = columnRuns(list, groups), going = d?.moving.tabs ?? [];
     const stay = loose.filter((c) => !going.includes(c.id)), shown = sections.filter((c) => c.group !== d?.moving.group);
     // The panel header's 28 px icon buttons. A press notes where it is, for the menu to hang under.

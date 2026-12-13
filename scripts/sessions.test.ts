@@ -215,6 +215,7 @@ mock.module("herdr", () => ({
   },
 }));
 const Agents = (await import("../defaults/mods/agents/main.js")).default;
+const { tabAgents } = await import("../defaults/mods/tabs/titles.js");
 const { look } = await import("../defaults/mods/agents/look.js");
 
 const cx: any = {
@@ -778,15 +779,24 @@ test("a new Claude in the same terminal starts over", async () => {
   expect(rowPercents(draw, "t1")).toEqual(["4%"]);
 });
 
+function terminalTabTitle() {
+  const panes = state.agents.map((a: any) => ({ ...a, terminal: a.address }));
+  const space = { name: "one", tabs: [{ id: "tb" }] };
+  return tabAgents(space, panes, state.terminals, state.shared["agents.titles"]).get("tb")?.title;
+}
+
 test("Claude names arrive before usage and a custom name survives later automatic titles", async () => {
   const title = (aiTitle: string, more = {}) => JSON.stringify({ type: "ai-title", sessionId: "one", aiTitle, ...more });
   const { draw } = await one([title("Follow the cursor"), title("Other thread", { sessionId: "two" }), title("Helper", { isSidechain: true })]);
   const name = () => words(byId(draw(), "title-t1")!);
   expect(name()).toEqual(["Follow the cursor"]);
+  expect(terminalTabTitle()).toBe("Follow the cursor");
   await changes("one", [JSON.stringify({ type: "custom-title", customTitle: "Cursor fixes" }), title("Auto")]);
   expect(name()).toEqual(["Cursor fixes"]);
+  expect(terminalTabTitle()).toBe("Cursor fixes");
   state.terminals = [running("t1", 202)];
   expect(name()).toEqual(["Untitled conversation"]);
+  expect(terminalTabTitle()).toBe("Untitled conversation");
 });
 
 test("the muted percent and time precede Idle when hovering to pin", async () => {
@@ -1355,14 +1365,19 @@ test("Codex picks up a late title and renames by thread ID without showing anoth
   title(2, "Other thread");
   await ticks();
   expect(name()).toEqual(["Read the logs"]);
+  expect(terminalTabTitle()).toBe("Read the logs");
   title(1, "Trace the crash");
   await ticks();
   expect(name()).toEqual(["Trace the crash"]);
+  expect(terminalTabTitle()).toBe("Trace the crash");
   codexWrites(uuid(2), [metaOf(uuid(2))]);
   state.terminals[0].labels = labelled(uuid(2));
   expect(name()).toEqual(["Untitled conversation"]);
+  expect(terminalTabTitle()).toBe("Untitled conversation");
   await ticks();
   expect(name()).toEqual(["Other thread"]);
+  expect(terminalTabTitle()).toBe("Other thread");
+  expect(Object.values(state.shared["agents.titles"])).toEqual(["Other thread"]);
 });
 
 test("a Codex row shows its session from the terminal's label, with Codex's own sum", async () => {

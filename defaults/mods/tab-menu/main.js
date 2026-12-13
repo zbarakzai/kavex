@@ -1,7 +1,7 @@
 // Right-click on a tab or a group's name: its color, group and name in one list.
 // Opened as a popup with props { tabs, space, machine, cwd } (a tab, with any selected
-// beside it), { tabs, agent: true } (just color and rename for one agent's tab),
-// { worker, agent: true } (a parked worker with no tab),
+// beside it), { tabs, agent: true, title } (just color and rename for one agent's tab),
+// { worker, agent: true, title } (a parked worker with no tab),
 // { group } (a group), or { tabs, make: true } (a new group for them). A color
 // fills that tab's or group's own background, applies as it's clicked and moves nothing; the
 // menu stays, to try another. A new group changes nothing until it's created. All of it edits
@@ -126,15 +126,20 @@ export default class TabMenu extends View {
   // A tab's rows. `keep`: the menu stays open.
   tabRows(k) {
     const p = props() ?? {}, tabs = p.tabs ?? [], one = tabs.length === 1;
-    if (p.worker) return [{
-      icon: kx("pencil"), label: "Rename",
-      act: () => openOverlay({ mod: "prompt", kind: "dialog", width: 400, props: {
-        worker: p.worker, title: "Rename agent", value: workerStyles()[p.worker]?.name ?? "",
-        hint: "Leave blank to restore the original title.",
-      } }),
-    }];
-    const rename = { icon: kx("pencil"), label: "Rename", act: () => run("tab.rename", { id: tabs[0] }), key: "tab.rename" };
-    if (p.agent) return [rename];
+    const rename = {
+      icon: kx("pencil"), label: "Rename", key: p.worker ? null : "tab.rename",
+      act: () => {
+        const args = { id: tabs[0] };
+        if (!p.worker && !p.agent) return run("tab.rename", args);
+        // A split tab can show another agent. Start with the title of the row that was clicked.
+        const target = p.worker
+          ? { worker: p.worker, title: "Rename agent", value: workerStyles()[p.worker]?.name ?? p.title ?? "",
+              hint: "Leave blank to restore the original title." }
+          : { command: { name: "tab.rename", args }, title: "Rename tab", value: p.title ?? "" };
+        openOverlay({ mod: "prompt", kind: "dialog", width: 400, props: target });
+      },
+    };
+    if (p.agent || p.worker) return [rename];
     const all = groups();
     const inGroup = tabs.some((id) => Object.values(all).some((g) => g.tabs.includes(id)));
     const here = (spaces().find((s) => s.id === p.space)?.tabs ?? []).map((c) => c.id);

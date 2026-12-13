@@ -302,12 +302,16 @@ test("manual tab names win, and a long native title stays on one line with its f
   expect(primary.kids).toEqual([title]);
   expect(primary.calls.some(([method]) => method === "truncate")).toBe(true);
   expect(arg(primary, "tooltip")).toContain(title);
+  mouseDown(byId(root, "ag-a0"), "right")({}, cx);
+  expect(overlays.at(-1).props.title).toBe(title);
   expect(arg(byId(root, "ag-a0"), "h")).toBe(40);
   const meta = all(byId(root, "meta-a0")).flatMap(el => el.kids.filter(k => typeof k === "string"));
   expect(meta).toContain("42%");
   state.spaces[0].tabs[0] = { id: "t0", name: "My tab", named: true };
   view.sessions.titleOf = () => "Session title";
   expect(byId(draw(), "title-a0").kids).toEqual(["My tab"]);
+  mouseDown(byId(draw(), "ag-a0"), "right")({}, cx);
+  expect(overlays.at(-1).props.title).toBe("My tab");
   state.spaces[0].tabs[0].named = false;
   expect(byId(draw(), "title-a0").kids).toEqual(["Session title"]);
   state.sidebar = 48;
@@ -321,6 +325,8 @@ test("generic titles and paths never produce a numbered provider label", () => {
     state.agents[0].title = title;
     const root = draw();
     expect(byId(root, "title-a0").kids).toEqual(["Untitled conversation"]);
+    mouseDown(byId(root, "ag-a0"), "right")({}, cx);
+    expect(overlays.at(-1).props.title).toBe("Untitled conversation");
     expect(arg(byId(root, "title-a0"), "tooltip")).toContain("Antigravity · Idle");
     expect(all(byId(root, "ag-a0")).some(el => el.kids.includes("3"))).toBe(false);
   }
@@ -528,13 +534,14 @@ function sortableAgents() {
 test("right-click targets just the pinned agent's tab, independent of focus and tab picks", () => {
   const { view, draw } = sortableAgents();
   state.agents[2].tab = "remote/t2";
+  view.sessions.titleOf = () => "Remote task";
   view.setPins(["a2"]);
   shared["tabs.picked"] = ["t0", "t1"];
   const root = draw(), row = byId(root, "ag-a2");
   expect(mouseDown(row, "left")).toBeUndefined();
   mouseDown(row, "right")({}, cx);
   expect(overlays).toEqual([expect.objectContaining({ mod: "tab-menu", kind: "popup",
-    props: { agent: true, tabs: ["remote/t2"], space: "s1" } })]);
+    props: { agent: true, tabs: ["remote/t2"], space: "s1", title: "Remote task" } })]);
   expect(shared["tabs.picked"]).toEqual(["t0", "t1"]);
   expect(view.drag).toBeFalsy();
   state.sidebar = 44;
@@ -548,11 +555,11 @@ test("nested rows have independent context menus and styles that follow the work
   child.name = "Original";
   shared["tab.colors"] = { t0: "blue" };
   shared["agents.workers"] = { "child:23": { name: "Review", color: "peach" } };
-  for (const [id, worker] of [["child", "child:23"], ["helper", "helper:"]]) {
+  for (const [id, worker, title] of [["child", "child:23", "Review"], ["helper", "helper:", "helper"]]) {
     const row = byId(draw(), "sub-" + id);
     expect(mouseDown(row, "left")).toBeUndefined();
     mouseDown(row, "right")({}, cx);
-    expect(overlays.at(-1)).toEqual(expect.objectContaining({ mod: "tab-menu", kind: "popup", props: { agent: true, worker } }));
+    expect(overlays.at(-1)).toEqual(expect.objectContaining({ mod: "tab-menu", kind: "popup", props: { agent: true, worker, title } }));
   }
   expect(view.drag).toBeFalsy();
   view.folded.add("a1");

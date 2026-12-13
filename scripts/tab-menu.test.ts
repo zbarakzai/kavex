@@ -27,11 +27,15 @@ const handler = (e: El, name: string) => e.calls.find(([k]) => k === name)?.[1].
 let state: { shared: Record<string, any>; props: any; layout?: any; closed: string[]; ran: [string, any][]; moved: any[]; input: any };
 const file = JSON.parse(readFileSync(new URL("../defaults/themes/kavex.json", import.meta.url), "utf8"));
 const colors = { background: file.background, ...file.colors };
-let overlays: any[], terminals: any[];
+let overlays: any[], terminals: any[], panes: any[];
 const InputState = {
   new: ({ value }: { value: string }) => {
     const on: Record<string, (event: unknown, context: any) => void> = {};
-    state.input = { text: value, on: (name: string, f: typeof on[string]) => { on[name] = f; }, fire: (name: string) => on[name]?.({}, cx), value: () => state.input.text, focus: () => {}, set_selected_range: () => {} };
+    state.input = {
+      text: value, on: (name: string, f: typeof on[string]) => { on[name] = f; }, fire: (name: string) => on[name]?.({}, cx),
+      value: () => state.input.text, focus: () => {},
+      set_selected_range: (range: { start: number; end: number }) => { state.input.selection = range; },
+    };
     return state.input;
   },
 };
@@ -44,10 +48,11 @@ mock.module("herdr", () => ({
   closeOverlay: (id: string) => void state.closed.push(id),
   openOverlay: (spec: any) => { overlays.push(spec); return "overlay"; },
   terminals: () => terminals,
+  panes: () => panes,
   theme: () => colors,
   keys: () => [],
   window: () => ({ platform: "linux" }),
-  spaces: () => [{ id: "s", active: true, tabs: ["a", "b", "c"].map((id) => ({ id })) }],
+  spaces: () => [{ id: "s", active: true, tabs: ["a", "b", "c"].map((id, i) => ({ id, name: String(i + 1) })) }],
   shared: (k: string) => state.shared[k],
   setShared: (k: string, v: any) => { state.shared[k] = v; },
   layout: () => state.layout,
@@ -62,6 +67,17 @@ const open = (props: any) => {
   view.init({}, cx);
   return { view, draw: () => view.render(cx).el as El };
 };
+const openPrompt = (props: any) => {
+  state.props = { ...props, overlay: "rename" };
+  const prompt = new Prompt();
+  prompt.init({}, cx);
+  expect(state.input.selection).toEqual({ start: 0, end: state.input.text.length });
+  return prompt;
+};
+const editName = (text: string) => {
+  state.input.text = text;
+  state.input.fire("change");
+};
 const click = (root: El, id: string) => handler(byId(root, id)!, "on_click")({}, cx);
 const rowNamed = (root: El, name: string) => all(root).find((e) => String(arg(e, "id")).startsWith("tm-") && words(e).includes(name))!;
 const ringOf = (root: El, id: string) => arg(byId(root, id)!, "border_color");
@@ -70,11 +86,12 @@ const GROUP = { name: "auth", color: "blue", folded: false, tabs: ["b"] };
 beforeEach(() => {
   overlays = [];
   terminals = [];
+  panes = [];
   state = { shared: { "tab.groups": { auth: GROUP } }, props: {}, closed: [], ran: [], moved: [], input: null };
 });
 
 test("a parked worker can be colored, renamed, reset and cleared without touching the parent or sibling", () => {
-  const worker = "remote/t7:42", spec = { agent: true, worker };
+  const worker = "remote/t7:42", spec = { agent: true, worker, title: "Check Escape handling" };
   terminals = [{ address: "remote/t7", state: "live", created_ms: 42 }];
   state.shared["tab.colors"] = { a: "blue" };
   const sibling = { "remote/t8:43": { name: "Sibling", color: "lime" } };
@@ -88,16 +105,16 @@ test("a parked worker can be colored, renamed, reset and cleared without touchin
     const dialog = overlays.at(-1);
     expect(dialog.mod).toBe("prompt");
     expect(dialog.props.worker).toBe(worker);
-    state.props = { ...dialog.props, overlay: "rename" };
-    const prompt = new Prompt();
-    prompt.init({}, cx);
-    state.input.text = name;
-    state.input.fire("change");
+    const prompt = openPrompt(dialog.props);
+    const initial = state.input.text;
+    editName(name);
     if (save) state.input.fire("submit");
     else prompt.key({ key: "escape" }, { stop_propagation() {} });
-    return dialog.props.value;
+    return initial;
   };
-  expect(rename("  Local review  ")).toBe("");
+  expect(rename(spec.title)).toBe(spec.title);
+  expect(state.shared["agents.workers"][worker]).toEqual({ color: "lilac" });
+  expect(rename("  Local review  ")).toBe(spec.title);
   expect(rename("Discard", false)).toBe("Local review");
   expect(state.shared["agents.workers"]).toEqual({ ...sibling, [worker]: { color: "lilac", name: "Local review" } });
   click(open(spec).draw(), "color-none");
@@ -147,7 +164,8 @@ test("agents, terminal tabs and groups share one row of eight colors and a clear
 test("an agent's menu offers only its own tab color and Rename, even with multiple tabs picked", () => {
   state.shared["tabs.picked"] = ["a", "b"];
   state.shared["tab.colors"] = { a: "blue" };
-  const { draw } = open({ agent: true, tabs: ["remote/t"], space: "remote/s" });
+  const title = "Check 🔎 keyboard shortcuts";
+  const { draw } = open({ agent: true, tabs: ["remote/t"], space: "remote/s", title });
   expect(words(draw())).toEqual(["Rename"]);
   click(draw(), "color-lilac");
   expect(state.shared["tab.colors"]).toEqual({ a: "blue", "remote/t": "lilac" });
@@ -157,8 +175,51 @@ test("an agent's menu offers only its own tab color and Rename, even with multip
   expect(state.shared["tab.colors"]).toEqual({ a: "blue" });
   click(draw(), "tm-0");
   expect(state.closed).toEqual(["ov"]);
-  expect(state.ran).toEqual([["tab.rename", { id: "remote/t" }]]);
+  const dialog = overlays.at(-1);
+  openPrompt(dialog.props);
+  expect(state.input.text).toBe(title);
+  state.input.fire("submit");
+  expect(state.closed).toEqual(["ov", "rename"]);
+  expect(state.ran).toEqual([]);
+  openPrompt(dialog.props);
+  editName(state.input.text + " on macOS");
+  state.input.fire("submit");
+  expect(state.ran).toEqual([["tab.rename", { id: "remote/t", name: title + " on macOS" }]]);
   expect(state.shared["tabs.picked"]).toEqual(["a", "b"]);
+});
+
+test("terminal Rename selects the full agent title and keeps receiving updates after an unchanged save", () => {
+  const command = { name: "tab.rename", args: { id: "b" } };
+  panes = [{ tab: "b", terminal: "t1", status: "idle", title: "✳ Review keyboard shortcuts" }];
+  openPrompt({ command, value: "" });
+  expect(state.input.text).toBe("Review keyboard shortcuts");
+  state.input.fire("submit");
+  expect(state.ran).toEqual([]);
+  terminals = [{ address: "t1", report: { conversation_title: "Shortcut fixes" } }];
+  openPrompt({ command, value: "" });
+  expect(state.input.text).toBe("Shortcut fixes");
+  editName("Ship shortcut fixes");
+  state.input.fire("submit");
+  expect(state.ran).toEqual([["tab.rename", { id: "b", name: "Ship shortcut fixes" }]]);
+});
+
+test("a numbered tab starts selected, stays automatic on unchanged save and accepts a new name or reset", () => {
+  const command = { name: "tab.rename", args: { id: "b" } };
+  click(open({ tabs: ["b"], space: "s" }).draw(), "tm-0");
+  expect(state.ran.pop()).toEqual([command.name, command.args]);
+  openPrompt({ command, value: "" });
+  expect(state.input.text).toBe("2");
+  state.input.fire("submit");
+  expect(state.ran).toEqual([]);
+  openPrompt({ command, value: "" });
+  editName("Run checks");
+  state.input.fire("submit");
+  expect(state.ran.pop()).toEqual(["tab.rename", { id: "b", name: "Run checks" }]);
+  openPrompt({ command, value: "Run checks" });
+  expect(state.input.text).toBe("Run checks");
+  editName("");
+  state.input.fire("submit");
+  expect(state.ran.pop()).toEqual(["tab.rename", { id: "b", name: "" }]);
 });
 
 test("Enter and Space on a swatch apply only the color, even when Rename is highlighted", () => {

@@ -248,9 +248,13 @@ The Agents list shows the provider logo beside the conversation title. Until a t
 available, the row reads "Untitled conversation". A manual tab name takes priority.
 Right-click an agent to rename its terminal tab or pick one of eight background colors.
 All agents in that tab share the name and color. Right-click a nested worker to change only
-its own row, independently of its parent. Save an empty name to restore automatic
+its own row, independently of its parent. Rename starts with the full displayed name selected.
+Type to replace it or move the cursor to edit it. Save an empty name to restore automatic
 titles, or choose **No color** to clear the background.
-Automatic titles leave tab names unchanged. Hover to read the full title or pin the agent.
+Both terminal tab layouts use the same automatic title. A split tab follows the focused
+agent, falling back to the first agent in pane order. Ordinary terminals keep their numbers.
+Automatic titles are for display. Use tab IDs from `ls` for commands.
+Hover to read the full title or pin the agent.
 The lower line shows the context percentage and time since the last status change when space allows.
 A spinning ring around the logo signals work in progress. Other status icons appear last on
 the lower line. Idle shows a pause icon and the word "Idle". "Needs you" and "Failed"

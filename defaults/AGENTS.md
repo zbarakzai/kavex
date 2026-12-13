@@ -119,9 +119,10 @@ on this screen in `shared("spaces.recent")`.
   live folders (`panes()[i].cwd`), not the folder it was made in: new
   tabs start where its focused pane is, and the default mods take a
   space's repo from its first terminal.
-- A **tab** is a piece of work in a space: its terminals and how they're
-  split right and down. One nobody named is called by its place (1, 2,
-  ...), as in Kavex; `tab.rename` names it ("fix login"). A space
+- A **tab** is a piece of work in a space with terminals split right and down.
+  `tab.rename` gives it a name ("fix login"). For unnamed tabs, `ls` and `spaces()`
+  return the tab's position (1, 2, ...). The tab bar and Tabs column show an
+  agent's conversation title when the tab has an agent. A space
   has one or more; closing the last one closes the space (it stays in
   `recent`).
 - A tab can be **settled** (`tab.settle`): put away on this screen, still running;
@@ -231,12 +232,17 @@ on this screen in `shared("spaces.recent")`.
   including any other agents in the same tab. Right-click a nested worker to change just its
   row. Its name and color are kept in `shared("agents.workers")` for that terminal run and
   reappear when it is parked again. Choose **No color** to clear the background.
-  Save an empty name to show the conversation title again when available.
+  Rename selects the full displayed name. Type to replace it or move the cursor to edit it.
+  Saving without edits keeps automatic names live. Save an empty name to restore the automatic title.
   The mod follows Claude Code and Pi session names,
   matches Codex thread IDs in `session_index.jsonl` beside the sessions folder, and falls back to
   titles reported by the agent or terminal. The logo identifies the provider.
   While a title is unavailable, the row reads "Untitled conversation".
-  Automatic titles stay in the sidebar and never rename tabs. Hover the title to read it in full.
+  The tab bar, Tabs column and Rename dialog follow the same automatic title.
+  With several agents in a tab, the focused agent supplies the title and logo, falling
+  back to the first agent in pane order. The Agents mod shares current session names
+  in `shared("agents.titles")` so the tabs can display them without saving a manual name.
+  Hover a title to read it in full.
   Hover the row to pin or unpin it. A spinning ring around the logo indicates Working.
   A checkmark indicates Done. Idle shows a pause icon and the word "Idle".
   Status comes last on the second line. The time before it shows how long that agent or nested
@@ -991,7 +997,7 @@ The main ones:
   props?}` for a tab whose only pane is a mod (a file, a board; split a shell
   in beside it like any tab), `tab.close {id?, confirmed?}` (closing the last tab
   closes its space and asks first unless confirmed),
-  `tab.rename {id?, name}` ("": its number again), `tab.move {id, index}`,
+  `tab.rename {id?, name}` ("" restores the conversation title or tab number), `tab.move {id, index}`,
   `tab.select {index | id}`, `tab.next`, `tab.prev`,
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
   skip settled tabs).

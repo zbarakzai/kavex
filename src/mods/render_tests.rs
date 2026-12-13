@@ -754,14 +754,14 @@ fn agents_drag_rows_and_whole_spaces(cx: &mut TestAppContext) {
     gpui_shell::policy::set_default(Policy::new());
 
     // Both levels of the tree open the worker's menu without peeking or moving the parent.
-    for (y, worker) in [(107., "child:101"), (148., "helper:102")] {
+    for (y, worker, title) in [(107., "child:101", "child"), (148., "helper:102", "helper")] {
         let at = point(px(128.), px(y));
         context.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
         context.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
         context.run_until_parked();
         assert!(calls.borrow().effects.iter().any(|(name, args)| {
             name == "openOverlay" && args[0]["mod"] == "tab-menu"
-                && args[0]["props"] == json!({"agent":true,"worker":worker})
+                && args[0]["props"] == json!({"agent":true,"worker":worker,"title":title})
         }));
     }
     let mut drag = |from, to, wait_ms| {
@@ -809,7 +809,7 @@ fn agents_drag_rows_and_whole_spaces(cx: &mut TestAppContext) {
     context.run_until_parked();
     assert!(calls.borrow().effects.iter().any(|(name, args)| {
         name == "openOverlay" && args[0]["mod"] == "tab-menu"
-            && args[0]["props"] == json!({"agent":true,"tabs":["tab2"],"space":"s2"})
+            && args[0]["props"] == json!({"agent":true,"tabs":["tab2"],"space":"s2","title":"Remote task"})
     }));
     assert!(!calls.borrow().effects.iter().any(|(name, _)| name == "run"));
     // A regular click on the top row now focuses the remote agent.
@@ -833,7 +833,8 @@ fn agent_menu_colors_and_renames_the_clicked_tab(cx: &mut TestAppContext) {
 
     cx.update(gpui_shell::init);
     let staged = Staged::new();
-    let values = fixture(true, json!({"overlay":"ov","tabs":["tab2"],"space":"s2","agent":true}), updates("current", "current"));
+    let props = json!({"overlay":"ov","tabs":["tab2"],"space":"s2","agent":true,"title":"Remote task"});
+    let values = fixture(true, props, updates("current", "current"));
     let calls = Rc::new(RefCell::new(Calls::default()));
     let runtime = ShellRuntime::new_isolated().unwrap();
     let policy = Policy::new().with_host_module(module(values, calls.clone())).unwrap();
@@ -859,7 +860,8 @@ fn agent_menu_colors_and_renames_the_clicked_tab(cx: &mut TestAppContext) {
     context.simulate_click(point(px(68.), px(72.)), Modifiers::none());
     context.run_until_parked();
     assert!(calls.borrow().effects.iter().any(|(name, args)| {
-        name == "run" && args.first() == Some(&json!("tab.rename")) && args[1]["id"] == "tab2"
+        name == "openOverlay" && args[0]["mod"] == "prompt" && args[0]["props"]["value"] == "Remote task"
+            && args[0]["props"]["command"] == json!({"name":"tab.rename","args":{"id":"tab2"}})
     }));
 }
 
