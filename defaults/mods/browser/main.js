@@ -332,6 +332,11 @@ export default class Browser extends View {
     return id;
   }
 
+  activateTab(tab = this.tab) {
+    const session = browserActivate(tab.id);
+    if (typeof session === "string" && session) tab.session = session;
+  }
+
   switchContext(key, spaceId, cx) {
     if (key === this.owner) return;
     this.tab.filingRevision++;
@@ -347,7 +352,7 @@ export default class Browser extends View {
     this.designAnchor = this.captureError = this.deviceMenu = this.deviceDrag = this.dockDrag = null;
     this.addressInput.set_value(this.tab.address);
     this.refreshDeviceInputs();
-    browserActivate(this.tab.id);
+    this.activateTab(this.tab);
     for (const tab of this.tabs) this.watch(tab, cx);
     this.restoreDevice(this.tab, cx);
     this.restoreDesignAnchor(this.tab);
@@ -381,7 +386,7 @@ export default class Browser extends View {
   start(cx) {
     if (this.watching) return;
     this.watching = true;
-    browserActivate(this.tab.id);
+    this.activateTab(this.tab);
     for (const tab of this.tabs) this.watch(tab, cx);
     this.restoreDevice(this.tab, cx);
     const open = this.readOpen(cx);
@@ -430,7 +435,7 @@ export default class Browser extends View {
     this.captureError = null;
     this.deviceMenu = this.deviceDrag = this.dockDrag = null;
     this.tab = tab;
-    browserActivate(tab.id);
+    this.activateTab(tab);
     this.refreshDeviceInputs();
     this.restoreDevice(tab, cx);
     tab.annotations = undefined;
@@ -1173,7 +1178,7 @@ export default class Browser extends View {
     if (!notes.length) return;
     const note = notes[0];
     cx.write_to_clipboard(notes.length === 1 && note.kind === "element" && note.elements?.length === 0
-      ? note.note : noteMessage(notes));
+      ? note.note : noteMessage(notes, { session: this.tab.session }));
     notify({ title: "Draft copied. Nothing was sent.", level: "success" });
     cx.notify();
   }
@@ -1266,7 +1271,11 @@ export default class Browser extends View {
           compose.draft.submitting = true;
           cx.notify();
         }
-        await submitBrowserNotes(recipient, notes, wait ? { wait } : undefined);
+        const deliveryOptions = {
+          ...(wait ? { wait } : {}),
+          ...(tab.session ? { session: tab.session } : {}),
+        };
+        await submitBrowserNotes(recipient, notes, Object.keys(deliveryOptions).length ? deliveryOptions : undefined);
         if (queued.length) {
           const left = this.storedPins(id).filter((note) => !queued.includes(note));
           this.writePins(id, left);
@@ -2251,7 +2260,7 @@ export default class Browser extends View {
   }
 
   review(k, batch, current) {
-    const lines = noteMessage(batch).split("\n"), listHeight = Math.min(DRAFT_MAX, 20 + lines.length * DRAFT_LINE);
+    const lines = noteMessage(batch, { session: this.tab.session }).split("\n"), listHeight = Math.min(DRAFT_MAX, 20 + lines.length * DRAFT_LINE);
     // The words wrap to two 19 px lines above the draft; Copy draft sits under it.
     return [v_flex().flex_none().gap(8).p(12).rounded(12).bg(k.card)
       .child(div().text_size(12).text_color(k.text_secondary).child("Nothing has been sent. Copy this to paste it yourself."))

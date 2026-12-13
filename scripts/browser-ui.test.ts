@@ -156,7 +156,7 @@ mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: 
 let mockPlatform = "windows";
 mock.module("herdr", () => ({
   theme: () => colors, BrowserSurface: { new: (id: string) => { surfaceIds.push(id); return element(id); } },
-  browserActivate: () => {}, browserRelease: () => {},
+  browserActivate: (id: string) => `1-${id}`, browserRelease: () => {},
   browserFocus: (id: string) => { focusCount++; browserFocusIds.push(id); },
   browserRegion: (_id: string, active: boolean) => { regionMode.push(active); },
   browserRequest: async (_id: string, method: string, params: unknown) => {
@@ -193,10 +193,10 @@ mock.module("herdr", () => ({
   notify: () => {},
 }));
 mock.module("../defaults/mods/browser/delivery.js", () => ({
-  submitBrowserNotes: async (target: { address: string }, notes: Parameters<typeof noteMessage>[0]) => {
+  submitBrowserNotes: async (target: { address: string }, notes: Parameters<typeof noteMessage>[0], options?: Parameters<typeof noteMessage>[1]) => {
     const code = sendCode;
     submitted.push(notes);
-    sends.push(["send", target.address, noteMessage(notes)]);
+    sends.push(["send", target.address, noteMessage(notes, options)]);
     if (sendWait) await sendWait;
     if (code) throw new Error("agent is gone");
   },
@@ -2436,4 +2436,27 @@ test("inline note composer grows to fit wrapped multi-line send error messages",
   const withError = view.composeLayout(view.draft, view.noteContext());
   expect(withError.expanded).toBe(true);
   expect(withError.height).toBeGreaterThan(withoutError.height + 50);
+});
+
+test("sent notes and copied drafts include the active tab's Kavex Browser session ID", async () => {
+  const view = open();
+  while (timers.length) timers.shift()!();
+  liveDraft(view, "Why won't this node drag?");
+  click(view, "browser-send-note");
+  await tasks.at(-1);
+  expect(sends.at(-1)?.[2]).toContain("Kavex Browser session: 1-preview.");
+  expect(sends.at(-1)?.[2]).toContain("--session 1-preview");
+
+  // Switching to a second tab updates the session ID used in copied and sent notes.
+  view.addTab(cx);
+  while (timers.length) timers.shift()!();
+  view.applyPage({ ...state, inspecting: true, url: "http://localhost:8082/projects/second" });
+  draftNote(view, "Check this second tab.");
+  queueDraft(view);
+  await tasks.at(-1);
+  openMenu(view, "queue");
+  click(view, "browser-review");
+  click(view, "browser-copy-draft");
+  expect(copies.at(-1)).toContain(`Kavex Browser session: 1-${view.tab.id}.`);
+  expect(copies.at(-1)).toContain(`--session 1-${view.tab.id}`);
 });

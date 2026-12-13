@@ -595,3 +595,17 @@ test("confirmSwallowedEnter handles background-shell working status without fals
   await expect(submit(target, notes)).resolves.toEqual({ screenshots: "files" });
   expect(calls.map(([command]) => command)).toEqual(["get", "send", "get", "keys", "get"]);
 });
+
+test("submitBrowserNotes forwards the Kavex Browser session into text and Codex payloads", async () => {
+  const claude = setup("claude");
+  await expect(claude.submit(claude.target, notes, { session: "4-preview" })).resolves.toEqual({ screenshots: "files" });
+  const sentText = claude.calls.find(([cmd]) => cmd === "send")?.at(-1) ?? "";
+  expect(sentText).toContain("Kavex Browser session: 4-preview.");
+  expect(sentText).toContain("--session 4-preview");
+
+  const codex = setup("codex");
+  await expect(codex.submit(codex.target, notes, { session: "4-tab-2" })).resolves.toEqual({ screenshots: "inline" });
+  const payload = JSON.parse(codex.calls.find(([cmd]) => cmd !== "get")?.at(-1) ?? "{}");
+  expect(payload.text).toContain("Kavex Browser session: 4-tab-2.");
+  expect(payload.text).toContain("--session 4-tab-2");
+});

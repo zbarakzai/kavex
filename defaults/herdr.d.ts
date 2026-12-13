@@ -4,8 +4,8 @@
 /** A retained, locally rendered page surface. Only the Browser mod and its copies mount it. */
 export const BrowserSurface: { new: (id: string) => import("gpui-kit").NativeElement };
 
-/** Select this Browser mod copy's active page for display and local CLI targeting. */
-export function browserActivate(id: string): null;
+/** Select this Browser mod copy's active page for display and local CLI targeting, returning its `kavex browser` session ID. */
+export function browserActivate(id: string): string;
 
 /** Retire a Browser mod tab and close its page. That tab's event stream ends. */
 export function browserRelease(id: string): null;

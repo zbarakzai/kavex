@@ -11,12 +11,15 @@ fn only_the_selected_tab_of_a_shown_copy_is_an_agent_target() {
         *session.state.lock().unwrap() = json!({"url":"http://localhost:5173"});
     }
 
-    select(&first, true);
-    assert_eq!(agent_target(&sessions, None).unwrap().key, first.key);
+    let first_key = activate_session(workspace, "first", true).unwrap();
+    assert_eq!(first_key, first.key);
+    assert_eq!(agent_target(&sessions, None).unwrap().key, first_key);
+    assert_eq!(agent_target(&sessions, Some(&first_key)).unwrap().key, first_key);
     assert!(agent_target(&sessions, Some(&second.key)).is_none());
 
-    select(&second, true);
-    assert_eq!(agent_target(&sessions, None).unwrap().key, second.key);
+    let second_key = activate_session(workspace, "second", true).unwrap();
+    assert_eq!(second_key, second.key);
+    assert_eq!(agent_target(&sessions, None).unwrap().key, second_key);
     assert!(agent_target(&sessions, Some(&first.key)).is_none());
 
     for session in &sessions {
