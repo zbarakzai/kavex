@@ -1,4 +1,4 @@
-import { captureProfile, managedCaptureContext, managedReporter } from './capture.js';
+import { captureProfile, managedCaptureContext, managedReporter, reportSessionStart } from './capture.js';
 import { hostPath, uuid } from './shared.js';
 import { isEntryPoint } from './entry.mjs';
 
@@ -13,24 +13,8 @@ export async function captureClaudeStart(payload, env = process.env, report = ma
   // Only the launch itself starts with `startup`: it must be the session the launch asked for.
   if (payload.source === 'startup' && (context.source !== 'startup' || (context.expectedId && context.expectedId !== id))) return;
 
-  // Each hook is its own process. Its start time orders it after earlier
-  // reports, with room for the invalidate that replaces their conversation.
   const exact = { locator: { kind: 'id', value: id }, cwd: payload.cwd, profileEnv, launchContext: context.launchContext, automatic: false };
-  let sequence = now() * 2;
-  let generation = 0;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const reply = await report({ event: 'exact', generation, sequence, ...exact });
-    if (reply.ok || !['stale-report', 'invalidate-required'].includes(reply.code)) return reply;
-    if (reply.code === 'stale-report') {
-      if (!Number.isSafeInteger(reply.generation) || !(reply.sequence < sequence)) return reply;
-      generation = reply.generation;
-      continue;
-    }
-    const cleared = await report({ event: 'invalidate', generation, sequence });
-    if (!cleared.ok) return cleared;
-    generation = cleared.generation;
-    sequence++;
-  }
+  return reportSessionStart(report, exact, now());
 }
 
 async function readHook(input) {

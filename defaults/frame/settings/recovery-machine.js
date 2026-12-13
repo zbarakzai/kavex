@@ -107,18 +107,27 @@ export async function resumeRuntime(id, previous, ready) {
 
 // A session whose terminal still has a pane resumes beside it, in its own tab.
 // Returns that pane, else opens a new tab.
-export function openSavedTab(entry, ticket, name, background, terminal) {
+export function openSavedTab(entry, ticket, name, background, row) {
   const argv = [entry.node, entry.runtime, "resume-start", entry.db, ticket];
-  const pane = panes().find(pane => pane.terminal === terminal);
+  const pane = panes().find(pane => pane.terminal === row.terminalId);
   if (pane) {
     run("pane.split", { pane: pane.pane, direction: "right", argv });
     return pane;
   }
   const local = spaces().filter(space => space.machine === null);
-  const space = local.find(space => space.active) ?? local[0];
-  const folder = home();
+  const saved = row.location;
+  const space = saved ? local.find(space => space.id === saved.space) : local.find(space => space.active) ?? local[0];
+  const folder = saved && absolute(row.manualCommand?.cwd) ? row.manualCommand.cwd : home();
+  // A closed split can leave its tab (and somebody else's shell) intact.
+  const sibling = space && saved?.tab && panes().find(candidate => candidate.tab === saved.tab);
+  if (sibling) {
+    run("pane.split", { pane: sibling.pane, direction: "right", argv });
+    return null;
+  }
+  const [spaceName, tabName] = saved?.where?.split(" / ") ?? [];
+  name = tabName || name;
   if (space) run("tab.new", { space: space.id, name, folder, argv, background });
-  else run("space.new", { machine: null, name: "Recovered sessions", tab: name, folder, argv, background });
+  else run("space.new", { machine: null, name: spaceName || "Recovered sessions", tab: name, folder, argv, background });
   return null;
 }
 

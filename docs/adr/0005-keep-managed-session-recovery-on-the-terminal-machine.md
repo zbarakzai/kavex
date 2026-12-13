@@ -2,8 +2,8 @@
 
 Kavex can restore a workspace even when its agent process is gone. Exact session
 capture and managed replay belong to a machine-side supervisor so they can work
-with any layout and while the Kavex window is closed. An exact reference comes
-from the running agent's own callback. The terminal's core decides whether it
+with any layout and while the Kavex window is closed. Automatic replay requires an exact reference from the running agent's
+own callback. A person can also save an explicit reference for manual use. The terminal's core decides whether it
 can restart the supervisor in the same kept terminal.
 
 ## Enrollment and ownership
@@ -36,7 +36,10 @@ original bundle.
 The machine-local `kavex/session-recovery/recovery.sqlite` database lives under
 `%LOCALAPPDATA%` on Windows and `$XDG_STATE_HOME` or `~/.local/state` on Unix by
 default. It holds exact session records, generation and attempt state, and the
-policy revision for each core. A terminal label carries the enrollment ID. The
+policy revision for each core. An optional location records the original
+space ID, tab ID and display path. The database also keeps the launch
+folder and supported profile paths for manual selection. Both additions
+are nullable so previously staged helpers can still use the database. A terminal label carries the enrollment ID. The
 legacy `kavex.session` labels continue to serve usage and notes, as in ADRs
 [0002](0002-codex-and-pi-report-their-own-session.md) and
 [0004](0004-antigravity-reports-through-its-title-command.md). Recovery adds no
@@ -52,19 +55,18 @@ invocation. The profiles with producers are narrower.
 | Agent and launch profile | Managed recovery capability |
 | --- | --- |
 | Pi 1.7.0 interactive TUI | A launch-local extension records the saved session file and profile. Matching saved cwd and verified session transitions qualify it for same-terminal replay with a compatible core. Switch, fork and reload fence the previous record. |
-| Claude Code 2.1.332 or later in the 2.1 series, supported interactive flags | An inline `--settings` hook captures the exact startup or explicitly resumed UUID for manual use, then the conversation `/clear` or an in-app `/resume` switches to. Claude applies its own trust policy. The hook writes no global Claude settings. Windows capture needs a direct executable. |
-| Codex CLI 0.172.0 with explicit `--no-daemon` and the approved Kavex hook in the effective profile | Reuses the existing `SessionStart` hook. Its managed-only callback records one exact UUID with matching cwd and rollout path for manual use. Codex still owns hook approval. |
-| Antigravity CLI (`agy`) 1.4.4 or later in the 1.x series with titles enabled and the current Kavex title bridge | Reuses the bridge that preserves the person's title command. Its managed-only callback records one exact conversation for manual use. |
-| OpenCode V1 1.19.6 private interactive TUI with the Kavex TUI plugin | The launch-local overlay observes the selected root session in the same client and records its ID for manual use. An existing TUI overlay must already include the capture plugin. Attached, shared and V2 modes decline. |
-| DeepSeek Harness (`dsh`, `dsh-tui`, `dst`) | Declines managed capture. The legacy launcher lacks a verified invocation-local hook and the profile shell bridge strips token-named variables. Kavex preserves that scrub. |
-| Other versions, unsupported launch or profile options, and registry-only agents | Use the ordinary launch path. |
+| Claude Code 2.1.332+ in 2.1, supported interactive flags | An inline hook reports startup, resume and clear. Windows needs a direct executable. |
+| Codex CLI 0.172+ in 0.x with the approved Kavex hook | Managed launches use local `--no-daemon` mode. The hook checks the UUID against the rollout path and profile. From 0.177, ordered callbacks track subsequent thread starts. |
+| Antigravity CLI 1.4.4+ in 1.x with titles enabled | The Kavex title bridge reports the selected conversation and launch directory. |
+| OpenCode V1 1.19.6 private interactive TUI | The TUI overlay follows root session changes in the same client and folder. Attached servers and custom stores cannot establish ownership this way. |
+| Cursor and Copilot | When the CLI advertises support, a fresh interactive start uses an agent-created chat ID or an explicit new UUID. These are manual selections. |
+| Other launchers with a known exact command | A plain launch can save its placement for later manual ID or file selection. Exact command arguments must round-trip through the registry. Unsupported options and unknown launchers keep their ordinary behavior. |
 
-Manual-only producers record a single exact reference for the invocation. It
-can become historical after a switch, fork or clear, except Claude Code's:
-each `SessionStart` hook is ordered by its start time, and a later one
-invalidates the previous conversation before recording its own. The existing usage setup
-installs and refreshes the Codex hook and Antigravity title bridge. Ordered
-lifecycle evidence is required to arm replay.
+The helper never stores the raw prompt or arbitrary command flags. Manual
+selection requires a matching core, enrollment and displayed revision.
+References supplied without a lifecycle callback cannot follow a later
+in-agent switch and never arm managed replay. The agent keeps its native
+restart channel. DeepSeek's profile shell still owns its environment scrub.
 
 For supported managed invocations, the supervisor owns the native replay
 record and hands the agent a separate invocation-bound report credential. It
@@ -77,14 +79,13 @@ Pi, Crush and Hermes may report their own native records, outside this policy.
 
 ### Abrupt terminal loss and observed shutdown
 
-Abrupt PTY or core loss can leave the exact replay record armed. The pinned
-development core replayed that record once at the same address in an isolated
-Windows PTY-holder loss fixture with a synthetic Pi process invoking the shipped
-capture extension. Managed replay depends on that active record surviving the
-loss and the replacement supervisor passing the ownership and policy checks.
-When the supervisor observes the child exit or itself receives a shutdown
-signal, it disarms native replay to prevent reopening a closed session. A
-confirmed clean exit tombstones the invocation.
+The core can park a kept terminal by hanging it up before persisting its
+last signed command. For a verified managed session the supervisor preserves
+that command across a hangup. Clean exit disarms it. The command carries an
+opaque record ID and the absolute database path because a fresh core need
+not replay the original environment overrides. On restart the helper checks
+the actual core ID, kept terminal, enrollment label and stored owner. Older
+commands that carry only a record ID still use the original environment.
 
 Pi 1.7.0 handles Unix `SIGTERM` through the same disposal path used for
 interactive quit. Both paths can emit `session_shutdown` with `reason: "quit"`
@@ -105,7 +106,7 @@ intentional quit.
 After a compatible core replays an eligible record, **Ask** is the default.
 The panel offers **Resume** or **Skip** while the pending attempt is live and
 the terminal has the matching enrollment. **Automatic** starts eligible
-sessions without asking, and **Workspace only** keeps the restored terminal
+sessions without asking, and **Manual** keeps the restored terminal
 available for manual recovery. Ask and automatic replay use the same exact
 recipe and ownership checks. The supervisor verifies the core, terminal,
 enrollment, prior owner and generation. The database records each supervisor's
@@ -130,10 +131,10 @@ exit or a 30-second attention deadline. At that deadline a live unconfirmed
 child keeps its session reservation. A recent interrupted replay can block
 another launch.
 
-**Resume** and **Resume all** open exact saved Claude Code, Codex and
-Antigravity references beside their terminal while its pane is still open,
-replacing the shell a core restored there once the agent runs, else in new
-local tabs. Each explicit launch spends a
+**Resume** and **Resume all** approve matching waiting terminals in place.
+For other validated recipes they open the saved agent beside its old terminal,
+replacing the shell a core restored there once the agent runs, or open a new tab in the recorded local space.
+If that space is gone the app recreates it with the recorded name and folder. Each explicit launch spends a
 revisioned ticket against the local database, checks competing owners again
 at spawn, and restores the recorded cwd and profile. The staying shell remains
 available after a launch failure. A live launch without recapture holds its
@@ -144,7 +145,9 @@ leaves an ordinary saved session that can be resumed again. A session's own
 all** only reopens sessions an interruption left in a tab that is still open.
 Core terminal addresses are never reused, so a session whose tab was closed,
 or whose agent exited cleanly, stays closed unless its own **Resume** is
-chosen. These clicks do not arm native replay.
+chosen. A resumed agent with a compatible capture hook can arm replay
+again. Codex can delay its hook until the next user turn, so its already
+verified UUID stays armed after a successful pinned spawn.
 
 **Copy resume command** is offered for other eligible agents with a validated exact
 command once its owner is gone and the helper finds no unresolved attempt or

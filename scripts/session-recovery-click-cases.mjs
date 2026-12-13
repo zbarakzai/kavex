@@ -135,7 +135,7 @@ for (const agent of ['claude', 'codex', 'antigravity']) {
         await delay(50);
         state = f.store.resumeResult(ticket);
       }
-      assert.deepEqual(state, { ok: true, state: 'opened' });
+      assert.deepEqual(state, { ok: true, state: 'opened', terminalId: 'new-tab' });
       const live = f.store.status(core, 'new-tab').invocations[0];
       assert.equal(live.phase, 'unconfirmed');
       assert.equal(live.ownerAlive, true);
@@ -245,4 +245,36 @@ test('a failed click launch returns control to the staying shell', async t => {
   assert.equal(result.code, 0, result.stderr);
   assert.match(result.stdout, /shell available/);
   assert.deepEqual(f.store.resumeResult(ticket), { ok: true, state: 'failed', detail: 'program-unavailable' });
+});
+
+test('Resume accepts all exact agent families, including profile-aware and file selections', t => {
+  const f = fixture(t);
+  const file = join(f.cwd, 'A session.jsonl');
+  writeFileSync(file, '{}');
+  const agents = {
+    claude: [], codex: [session, { mode: 'no-daemon' }], pi: [file],
+    opencode: ['ses_3975b29b7ffeDyjus9LjxKUoeX', { mode: 'legacy' }],
+    opencode2: ['ses_4975b29b7ffeDyjus9LjxKUoeX', { mode: 'shared' }],
+    cursor: [], copilot: [], amp: ['T-' + session], grok: [], antigravity: [], kimi: [], kiro: [],
+    hermes: ['20261201_100000_abcd1234'], qoder: [], mastracode: [], muse: [], crush: [],
+    'command-code': [file], 'prime-agent': [file], gemini: [], dsh: [session, { launcher: 'dsh-tui' }],
+    omp: [], codebuddy: [], 'qoder-cn': [], 'qwen-code': [], 'mimo-code': [], droid: [], devin: [], zcode: [], jcode: [],
+  };
+  for (const [agent, [value = session, launchContext = {}]] of Object.entries(agents)) {
+    const owner = { coreId: core, terminalId: agent, enrollmentId: 'enrolled' };
+    const { id, token } = f.store.start(owner, agent, process.pid, false);
+    const locator = { kind: value === file ? 'file' : 'id', value };
+    const report = f.store.report(owner, token, { event: 'exact', generation: 0, sequence: 1,
+      locator, cwd: f.cwd, launchContext, profileEnv: {}, automatic: false }, {});
+    assert.equal(report.ok, true, agent);
+    f.store.finish(id, 'ended');
+    const [row] = f.store.status(core, agent).invocations;
+    assert.equal(row.canResume, true, agent);
+    const claim = f.store.claimResume(core, row.recordId, row.revision);
+    assert.equal(claim.ok, true, agent);
+    const resume = f.store.bindResume(claim.ticket, 'new-' + agent, process.pid);
+    assert.deepEqual(resume.command.argv, row.manualCommand.argv, agent);
+    assert.equal(resume.command.cwd, f.cwd);
+    assert.equal(f.store.status(core, agent).invocations[0].canResume, false);
+  }
 });

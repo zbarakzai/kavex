@@ -170,7 +170,8 @@ function codexHookRefusal(codexHome, profile, hookKeys) {
 }
 
 function codexPlan(args, { cwd, env, home, version }) {
-  if (version !== '0.172.0') return decline('Codex capture is verified for Codex CLI 0.172.0.');
+  const release = /^0\.(\d+)\.\d+$/u.exec(version ?? '');
+  if (!release || Number(release[1]) < 172) return decline('Codex capture requires Codex CLI 0.172 or newer in the 0.x series.');
   const separator = args.indexOf('--');
   const options = separator === -1 ? args : args.slice(0, separator);
   if (options.some((word, index) => word === '--disable=hooks' || word === '--disable=codex_hooks' ||
@@ -179,7 +180,10 @@ function codexPlan(args, { cwd, env, home, version }) {
   }
   const parsed = codexArguments(args);
   if (!parsed) return decline('Codex launch options cannot be preserved by managed capture.');
-  if (!parsed.launchContext.mode) return decline('Codex capture requires a local invocation with explicit --no-daemon.');
+  // The ordinary Kavex menu starts just `codex`. A shared daemon cannot
+  // inherit this terminal's report credentials. Bind only managed launches.
+  const local = !parsed.launchContext.mode;
+  parsed.launchContext.mode = 'no-daemon';
   const customHome = envValue(env, 'CODEX_HOME');
   if (customHome && !hostPath(customHome)) return decline('CODEX_HOME must be an absolute path for managed capture.');
   const profileHome = customHome ?? join(home, '.codex');
@@ -211,7 +215,7 @@ function codexPlan(args, { cwd, env, home, version }) {
   const reason = codexHookRefusal(codexHome, parsed.launchContext.profile, keys);
   if (reason) return decline(reason);
   // Codex itself still checks hook trust at execution, including profile and policy overrides.
-  return { ...parsed, cwd, codexHome, profileEnv: customHome ? { CODEX_HOME: customHome } : {} };
+  return { ...parsed, local, followSessions: Number(release[1]) >= 177, cwd, codexHome, profileEnv: customHome ? { CODEX_HOME: customHome } : {} };
 }
 
 function agyArguments(args) {
@@ -368,9 +372,9 @@ export function prepareCaptureLaunch(agent, argv, { cwd, env = {}, nodePath, run
   if (!hostPath(home)) return decline('The agent home directory is unavailable.');
   if (!fileText(join(dirname(runtimePath), 'capture-more-report.mjs'))) return decline('The managed capture callback is unavailable.');
   const options = { cwd, env, home, version };
-  const details = agent === 'codex' ? codexPlan(args, options) : agyPlan(args, options);
+  const { local, ...details } = agent === 'codex' ? codexPlan(args, options) : agyPlan(args, options);
   if (details.supported === false) return details;
-  return { supported: true, argv, env: { [captureContextKey]: JSON.stringify({ agent, ...details }) } };
+  return { supported: true, argv: local ? [program, '--no-daemon', ...args] : argv, env: { [captureContextKey]: JSON.stringify({ agent, ...details }) } };
 }
 
 export { prepareCaptureLaunch as prepareCaptureMore };

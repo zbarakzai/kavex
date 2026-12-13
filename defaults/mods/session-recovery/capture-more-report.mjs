@@ -1,9 +1,9 @@
-import { execFile } from 'node:child_process';
 import { realpathSync, statSync } from 'node:fs';
 import { relative, sep } from 'node:path';
 import { buildResumeCommand, recoveryCapability } from './adapters.js';
 import { captureContextKey, comparablePath, openCodeId, physicalPath } from './capture-more.js';
 import { envValue, hostPath, uuid } from './shared.js';
+import { managedReporter, reportSessionStart } from './capture.js';
 import { isEntryPoint } from './entry.mjs';
 
 const tokenKey = 'KAVEX_RECOVERY_REPORT_TOKEN';
@@ -26,7 +26,7 @@ export function contextFrom(agent, env) {
 }
 
 function codexId(payload, context) {
-  if (payload.hook_event_name !== 'SessionStart' || payload.source !== context.source ||
+  if (payload.hook_event_name !== 'SessionStart' || (!context.followSessions && payload.source !== context.source) ||
       !['startup', 'resume'].includes(payload.source) || Object.hasOwn(payload, 'agent_id') ||
       Object.hasOwn(payload, 'agent_type') || !hostPath(payload.transcript_path) ||
       !hostPath(context.codexHome) || typeof payload.session_id !== 'string' || !uuid.test(payload.session_id)) return null;
@@ -61,9 +61,8 @@ export function sameOpenCodeCwd(context, reportedCwd) {
     physicalPath(context.cwd) === context.physicalCwd;
 }
 
-// A start or title notification has no invocation-wide ordering. The first exact
-// accepted event wins generation zero; all later callbacks are stale by design.
-export async function captureNativeReport(agent, payload, env = process.env) {
+// Only a validated report for this invocation can change its selected session.
+export async function captureNativeReport(agent, payload, env = process.env, started = Date.now()) {
   if (!['codex', 'antigravity', 'opencode', 'opencode2'].includes(agent) || !object(payload) ||
       !/^[a-f0-9]{64}$/u.test(envValue(env, tokenKey) ?? '') ||
       !ownerKeys.every(key => /^[a-zA-Z0-9_.:-]{1,200}$/u.test(envValue(env, key) ?? '')) ||
@@ -77,33 +76,19 @@ export async function captureNativeReport(agent, payload, env = process.env) {
   } else if (comparablePath(payload.cwd) === comparablePath(context.cwd)) {
     id = agent === 'codex' ? codexId(payload, context) : antigravityId(payload);
   }
-  if (!id || (context.expectedId !== undefined && id !== context.expectedId)) return false;
+  const follow = agent !== 'codex' || context.followSessions;
+  const switched = context.expectedId !== undefined && id !== context.expectedId;
+  if (!id || (!follow && switched)) return false;
   const { cwd, profileEnv, launchContext } = context;
   const profileKeys = recoveryCapability(agent).profileEnvKeys;
   if (!profileKeys.every(key => profileEnv[key] === envValue(env, key))) return false;
   const locator = { kind: 'id', value: id };
   if (!buildResumeCommand({ agent, locator, cwd, profileEnv, launchContext }).ok) return false;
-  const event = { event: 'exact', generation: 0, sequence: 1, locator, cwd, profileEnv, launchContext, automatic: false };
-  const reportEnv = {};
-  for (const key of [...ownerKeys, ...profileKeys, tokenKey, 'KAVEX_RECOVERY_DB', 'SYSTEMROOT']) {
-    const value = envValue(env, key);
-    if (value !== undefined) reportEnv[key] = value;
-  }
-  return new Promise(resolveReport => {
-    const child = execFile(envValue(env, 'KAVEX_RECOVERY_NODE'), [envValue(env, 'KAVEX_RECOVERY_RUNTIME'), 'report'], {
-      env: reportEnv, encoding: 'utf8', timeout: 3_000, killSignal: 'SIGKILL', maxBuffer: 16_384, windowsHide: true,
-    }, (error, stdout) => {
-      if (error) return resolveReport(false);
-      try {
-        const reply = JSON.parse(stdout);
-        resolveReport(reply?.ok === true && reply.generation === 1 && reply.sequence === 1 && /^[a-f0-9]{32}$/u.test(reply.recordId));
-      } catch {
-        resolveReport(false);
-      }
-    });
-    child.stdin.on('error', () => {});
-    child.stdin.end(JSON.stringify(event));
-  }).catch(() => false);
+  const exact = { locator, cwd, profileEnv, launchContext, automatic: false };
+  const report = managedReporter(agent, env);
+  if (!report) return false;
+  if (!follow) return (await report({ event: 'exact', generation: 0, sequence: 1, ...exact })).ok;
+  return (await reportSessionStart(report, exact, started, switched))?.ok === true;
 }
 
 async function readInput() {
