@@ -1,5 +1,21 @@
 # Kavex changelog
 
+## [0.9.8] - 2026-12-13
+
+### New
+
+- Agents, terminal tabs and the Tabs column now show the same conversation title. Clear a custom name to follow the conversation again. (#81)
+- Drag agents within a space or drag a space heading to reorder the Agents list. Kavex remembers the order and leaves your terminal tabs in place. (#81)
+- Right-click an agent to rename or color its tab. Nested workers can have their own names and colors. (#81)
+- With Save sessions on, Recovery can resume interrupted agents in their original spaces and tabs. Choose Automatic for eligible sessions or use Resume all for open tabs. (#82)
+- For agents that cannot report their session automatically, Recovery can now offer Paste ID or Paste path for manual resume. (#82)
+
+### Fixed
+
+- Recovery remembers where each saved session belongs after an unexpected shutdown. Codex launches from the agent menu now work with the approved Kavex hook. (#82)
+- Browser annotations identify the exact local preview so your agent can find the right tab even when several tabs show the same URL. (#80)
+- You can cancel a Browser annotation after reloading or switching Design Mode. Canceling an edit keeps the saved note. (#81)
+
 ## [0.9.7] - 2026-12-12
 
 ### New
