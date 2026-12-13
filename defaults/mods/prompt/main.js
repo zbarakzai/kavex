@@ -3,6 +3,7 @@ import { View, div } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { run, props, closeOverlay, theme } from "herdr";
 import { look, button, dialogTitle, inputFrame } from "./look.js";
+import { editWorker } from "./worker.js";
 
 export default class Prompt extends View {
   init(_props, cx) {
@@ -22,7 +23,8 @@ export default class Prompt extends View {
   submit() {
     const p = props();
     closeOverlay(p.overlay);
-    run(p.command.name, { ...(p.command.args ?? {}), name: this.text });
+    if (p.worker) editWorker(p.worker, "name", this.text.trim());
+    else run(p.command.name, { ...(p.command.args ?? {}), name: this.text });
   }
 
   key(e, cx) {

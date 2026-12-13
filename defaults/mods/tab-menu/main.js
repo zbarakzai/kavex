@@ -1,6 +1,7 @@
 // Right-click on a tab or a group's name: its color, group and name in one list.
 // Opened as a popup with props { tabs, space, machine, cwd } (a tab, with any selected
 // beside it), { tabs, agent: true } (just color and rename for one agent's tab),
+// { worker, agent: true } (a parked worker with no tab),
 // { group } (a group), or { tabs, make: true } (a new group for them). A color
 // fills that tab's or group's own background, applies as it's clicked and moves nothing; the
 // menu stays, to try another. A new group changes nothing until it's created. All of it edits
@@ -12,6 +13,7 @@ import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { run, props, closeOverlay, openOverlay, theme, keys, spaces, shared, setShared, layout, window } from "herdr";
 import { look, GROUP_COLORS, groupHue, tabHue, kx, menuItem, menuSeparator, inputFrame, MONO } from "./look.js";
 import { HUES, firstAmongGroups, leastUsed, moves } from "./groups.js";
+import { editWorker, workerStyles } from "./worker.js";
 
 const H = (name) => `mods/workspace-chrome/icons/heroicons/${name}.svg`;
 
@@ -124,6 +126,13 @@ export default class TabMenu extends View {
   // A tab's rows. `keep`: the menu stays open.
   tabRows(k) {
     const p = props() ?? {}, tabs = p.tabs ?? [], one = tabs.length === 1;
+    if (p.worker) return [{
+      icon: kx("pencil"), label: "Rename",
+      act: () => openOverlay({ mod: "prompt", kind: "dialog", width: 400, props: {
+        worker: p.worker, title: "Rename agent", value: workerStyles()[p.worker]?.name ?? "",
+        hint: "Leave blank to restore the original title.",
+      } }),
+    }];
     const rename = { icon: kx("pencil"), label: "Rename", act: () => run("tab.rename", { id: tabs[0] }), key: "tab.rename" };
     if (p.agent) return [rename];
     const all = groups();
@@ -207,7 +216,7 @@ export default class TabMenu extends View {
   }
 
   render(cx) {
-    const k = look(theme()), tabs = props()?.tabs ?? [];
+    const k = look(theme()), { tabs = [], worker } = props() ?? {};
     const g = this.group ? groups()[this.group] : null, naming = g ?? this.making;
     const list = this.group ? (g ? this.groupRows(g) : []) : this.making ? this.draftRows() : this.tabRows(k);
     // A pick colors the name and fills the tabs. None clears the tabs; a name always has a color.
@@ -233,7 +242,9 @@ export default class TabMenu extends View {
         // A draft's one row sits right under its colors.
         .when(!this.making, (el) => el.child(menuSeparator(k))))
       .when(!naming && !this.group, (el) => el
-        .child(this.swatches(k, this.tabColor(k, tabs), (c) => paint(tabs, c), tabs.length === 1 ? "Tab color" : "Tab colors"))
+        .child(worker
+          ? this.swatches(k, tabHue(k, workerStyles()[worker]?.color), c => editWorker(worker, "color", c), "Agent color")
+          : this.swatches(k, this.tabColor(k, tabs), (c) => paint(tabs, c), tabs.length === 1 ? "Tab color" : "Tab colors"))
         .child(menuSeparator(k)))
       .children(list.map((row, i) => this.row(row, i, k)));
   }

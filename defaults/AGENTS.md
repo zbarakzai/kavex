@@ -228,7 +228,9 @@ on this screen in `shared("spaces.recent")`.
   This changes the Agents list and agent navigation only. The sort menu's **This space only**
   filter shows just the current space, kept in `shared("agents.scope")` (`"space"` or `"all"`).
   Right-click an agent to color or rename its tab. The row and terminal tab share the change,
-  including any other agents in the same tab. Choose **No color** to clear the background.
+  including any other agents in the same tab. Right-click a nested worker to change just its
+  row. Its name and color are kept in `shared("agents.workers")` for that terminal run and
+  reappear when it is parked again. Choose **No color** to clear the background.
   Save an empty name to show the conversation title again when available.
   The mod follows Claude Code and Pi session names,
   matches Codex thread IDs in `session_index.jsonl` beside the sessions folder, and falls back to

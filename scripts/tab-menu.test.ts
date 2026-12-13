@@ -27,10 +27,11 @@ const handler = (e: El, name: string) => e.calls.find(([k]) => k === name)?.[1].
 let state: { shared: Record<string, any>; props: any; layout?: any; closed: string[]; ran: [string, any][]; moved: any[]; input: any };
 const file = JSON.parse(readFileSync(new URL("../defaults/themes/kavex.json", import.meta.url), "utf8"));
 const colors = { background: file.background, ...file.colors };
+let overlays: any[], terminals: any[];
 const InputState = {
   new: ({ value }: { value: string }) => {
-    const on: Record<string, () => void> = {};
-    state.input = { text: value, on: (name: string, f: () => void) => { on[name] = f; }, fire: (name: string) => on[name]?.(), value: () => state.input.text, focus: () => {}, set_selected_range: () => {} };
+    const on: Record<string, (event: unknown, context: any) => void> = {};
+    state.input = { text: value, on: (name: string, f: typeof on[string]) => { on[name] = f; }, fire: (name: string) => on[name]?.({}, cx), value: () => state.input.text, focus: () => {}, set_selected_range: () => {} };
     return state.input;
   },
 };
@@ -41,7 +42,8 @@ mock.module("herdr", () => ({
   run: (name: string, args: any) => { state.ran.push([name, args]); if (name === "tab.move") state.moved.push(args); },
   props: () => state.props,
   closeOverlay: (id: string) => void state.closed.push(id),
-  openOverlay: () => "overlay",
+  openOverlay: (spec: any) => { overlays.push(spec); return "overlay"; },
+  terminals: () => terminals,
   theme: () => colors,
   keys: () => [],
   window: () => ({ platform: "linux" }),
@@ -51,6 +53,7 @@ mock.module("herdr", () => ({
   layout: () => state.layout,
 }));
 const { default: TabMenu } = await import("../defaults/mods/tab-menu/main.js");
+const { default: Prompt } = await import("../defaults/mods/prompt/main.js");
 
 const cx: any = { notify: () => {}, focus_handle: () => ({ focus: () => {} }), timer: { after: () => {} } };
 const open = (props: any) => {
@@ -65,7 +68,52 @@ const ringOf = (root: El, id: string) => arg(byId(root, id)!, "border_color");
 
 const GROUP = { name: "auth", color: "blue", folded: false, tabs: ["b"] };
 beforeEach(() => {
+  overlays = [];
+  terminals = [];
   state = { shared: { "tab.groups": { auth: GROUP } }, props: {}, closed: [], ran: [], moved: [], input: null };
+});
+
+test("a parked worker can be colored, renamed, reset and cleared without touching the parent or sibling", () => {
+  const worker = "remote/t7:42", spec = { agent: true, worker };
+  terminals = [{ address: "remote/t7", state: "live", created_ms: 42 }];
+  state.shared["tab.colors"] = { a: "blue" };
+  const sibling = { "remote/t8:43": { name: "Sibling", color: "lime" } };
+  state.shared["agents.workers"] = sibling;
+  const { draw } = open(spec);
+  expect(words(draw())).toEqual(["Rename"]);
+  click(draw(), "color-lilac");
+  expect(ringOf(draw(), "color-lilac")).toBe(colors.foreground);
+  const rename = (name: string, save = true) => {
+    click(open(spec).draw(), "tm-0");
+    const dialog = overlays.at(-1);
+    expect(dialog.mod).toBe("prompt");
+    expect(dialog.props.worker).toBe(worker);
+    state.props = { ...dialog.props, overlay: "rename" };
+    const prompt = new Prompt();
+    prompt.init({}, cx);
+    state.input.text = name;
+    state.input.fire("change");
+    if (save) state.input.fire("submit");
+    else prompt.key({ key: "escape" }, { stop_propagation() {} });
+    return dialog.props.value;
+  };
+  expect(rename("  Local review  ")).toBe("");
+  expect(rename("Discard", false)).toBe("Local review");
+  expect(state.shared["agents.workers"]).toEqual({ ...sibling, [worker]: { color: "lilac", name: "Local review" } });
+  click(open(spec).draw(), "color-none");
+  expect(state.shared["agents.workers"][worker]).toEqual({ name: "Local review" });
+  rename("   ");
+  expect(state.shared["agents.workers"]).toEqual(sibling);
+  expect(state.shared["tab.colors"]).toEqual({ a: "blue" });
+  expect(state.ran).toEqual([]);
+});
+
+test("an open worker menu can't write to a replacement at the same address", () => {
+  terminals = [{ address: "t7", state: "live", created_ms: 22 }];
+  const { draw } = open({ agent: true, worker: "t7:21" });
+  click(draw(), "color-peach");
+  expect(state.shared["agents.workers"]).toBeUndefined();
+  expect(state.shared["tab.colors"]).toBeUndefined();
 });
 
 test("a color on a tab fills that tab and moves nothing", () => {

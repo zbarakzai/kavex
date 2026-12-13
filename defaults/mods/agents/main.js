@@ -11,6 +11,7 @@ import { tooltip, railTooltip } from "./tooltip.js";
 import { DETAIL_GAP, STATUS_GAP, STATUS_SIZE, fitRow } from "./fit.js";
 import { AgentDrag, manualOrder, ROW, ROW_GAP, HEADING, GROUP_GAP, SETTLE_MS, BAR } from "./order.js";
 import { conversationTitle } from "./titles.js";
+import { workerKey, workerStyles } from "./worker.js";
 import { dropdown } from "./dropdown.js";
 import { EMPTY_ART_MIN_HEIGHT, emptyState } from "./empty.js";
 import { Sessions, hasSession } from "./sessions.js";
@@ -228,14 +229,19 @@ export default class Agents extends View {
     localStorage.setItem("pins", JSON.stringify(pins));
   }
 
-  // Drops pins of agents that ended. Only for machines the list has heard from:
+  // Drop pins and worker styles of agents that ended. Only for machines the list has heard from:
   // right after a start, or while a machine connects, its agents aren't listed yet.
-  prunePins(all) {
+  prune(all, styles) {
     const machine = (addr) => (addr.includes("/") ? addr.split("/")[0] : "");
     const heard = new Set(all.map((k) => machine(k.address)));
     const live = new Set(all.filter((k) => k.state === "live").map((k) => k.address));
     const kept = this.pins.filter((p) => !heard.has(machine(p)) || live.has(p));
     if (kept.length !== this.pins.length) this.setPins(kept);
+    const saved = Object.entries(styles);
+    if (!saved.length) return;
+    const runs = new Set(all.filter(t => t.state === "live").map(workerKey));
+    const keep = saved.filter(([key]) => !heard.has(machine(key)) || runs.has(key));
+    if (keep.length !== saved.length) setShared("agents.workers", Object.fromEntries(keep));
   }
 
   since(a) {
@@ -383,6 +389,12 @@ export default class Agents extends View {
         .when(icon || fit.time || open, el => el.child(this.status(k, a.address, status, { time, fit, icon, open }))));
   }
 
+  agentMenu(target, cx) {
+    cx.stop_propagation();
+    if (this.drag?.moved) return;
+    openOverlay({ mod: "tab-menu", kind: "popup", width: 270, height: 96, props: { agent: true, ...target } });
+  }
+
   row(a, subs, k, now, words, title, hue) {
     const status = failed(a, words);
     return h_flex()
@@ -398,12 +410,7 @@ export default class Agents extends View {
       .when(a.focused || Boolean(hue), (el) => el.bg(a.focused ? hue?.row ?? k.selected : hue.tint))
       .when(!a.focused && !this.drag?.moved, (el) => el.hover((s) => s.bg(hue ? soft(hue.text, "32") : k.hover)))
       .cursor_pointer()
-      .on_mouse_down("right", (_e, cx) => {
-        cx.stop_propagation();
-        if (this.drag?.moved) return;
-        openOverlay({ mod: "tab-menu", kind: "popup", width: 270, height: 96,
-          props: { agent: true, tabs: [a.tab], space: a.space } });
-      })
+      .on_mouse_down("right", (_e, cx) => this.agentMenu({ tabs: [a.tab], space: a.space }, cx))
       .on_hover((on, cx) => {
         if (this.drag?.moved) return;
         if (on) this.hovered = a.address;
@@ -416,10 +423,11 @@ export default class Agents extends View {
   }
 
   // A sub-agent hangs off its parent's rail.
-  subRow(s, k, shown, now) {
+  subRow(s, k, shown, now, styles) {
     const t = s.t, status = kidStatus(t), on = t.address === shown;
     const x = RAIL + (s.lines.length - 1) * LEVEL, top = s.first ? -4 : -1;
-    const title = conversationTitle(t, t, t.name, this.sessions.titleOf(t)) || t.template || t.address;
+    const worker = workerKey(t), style = styles[worker], hue = tabHue(k, style?.color);
+    const title = conversationTitle(t, t, style?.name || t.name, this.sessions.titleOf(t)) || t.template || t.address;
     // The rails of ancestors that carry on below, then its own: down to its tick if it's the last.
     const rails = s.lines.slice(0, -1).flatMap((l, i) => (l === "│" ? [div().absolute().left(RAIL + i * LEVEL).top(-1).bottom(0).w(1).bg(k.rail)] : []));
     const last = s.lines.at(-1) === "└";
@@ -431,6 +439,7 @@ export default class Agents extends View {
       .pl(x + HANG)
       .flex_none()
       .cursor_pointer()
+      .on_mouse_down("right", (_e, cx) => this.agentMenu({ worker }, cx))
       .on_click(() => this.peek(t.address))
       .children(rails)
       .child(last
@@ -438,8 +447,8 @@ export default class Agents extends View {
         : own.w(1).bg(k.rail).bottom(0))
       .when(!last, el => el.child(div().absolute().left(x).top(ROW / 2).w(HANG).h(1).bg(k.rail)))
       .child(h_flex().flex_1().min_w(0).h_full().pl(2).pr(8).gap(6).items_center().rounded(8)
-        .when(on, (el) => el.bg(k.selected))
-        .when(!on && !this.drag?.moved, (el) => el.hover((st) => st.bg(k.hover)))
+        .when(on || Boolean(hue), (el) => el.bg(on ? hue?.row ?? k.selected : hue.tint))
+        .when(!on && !this.drag?.moved, (el) => el.hover((st) => st.bg(hue ? soft(hue.text, "32") : k.hover)))
         .child(this.logo(t, k, status === "working", true))
         .child(this.details(t, k, { title, status, selected: on, now, indent: s.lines.length * LEVEL })));
   }
@@ -566,7 +575,8 @@ export default class Agents extends View {
     // Track workers even while their parent is folded or outside the current filter.
     this.track(everyone.flatMap(a => [a, ...treeOf(a.address).map(s => s.t)]), now);
     this.hold(everyone);
-    this.prunePins(all);
+    const styles = workerStyles();
+    this.prune(all, styles);
     const projects = spaces(), here = projects.find((s) => s.active)?.id;
     const named = new Map(projects.flatMap(s => (s.tabs ?? []).filter(tab => tab.named).map(tab => [tab.id, tab.name])));
     const byAddress = new Map(all.map(t => [t.address, t]));
@@ -602,7 +612,7 @@ export default class Agents extends View {
       const subs = treeOf(a.address);
       const hue = tabHue(k, colors[a.tab], fills.get(a.tab));
       const row = { group, agent: a, el: this.row(a, subs, k, now, words, titleOf(a), hue) };
-      return this.folded.has(a.address) ? [row] : [row, ...subs.map(s => ({ group, agent: a, nested: true, el: this.subRow(s, k, shown, now) }))];
+      return this.folded.has(a.address) ? [row] : [row, ...subs.map(s => ({ group, agent: a, nested: true, el: this.subRow(s, k, shown, now, styles) }))];
     };
     const rows = collapsed
       ? order.map((a) => this.railAgent(a, k, words, titleOf(a)))

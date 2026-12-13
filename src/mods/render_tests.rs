@@ -732,8 +732,8 @@ fn agents_drag_rows_and_whole_spaces(cx: &mut TestAppContext) {
     extra["focused"] = json!(false);
     agents.insert(1, extra);
     values.get_mut("terminals").unwrap().as_array_mut().unwrap().extend([
-        json!({"address":"child","parent":"t1","state":"live","status":"working"}),
-        json!({"address":"helper","parent":"t1","state":"live","status":"idle"}),
+        json!({"address":"child","parent":"t1","state":"live","status":"working","created_ms":101}),
+        json!({"address":"helper","parent":"child","state":"live","status":"idle","created_ms":102}),
     ]);
     let calls = Rc::new(RefCell::new(Calls::default()));
     calls.borrow_mut().shared.insert("agents.sort".into(), json!("grouped"));
@@ -753,6 +753,17 @@ fn agents_drag_rows_and_whole_spaces(cx: &mut TestAppContext) {
     });
     gpui_shell::policy::set_default(Policy::new());
 
+    // Both levels of the tree open the worker's menu without peeking or moving the parent.
+    for (y, worker) in [(107., "child:101"), (148., "helper:102")] {
+        let at = point(px(128.), px(y));
+        context.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        context.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        context.run_until_parked();
+        assert!(calls.borrow().effects.iter().any(|(name, args)| {
+            name == "openOverlay" && args[0]["mod"] == "tab-menu"
+                && args[0]["props"] == json!({"agent":true,"worker":worker})
+        }));
+    }
     let mut drag = |from, to, wait_ms| {
         let at = |y| point(px(88.), px(y));
         let modifiers = Modifiers::none();

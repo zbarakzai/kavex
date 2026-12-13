@@ -530,9 +530,47 @@ test("right-click targets just the pinned agent's tab, independent of focus and 
     props: { agent: true, tabs: ["remote/t2"], space: "s1" } })]);
   expect(shared["tabs.picked"]).toEqual(["t0", "t1"]);
   expect(view.drag).toBeFalsy();
-  expect(mouseDown(byId(root, "sub-child"), "right")).toBeUndefined();
   state.sidebar = 44;
   expect(mouseDown(byId(draw(), "ag-a2"), "right")).toBeUndefined();
+});
+
+test("nested rows have independent context menus and styles that follow the worker across folds and drags", () => {
+  const { view, draw, drag } = sortableAgents();
+  const child = state.terminals.find(t => t.address === "child");
+  child.created_ms = 23;
+  child.name = "Original";
+  shared["tab.colors"] = { t0: "blue" };
+  shared["agents.workers"] = { "child:23": { name: "Review", color: "peach" } };
+  for (const [id, worker] of [["child", "child:23"], ["helper", "helper:"]]) {
+    const row = byId(draw(), "sub-" + id);
+    expect(mouseDown(row, "left")).toBeUndefined();
+    mouseDown(row, "right")({}, cx);
+    expect(overlays.at(-1)).toEqual(expect.objectContaining({ mod: "tab-menu", kind: "popup", props: { agent: true, worker } }));
+  }
+  expect(view.drag).toBeFalsy();
+  view.folded.add("a1");
+  expect(byId(draw(), "sub-child")).toBeUndefined();
+  view.folded.delete("a1");
+  drag("ag-a1", "ag-a0");
+  const root = draw();
+  expect(byId(root, "title-child").kids).toEqual(["Review"]);
+  expect(all(byId(root, "sub-child")).some(el => arg(el, "bg") === colors.group_peach + "24")).toBe(true);
+  expect(all(byId(root, "sub-helper")).some(el => arg(el, "bg") === colors.group_peach + "24")).toBe(false);
+  expect(arg(byId(root, "ag-a1"), "bg")).toBe(colors.group_blue_tint);
+  child.created_ms = 24;
+  expect(byId(draw(), "title-child").kids).toEqual(["Original"]);
+  expect(shared["agents.workers"]).toEqual({});
+});
+
+test("workers on disconnected machines keep their own names and colors until that machine reports", () => {
+  const { draw } = sortableAgents();
+  const saved = { "remote/t1:12": { name: "Checks", color: "cyan" } };
+  shared["agents.workers"] = saved;
+  draw();
+  expect(shared["agents.workers"]).toEqual(saved);
+  state.terminals.push({ address: "remote/t2", state: "live" });
+  draw();
+  expect(shared["agents.workers"]).toEqual({});
 });
 
 test("agent backgrounds follow tab colors, group fills, explicit clears and focus", () => {
@@ -555,7 +593,7 @@ test("a drag reorders one space, carries descendants and updates navigation and 
   const { ids, draw, drag } = sortableAgents();
   const original = ids();
   expect(all(draw()).some(el => arg(el, "on_mouse_move"))).toBe(false);
-  expect(arg(byId(draw(), "sub-child"), "on_mouse_down")).toBeUndefined();
+  expect(mouseDown(byId(draw(), "sub-child"), "left")).toBeUndefined();
   const over = drag("ag-a0", "sub-child");
   const lifted = byId(over, "agent-drag-1");
   expect(byId(lifted, "ag-a0")).toBeDefined();
