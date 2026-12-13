@@ -235,7 +235,8 @@ on this screen in `shared("spaces.recent")`.
   Automatic titles stay in the sidebar and never rename tabs. Hover the title to read it in full.
   Hover the row to pin or unpin it. The pulse, checkmark and hollow circle indicate Working, Done and Idle.
   The Working pulse follows **Settings → Look → Accent colour**.
-  The time beside each icon shows how long that agent or nested worker has been in its current state.
+  Status comes last on the second line. The time before it shows how long that agent or nested
+  worker has been in its current state.
   Hover the icon to read the status or click to keep the word visible. "Needs you" and "Failed"
   stay visible. When space is tight, hover the icon or title to see the elapsed time.
   The branch button beside the title counts all live sub-agents, including nested ones.
@@ -244,7 +245,7 @@ on this screen in `shared("spaces.recent")`.
   A space row shows an amber dot when one of its agents needs you, else a spinner while one works.
 - **Session context**: a Claude Code, Codex, Pi or Antigravity row in the agents list, and such a sub-agent's, on
   any machine, shows how full its session's context is on the second line when space allows.
-  The row shows the percentage in amber from 80%. The full bar is in the session dropdown.
+  The percentage and time use secondary text. The session dropdown shows the full bar.
   An agent's logo shows a spinning ring only while the agent is actively
   working (no ring when idle, done, needs you, or failed). Its tab in the right-hand Tabs panel shows the same context percent, the fullest agent if the
   tab has several, read from `shared("agents.contexts")`, `{ address: percent or "–" }`, which the

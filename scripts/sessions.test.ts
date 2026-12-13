@@ -797,11 +797,11 @@ test("only the percent and time sit beneath the title when hovering to pin", asy
   expect(words(byId(row, "meta-t1")!)).toEqual(["10%", "5m"]);
   const percent = all(row).find((e) => e.kids.includes("10%"))!;
   const time = byId(row, "status-t1")!;
-  // Matching secondary text, with tabular percentages.
-  expect(arg(percent, "font_family")).toBeDefined();
-  expect(arg(time, "font_family")).toBeUndefined();
-  expect([arg(percent, "text_size"), arg(percent, "text_color")]).toEqual([10.5, arg(time, "text_color")]);
-  expect(arg(time, "text_size")).toBe(11);
+  for (const field of [percent, time]) {
+    expect(arg(field, "text_size")).toBe(11);
+    expect(arg(field, "text_color")).toBe(colors.text_secondary);
+    expect(field.calls.some(([method]) => method === "font_normal")).toBe(true);
+  }
 
   row.calls.find(([k]) => k === "on_hover")![1][0](true, cx);
   const hovered = byId(draw(), "ag-t1")!;
@@ -810,12 +810,12 @@ test("only the percent and time sit beneath the title when hovering to pin", asy
   expect(words(hovered)).toContain("5m");
 });
 
-test("from 80% the percent turns the theme's needs-you amber", async () => {
+test("a Claude percent stays secondary across the 80% threshold", async () => {
   const { draw } = await one([said({ id: "m1", read: 794000 })]);
   const color = (text: string) => arg(all(byId(draw(), "ag-t1")!).find((e) => e.kids.includes(text))!, "text_color");
-  expect(color("79%")).not.toBe(colors.status_needs_fg);
+  expect(color("79%")).toBe(colors.text_secondary);
   await changes("one", [said({ id: "m2", read: 800000 })]);
-  expect(color("80%")).toBe(colors.status_needs_fg);
+  expect(color("80%")).toBe(colors.text_secondary);
 });
 
 test("the name shortens before the percent goes", async () => {
@@ -1535,14 +1535,14 @@ test("more used than the window means the window is wrong, so no percent shows",
   expect(rowPercents(draw, "t1")).toEqual([]);
 });
 
-test("a Codex percent turns the needs-you amber from 80%", async () => {
+test("a Codex percent stays secondary across the 80% threshold", async () => {
   const { draw } = await codexRow(uuid(1), [turn(), spent(uuid(1), { input: 206000 })]);
   const color = (text: string) => arg(all(byId(draw(), "ag-t1")!).find((e) => e.kids.includes(text))!, "text_color");
-  expect(color("79%")).not.toBe(colors.status_needs_fg);
+  expect(color("79%")).toBe(colors.text_secondary);
   codexWrites(uuid(1), [spent(uuid(1), { input: 212000 })]);
   changed(rollout(uuid(1)));
   await ticks();
-  expect(color("81%")).toBe(colors.status_needs_fg);
+  expect(color("81%")).toBe(colors.text_secondary);
 });
 
 test("the dropdown names the newest turn's model and the newest record's context", async () => {
@@ -2487,10 +2487,10 @@ test("more used than the limit means the limit is wrong, so no percent shows", a
   expect(await card(draw)).toContain("300k");
 });
 
-test("a Pi percent turns the needs-you amber from 80%", async () => {
+test("a Pi percent stays secondary at 80%", async () => {
   const { draw } = await piRow(piId(1), [piSaid({ read: 160000 })]);
   const percent = all(byId(draw(), "ag-t1")!).find((e) => e.kids.includes("80%"))!;
-  expect(arg(percent, "text_color")).toBe(colors.status_needs_fg);
+  expect(arg(percent, "text_color")).toBe(colors.text_secondary);
 });
 
 test("a new limit, from picking another model, redraws with what's already read", async () => {

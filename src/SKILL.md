@@ -247,8 +247,8 @@ for Add machine and Customize.
 The Agents list shows the provider logo beside the conversation title. Until a title is
 available, the row reads "Untitled conversation". A manual tab name takes priority.
 Automatic titles leave tab names unchanged. Hover to read the full title or pin the agent.
-The lower line shows the context percentage when available. Each agent and nested worker
-shows the time since its last observed status change. Click the status icon or elapsed time
+The lower line ends with the status for each agent and nested worker. The context percentage
+and time since the last status change appear before it when space allows. Click the status icon or elapsed time
 to show the status word. "Needs you" and "Failed" are always spelled out. If the time
 doesn't fit, hover the icon or title to see it.
 

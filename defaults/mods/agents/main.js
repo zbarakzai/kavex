@@ -36,8 +36,6 @@ const LOUD = new Set(["blocked", "failed"]);
 const RAIL_SLOT = 32, RAIL_COIN = 26, RAIL_GLYPH = 16;
 const RAIL_ICONS = "mods/workspace-chrome/icons";
 const RAIL_TRACK = `${RAIL_ICONS}/ring/track.svg`, RAIL_TERMINAL = `${RAIL_ICONS}/terminal.svg`;
-// From here a context is nearly full: its percent turns amber.
-const HIGH = 80;
 const agentIcon = name => `mods/agents/icons/${name}.svg`;
 // Center child rails under the 24 px logo. A child starts 10 px past its rail.
 const RAIL = 17, LEVEL = 24, HANG = 10;
@@ -121,15 +119,12 @@ export default class Agents extends View {
   }
 
   percent(k, id, context) {
-    const measured = typeof context === "number", high = measured && context >= HIGH;
+    const measured = typeof context === "number";
     const text = measured ? `${context}%` : context;
     const label = measured ? `${text} of context used` : "Waiting for session usage";
     const value = h_flex().id(`context-${id}`).h(16).flex_none().items_center()
-      .text_color(high ? k.status.blocked.fg : k.text_secondary)
-      .text_size(measured ? 10.5 : 11).font_medium()
-      .when(measured, el => el.font_family(MONO))
-      .hover(el => el.text_color(k.foreground))
-      .focus(el => el.text_color(k.foreground))
+      .text_color(k.text_secondary).text_size(11).font_normal()
+      .rounded(3).focus(el => el.bg(k.hover_strong))
       .tooltip(label).child(text);
     return rowButton(value, `Session details · ${label}`, () => this.openSession(id));
   }
@@ -151,7 +146,7 @@ export default class Agents extends View {
       .child(agentRing(k, glyph, { working, size: 24 }));
   }
 
-  // Keep the time close to a lone icon and give a visible status word some breathing room.
+  // Time and status share a click target. Only the icon and its word use the tighter gap.
   status(k, id, status, time, fit) {
     const s = k.status[status] ?? k.status.idle;
     const loud = LOUD.has(status), open = loud || this.said.has(id);
@@ -159,14 +154,14 @@ export default class Agents extends View {
     const icon = Object.hasOwn(RANK, status) ? status : "idle";
     const label = time ? `${s.word} · ${time}` : s.word;
     const line = h_flex().id(`status-${id}`).h(16).gap(STATUS_GAP).flex_none().items_center()
-      .text_size(11).font_medium().text_color(k.text_secondary)
+      .text_size(11).font_normal().text_color(k.text_secondary)
+      .when(fit.time, el => el.child(div().id(`time-${id}`).flex_none().mr(DETAIL_GAP - STATUS_GAP).child(time)))
       .child(svg(agentIcon(icon)).size(STATUS_SIZE).flex_none().text_color(color))
-      .when(open, el => el.child(div().id(`status-${id}-word`).flex_none()
+      .when(open, el => el.child(div().id(`status-${id}-word`).flex_none().font_medium()
         .text_color(loud || status === "done" ? color : k.text_secondary).child(s.word)))
-      .when(fit.time, el => el.child(div().flex_none().when(open, t => t.ml(DETAIL_GAP - STATUS_GAP)).child(time)))
       .when(!fit.time || !open, el => el.tooltip(fit.time ? s.word : label));
     if (loud) return line.accessibility_label(label);
-    line.hover(el => el.text_color(k.foreground)).focus(el => el.text_color(k.foreground));
+    line.rounded(3).focus(el => el.bg(k.hover_strong));
     return rowButton(line, label, cx => {
       open ? this.said.delete(id) : this.said.add(id);
       cx.notify();
@@ -382,10 +377,10 @@ export default class Agents extends View {
         .when(!sub && !this.drag?.moved && this.hovered === a.address, el => el.child(this.pin(a, k)))
         .when(subs.length > 0, el => el.child(this.count(a, subs, k))))
       .child(h_flex().id(`meta-${a.address}`).h(16).min_w(0).gap(DETAIL_GAP).items_center().text_color(k.muted).text_size(11)
-        .when(fit.percent, el => el.child(this.percent(k, a.address, context)))
-        .child(this.status(k, a.address, status, time, fit))
         .when(Boolean(machine), el => el.child(h_flex().min_w(0).gap(2).items_center()
-          .child(svg(kx("server")).size(13).flex_none()).child(div().min_w(0).truncate().child(machine)))));
+          .child(svg(kx("server")).size(13).flex_none()).child(div().min_w(0).truncate().child(machine))))
+        .when(fit.percent, el => el.child(this.percent(k, a.address, context)))
+        .child(this.status(k, a.address, status, time, fit)));
   }
 
   row(a, subs, k, now, words, title) {

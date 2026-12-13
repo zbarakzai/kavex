@@ -332,6 +332,30 @@ test("context and status stay together under the title at every expanded width",
   }
 });
 
+test("remote agents and nested workers show secondary numbers before the final status", () => {
+  state.agents = [{ ...agent(0), address: "server/a0", status: "blocked" }];
+  state.terminals = [{ address: "worker", parent: "server/a0", state: "live", status: "working" }];
+  const { draw, view } = mount(Agents);
+  view.sessions.contextOf = () => 100;
+  for (const width of [200, 320]) {
+    state.sidebar = width;
+    const root = draw();
+    for (const id of ["server/a0", "worker"]) {
+      const meta = byId(root, `meta-${id}`), status = byId(root, `status-${id}`);
+      expect(mine(meta.kids.at(-1))).toBe(status);
+      const icon = id === "worker" ? "working" : "blocked";
+      expect(all(status).some(el => arg(el, "path") === `mods/agents/icons/${icon}.svg`)).toBe(true);
+      if (width === 320) {
+        expect(arg(byId(root, `context-${id}`), "text_color")).toBe(colors.text_secondary);
+        expect(arg(status, "text_color")).toBe(colors.text_secondary);
+        expect(mine(status.kids[0])).toBe(byId(root, `time-${id}`));
+        expect(arg(mine(status.kids[1])!, "path")).toBe(`mods/agents/icons/${icon}.svg`);
+      }
+    }
+    expect(mine(byId(root, "status-server/a0").kids.at(-1))!.kids).toEqual(["Needs you"]);
+  }
+});
+
 test("hover and pin controls never obscure an urgent status, and the status icon toggles its label", () => {
   state.agents = [{ ...agent(0), status: "blocked", title: "Run checks" }];
   const { draw } = mount(Agents);
