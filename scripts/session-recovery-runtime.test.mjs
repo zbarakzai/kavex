@@ -395,7 +395,7 @@ test('generic probe returns the canonical agent of an eligible launcher and decl
   const agentEnv = { ...env, [windows ? 'USERPROFILE' : 'HOME']: home };
   assert.equal(syncCli(f, ['status', owner.coreId]).output.ok, true);
   assert.deepEqual(syncCli(f, ['probe', '--', program], { env: agentEnv }).output, {
-    ok: false, code: 'capture-unavailable', reason: 'Antigravity settings are unreadable or the Kavex title bridge is missing.',
+    ok: true, agent: 'antigravity', manual: true, reason: 'Antigravity settings are unreadable or the Kavex title bridge is missing.',
   });
   assert.equal(existsSync(profile), false);
   mkdirSync(profile, { recursive: true });
@@ -409,7 +409,7 @@ test('generic probe returns the canonical agent of an eligible launcher and decl
   const bridge = join(folder, 'title.cjs');
   writeFileSync(bridge, 'old bridge');
   assert.deepEqual(syncCli(f, ['probe', '--', program], { env: agentEnv }).output, {
-    ok: false, code: 'capture-unavailable', reason: 'The installed Kavex Antigravity title bridge needs the recovery-capable update.',
+    ok: true, agent: 'antigravity', manual: true, reason: 'The installed Kavex Antigravity title bridge needs the recovery-capable update.',
   });
   assert.equal(readFileSync(bridge, 'utf8'), 'old bridge');
   writeFileSync(bridge, 'KAVEX_RECOVERY_ANTIGRAVITY_V1');
@@ -1646,4 +1646,208 @@ test('OSC 7577 emits one signed frame with absolute argv and rejects malformed p
   assert.match(oscFrame(token, { pid: 837, now }), /^\x1b\]7577;pid=837:time=1900000000:clear=1:mac=[a-f0-9]{64}\x07$/);
   assert.equal(oscFrame('', { pid: 837, now, recordId, cwd: f.cwd }), null);
   assert.equal(oscFrame(token, { pid: 837, now, recordId, cwd: '/bad\npath' }), null);
+});
+
+test('an enrolled Codex terminal keeps its space and exact recipe through a shutdown and Ask', async t => {
+  const f = await database(t);
+  const location = { space: 'sp1', tab: 'tb2', where: 'Alpha / Review' };
+  const entry = f.store.start(owner, 'codex', 701, true, 'pinned-launcher', location);
+  f.alive.add(701);
+  const report = f.store.report(owner, entry.token, {
+    ...exact(f.cwd), launchContext: { mode: 'no-daemon' }, automatic: false,
+  }, {});
+  assert.ok(report.ok);
+  const reopened = f.open();
+  f.connections.push(reopened);
+  assert.deepEqual(reopened.status(owner.coreId).invocations[0].location, location);
+  assert.equal(reopened.nativeRecord(entry.id)?.recordId, report.recordId);
+  f.store.finish(entry.id, 'unconfirmed', 'supervisor-signal');
+  f.alive.delete(701);
+  assert.equal(reopened.reserve(other, report.recordId, 802).code, 'wrong-owner');
+  const pending = reopened.reserve(owner, report.recordId, 802);
+  assert.equal(pending.phase, 'pending');
+  f.alive.add(802);
+  assert.equal(reopened.prepare(pending.id, {}).code, 'decision-required');
+  assert.ok(reopened.decide(pending.id, 0, 'resume').ok);
+  const prepared = reopened.prepare(pending.id, {});
+  assert.deepEqual(prepared.command.argv, ['codex', 'resume', '--no-daemon', first]);
+  assert.equal(prepared.command.cwd, realpathSync.native(f.cwd));
+  reopened.finish(pending.id, 'blocked', 'capture-unavailable');
+  const blocked = reopened.status(owner.coreId).invocations[0];
+  assert.deepEqual(blocked.location, location);
+  assert.equal(blocked.canResume, true);
+  assert.equal(reopened.claimResume(owner.coreId, blocked.recordId, blocked.revision).ok, true);
+});
+
+test('Manual policy leaves the exact conversation available to Resume after native recovery', async t => {
+  const f = await database(t);
+  f.store.policy(owner.coreId, 'workspace-only', 0);
+  const entry = f.store.start(owner, 'claude', 701, true, 'pinned-launcher', { space: 'sp1', tab: 'tb2' });
+  f.alive.add(701);
+  const report = f.store.report(owner, entry.token, { ...exact(f.cwd), automatic: false }, {});
+  f.alive.delete(701);
+  assert.equal(f.store.reserve(owner, report.recordId, 802).phase, 'workspace-only');
+  const row = f.store.status(owner.coreId).invocations[0];
+  assert.equal(row.canResume, true);
+  assert.deepEqual(row.manualCommand.argv, ['claude', '--resume', first]);
+});
+
+test('parking an enrolled terminal preserves the last signed restart command through hangup', async t => {
+  const { supervise } = await import(runtimeUrl);
+  const f = await database(t);
+  const entry = f.store.start(owner, 'claude', 701, true, 'launcher', { space: 'sp1', tab: 'tb2' });
+  f.alive.add(701);
+  const report = f.store.report(owner, entry.token, { ...exact(f.cwd), automatic: false }, {});
+  const output = join(f.cwd, 'frames');
+  const fd = openSync(output, 'w');
+  const command = { argv: [process.execPath, '-e', 'setTimeout(() => {}, 5000)'], cwd: f.cwd, env: {} };
+  const finished = supervise(f.store, entry.id, entry.token, command, {
+    stdout: { isTTY: true, fd }, env: { ...childEnv(f), OSC7577_TOKEN: 'fixture' },
+  });
+  try {
+    await waitFor(() => readFileSync(output, 'utf8').includes(':argv='));
+  } finally {
+    process.emit('SIGHUP');
+    try { await finished; } finally { closeSync(fd); }
+  }
+  const frames = readFileSync(output, 'utf8');
+  assert.ok(frames.includes(Buffer.from(report.recordId).toString('base64')));
+  assert.ok(frames.includes(Buffer.from(f.db).toString('base64')));
+  assert.ok(!frames.includes(':clear=1:'));
+});
+
+test('Codex re-arms the exact pinned resume before its delayed first-turn hook', async t => {
+  const f = await database(t);
+  const path = process.execPath;
+  const stat = statSync(path, { bigint: true });
+  const launcher = JSON.stringify({ path, target: realpathSync.native(path), fileKey: String(stat.dev) + ':' + stat.ino });
+  const entry = f.store.start(owner, 'codex', 701, true, launcher, { space: 'sp1', tab: 'tb2' });
+  f.alive.add(701);
+  const event = { ...exact(f.cwd), launchContext: { mode: 'no-daemon' }, automatic: false };
+  const report = f.store.report(owner, entry.token, event, {});
+  f.alive.delete(701);
+  f.store.policy(owner.coreId, 'auto', 0);
+  const next = f.store.reserve(owner, report.recordId, 802);
+  f.alive.add(802);
+  const prepared = f.store.prepare(next.id, {});
+  assert.ok(f.store.allowSpawn(next.id, prepared.command).ok);
+  assert.equal(f.store.nativeRecord(next.id), null);
+  f.store.ackSpawn(next.id);
+  const rearmed = f.store.nativeRecord(next.id);
+  assert.ok(rearmed);
+  assert.notEqual(rearmed.recordId, report.recordId);
+  assert.deepEqual(f.store.status(owner.coreId).invocations[0].manualCommand.argv, ['codex', 'resume', '--no-daemon', first]);
+  const confirmed = f.store.report(owner, prepared.token, event, {});
+  assert.ok(confirmed.ok);
+  assert.equal(f.store.nativeRecord(next.id).recordId, confirmed.recordId);
+});
+
+test('launchers without a hook keep native reporting and accept only exact manual selections', t => {
+  const f = scratch(t);
+  const { program, env } = syntheticProgram(f, 'gemini', 'fixture', `
+    const assert = require('node:assert/strict');
+    assert.equal(process.env.KAVEX_RECOVERY_REPORT_TOKEN, undefined);
+    assert.equal(process.env.OSC7577_TOKEN, 'native');
+    console.log(JSON.stringify(process.argv.slice(2)));
+  `);
+  env.OSC7577_TOKEN = 'native';
+  env.GEMINI_CLI_HOME = realpathSync.native(f.cwd);
+  const status = () => syncCli(f, ['status', owner.coreId]).output.invocations[0];
+  status();
+  const probe = (...args) => syncCli(f, ['probe', '--', program, ...args], { env }).output;
+  assert.deepEqual(probe(), { ok: true, agent: 'gemini' });
+  assert.equal(probe('--resume', 'latest').ok, false);
+  assert.equal(probe('--resume', first, '--other-flag').ok, false);
+  assert.deepEqual(syncCli(f, ['start', 'gemini', '--', program], { env }).output, []);
+  const row = status();
+  assert.equal(row.selectionKind, 'id');
+  assert.equal(row.canResume, false);
+  const select = (value, revision = row.revision) => syncCli(f, ['select', owner.coreId, row.enrollmentId, String(revision), value]).output;
+  assert.equal(select('latest').ok, false);
+  assert.equal(select(first, row.revision + 1).ok, false);
+  assert.equal(select(first).ok, true);
+  assert.equal(select(second).ok, false);
+  assert.equal(status().canResume, true);
+  assert.deepEqual(status().manualCommand.argv, ['gemini', '--resume', first]);
+  assert.deepEqual(status().manualCommand.env, { GEMINI_CLI_HOME: env.GEMINI_CLI_HOME });
+  assert.deepEqual(probe('--resume', second), { ok: true, agent: 'gemini' });
+  assert.deepEqual(syncCli(f, ['start', 'gemini', '--', program, '--resume', second], { env }).output, ['--resume', second]);
+  assert.deepEqual(status().manualCommand.argv, ['gemini', '--resume', second]);
+  assert.equal(status().automatic, false);
+});
+
+for (const [agent, name] of [['cursor', 'cursor-agent'], ['copilot', 'copilot']]) {
+  test(`${agent} selects a fresh conversation only at launch and stores its exact ID`, t => {
+    const f = scratch(t);
+    const { program, env } = syntheticProgram(f, name, 'fixture', `
+      const args = process.argv.slice(2);
+      if (args[0] === '--help') console.log('--resume [chatId]\\ncreate-chat   Create a new empty chat and return its ID\\n--session-id <id> Resume an existing session or task by ID, or set the UUID for a new session');
+      else if (args[0] === 'create-chat') {
+        require('node:fs').writeFileSync('created', '1', { flag: 'wx' });
+        console.log('${first}');
+      } else console.log(JSON.stringify(args));
+    `);
+    const status = () => syncCli(f, ['status', owner.coreId]).output.invocations;
+    status();
+    assert.deepEqual(syncCli(f, ['probe', '--', program], { env }).output, { ok: true, agent });
+    assert.equal(existsSync(join(f.cwd, 'created')), false);
+    assert.equal(status().length, 0);
+    const args = syncCli(f, ['start', agent, '--', program], { env }).output;
+    if (agent === 'copilot') {
+      const empty = status()[0];
+      assert.equal(empty.canResume, false);
+      assert.equal(empty.manualCommand, null);
+      assert.equal(empty.detail, 'session-not-saved');
+      assert.equal(syncCli(f, ['resume-claim', owner.coreId, empty.recordId, String(empty.revision)]).output.code, 'session-not-saved');
+      const sessionDir = join(f.cwd, '.copilot', 'session-state', args[0].split('=')[1]);
+      mkdirSync(sessionDir, { recursive: true });
+      writeFileSync(join(sessionDir, 'events.jsonl'), '{}\n');
+    }
+    const row = status()[0];
+    if (agent === 'cursor') {
+      assert.deepEqual(args, ['--resume', first]);
+      assert.deepEqual(row.manualCommand.argv, [name, '--resume', first]);
+    } else {
+      assert.match(args[0], /^--session-id=[a-f0-9-]{36}$/);
+      assert.deepEqual(row.manualCommand.argv, [name, args[0].replace('--session-id=', '--resume=')]);
+    }
+    assert.equal(row.canResume, true);
+    assert.equal(row.automatic, false);
+  });
+}
+
+test('a second loss before an Ask decision keeps the exact recipe available for manual recovery', async t => {
+  const f = await database(t);
+  const entry = f.store.start(owner, 'claude', 701, true, 'launcher', { space: 'sp1', tab: 'tb2' });
+  f.alive.add(701);
+  const report = f.store.report(owner, entry.token, { ...exact(f.cwd), automatic: false }, {});
+  f.alive.delete(701);
+  const pending = f.store.reserve(owner, report.recordId, 802);
+  assert.equal(pending.phase, 'pending');
+  const row = f.store.status(owner.coreId).invocations[0];
+  assert.equal(row.ownerAlive, false);
+  assert.equal(row.canResume, true);
+  assert.equal(row.needsAttention, false);
+  assert.equal(f.store.claimResume(owner.coreId, row.recordId, row.revision).ok, true);
+});
+
+test('Resume cannot use another file name to start a second copy of a live Pi session', async t => {
+  const f = await database(t);
+  const file = join(f.cwd, 'saved.jsonl');
+  const alias = join(f.cwd, 'alias.jsonl');
+  writeFileSync(file, '{}');
+  linkSync(file, alias);
+  for (const [address, pid, value] of [[owner, 701, file], [other, 702, alias]]) {
+    f.alive.add(pid);
+    const entry = f.store.start(address, 'pi', pid, false);
+    assert.ok(f.store.report(address, entry.token, {
+      ...exact(f.cwd), automatic: false, locator: { kind: 'file', value },
+    }, {}).ok);
+  }
+  f.alive.delete(701);
+  const [row] = f.store.status(owner.coreId, owner.terminalId).invocations;
+  assert.equal(row.canResume, false);
+  assert.equal(f.store.claimResume(owner.coreId, row.recordId, row.revision).code, 'duplicate-session');
+  f.alive.delete(702);
+  assert.equal(f.store.claimResume(owner.coreId, row.recordId, row.revision).ok, true);
 });

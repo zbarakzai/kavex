@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
-import { dirname, join } from 'node:path';
-import { recoveryCapability } from './adapters.js';
+import { basename, dirname, join } from 'node:path';
+import { buildResumeCommand, recoveryCapability } from './adapters.js';
 import { envValue, hostPath, uuid } from './shared.js';
 
 const windows = process.platform === 'win32';
@@ -180,4 +180,49 @@ export function managedReporter(agent, env) {
       child.stdin.end(input);
     }).catch(() => unavailable);
   };
+}
+
+export async function reportSessionStart(report, exact, started, requirePrevious = false) {
+  // Each hook is its own process. Its start time orders it after earlier
+  // reports, with room for the invalidate that replaces their conversation.
+  let sequence = started * 2;
+  // A different selection is valid only after the requested session was
+  // captured. A fresh invocation has generation zero and rejects this probe.
+  let generation = requirePrevious ? 1 : 0;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const reply = await report({ event: 'exact', generation, sequence, ...exact });
+    if (reply.ok || !['stale-report', 'invalidate-required'].includes(reply.code)) return reply;
+    if (reply.code === 'stale-report') {
+      if ((requirePrevious && !reply.hasRecord) || !Number.isSafeInteger(reply.generation) || !(reply.sequence < sequence)) return reply;
+      generation = reply.generation;
+      continue;
+    }
+    const cleared = await report({ event: 'invalidate', generation, sequence });
+    if (!cleared.ok) return cleared;
+    generation = cleared.generation;
+    sequence++;
+  }
+}
+
+// Agents without an invocation hook can still name the session explicitly.
+// Require a round trip through the registry. Never persist prompts or raw argv.
+export function explicitSelection(agent, argv, cwd, env) {
+  const kind = recoveryCapability(agent).exactCommand;
+  const profileEnv = captureProfile(agent, env);
+  if (!kind || !profileEnv || !hostPath(cwd)) return null;
+  const [program, ...args] = argv;
+  const launchContext = {};
+  if (agent === 'codex') launchContext.mode = 'no-daemon';
+  if (agent === 'opencode' || agent === 'opencode2') launchContext.mode = 'shared';
+  if (agent === 'dsh') {
+    if (!/^dsh-tui(?:\.(?:cmd|exe|bat|ps1))?$/iu.test(basename(program))) return null;
+    launchContext.launcher = 'dsh-tui';
+  }
+  const context = { agent, cwd, profileEnv, launchContext };
+  if (!args.length) return context;
+  const value = args.at(-1).replace(/^--resume=/u, '');
+  const locator = { kind: kind === 'id-or-file' ? (hostPath(value) ? 'file' : 'id') : kind, value };
+  const command = buildResumeCommand({ ...context, locator });
+  if (!command.ok || args.length !== command.argv.length - 1 || args.some((arg, i) => arg !== command.argv[i + 1])) return null;
+  return { ...context, locator };
 }

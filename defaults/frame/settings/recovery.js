@@ -1,6 +1,6 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { terminals, theme, window } from "herdr";
+import { closeOverlay, panes, props, run, terminals, theme, window } from "herdr";
 import { closeRestoredShell, coreId, enrollment, helper, openSavedTab, resumeRuntime, setEnrollment, terminalOnCore } from "./recovery-machine.js";
 import { agentLogo, look, MONO, sectionLabel, spinner } from "./look.js";
 import { button, card, note, row, section, segmented, toggle } from "./parts.js";
@@ -12,17 +12,19 @@ const MODES = [
   ["workspace-only", "Manual", "Restore the workspace; resume agents yourself."],
 ];
 
+// These are the saved launchers, even when a shell now occupies the pane.
 const AGENT_NAMES = {
   pi: "Pi", claude: "Claude Code", codex: "Codex", antigravity: "Antigravity",
   opencode: "OpenCode", opencode2: "OpenCode", dsh: "DeepSeek Harness",
+  cursor: "Cursor", copilot: "Copilot", amp: "Amp", grok: "Grok", kimi: "Kimi",
+  kiro: "Kiro", hermes: "Hermes", qoder: "Qoder", crush: "Crush", gemini: "Gemini",
+  mastracode: "Mastra Code", muse: "Muse", "prime-agent": "Prime", "command-code": "Command Code",
 };
-// Each agent's logo as programs.json draws it (a one-color glyph where `tint`). The agent's tab
-// may run something else by now, so its terminal's program can't say.
-const LOGOS = {
-  pi: { icon: "icons/pi.svg", tint: true }, claude: { icon: "icons/claude.svg", tint: false },
-  codex: { icon: "icons/codex.svg", tint: false }, antigravity: { icon: "icons/antigravity.svg", tint: false },
-  opencode: { icon: "icons/opencode.svg", tint: true }, opencode2: { icon: "icons/opencode.svg", tint: true },
-};
+function logo(agent) {
+  if (!AGENT_NAMES[agent] || agent === "dsh") return null;
+  const name = agent === "opencode2" ? "opencode" : agent;
+  return { icon: `icons/${name}.svg`, tint: !["claude", "codex", "antigravity", "amp"].includes(name) };
+}
 const SKIPPED = new Set(["stale-record", "owner-live", "duplicate-session", "cwd-unavailable"]);
 
 const PHASES = {
@@ -46,6 +48,7 @@ const PHASES = {
 };
 
 const REASONS = {
+  "invalid-locator": "Paste the exact session ID or absolute session file path from this agent.",
   "startup-queued": "Waiting for another recovery to finish starting.",
   "owner-gone": "The process waiting to resume is gone.",
   "owner-live": "The saved session is still running.",
@@ -66,6 +69,7 @@ const REASONS = {
   "program-unavailable": "Kavex could not find this command on this computer.",
   "database-unavailable": "The local recovery database could not be read.",
   "invalid-arguments": "Turn Save sessions off and on to update recovery setup.",
+  "session-not-saved": "Copilot has not saved any conversation for this session.",
   "session-file-unavailable": "The captured session file is unavailable.",
   "crash-cutoff": "A recent recovery was interrupted.",
   "policy-changed": "The recovery policy changed while this attempt was waiting.",
@@ -112,7 +116,8 @@ export function copyCommand(command, windows, transport) {
 function phaseOf(row, open, running) {
   if ((row.phase === "awaiting-capture" || row.phase === "approved") && row.needsAttention) return "unconfirmed";
   if (!row.ownerAlive && running.has(row.resumeKey)) return "resumed";
-  if (row.phase === "failed" && row.detail === "child-signal" && !open) return "closed";
+  if (!row.ownerAlive && row.detail === "child-signal" && !open) return "closed";
+  if (["starting", "approved", "pending"].includes(row.phase) && !row.ownerAlive && row.canResume) return "lost";
   if (row.phase === "active" && !row.ownerAlive) return "lost";
   return row.phase;
 }
@@ -131,11 +136,16 @@ function keptLiveTerminal(terminal, row) {
   return matchesEnrollment(terminal, row) && terminal.keep === true && terminal.state === "live";
 }
 
+function waitingForResume(row, terminal) {
+  return row.phase === "pending" && row.ownerAlive && row.attemptId && Number.isSafeInteger(row.revision)
+    && keptLiveTerminal(terminal, row);
+}
+
 function canClickResume(row) {
-  if (!clickAgents.has(row.agent) || !row.recordId || row.ownerAlive !== false || row.canResolve || row.needsAttention) return false;
+  if (!row.recordId || row.ownerAlive !== false || row.canResolve || row.needsAttention) return false;
   // A click can refresh an older staged helper. That helper's projection is
   // only a display hint. The updated database authorizes each claim.
-  return row.canResume ?? (Boolean(row.manualCommand) && (row.phase === "ended" || row.canCopy === true));
+  return row.canResume ?? (clickAgents.has(row.agent) && Boolean(row.manualCommand) && (row.phase === "ended" || row.canCopy === true));
 }
 
 // Resume all reopens what an interruption left behind: sessions whose tab is
@@ -144,6 +154,10 @@ function canClickResume(row) {
 function resumeAllSessions(rows, addresses) {
   const saved = new Map();
   for (const row of rows) {
+    if (waitingForResume(row, addresses.get(row.terminalId))) {
+      saved.set(row.attemptId, row);
+      continue;
+    }
     if (row.phase === "ended" || !addresses.has(row.terminalId) || !canClickResume(row)) continue;
     saved.set(row.resumeKey ?? row.recordId, row);
   }
@@ -289,18 +303,30 @@ export default class SessionRecovery {
 
   resumeSaved(rows, all, cx) {
     this.change(cx, async (id, entry, cx) => {
-      const runtime = await resumeRuntime(id, entry, this.status?.resumeVersion);
+      const runtime = rows.some(canClickResume) ? await resumeRuntime(id, entry, this.status?.resumeVersion) : entry;
+      let firstTerminal;
       let opened = 0;
       let skipped = 0;
       const failed = [];
       let firstSkip;
       let inPlace = false;
       for (const row of rows) {
-        if (!canClickResume(row)) { skipped++; continue; }
-        const name = AGENT_NAMES[row.agent];
+        if (!canClickResume(row) && row.phase !== "pending") { skipped++; continue; }
+        const name = AGENT_NAMES[row.agent] ?? row.agent;
         this.notice = `Resuming ${name}…${all ? ` ${opened} opened` : ""}`;
         cx.notify();
         try {
+          if (row.phase === "pending" && row.ownerAlive) {
+            if (!waitingForResume(row, await terminalOnCore(row.terminalId))) {
+              throw new Error("The terminal changed. Resume is available only in its kept, live terminal.");
+            }
+            const decision = await helper(runtime, "decide", row.attemptId, String(row.revision), "resume");
+            if (!decision.ok) throw new Error(REASONS[decision.code] ?? "Kavex could not resume this terminal.");
+            firstTerminal ??= row.terminalId;
+            inPlace = true;
+            opened++;
+            continue;
+          }
           const claim = await helper(runtime, "resume-claim", id, row.recordId, String(row.revision));
           if (!claim.ok && SKIPPED.has(claim.code)) {
             skipped++;
@@ -309,13 +335,14 @@ export default class SessionRecovery {
           }
           if (!claim.ok) throw new Error(REASONS[claim.code] ?? "Kavex could not reserve the saved session.");
           if (!/^[a-f0-9]{64}$/.test(claim.ticket ?? "")) throw new Error("The recovery helper did not return a valid resume request.");
-          const pane = openSavedTab(runtime, claim.ticket, name, all && opened > 0, row.terminalId);
+          const pane = openSavedTab(runtime, claim.ticket, name, all && opened > 0, row);
           inPlace ||= Boolean(pane);
           const deadline = Date.now() + 25_000;
           for (;;) {
             const result = await helper(runtime, "resume-result", claim.ticket);
             if (result.state === "opened") {
-              if (pane) closeRestoredShell(pane);
+              if (pane && row.phase !== "ended") closeRestoredShell(pane);
+              firstTerminal ??= result.terminalId;
               opened++;
               break;
             }
@@ -329,6 +356,11 @@ export default class SessionRecovery {
           failed.push(`${name}: ${error.message ?? String(error)}`);
         }
       }
+      const target = firstTerminal && panes().find(pane => pane.terminal === firstTerminal);
+      if (target) {
+        run("pane.focus", { pane: target.pane });
+        if (!failed.length && !skipped) closeOverlay(props()?.overlay);
+      }
       const counts = `${opened} opened · ${skipped} skipped · ${failed.length} failed`;
       this.notice = all ? [counts, failed[0]].filter(Boolean).join(". ")
         : failed[0] ?? firstSkip ?? (!opened ? "This saved session is unavailable."
@@ -338,45 +370,57 @@ export default class SessionRecovery {
 
   session(t, row, terminal, running) {
     const phase = phaseOf(row, Boolean(terminal), running);
+    const place = terminal?.labels?.where || row.location?.where || row.manualCommand?.cwd;
     const click = canClickResume(row);
+    const select = row.selectionKind && !row.recordId;
+    const file = row.selectionKind === "file";
     const command = clickAgents.has(row.agent) ? null : manualResume(row, this.entry);
     const hasAttempt = row.attemptId && Number.isSafeInteger(row.revision);
     const waiting = hasAttempt && row.ownerAlive && matchesEnrollment(terminal, row) && phase === "pending";
-    const canResume = waiting && keptLiveTerminal(terminal, row);
+    const canResume = waitingForResume(row, terminal);
     const queued = hasAttempt && row.ownerAlive && matchesEnrollment(terminal, row) && phase === "approved" && row.detail === "startup-queued";
     const canResolve = hasAttempt && row.canResolve && !row.ownerAlive;
     const confirming = canResolve && this.confirmResolve?.id === row.attemptId && this.confirmResolve.revision === row.revision;
-    const eligibility = !click && !row.ownerAlive && phase !== "unconfirmed" && row.recordId && !row.manualCommand ? "Saved session unavailable."
+    const eligibility = row.detail === "session-not-saved" ? null : select ? "Copy the " + (file ? "session file path" : "session ID") + " from this agent to enable Resume."
+      : phase === "unknown" && row.ownerAlive ? "Waiting for the agent to report its session."
+      : !click && !row.ownerAlive && phase !== "unconfirmed" && row.recordId && !row.manualCommand ? "Saved session unavailable."
       : row.agent === "pi" && !row.native && row.manualCommand ? "Automatic recovery needs setup." : null;
-    const details = phase === "unconfirmed" ? "Check this tab for sign-in, trust or startup prompts."
+    const details = phase === "unconfirmed" && !row.ownerAlive ? null : phase === "unconfirmed" ? "Check this tab for sign-in, trust or startup prompts."
       : phase === "pending" && !row.ownerAlive ? "The process waiting to resume is gone."
         : phase === "closed" ? "The agent stopped when its tab was closed."
           : phase === "resumed" ? "This session is open in another terminal."
             : REASONS[row.detail] ?? row.detail;
-    const decide = (action, cx) => this.change(cx, async (_id, entry) => {
-      // The public core read and the revisioned helper decision are separate operations.
-      if (action === "resume" && !keptLiveTerminal(await terminalOnCore(row.terminalId), row)) {
-        throw new Error("The terminal changed. Resume is available only in its kept, live terminal.");
-      }
-      return helper(entry, "decide", row.attemptId, String(row.revision), action);
-    });
+    const decide = (action, cx) => this.change(cx, (_id, entry) =>
+      helper(entry, "decide", row.attemptId, String(row.revision), action));
     const off = this.busy || this.reading;
     const act = (id, label, kind, onClick) => button(t, id, label, kind, { small: true, disabled: off, onClick });
     return h_flex().id(`recovery-session-${row.attemptId ?? row.enrollmentId}`).w_full().px(12).py(11).gap(12).items_center()
-      .child(agentLogo(LOGOS[row.agent], 22, t))
+      .child(agentLogo(logo(row.agent), 22, t))
       .child(v_flex().flex_1().min_w(0).gap(3)
         .child(h_flex().gap(8).items_center()
           .child(div().flex_none().text_size(13.5).child(AGENT_NAMES[row.agent] ?? row.agent))
           .child(div().flex_none().font_family(MONO).text_size(11).text_color(t.muted).child(row.terminalId))
           .child(div().min_w(0).truncate().text_size(12).text_color(phaseColor(t, phase)).child(PHASES[phase] ?? phase)))
+        .when(Boolean(place), el => el.child(text(t, place).truncate()))
         .when(Boolean(eligibility), el => el.child(text(t, eligibility)))
         .when(Boolean(details), el => el.child(text(t, details)))
         .when(Boolean(confirming), el => el.child(text(t, "Check the terminal and close any surviving agent before clearing this attempt."))))
-      .when(Boolean(waiting || queued || canResolve || command || click), el => el.child(h_flex().flex_none().gap(8).items_center()
+      .when(Boolean(waiting || queued || canResolve || command || click || select), el => el.child(h_flex().flex_none().gap(8).items_center()
+        .when(Boolean(select), actions => actions.child(act(`recovery-select-${row.enrollmentId}`, file ? "Paste path" : "Paste ID", "secondary",
+          (_e, cx) => {
+            const value = cx.read_from_clipboard()?.trim();
+            this.change(cx, (id, entry) => {
+              if (!value || value.length > 4096 || /[\x00-\x1f]/.test(value) ||
+                  (row.selectionKind === "id" && !/^[a-z0-9][a-z0-9._:-]{0,511}$/i.test(value))) {
+                throw new Error(REASONS["invalid-locator"]);
+              }
+              return helper(entry, "select", id, row.enrollmentId, String(row.revision), value);
+            });
+          })))
         .when(click, actions => actions.child(act(`recovery-open-${row.enrollmentId}`, "Resume", "primary",
           (_e, cx) => this.resumeSaved([row], false, cx))))
         .when(Boolean(canResume), actions => actions.child(act(`recovery-resume-${row.attemptId}`, "Resume", "primary",
-          (_e, cx) => decide("resume", cx))))
+          (_e, cx) => this.resumeSaved([row], false, cx))))
         .when(Boolean(waiting || queued), actions => actions.child(act(`recovery-skip-${row.attemptId}`, "Skip", "secondary",
           (_e, cx) => decide("skip", cx))))
         .when(Boolean(canResolve), actions => actions.child(act(`recovery-${confirming ? "confirm-clear" : "clear"}-${row.attemptId}`,
@@ -406,6 +450,9 @@ export default class SessionRecovery {
     const t = look(theme());
     const addresses = new Map(terminals().map(terminal => [terminal.address, terminal]));
     const rows = [...(this.status?.invocations ?? []), ...(this.status?.unresolvedAttempts ?? [])];
+    const priority = row => waitingForResume(row, addresses.get(row.terminalId)) || canClickResume(row) ? 0
+      : row.canResolve || row.selectionKind ? 1 : 2;
+    rows.sort((a, b) => priority(a) - priority(b));
     const showSessions = rows.length || (this.status && this.entry?.enabled);
     const interrupted = resumeAllSessions(this.status?.invocations ?? [], addresses);
     const running = new Set(rows.filter(row => row.ownerAlive && row.resumeKey).map(row => row.resumeKey));

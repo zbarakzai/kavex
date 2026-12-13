@@ -110,24 +110,28 @@ actions, without polling or a Refresh button. Supported new launches through
 Kavex commands can enroll. Launches typed directly in a shell use their
 ordinary behavior. The machine-side helper runs independently of the window.
 
-**Ask** (default), **Automatic** and **Manual** are per-core choices
-for Kavex-managed sessions. **Ask** offers **Resume** or **Skip** for a live,
-pending attempt in the matching enrolled terminal after a compatible core
-replays an eligible record. Native Pi, Crush and Hermes recovery follows the
-core's own behavior. Same-terminal managed replay needs an active replay
-record when the terminal is lost and the original Pi launcher still needs to
-pass its version check. On Windows, Kavex uses the ordinary CMD launch when
-capture arguments would push it over CMD's length limit.
-Pi 1.7.0 can handle a shutdown signal and exit as if the person quit, so that
-shutdown may leave the session unrecovered.
+The helper saves the space, tab, terminal, working directory and session
+reference in the local Kavex state directory under
+`session-recovery/recovery.sqlite`. The agent owns its history. Recovery
+reopens that history up to the agent's last save. It never sends the prompt
+again and cannot reconstruct unsaved text or a running task.
 
-**Resume** opens a saved Claude Code, Codex or Antigravity session in its own
-tab while that tab is still open, beside its terminal; a shell the core
-restored there closes once the agent runs. Otherwise it opens a new local tab,
-even for a session that ended. **Resume all** reopens only sessions an
-interruption left in a tab that is still open: a clean exit or a closed tab
-needs its own **Resume**. Claude Code's saved reference follows `/clear` and
-an in-app `/resume`; the others' can be historical after a session switch.
+**Ask** (default) offers **Resume** or **Skip** when a compatible core
+restores the kept terminal. **Automatic** resumes eligible sessions in
+place. **Manual** leaves a shell. Supported Claude Code, Codex, Pi,
+Antigravity and OpenCode launches can report exact sessions. Managed
+Codex launches use `--no-daemon` and need an approved Kavex hook. Its
+first report can wait for your first message. A clean exit disarms replay.
+Pi 1.7.0 can handle a shutdown signal as a clean quit.
+
+**Resume** focuses the session's own space and tab. If the original
+supervisor cannot restart in place, the agent opens beside the old terminal
+or in a new tab in the saved space. **Resume all** includes waiting terminals
+and interrupted sessions in open tabs. An ended session or a closed tab
+requires its own **Resume**. For a launcher without a session callback,
+use **Paste ID** or **Paste path** when offered, with the exact reference
+from that agent. Manually selected references do not follow a session switch
+and are never used for automatic replay.
 
 **Copy command** is available for other recoverable agents with a validated
 exact command once the owner is gone and there is no unresolved attempt or
