@@ -791,11 +791,64 @@ fn agents_drag_rows_and_whole_spaces(cx: &mut TestAppContext) {
     assert_eq!(calls.borrow().shared["agents.order"][0]["id"], "sp-s1");
     drag(40., 260., 200);
     assert_eq!(calls.borrow().shared["agents.order"][1]["agents"], json!(["t3", "t1"]));
+    // Right-click the remote agent in its new position. The local tab stays focused.
+    let remote = point(px(88.), px(66.));
+    context.simulate_mouse_down(remote, MouseButton::Right, Modifiers::none());
+    context.simulate_mouse_up(remote, MouseButton::Right, Modifiers::none());
+    context.run_until_parked();
+    assert!(calls.borrow().effects.iter().any(|(name, args)| {
+        name == "openOverlay" && args[0]["mod"] == "tab-menu"
+            && args[0]["props"] == json!({"agent":true,"tabs":["tab2"],"space":"s2"})
+    }));
     assert!(!calls.borrow().effects.iter().any(|(name, _)| name == "run"));
     // A regular click on the top row now focuses the remote agent.
-    drag(66., 66., 200);
+    context.simulate_click(remote, Modifiers::none());
+    context.run_until_parked();
     assert!(calls.borrow().effects.iter().any(|(name, args)| {
         name == "run" && args.first() == Some(&json!("pane.focus")) && args[1]["pane"] == "p2"
+    }));
+}
+
+#[gpui::test]
+fn agent_menu_colors_and_renames_the_clicked_tab(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, ParentElement as _, Styled as _, point, px};
+
+    struct Popup(gpui::AnyView);
+    impl gpui::Render for Popup {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            gpui::div().w(px(270.)).h(px(96.)).child(self.0.clone())
+        }
+    }
+
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let values = fixture(true, json!({"overlay":"ov","tabs":["tab2"],"space":"s2","agent":true}), updates("current", "current"));
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let policy = Policy::new().with_host_module(module(values, calls.clone())).unwrap();
+    gpui_shell::policy::set_default(policy);
+    let context = cx.add_empty_window();
+    let _root = context.update(|window, cx| {
+        let root = runtime.try_load(&staged.0.join("mods/tab-menu"), window, cx).unwrap();
+        let content = root.read(cx).content().clone();
+        window.replace_root(cx, |_, _| Popup(content));
+        window.draw(cx).clear(cx);
+        root
+    });
+    gpui_shell::policy::set_default(Policy::new());
+
+    // The last dot and clear control must fit inside the popup and leave it open.
+    for (x, colors) in [(23., json!({"tab2":"blue"})), (219., json!({"tab2":"lilac"})), (247., json!({}))] {
+        context.simulate_click(point(px(x), px(23.)), Modifiers::none());
+        context.run_until_parked();
+        assert_eq!(calls.borrow().shared["tab.colors"], colors);
+        context.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    assert!(!calls.borrow().effects.iter().any(|(name, _)| name == "closeOverlay"));
+    context.simulate_click(point(px(68.), px(72.)), Modifiers::none());
+    context.run_until_parked();
+    assert!(calls.borrow().effects.iter().any(|(name, args)| {
+        name == "run" && args.first() == Some(&json!("tab.rename")) && args[1]["id"] == "tab2"
     }));
 }
 

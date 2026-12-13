@@ -131,11 +131,11 @@ on this screen in `shared("spaces.recent")`.
 - Tabs can be **grouped** in the `tabs` bar above the terminals. Groups use shared state,
   so any mod can read or edit them and
   the bar makes the tabs follow: `shared("tab.groups")` is `{ id: { name, color,
-  fill?, folded, tabs: [tab ids] } }`. A group's color is `blue`, `violet` (drawn rose) or `teal`,
-  never amber, which means "you"; a group saved under another color shows the nearest of
-  them. A group's color is its name's text; with `fill: true`, set when a person picks a color, it's
-  also the background of the tabs in it in the column, never of its name.
-  `shared("tab.colors")` is `{ tab id: color }`, the same three: a tab's own background, which
+  fill?, folded, tabs: [tab ids] } }`. The palette is `blue`, `cyan`, `teal`, `lime`, `peach`,
+  `coral`, `violet` (drawn rose) and `lilac`. Amber means "Needs you".
+  The group's name uses its color. With `fill: true`, set when a person picks a color, its
+  tabs in the column and their Agents rows also use that background.
+  `shared("tab.colors")` is `{ tab id: color }` from the same palette. A tab's own background
   wins over its group's; `"none"` keeps a tab clear in a filled group. Setting either moves nothing. `shared("tab.folders")`, older per-folder colors, are kept but no
   longer drawn. A group's tabs stay side by side (strays are moved with `tab.move`).
   A folded group's tabs are settled, so `tab.next`,
@@ -227,8 +227,10 @@ on this screen in `shared("spaces.recent")`.
   Pinned stays first. Pinned agents can swap with other pins from the same space.
   This changes the Agents list and agent navigation only. The sort menu's **This space only**
   filter shows just the current space, kept in `shared("agents.scope")` (`"space"` or `"all"`).
-  The first line shows a manually named tab,
-  otherwise the conversation title when available. The mod follows Claude Code and Pi session names,
+  Right-click an agent to color or rename its tab. The row and terminal tab share the change,
+  including any other agents in the same tab. Choose **No color** to clear the background.
+  Save an empty name to show the conversation title again when available.
+  The mod follows Claude Code and Pi session names,
   matches Codex thread IDs in `session_index.jsonl` beside the sessions folder, and falls back to
   titles reported by the agent or terminal. The logo identifies the provider.
   While a title is unavailable, the row reads "Untitled conversation".

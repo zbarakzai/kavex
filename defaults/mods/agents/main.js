@@ -6,7 +6,7 @@
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { agents, terminals, focused, spaces, machines, run, theme, shared, setShared, setAgentOrder, openOverlay, closeOverlay, props, layout } from "herdr";
-import { look, soft, duration, sectionLabel, agentLogo, agentRing, spinner, iconButton, menuItem, menuCaption, menuSeparator, kx, MONO } from "./look.js";
+import { look, tabHue, soft, duration, sectionLabel, agentLogo, agentRing, spinner, iconButton, menuItem, menuCaption, menuSeparator, kx, MONO } from "./look.js";
 import { tooltip, railTooltip } from "./tooltip.js";
 import { DETAIL_GAP, STATUS_GAP, STATUS_SIZE, fitRow } from "./fit.js";
 import { AgentDrag, manualOrder, ROW, ROW_GAP, HEADING, GROUP_GAP, SETTLE_MS, BAR } from "./order.js";
@@ -383,7 +383,7 @@ export default class Agents extends View {
         .child(this.status(k, a.address, status, time, fit)));
   }
 
-  row(a, subs, k, now, words, title) {
+  row(a, subs, k, now, words, title, hue) {
     const status = failed(a, words);
     return h_flex()
       .id(`ag-${a.address}`)
@@ -395,9 +395,15 @@ export default class Agents extends View {
       .items_center()
       .rounded(9)
       .overflow_hidden()
-      .when(a.focused, (el) => el.bg(k.selected))
-      .when(!a.focused && !this.drag?.moved, (el) => el.hover((s) => s.bg(k.hover)))
+      .when(a.focused || Boolean(hue), (el) => el.bg(a.focused ? hue?.row ?? k.selected : hue.tint))
+      .when(!a.focused && !this.drag?.moved, (el) => el.hover((s) => s.bg(hue ? soft(hue.text, "32") : k.hover)))
       .cursor_pointer()
+      .on_mouse_down("right", (_e, cx) => {
+        cx.stop_propagation();
+        if (this.drag?.moved) return;
+        openOverlay({ mod: "tab-menu", kind: "popup", width: 270, height: 96,
+          props: { agent: true, tabs: [a.tab], space: a.space } });
+      })
       .on_hover((on, cx) => {
         if (this.drag?.moved) return;
         if (on) this.hovered = a.address;
@@ -588,9 +594,14 @@ export default class Agents extends View {
       setAgentOrder(orderAddrs);
     }
 
+    const colors = shared("tab.colors") ?? {}, fills = new Map();
+    for (const group of Object.values(shared("tab.groups") ?? {})) {
+      if (group.fill) for (const tab of group.tabs) fills.set(tab, group);
+    }
     const withKids = (group, a) => {
       const subs = treeOf(a.address);
-      const row = { group, agent: a, el: this.row(a, subs, k, now, words, titleOf(a)) };
+      const hue = tabHue(k, colors[a.tab], fills.get(a.tab));
+      const row = { group, agent: a, el: this.row(a, subs, k, now, words, titleOf(a), hue) };
       return this.folded.has(a.address) ? [row] : [row, ...subs.map(s => ({ group, agent: a, nested: true, el: this.subRow(s, k, shown, now) }))];
     };
     const rows = collapsed

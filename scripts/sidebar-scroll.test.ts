@@ -25,10 +25,12 @@ const mine = (n: any): El | null => (n && typeof n === "object" && n.el ? n.el :
 const all = (e: El): El[] => [e, ...e.kids.flatMap((k) => (mine(k) ? all(mine(k)!) : []))];
 const arg = (e: El, name: string) => e.calls.findLast(([k]) => k === name)?.[1][0];
 const byId = (root: El, id: string) => all(root).find((e) => arg(e, "id") === id)!;
+const mouseDown = (el: El, button: string) => el.calls.find(([k, args]) => k === "on_mouse_down" && args[0] === button)?.[1][1];
 
 const colors = JSON.parse(readFileSync(new URL("../defaults/themes/kavex.json", import.meta.url), "utf8")).colors;
 let state: { spaces: any[]; agents: any[]; terminals: any[]; sidebar: number; accent?: string; zoom?: number; notified: number };
 let shared: Record<string, any>, navigation: string[];
+let overlays: any[];
 mock.module("gpui-kit", () => ({ View: class {}, div: make, image: make, svg: (path: string) => make().path(path) }));
 mock.module("gpui-base", () => ({ h_flex: make, v_flex: make, HoverCard: { new: (id: string) => make().id(id) } }));
 mock.module("herdr", () => ({
@@ -50,7 +52,7 @@ mock.module("herdr", () => ({
   setShared: (key: string, value: any) => { shared[key] = value; },
   setAgentOrder: (order: string[]) => { navigation = order; },
   run: () => {},
-  openOverlay: () => "overlay",
+  openOverlay: (spec: any) => { overlays.push(spec); return "overlay"; },
   closeOverlay: () => {},
   nextCommand: () => new Promise(() => {}),
   exec: () => new Promise(() => {}),
@@ -76,6 +78,7 @@ const agent = (n: number) => ({ address: `a${n}`, pane: `p${n}`, space: "s0", sp
 
 beforeEach(() => {
   shared = {};
+  overlays = [];
   navigation = [];
   state = { spaces: Array.from({ length: 12 }, (_, i) => space(i)), agents: Array.from({ length: 12 }, (_, i) => agent(i)), terminals: [], sidebar: 230, notified: 0 };
   const store = new Map<string, string>();
@@ -494,7 +497,7 @@ function sortableAgents() {
         y += arg(el, "h") + arg(list, "gap");
       }
     }
-    const handler = (down ? byId(root, id) : list).calls.find(([key]) => key === event)![1].at(-1);
+    const handler = down ? mouseDown(byId(root, id), "left") : list.calls.find(([key]) => key === event)![1].at(-1);
     const y = tops.get(id)! + offset;
     const zoom = state.zoom ?? 1;
     handler({ position: { x, y: 100 + y * zoom }, local_position: { x, y: (down ? offset : y) * zoom } }, clock);
@@ -509,6 +512,39 @@ function sortableAgents() {
   };
   return { view, draw, ids, send, drag, settle, clock };
 }
+
+test("right-click targets just the pinned agent's tab, independent of focus and tab picks", () => {
+  const { view, draw } = sortableAgents();
+  state.agents[2].tab = "remote/t2";
+  view.setPins(["a2"]);
+  shared["tabs.picked"] = ["t0", "t1"];
+  const root = draw(), row = byId(root, "ag-a2");
+  expect(mouseDown(row, "left")).toBeUndefined();
+  mouseDown(row, "right")({}, cx);
+  expect(overlays).toEqual([expect.objectContaining({ mod: "tab-menu", kind: "popup",
+    props: { agent: true, tabs: ["remote/t2"], space: "s1" } })]);
+  expect(shared["tabs.picked"]).toEqual(["t0", "t1"]);
+  expect(view.drag).toBeFalsy();
+  expect(mouseDown(byId(root, "sub-child"), "right")).toBeUndefined();
+  state.sidebar = 44;
+  expect(mouseDown(byId(draw(), "ag-a2"), "right")).toBeUndefined();
+});
+
+test("agent backgrounds follow tab colors, group fills, explicit clears and focus", () => {
+  state.agents = [{ ...agent(0), focused: true }, agent(1), { ...agent(2), tab: "t1" }];
+  const { draw } = mount(Agents);
+  const backgrounds = () => {
+    const root = draw();
+    return state.agents.map(a => arg(byId(root, `ag-${a.address}`), "bg"));
+  };
+  expect(backgrounds()).toEqual([colors.selected, undefined, undefined]);
+  shared["tab.groups"] = { code: { tabs: ["t0", "t1"], color: "teal", fill: true } };
+  expect(backgrounds()).toEqual([colors.group_teal_row, colors.group_teal_tint, colors.group_teal_tint]);
+  shared["tab.colors"] = { t0: "lilac", t1: "none" };
+  expect(backgrounds()).toEqual([colors.group_lilac + "42", colors.group_lilac + "24", undefined]);
+  shared["tab.colors"] = { t0: "none", t1: "violet" };
+  expect(backgrounds()).toEqual([colors.selected, undefined, colors.group_rose_tint]);
+});
 
 test("a drag reorders one space, carries descendants and updates navigation and saved manual order", () => {
   const { ids, draw, drag } = sortableAgents();
@@ -706,7 +742,7 @@ test("pins stay at the top and can only swap with pins from their own space", ()
   view.setPins(["a0", "a2", "a1"]);
   expect(arg(byId(draw(), "pinned"), "on_mouse_down")).toBeUndefined();
   drag("ag-a0", "ag-a2");
-  expect(arg(byId(draw(), "ag-a2"), "on_mouse_down")).toBeUndefined();
+  expect(mouseDown(byId(draw(), "ag-a2"), "left")).toBeUndefined();
   expect(view.pins).toEqual(["a0", "a2", "a1"]);
   drag("ag-a0", "ag-a1");
   expect(view.pins).toEqual(["a1", "a2", "a0"]);

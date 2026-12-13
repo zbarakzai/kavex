@@ -8,7 +8,8 @@
 
 export const groupOf = (groups, tab) => Object.keys(groups).find((id) => groups[id].tabs.includes(tab)) ?? null;
 
-export const HUES = ["blue", "violet", "teal"];
+// Keep the first three keyboard steps and automatic group colors in their original order.
+export const HUES = ["blue", "violet", "teal", "lilac", "cyan", "lime", "peach", "coral"];
 
 export function leastUsed(colors, groups) {
   const uses = (c) => Object.values(groups).filter((g) => g.color === c).length;

@@ -359,11 +359,18 @@ test("a press that closed its own button's popup doesn't open it again", () => {
   expect(reopening(undefined, "x", 1000)).toBe(false);
 });
 
-test("the color key steps through the three, then clears", () => {
-  const steps = (filled: boolean) => [{}, { a: "blue" }, { a: "violet" }, { a: "teal" }, { a: "none" }].map((colors) => nextColor(colors, "a", filled));
-  expect(steps(false)).toEqual([{ a: "blue" }, { a: "violet" }, { a: "teal" }, {}, { a: "blue" }]);
-  expect(steps(true)[3]).toEqual({ a: "none" });
-  expect(nextColor({ a: "teal", b: "blue" }, "a", false)).toEqual({ b: "blue" });
+test("the color key keeps the original first three steps, cycles through every color and clears", () => {
+  expect(HUES.slice(0, 3)).toEqual(["blue", "violet", "teal"]);
+  for (const filled of [true, false]) {
+    let state: Record<string, string> = { b: "blue" };
+    for (const color of HUES) {
+      state = nextColor(state, "a", filled);
+      expect(state).toEqual({ a: color, b: "blue" });
+    }
+    state = nextColor(state, "a", filled);
+    expect(state).toEqual(filled ? { a: "none", b: "blue" } : { b: "blue" });
+    expect(nextColor(state, "a", filled)).toEqual({ a: "blue", b: "blue" });
+  }
 });
 
 test("a new group goes past the loose tabs, ahead of every other group", () => {

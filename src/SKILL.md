@@ -246,6 +246,9 @@ for Add machine and Customize.
 
 The Agents list shows the provider logo beside the conversation title. Until a title is
 available, the row reads "Untitled conversation". A manual tab name takes priority.
+Right-click an agent to rename its terminal tab or pick one of eight background colors.
+All agents in that tab share the name and color. Save an empty name to restore automatic
+titles, or choose **No color** to clear the background.
 Automatic titles leave tab names unchanged. Hover to read the full title or pin the agent.
 The lower line ends with the status for each agent and nested worker. The context percentage
 and time since the last status change appear before it when space allows. Click the status icon or elapsed time

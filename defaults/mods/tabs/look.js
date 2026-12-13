@@ -22,8 +22,8 @@ export function look(t) {
     fg: t[`status_${name}_fg`] ?? color,
     dot: t[`status_${name}_dot`] ?? dot,
   });
-  const group = (name, color) => ({
-    text: t[`group_${name}`] ?? color,
+  const group = (name, fallback, color = t[`group_${name}`] ?? fallback) => ({
+    text: color,
     tint: t[`group_${name}_tint`] ?? soft(color, "24"),
     row: t[`group_${name}_row`] ?? soft(color, "42"),
     ring: t[`group_${name}_ring`] ?? soft(color, "66"),
@@ -98,15 +98,19 @@ export function look(t) {
       idle: status("idle", "IDLE", "Idle", t.muted, soft(t.foreground, "0f"), t.idle),
       queued: status("queued", "QUEUED", "Queued", t.dim, soft(t.foreground, "0f"), t.idle),
     },
-    // Violet left the groups: it's the accent now. Saved violet groups show as rose.
-    groups: { blue: group("blue", t.ansi4), teal: group("teal", t.ansi6), rose, violet: rose },
+    // "violet" is the saved name for rose. Lilac has its own key.
+    groups: {
+      blue: group("blue", t.ansi4), cyan: group("cyan", t.ansi14), teal: group("teal", t.ansi6),
+      lime: group("lime", t.ansi2), peach: group("peach", t.ansi11), coral: group("coral", t.ansi1),
+      rose, violet: rose, lilac: group("lilac", t.ansi12),
+    },
   };
 }
 
-// Groups saved before there were three colors keep the nearest one. Never amber: that's "needs you".
+// Keep the mappings for older saves. Amber belongs to "needs you".
 const NEAREST = { ansi4: "blue", ansi5: "rose", ansi6: "teal", ansi2: "teal", violet: "rose" };
 export const groupHue = (k, color) => k.groups[NEAREST[color] ?? color] ?? k.groups.blue;
-export const GROUP_COLORS = ["blue", "teal", "rose"];
+export const GROUP_COLORS = ["blue", "cyan", "teal", "lime", "peach", "coral", "rose", "lilac"];
 
 // What fills a tab: its own color from "tab.colors", else its group's, if one was picked for the
 // group (`fill`): the color every group has by itself is only its name's. "none" keeps a tab clear.
