@@ -254,8 +254,9 @@ test("expanded agent states, the sub-agent count and pins use the Kavex outline 
     expect(asset).toContain('stroke-width="1.9"');
     return icon;
   };
-  const palette = [colors.accent, colors.status_idle_fg, colors.status_done_fg, colors.status_needs_fg, colors.status_failed_fg];
+  const palette = [null, colors.status_idle_fg, colors.status_done_fg, colors.status_needs_fg, colors.status_failed_fg];
   states.forEach((status, i) => {
+    if (status === "working") return;
     const icon = outline(byId(root, `meta-a${i}`), `mods/agents/icons/${status}.svg`);
     expect(arg(icon, "text_color")).toBe(palette[i]);
   });
@@ -267,15 +268,20 @@ test("expanded agent states, the sub-agent count and pins use the Kavex outline 
   outline(byId(draw(), "pin-a4"), "mods/agents/icons/unpin.svg");
 });
 
-test("changing the accent recolors the working pulse and leaves the done icon green", () => {
-  state.agents = [{ ...agent(0), status: "working" }, { ...agent(1), status: "done" }];
+test("working agents and workers have no status icon and clicking the time still toggles Working", () => {
+  state.agents = [{ ...agent(0), status: "working", focused: true }];
+  state.terminals = [{ address: "child", parent: "a0", state: "live", status: "working" }];
   const { draw } = mount(Agents);
-  for (const accent of [colors.accent, "#5ee6ff", "#b18cff"]) {
-    state.accent = accent;
-    const root = draw();
-    const mark = (id: string) => all(byId(root, `status-${id}`)).find(el => arg(el, "path"))!;
-    expect(arg(mark("a0"), "text_color")).toBe(accent);
-    expect(arg(mark("a1"), "text_color")).toBe(colors.status_done_fg);
+  for (const id of ["a0", "child"]) {
+    const timer = () => byId(draw(), `status-${id}`);
+    expect(arg(timer(), "tooltip")).toBe("Working");
+    expect(timer().kids).toHaveLength(1);
+    expect(arg(timer(), "text_color")).toBe(colors.muted);
+    arg(timer(), "on_click")({}, cx);
+    expect(byId(timer(), `status-${id}-word`).kids).toEqual(["Working"]);
+    expect(all(timer()).some(el => arg(el, "path"))).toBe(false);
+    arg(timer(), "on_click")({}, cx);
+    expect(timer().kids).toHaveLength(1);
   }
 });
 
@@ -346,13 +352,12 @@ test("remote agents and nested workers show secondary numbers before the final s
     for (const id of ["server/a0", "worker"]) {
       const meta = byId(root, `meta-${id}`), status = byId(root, `status-${id}`);
       expect(mine(meta.kids.at(-1))).toBe(status);
-      const icon = id === "worker" ? "working" : "blocked";
-      expect(all(status).some(el => arg(el, "path") === `mods/agents/icons/${icon}.svg`)).toBe(true);
+      const icons = all(status).map(el => arg(el, "path")).filter(Boolean);
+      expect(icons).toEqual(id === "worker" ? [] : ["mods/agents/icons/blocked.svg"]);
       if (width === 320) {
-        expect(arg(byId(root, `context-${id}`), "text_color")).toBe(colors.text_secondary);
-        expect(arg(status, "text_color")).toBe(colors.text_secondary);
+        expect(arg(byId(root, `context-${id}`), "text_color")).toBe(colors.muted);
+        expect(arg(status, "text_color")).toBe(colors.muted);
         expect(mine(status.kids[0])).toBe(byId(root, `time-${id}`));
-        expect(arg(mine(status.kids[1])!, "path")).toBe(`mods/agents/icons/${icon}.svg`);
       }
     }
     expect(mine(byId(root, "status-server/a0").kids.at(-1))!.kids).toEqual(["Needs you"]);

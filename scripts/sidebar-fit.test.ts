@@ -13,6 +13,12 @@ test("the percentage and age fit even at minimum sidebar width", () => {
   expect(fitRow(DEFAULT, row({ indent: 24, time: null }))).toEqual({ ...normal, time: false });
 });
 
+test("working rows use the space freed by the missing icon and its gap", () => {
+  const nested = row({ time: "14m", context: 100, indent: 48 });
+  expect(fitRow(160, nested)).toEqual({ percent: false, time: true });
+  expect(fitRow(160, { ...nested, icon: false })).toEqual({ percent: true, time: true });
+});
+
 test("deeply nested rows keep urgent status words when the percent no longer fits", () => {
   const width = SIDEBAR_MIN - 24;
   const urgent = { time: "14m", context: 100, word: "Needs you" };

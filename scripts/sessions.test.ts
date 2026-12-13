@@ -799,7 +799,7 @@ test("only the percent and time sit beneath the title when hovering to pin", asy
   const time = byId(row, "status-t1")!;
   for (const field of [percent, time]) {
     expect(arg(field, "text_size")).toBe(11);
-    expect(arg(field, "text_color")).toBe(colors.text_secondary);
+    expect(arg(field, "text_color")).toBe(colors.muted);
     expect(field.calls.some(([method]) => method === "font_normal")).toBe(true);
   }
 
@@ -810,12 +810,12 @@ test("only the percent and time sit beneath the title when hovering to pin", asy
   expect(words(hovered)).toContain("5m");
 });
 
-test("a Claude percent stays secondary across the 80% threshold", async () => {
+test("a Claude percent stays muted across the 80% threshold", async () => {
   const { draw } = await one([said({ id: "m1", read: 794000 })]);
   const color = (text: string) => arg(all(byId(draw(), "ag-t1")!).find((e) => e.kids.includes(text))!, "text_color");
-  expect(color("79%")).toBe(colors.text_secondary);
+  expect(color("79%")).toBe(colors.muted);
   await changes("one", [said({ id: "m2", read: 800000 })]);
-  expect(color("80%")).toBe(colors.text_secondary);
+  expect(color("80%")).toBe(colors.muted);
 });
 
 test("the name shortens before the percent goes", async () => {
@@ -1535,14 +1535,14 @@ test("more used than the window means the window is wrong, so no percent shows",
   expect(rowPercents(draw, "t1")).toEqual([]);
 });
 
-test("a Codex percent stays secondary across the 80% threshold", async () => {
+test("a Codex percent stays muted across the 80% threshold", async () => {
   const { draw } = await codexRow(uuid(1), [turn(), spent(uuid(1), { input: 206000 })]);
   const color = (text: string) => arg(all(byId(draw(), "ag-t1")!).find((e) => e.kids.includes(text))!, "text_color");
-  expect(color("79%")).toBe(colors.text_secondary);
+  expect(color("79%")).toBe(colors.muted);
   codexWrites(uuid(1), [spent(uuid(1), { input: 212000 })]);
   changed(rollout(uuid(1)));
   await ticks();
-  expect(color("81%")).toBe(colors.text_secondary);
+  expect(color("81%")).toBe(colors.muted);
 });
 
 test("the dropdown names the newest turn's model and the newest record's context", async () => {
@@ -2487,10 +2487,10 @@ test("more used than the limit means the limit is wrong, so no percent shows", a
   expect(await card(draw)).toContain("300k");
 });
 
-test("a Pi percent stays secondary at 80%", async () => {
+test("a Pi percent stays muted at 80%", async () => {
   const { draw } = await piRow(piId(1), [piSaid({ read: 160000 })]);
   const percent = all(byId(draw(), "ag-t1")!).find((e) => e.kids.includes("80%"))!;
-  expect(arg(percent, "text_color")).toBe(colors.text_secondary);
+  expect(arg(percent, "text_color")).toBe(colors.muted);
 });
 
 test("a new limit, from picking another model, redraws with what's already read", async () => {

@@ -30,7 +30,7 @@ function find(node, id) {
 const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
 
 const RANK = { failed: 4, blocked: 4, done: 3, working: 2, idle: 1 };
-// "Needs you" and "Failed" are always spelled out; the other icons expand on click.
+// "Needs you" and "Failed" are always spelled out. Click the time or icon for other states.
 const LOUD = new Set(["blocked", "failed"]);
 // The rail's agent: a 26 px coin in a 32 px slot, whose ring (the orbit) clears the coin by 2 px.
 const RAIL_SLOT = 32, RAIL_COIN = 26, RAIL_GLYPH = 16;
@@ -123,7 +123,7 @@ export default class Agents extends View {
     const text = measured ? `${context}%` : context;
     const label = measured ? `${text} of context used` : "Waiting for session usage";
     const value = h_flex().id(`context-${id}`).h(16).flex_none().items_center()
-      .text_color(k.text_secondary).text_size(11).font_normal()
+      .text_color(k.muted).text_size(11).font_normal()
       .rounded(3).focus(el => el.bg(k.hover_strong))
       .tooltip(label).child(text);
     return rowButton(value, `Session details · ${label}`, () => this.openSession(id));
@@ -146,19 +146,18 @@ export default class Agents extends View {
       .child(agentRing(k, glyph, { working, size: 24 }));
   }
 
-  // Time and status share a click target. Only the icon and its word use the tighter gap.
-  status(k, id, status, time, fit) {
+  // The spinning logo already shows work. The timer still toggles the word.
+  status(k, id, status, { time, fit, icon, open }) {
     const s = k.status[status] ?? k.status.idle;
-    const loud = LOUD.has(status), open = loud || this.said.has(id);
-    const color = status === "working" ? k.accent : s.fg;
-    const icon = Object.hasOwn(RANK, status) ? status : "idle";
+    const loud = LOUD.has(status);
     const label = time ? `${s.word} · ${time}` : s.word;
-    const line = h_flex().id(`status-${id}`).h(16).gap(STATUS_GAP).flex_none().items_center()
-      .text_size(11).font_normal().text_color(k.text_secondary)
-      .when(fit.time, el => el.child(div().id(`time-${id}`).flex_none().mr(DETAIL_GAP - STATUS_GAP).child(time)))
-      .child(svg(agentIcon(icon)).size(STATUS_SIZE).flex_none().text_color(color))
+    const line = h_flex().id(`status-${id}`).h(16).gap(icon ? STATUS_GAP : DETAIL_GAP).flex_none().items_center()
+      .text_size(11).font_normal().text_color(k.muted)
+      .when(fit.time, el => el.child(div().id(`time-${id}`).flex_none()
+        .when(icon, t => t.mr(DETAIL_GAP - STATUS_GAP)).child(time)))
+      .when(icon, el => el.child(svg(agentIcon(Object.hasOwn(RANK, status) ? status : "idle")).size(STATUS_SIZE).flex_none().text_color(s.fg)))
       .when(open, el => el.child(div().id(`status-${id}-word`).flex_none().font_medium()
-        .text_color(loud || status === "done" ? color : k.text_secondary).child(s.word)))
+        .text_color(loud || status === "done" ? s.fg : k.text_secondary).child(s.word)))
       .when(!fit.time || !open, el => el.tooltip(fit.time ? s.word : label));
     if (loud) return line.accessibility_label(label);
     line.rounded(3).focus(el => el.bg(k.hover_strong));
@@ -363,8 +362,9 @@ export default class Agents extends View {
     const machine = !sub && a.address.includes("/") ? a.address.split("/")[0] : null;
     const context = this.sessions.contextOf(a.address);
     const word = (k.status[status] ?? k.status.idle).word;
+    const icon = status !== "working", open = loud || this.said.has(a.address);
     const fit = fitRow(this.rowWidth(), {
-      indent, machine, context, time, word: loud || this.said.has(a.address) ? word : null,
+      indent, machine, context, time, icon, word: open ? word : null,
     });
     const primary = title || "Untitled conversation";
     const label = [primary, a.program?.name, machine, word, fit.time ? null : time].filter(Boolean).join(" · ");
@@ -380,7 +380,7 @@ export default class Agents extends View {
         .when(Boolean(machine), el => el.child(h_flex().min_w(0).gap(2).items_center()
           .child(svg(kx("server")).size(13).flex_none()).child(div().min_w(0).truncate().child(machine))))
         .when(fit.percent, el => el.child(this.percent(k, a.address, context)))
-        .child(this.status(k, a.address, status, time, fit)));
+        .when(icon || fit.time || open, el => el.child(this.status(k, a.address, status, { time, fit, icon, open }))));
   }
 
   row(a, subs, k, now, words, title, hue) {
