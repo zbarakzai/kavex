@@ -94,7 +94,9 @@ the exit code and last output lines.
 A terminal started with hc opts into the window with `kavex.space=<id>`. Add `kavex.group=<name>` to land its tab in that tab group, made if it's new.
 `kavex.tab=<id>` chooses its tab; without it, Kavex creates a tab in that space.
 Use unlabeled `hc run` for a background worker. Live sub-agents appear under
-their parent in the Agents sidebar. A worker with a pane that reports status
+their parent in the Agents sidebar. The branch button beside the title shows the
+total number of nested workers. Click it or press Enter or Space when focused
+to fold or expand the list. A worker with a pane that reports status
 gets its own row. Use app commands when the user wants a new tab or split.
 
 ## Session recovery
@@ -201,9 +203,11 @@ running; agents actively working or waiting for confirmation cannot.
 Shift+Enter adds a line. Press **Batch** in the comment to have Enter or **+** save a
 numbered pin instead. Click a pin to reopen it, or use the counted **Send**
 button and its dropdown in browsing or Design Mode to inspect, assign, or send
-queued notes. The dropdown opens the queue without sending. Changing the
-recipient doesn't move queued notes. Annotation settings provide recipient
-selection and browser recovery.
+queued notes. Use **Esc**, the editor's **×**, or the **Send** dropdown to cancel
+a comment. The dropdown works even with an empty queue or Design mode off if
+a draft remains. **Cancel edit** keeps the saved pin. **Remove** deletes it.
+Changing the recipient doesn't move queued notes. Annotation settings provide
+recipient selection and browser recovery.
 Notes, their Send count and page markers belong only to the Browser tab they
 were made in. Closing a tab moves its notes, numbers kept, to the tab that takes
 its place; after a restart they move to the reopened tab. Moved notes must be
@@ -240,9 +244,30 @@ Use the back button to return to the list. **History** groups saved readings by
 date. **Accounts** shows provider status and access controls. Use **More actions**
 for Add machine and Customize.
 
+The Agents list shows the provider logo beside the conversation title. Until a title is
+available, the row reads "Untitled conversation". A manual tab name takes priority.
+Right-click an agent to rename its terminal tab or pick one of eight background colors.
+All agents in that tab share the name and color. Right-click a nested worker to change only
+its own row, independently of its parent. Rename starts with the full displayed name selected.
+Type to replace it or move the cursor to edit it. Save an empty name to restore automatic
+titles, or choose **No color** to clear the background.
+Both terminal tab layouts use the same automatic title. A split tab follows the focused
+agent, falling back to the first agent in pane order. Ordinary terminals keep their numbers.
+Automatic titles are for display. Use tab IDs from `ls` for commands.
+Hover to read the full title or pin the agent.
+The lower line shows the context percentage and time since the last status change when space allows.
+A spinning ring around the logo signals work in progress. Other status icons appear last on
+the lower line. Idle shows a pause icon and the word "Idle". "Needs you" and "Failed"
+are also always spelled out. Click the elapsed time or checkmark to toggle Working or Done. If the time
+doesn't fit, hover the icon or title to see it.
+
 Claude Code, Codex, Pi and Antigravity CLI (`agy`) can show session context and API cost in the
-Agents list. Open **Sort agents** to choose **Priority**, **Grouped by space**, or toggle **This space only**.
-Click an agent's logo for its numbers. Antigravity's title bridge needs Node.js 18+ or
+Agents list. Open **Sort agents** to choose **Priority**, **Grouped by space** or **Manual**,
+or toggle **This space only**. Drag an agent by its title within its space, or drag the space
+heading to move the whole group. Nested workers follow their parent. Rows slide apart to show
+the destination. Release an agent over another space to cancel. Reordering selects Manual and
+saves the order for this list and agent navigation. Terminal tabs keep their own order.
+Click an agent's logo or context percentage for its numbers. Antigravity's title bridge needs Node.js 18+ or
 Bun on that machine; when setup can't finish, its dropdown says why. Enable titles with `/title on` and restart
 agy after Kavex sets it up. Its current-token and cached-token figures stay unknown when the CLI
 does not document them. The installed guide describes the files and settings the bridge writes.

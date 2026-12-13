@@ -158,6 +158,7 @@ mock.module("herdr", () => ({
   window: () => (state.noWindow ? null : { platform: state.platform }),
   machines: () => [{ name: null, layout: "ready" }, ...Object.entries(state.away).map(([name, m]: any) => ({ name, layout: m.offline ? "unavailable" : "ready" }))],
   layout: () => state.layout,
+  settings: () => ({ zoom: 1 }),
   home: () => state.home ?? home,
   readTextFile: async (path: string, options?: { on?: string | null }) => {
     const on = options?.on ?? null;
@@ -214,6 +215,7 @@ mock.module("herdr", () => ({
   },
 }));
 const Agents = (await import("../defaults/mods/agents/main.js")).default;
+const { tabAgents } = await import("../defaults/mods/tabs/titles.js");
 const { look } = await import("../defaults/mods/agents/look.js");
 
 const cx: any = {
@@ -314,6 +316,9 @@ test("the Agents menu can change a saved space filter and sort independently", a
   clicks(scope());
   expect(state.shared["agents.scope"]).toBe("space");
   expect(state.shared["agents.sort"]).toBe("grouped");
+  clicks(byId(menu(), "sort-manual")!);
+  expect(state.shared["agents.sort"]).toBe("manual");
+  expect(state.shared["agents.scope"]).toBe("space");
 });
 
 test("a Claude row shows how full its session is", async () => {
@@ -400,7 +405,7 @@ test("two agents in one folder never show each other's numbers", async () => {
   expect(rowPercents(draw, "t2")).toEqual(["30%"]);
 });
 
-test("the logo opens the dropdown, without focusing the agent or folding its sub-agents", async () => {
+test("the logo and percentage open the same dropdown without focusing or folding the agent", async () => {
   const parent = running("t1", 101), kid = running("t1b", 102, CLAUDE, { parent: "t1" });
   state.terminals = [parent, kid];
   state.agents = [listed(parent)];
@@ -414,6 +419,11 @@ test("the logo opens the dropdown, without focusing the agent or folding its sub
   expect(view.folded.has("t1")).toBe(false);
   expect(state.opened).toHaveLength(1);
   expect(state.opened[0]).toMatchObject({ mod: "agents", kind: "popup", props: { session: "t1" } });
+  clicks(byId(draw(), "context-t1")!);
+  expect(state.stopped).toBe(2);
+  expect(state.opened[1]).toEqual(state.opened[0]);
+  expect(state.ran).toEqual([]);
+  expect(view.folded.has("t1")).toBe(false);
 
   clicks(byId(draw(), "fold-t1")!);
   expect(view.folded.has("t1")).toBe(true);
@@ -462,6 +472,10 @@ test("a sub-agent's row shows its own percent, and its logo opens its own dropdo
   expect(state.stopped).toBe(1);
   expect(state.ran).toEqual([]);
   expect(state.opened.at(-1).props.session).toBe("t1b");
+  clicks(byId(draw(), "context-t1b")!);
+  expect(state.stopped).toBe(2);
+  expect(state.ran).toEqual([]);
+  expect(state.opened.at(-1).props.session).toBe("t1b");
   expect(words((await dropdown()).draw())).toContain("250k / 1M");
 });
 
@@ -494,7 +508,8 @@ test("keeping a sub-agent moves its row and its workers out of the parent's tree
   expect(parked.filter((id) => id === "sub-t3")).toHaveLength(1);
 });
 
-const realReads = () => state.execs.filter(([cmd, , script]: string[]) => cmd === "sh" && script.includes("dd if=")).length;
+// Count session and helper reads separately from the optional thread-name index.
+const realReads = () => state.execs.filter(([cmd, , script, , file]: string[]) => cmd === "sh" && script.includes("dd if=") && !file.endsWith("session_index.jsonl")).length;
 const changed = (path: string) => { for (const wake of state.watchers.splice(0)) wake([path]); };
 const changes = async (id: string, lines: string[]) => {
   writes(id, lines);
@@ -764,38 +779,59 @@ test("a new Claude in the same terminal starts over", async () => {
   expect(rowPercents(draw, "t1")).toEqual(["4%"]);
 });
 
-test("the percent sits between the name and the time, and stays when hovering swaps the time for the pin", async () => {
-  const { view, draw } = await one([said({ id: "m1", read: 100000 })]);
+function terminalTabTitle() {
+  const panes = state.agents.map((a: any) => ({ ...a, terminal: a.address }));
+  const space = { name: "one", tabs: [{ id: "tb" }] };
+  return tabAgents(space, panes, state.terminals, state.shared["agents.titles"]).get("tb")?.title;
+}
+
+test("Claude names arrive before usage and a custom name survives later automatic titles", async () => {
+  const title = (aiTitle: string, more = {}) => JSON.stringify({ type: "ai-title", sessionId: "one", aiTitle, ...more });
+  const { draw } = await one([title("Follow the cursor"), title("Other thread", { sessionId: "two" }), title("Helper", { isSidechain: true })]);
+  const name = () => words(byId(draw(), "title-t1")!);
+  expect(name()).toEqual(["Follow the cursor"]);
+  expect(terminalTabTitle()).toBe("Follow the cursor");
+  await changes("one", [JSON.stringify({ type: "custom-title", customTitle: "Cursor fixes" }), title("Auto")]);
+  expect(name()).toEqual(["Cursor fixes"]);
+  expect(terminalTabTitle()).toBe("Cursor fixes");
+  state.terminals = [running("t1", 202)];
+  expect(name()).toEqual(["Untitled conversation"]);
+  expect(terminalTabTitle()).toBe("Untitled conversation");
+});
+
+test("the muted percent and time precede Idle when hovering to pin", async () => {
+  const { view, draw } = await one([JSON.stringify({ type: "ai-title", aiTitle: "Inspect sessions" }), said({ id: "m1", read: 100000 })]);
   view.changed.t1 = { s: "idle", at: Date.now() - 300000 };
-  expect(shows(draw, "t1").slice(0, 4)).toEqual(["Claude Code", "1", "10%", "5m"]);
   const row = byId(draw(), "ag-t1")!;
+  expect(words(byId(row, "title-t1")!)).toEqual(["Inspect sessions"]);
+  expect(words(byId(row, "meta-t1")!)).toEqual(["10%", "5m", "Idle"]);
   const percent = all(row).find((e) => e.kids.includes("10%"))!;
-  const time = all(row).find((e) => e.kids.includes("5m"))!;
-  // Both muted: the percent in mono at 11 px, the time at 12.
-  expect(arg(percent, "font_family")).toBeDefined();
-  expect(arg(time, "font_family")).toBeUndefined();
-  expect([arg(percent, "text_size"), arg(percent, "text_color")]).toEqual([11, arg(time, "text_color")]);
-  expect(arg(time, "text_size")).toBe(12);
+  const time = byId(row, "status-t1")!;
+  for (const field of [percent, time]) {
+    expect(arg(field, "text_size")).toBe(11);
+    expect(arg(field, "text_color")).toBe(colors.muted);
+    expect(field.calls.some(([method]) => method === "font_normal")).toBe(true);
+  }
 
   row.calls.find(([k]) => k === "on_hover")![1][0](true, cx);
   const hovered = byId(draw(), "ag-t1")!;
   expect(byId(hovered, "pin-t1")).toBeDefined();
   expect(words(hovered)).toContain("10%");
-  expect(words(hovered)).not.toContain("5m");
+  expect(words(hovered)).toContain("5m");
 });
 
-test("from 80% the percent turns the theme's needs-you amber", async () => {
+test("a Claude percent stays muted across the 80% threshold", async () => {
   const { draw } = await one([said({ id: "m1", read: 794000 })]);
   const color = (text: string) => arg(all(byId(draw(), "ag-t1")!).find((e) => e.kids.includes(text))!, "text_color");
-  expect(color("79%")).not.toBe(colors.status_needs_fg);
+  expect(color("79%")).toBe(colors.muted);
   await changes("one", [said({ id: "m2", read: 800000 })]);
-  expect(color("80%")).toBe(colors.status_needs_fg);
+  expect(color("80%")).toBe(colors.muted);
 });
 
 test("the name shortens before the percent goes", async () => {
   const { draw } = await one([said({ id: "m1", read: 100000 })]);
   const row = byId(draw(), "ag-t1")!;
-  const name = all(row).find((e) => e.kids.includes("Claude Code"))!;
+  const name = byId(row, "title-t1")!;
   const percent = all(row).find((e) => e.kids.includes("10%"))!;
   expect(name.calls.some(([k]) => k === "truncate")).toBe(true);
   expect(percent.calls.some(([k]) => k === "flex_none")).toBe(true);
@@ -1319,6 +1355,31 @@ const codexRow = async (id: string, lines: string[], address = "t1") => {
   return list;
 };
 
+test("Codex picks up a late title and renames by thread ID without showing another session's title", async () => {
+  const { draw } = await codexRow(uuid(1), [metaOf(uuid(1))]);
+  const name = () => words(byId(draw(), "title-t1")!);
+  const index = join(home, ".codex", "session_index.jsonl");
+  const title = (n: number, thread_name: string) => appendFileSync(index, JSON.stringify({ id: uuid(n), thread_name }) + "\n");
+  expect(name()).toEqual(["Untitled conversation"]);
+  title(1, "Read the logs");
+  title(2, "Other thread");
+  await ticks();
+  expect(name()).toEqual(["Read the logs"]);
+  expect(terminalTabTitle()).toBe("Read the logs");
+  title(1, "Trace the crash");
+  await ticks();
+  expect(name()).toEqual(["Trace the crash"]);
+  expect(terminalTabTitle()).toBe("Trace the crash");
+  codexWrites(uuid(2), [metaOf(uuid(2))]);
+  state.terminals[0].labels = labelled(uuid(2));
+  expect(name()).toEqual(["Untitled conversation"]);
+  expect(terminalTabTitle()).toBe("Untitled conversation");
+  await ticks();
+  expect(name()).toEqual(["Other thread"]);
+  expect(terminalTabTitle()).toBe("Other thread");
+  expect(Object.values(state.shared["agents.titles"])).toEqual(["Other thread"]);
+});
+
 test("a Codex row shows its session from the terminal's label, with Codex's own sum", async () => {
   // Codex leaves a 12,000 token base out of both sides: 61,600 of 246,400 is 25% used.
   const { draw } = await codexRow(uuid(1), [metaOf(uuid(1)), turn(), spent(uuid(1), { input: 73600 })]);
@@ -1405,7 +1466,8 @@ test("the dash is in the time's small text and stays on hover", async () => {
   view.changed.t1 = { s: "idle", at: Date.now() - 300000 };
   const row = byId(draw(), "ag-t1")!;
   const dash = all(row).find((e) => e.kids.includes("–"))!;
-  const time = all(row).find((e) => e.kids.includes("5m"))!;
+  const time = byId(row, "status-t1")!;
+  expect(words(time)).toContain("5m");
   expect([arg(dash, "font_family"), arg(dash, "text_size"), arg(dash, "text_color")]).toEqual([arg(time, "font_family"), arg(time, "text_size"), arg(time, "text_color")]);
   row.calls.find(([k]) => k === "on_hover")![1][0](true, cx);
   expect(words(byId(draw(), "ag-t1")!)).toContain("–");
@@ -1488,14 +1550,14 @@ test("more used than the window means the window is wrong, so no percent shows",
   expect(rowPercents(draw, "t1")).toEqual([]);
 });
 
-test("a Codex percent turns the needs-you amber from 80%", async () => {
+test("a Codex percent stays muted across the 80% threshold", async () => {
   const { draw } = await codexRow(uuid(1), [turn(), spent(uuid(1), { input: 206000 })]);
   const color = (text: string) => arg(all(byId(draw(), "ag-t1")!).find((e) => e.kids.includes(text))!, "text_color");
-  expect(color("79%")).not.toBe(colors.status_needs_fg);
+  expect(color("79%")).toBe(colors.muted);
   codexWrites(uuid(1), [spent(uuid(1), { input: 212000 })]);
   changed(rollout(uuid(1)));
   await ticks();
-  expect(color("81%")).toBe(colors.status_needs_fg);
+  expect(color("81%")).toBe(colors.muted);
 });
 
 test("the dropdown names the newest turn's model and the newest record's context", async () => {
@@ -2292,6 +2354,14 @@ const piChanges = async (id: string, lines: string[]) => {
   await ticks();
 };
 
+test("Pi updates the row when the user names the session", async () => {
+  const id = piId(1);
+  const { draw } = await piRow(id, [piStart(id), entry("session_info", { name: "First name" })]);
+  expect(shows(draw, "t1")).toContain("First name");
+  await piChanges(id, [entry("session_info", { name: "Renamed" })]);
+  expect(words(byId(draw(), "title-t1")!)).toEqual(["Renamed"]);
+});
+
 test("a Pi row shows its session from the terminal's labels", async () => {
   const { draw } = await piRow(piId(1), [piStart(piId(1)), piAsks(), piSaid({ input: 10, read: 49000, output: 990 })]);
   expect(rowPercents(draw, "t1")).toEqual(["25%"]);
@@ -2432,10 +2502,10 @@ test("more used than the limit means the limit is wrong, so no percent shows", a
   expect(await card(draw)).toContain("300k");
 });
 
-test("a Pi percent turns the needs-you amber from 80%", async () => {
+test("a Pi percent stays muted at 80%", async () => {
   const { draw } = await piRow(piId(1), [piSaid({ read: 160000 })]);
   const percent = all(byId(draw(), "ag-t1")!).find((e) => e.kids.includes("80%"))!;
-  expect(arg(percent, "text_color")).toBe(colors.status_needs_fg);
+  expect(arg(percent, "text_color")).toBe(colors.muted);
 });
 
 test("a new limit, from picking another model, redraws with what's already read", async () => {

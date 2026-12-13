@@ -4,48 +4,47 @@ import { SIDEBAR_MIN, SIDEBAR_RAIL, snapTarget } from "../defaults/mods/workspac
 
 // The shipped sidebar is 272px: a row gets 248 after the sidebar's padding and the scrollbar's room.
 const DEFAULT = 248;
-const row = (over: object = {}) => ({ name: "Claude Code", number: 6, machine: null, kids: 0, percent: "55%", time: "1d", loud: null, open: null, hovered: false, pin: "Pin", ...over });
+const row = (over: object = {}) => ({ machine: null, context: 55, time: "1d", word: null, ...over });
 
-test("a wide row shows everything", () => {
-  expect(fitRow(320, row({ loud: "Needs you" }))).toEqual({ percent: true, time: true });
-  expect(fitRow(Infinity, row({ loud: "Needs you", kids: 4 }))).toEqual({ percent: true, time: true });
+test("the percentage and age fit even at minimum sidebar width", () => {
+  const normal = { percent: true, time: true };
+  expect(fitRow(DEFAULT, row())).toEqual(normal);
+  expect(fitRow(SIDEBAR_MIN - 24, row({ time: "14m", context: 100 }))).toEqual(normal);
+  expect(fitRow(DEFAULT, row({ indent: 24, time: null }))).toEqual({ ...normal, time: false });
 });
 
-test("rows at the default width are as designed", () => {
-  expect(fitRow(DEFAULT, row())).toEqual({ percent: true, time: true });
-  expect(fitRow(DEFAULT, row({ name: "Codex", number: 4, percent: "41%", time: "5m", loud: "Needs you" }))).toEqual({ percent: true, time: true });
-  expect(fitRow(DEFAULT, row({ number: 11, kids: 4, percent: "62%", time: "4h" }))).toEqual({ percent: true, time: true });
+test("working rows use the space freed by the missing icon and its gap", () => {
+  const nested = row({ time: "14m", context: 100, indent: 48 });
+  expect(fitRow(160, nested)).toEqual({ percent: false, time: true });
+  expect(fitRow(160, { ...nested, icon: false })).toEqual({ percent: true, time: true });
 });
 
-test("narrowing drops the percent first, then the time: the name shortens only after both", () => {
-  expect(fitRow(190, row())).toEqual({ percent: false, time: true });
-  expect(fitRow(170, row())).toEqual({ percent: false, time: false });
-  expect(fitRow(60, row())).toEqual({ percent: false, time: false });
+test("deeply nested rows keep urgent status words when the percent no longer fits", () => {
+  const width = SIDEBAR_MIN - 24;
+  const urgent = { time: "14m", context: 100, word: "Needs you" };
+  expect(fitRow(width, row(urgent))).toEqual({ percent: true, time: false });
+  expect(fitRow(width, row({ ...urgent, context: 55, indent: 24 }))).toEqual({ percent: true, time: false });
+  expect(fitRow(width, row({ ...urgent, indent: 48 }))).toEqual({ percent: false, time: false });
+  expect(fitRow(width, row({ ...urgent, context: null }))).toMatchObject({ percent: false, time: true });
 });
 
-test("Needs you and Failed are always spelled out, so the numbers make room for them", () => {
-  expect(fitRow(DEFAULT, row({ loud: "Needs you" }))).toEqual({ percent: false, time: true });
-  expect(fitRow(DEFAULT, row({ loud: "Failed" }))).toEqual({ percent: false, time: true });
-  expect(fitRow(DEFAULT, row({ name: "Codex", number: 4, loud: "Failed" }))).toEqual({ percent: true, time: true });
+test("status words and timers fit together even for a nested worker at the usual width", () => {
+  for (const word of ["Needs you", "Failed", "Working", "Idle", "Done"]) {
+    expect(fitRow(DEFAULT, row({ word, time: "23m", context: 100, indent: 24 }))).toEqual({ percent: true, time: true });
+  }
 });
 
-test("an opened status word takes room, and closing it gives the room back", () => {
-  expect(fitRow(220, row({ open: "Working" }))).toEqual({ percent: false, time: false });
-  expect(fitRow(220, row())).toEqual({ percent: true, time: true });
+test("remote rows leave room for the server icon and machine name", () => {
+  const remote = row({ machine: "build-box" });
+  expect(fitRow(DEFAULT, remote)).toEqual({ percent: true, time: true });
+  expect(fitRow(SIDEBAR_MIN - 24, remote)).toEqual({ percent: true, time: true });
+  expect(fitRow(SIDEBAR_MIN - 24, { ...remote, word: "Needs you" })).toEqual({ percent: false, time: false });
 });
 
-test("a hovered row shows its pin in place of the time and the status, and keeps its percent while it fits", () => {
-  expect(fitRow(DEFAULT, row({ hovered: true }))).toEqual({ percent: true, time: false });
-  expect(fitRow(200, row({ hovered: true }))).toEqual({ percent: false, time: false });
-});
-
-test("a remote machine's name and a sub-agent count need room as the name does", () => {
-  expect(fitRow(DEFAULT, row({ machine: "build-box" }))).toEqual({ percent: false, time: true });
-  expect(fitRow(DEFAULT, row({ kids: 12, loud: "Needs you" }))).toEqual({ percent: false, time: false });
-});
-
-test("a row with nothing extra to show drops nothing it doesn't have", () => {
-  expect(fitRow(DEFAULT, row({ percent: null, time: null }))).toEqual({ percent: false, time: false });
+test("a pending dash and a measured zero both have space when present", () => {
+  expect(fitRow(DEFAULT, row({ context: null, time: null }))).toEqual({ percent: false, time: false });
+  expect(fitRow(DEFAULT, row({ context: "–" }))).toMatchObject({ percent: true });
+  expect(fitRow(DEFAULT, row({ context: 0 }))).toMatchObject({ percent: true });
 });
 
 test("the sidebar is the rail or at least the minimum", () => {
@@ -56,8 +55,4 @@ test("the sidebar is the rail or at least the minimum", () => {
   expect(snapTarget(44)).toBe(SIDEBAR_RAIL);
   expect(snapTarget(76)).toBe(SIDEBAR_RAIL);
   expect(snapTarget(undefined)).toBeNull();
-});
-
-test("at the minimum, a quiet row still shows how long ago it changed", () => {
-  expect(fitRow(SIDEBAR_MIN - 24, row())).toEqual({ percent: false, time: true });
 });

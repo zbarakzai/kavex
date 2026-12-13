@@ -712,6 +712,160 @@ export default class Fixture extends Monitor {
 }
 
 #[gpui::test]
+fn agents_drag_rows_and_whole_spaces(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, ParentElement as _, Styled as _, point, px};
+
+    struct Sidebar(gpui::AnyView);
+    impl gpui::Render for Sidebar {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            gpui::div().w(px(272.)).h(px(400.)).child(self.0.clone())
+        }
+    }
+
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let mut values = fixture(true, props(), updates("current", "current"));
+    let agents = values.get_mut("agents").unwrap().as_array_mut().unwrap();
+    let mut extra = agents[0].clone();
+    extra["address"] = json!("t3");
+    extra["pane"] = json!("p3");
+    extra["focused"] = json!(false);
+    agents.insert(1, extra);
+    values.get_mut("terminals").unwrap().as_array_mut().unwrap().extend([
+        json!({"address":"child","parent":"t1","state":"live","status":"working","created_ms":101}),
+        json!({"address":"helper","parent":"child","state":"live","status":"idle","created_ms":102}),
+    ]);
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    calls.borrow_mut().shared.insert("agents.sort".into(), json!("grouped"));
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let policy = Policy::new()
+        .with_storage_path(staged.0.join("store.json"))
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(module(values, calls.clone())).unwrap();
+    gpui_shell::policy::set_default(policy);
+    let context = cx.add_empty_window();
+    let _root = context.update(|window, cx| {
+        let root = runtime.try_load(&staged.0.join("mods/agents"), window, cx).unwrap();
+        let content = root.read(cx).content().clone();
+        window.replace_root(cx, |_, _| Sidebar(content));
+        window.draw(cx).clear(cx);
+        root
+    });
+    gpui_shell::policy::set_default(Policy::new());
+
+    // Both levels of the tree open the worker's menu without peeking or moving the parent.
+    for (y, worker, title) in [(107., "child:101", "child"), (148., "helper:102", "helper")] {
+        let at = point(px(128.), px(y));
+        context.simulate_mouse_down(at, MouseButton::Right, Modifiers::none());
+        context.simulate_mouse_up(at, MouseButton::Right, Modifiers::none());
+        context.run_until_parked();
+        assert!(calls.borrow().effects.iter().any(|(name, args)| {
+            name == "openOverlay" && args[0]["mod"] == "tab-menu"
+                && args[0]["props"] == json!({"agent":true,"worker":worker,"title":title})
+        }));
+    }
+    let mut drag = |from, to, wait_ms| {
+        let at = |y| point(px(88.), px(y));
+        let modifiers = Modifiers::none();
+        context.simulate_mouse_move(at(from), None, modifiers);
+        context.simulate_mouse_down(at(from), MouseButton::Left, modifiers);
+        context.update(|window, cx| window.draw(cx).clear(cx));
+        context.simulate_mouse_move(at(to), MouseButton::Left, modifiers);
+        // Check what was painted while held. Looking only at the saved order misses
+        // a lifted parent obscuring the next space even when the drop is rejected.
+        let tree_bottom = context.update(|window, cx| {
+            window.draw(cx).clear(cx);
+            let scale = window.scale_factor();
+            window.painted_quads().iter()
+                .find(|q| q.bounds.size.height.0 == 122. * scale && q.bounds.size.width.0 > 220. * scale)
+                .map(|q| q.bounds.bottom().0 / scale)
+        });
+        context.simulate_mouse_up(at(to), MouseButton::Left, modifiers);
+        context.run_until_parked();
+        context.update(|window, cx| window.draw(cx).clear(cx));
+        // The list commits the order after the floating rows settle into their gap.
+        context.executor().advance_clock(std::time::Duration::from_millis(wait_ms));
+        context.run_until_parked();
+        context.update(|window, cx| window.draw(cx).clear(cx));
+        tree_bottom
+    };
+    // A parent, two workers and a sibling. The remote heading begins at y=225.
+    let bottom = drag(66., 260., 200).expect("the lifted parent and both workers");
+    assert!(bottom <= 217., "tree intruded into another space at {bottom}");
+    assert_eq!(calls.borrow().shared["agents.sort"], "grouped");
+    drag(66., 192., 200);
+    assert_eq!(calls.borrow().shared["agents.sort"], "manual");
+    assert_eq!(calls.borrow().shared["agents.order"][0]["agents"], json!(["t3", "t1"]));
+    // Pick up the same heading again before the previous drop finishes settling.
+    drag(40., 260., 94);
+    drag(114., 40., 200);
+    assert_eq!(calls.borrow().shared["agents.order"][0]["id"], "sp-s1");
+    drag(40., 260., 200);
+    assert_eq!(calls.borrow().shared["agents.order"][1]["agents"], json!(["t3", "t1"]));
+    // Right-click the remote agent in its new position. The local tab stays focused.
+    let remote = point(px(88.), px(66.));
+    context.simulate_mouse_down(remote, MouseButton::Right, Modifiers::none());
+    context.simulate_mouse_up(remote, MouseButton::Right, Modifiers::none());
+    context.run_until_parked();
+    assert!(calls.borrow().effects.iter().any(|(name, args)| {
+        name == "openOverlay" && args[0]["mod"] == "tab-menu"
+            && args[0]["props"] == json!({"agent":true,"tabs":["tab2"],"space":"s2","title":"Remote task"})
+    }));
+    assert!(!calls.borrow().effects.iter().any(|(name, _)| name == "run"));
+    // A regular click on the top row now focuses the remote agent.
+    context.simulate_click(remote, Modifiers::none());
+    context.run_until_parked();
+    assert!(calls.borrow().effects.iter().any(|(name, args)| {
+        name == "run" && args.first() == Some(&json!("pane.focus")) && args[1]["pane"] == "p2"
+    }));
+}
+
+#[gpui::test]
+fn agent_menu_colors_and_renames_the_clicked_tab(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, ParentElement as _, Styled as _, point, px};
+
+    struct Popup(gpui::AnyView);
+    impl gpui::Render for Popup {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            gpui::div().w(px(270.)).h(px(96.)).child(self.0.clone())
+        }
+    }
+
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let props = json!({"overlay":"ov","tabs":["tab2"],"space":"s2","agent":true,"title":"Remote task"});
+    let values = fixture(true, props, updates("current", "current"));
+    let calls = Rc::new(RefCell::new(Calls::default()));
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let policy = Policy::new().with_host_module(module(values, calls.clone())).unwrap();
+    gpui_shell::policy::set_default(policy);
+    let context = cx.add_empty_window();
+    let _root = context.update(|window, cx| {
+        let root = runtime.try_load(&staged.0.join("mods/tab-menu"), window, cx).unwrap();
+        let content = root.read(cx).content().clone();
+        window.replace_root(cx, |_, _| Popup(content));
+        window.draw(cx).clear(cx);
+        root
+    });
+    gpui_shell::policy::set_default(Policy::new());
+
+    // The last dot and clear control must fit inside the popup and leave it open.
+    for (x, colors) in [(23., json!({"tab2":"blue"})), (219., json!({"tab2":"lilac"})), (247., json!({}))] {
+        context.simulate_click(point(px(x), px(23.)), Modifiers::none());
+        context.run_until_parked();
+        assert_eq!(calls.borrow().shared["tab.colors"], colors);
+        context.update(|window, cx| window.draw(cx).clear(cx));
+    }
+    assert!(!calls.borrow().effects.iter().any(|(name, _)| name == "closeOverlay"));
+    context.simulate_click(point(px(68.), px(72.)), Modifiers::none());
+    context.run_until_parked();
+    assert!(calls.borrow().effects.iter().any(|(name, args)| {
+        name == "openOverlay" && args[0]["mod"] == "prompt" && args[0]["props"]["value"] == "Remote task"
+            && args[0]["props"]["command"] == json!({"name":"tab.rename","args":{"id":"tab2"}})
+    }));
+}
+
+#[gpui::test]
 fn system_monitor_scrolls_to_the_last_agent(cx: &mut TestAppContext) {
     use gpui::{
         AnyView, Context, ElementId, InteractiveElement as _, IntoElement, Modifiers, MouseButton,

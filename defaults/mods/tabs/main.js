@@ -4,6 +4,7 @@ import { spaces, panes, terminals, focused, machines, knownAgents, run, openOver
 import { GAP, HUES, INNER, away, clicked, columnOrder, failed, gathered, groupOf, home, labeled, landed, moves, nearest, nextColor, pruned, reopening, runs, shows, slotKey, slots } from "./groups.js";
 import { look, groupHue, tabHue, agentLogo, iconButton, soft, MONO } from "./look.js";
 import { loader } from "./loader.js";
+import { tabAgents } from "./titles.js";
 import { windowButtons } from "./window-buttons.js";
 
 // Keep browser ownership aligned with the native visible agent block, including
@@ -316,7 +317,7 @@ export default class Tabs extends View {
   // when shown. Picked with others, an accent outline.
   pill(c, v, tray, lifted) {
     const { k, space } = v;
-    const { program, cwd, name } = shows(c, v.ps);
+    const { program, cwd, name } = shows(c, v.ps, v.agents);
     const picked = v.picked.length > 1 && v.picked.includes(c.id);
     const stop = (_e, cx) => cx.stop_propagation(), shown = c.active || lifted;
     const status = failed(c, v.ps, v.words), hue = tabHue(k, v.s.colors[c.id]);
@@ -339,7 +340,7 @@ export default class Tabs extends View {
         this.menu({ tabs: picked ? v.picked : [c.id], space: space.id, machine: space.machine, cwd });
       })
       .child(this.glyph(program, k, status))
-      .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
+      .child(div().max_w(170).truncate().tooltip(name).child(c.zoomed ? `${name} Z` : name))
       .when(c.active, (el) => el.child(h_flex().id(`close-${c.id}`).size(20).flex_none().items_center().justify_center().rounded(10).text_color(k.muted).hover((s) => s.bg(k.hover_strong).text_color(k.foreground))
         .on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); run("tab.close", { id: c.id }); }).child(svg("mods/workspace-chrome/icons/heroicons/x-mark.svg").size(16))));
   }
@@ -377,11 +378,11 @@ export default class Tabs extends View {
   current(shown, v) {
     const { k } = v, c = shown.find((x) => x.active);
     if (!c) return div().flex_1();
-    const { program, cwd, name } = shows(c, v.ps), home = homeFolder();
+    const { program, cwd, name } = shows(c, v.ps, v.agents), home = homeFolder();
     const path = cwd ? (cwd.startsWith(home) ? `~${cwd.slice(home.length)}` : cwd) : "";
     return h_flex().flex_1().min_w(0).items_center().child(h_flex().id("tab-current").h(CHIP).pl(9).pr(12).gap(7).min_w(0).items_center().rounded(CHIP / 2).overflow_hidden()
       .bg(k.pill).text_size(13).text_color(k.foreground)
-      .child(this.glyph(program, k, null)).child(div().flex_none().child(name))
+      .child(this.glyph(program, k, null)).child(div().min_w(0).max_w(240).truncate().tooltip(name).child(name))
       .when(Boolean(path), (el) => el.child(div().min_w(0).truncate().font_family(MONO).text_size(11).text_color(k.muted).child(path))));
   }
 
@@ -459,7 +460,8 @@ export default class Tabs extends View {
     const s = tabState();
     const ps = panes();
     if (space) this.reconcile(space, s, ps, all, terms, right, readyMachines);
-    const v = { k, s, ps, words: new Map(terms.map((x) => [x.address, x.status])), space, order: shown.map((c) => c.id), picked: space ? this.picked(space) : [] };
+    const agents = tabAgents(space, ps, terms, shared("agents.titles"));
+    const v = { k, s, ps, agents, words: new Map(terms.map((x) => [x.address, x.status])), space, order: shown.map((c) => c.id), picked: space ? this.picked(space) : [] };
     if (this.drag?.next && sameArray(v.order, this.drag.next)) this.drag = null;
     const d = this.drag;
     const bar = runs(shown, s.groups).filter((r) => !d || (r.group ? r.group !== d.moving.group : !d.moving.tabs?.includes(r.tab.id)));

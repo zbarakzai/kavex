@@ -24,13 +24,18 @@ const byId = (root: El, id: string) => all(root).find((e) => arg(e, "id") === id
 const words = (root: El) => all(root).flatMap((e) => e.kids.filter((k) => typeof k === "string"));
 const handler = (e: El, name: string) => e.calls.find(([k]) => k === name)?.[1].at(-1);
 
-let state: { shared: Record<string, any>; props: any; layout?: any; closed: string[]; ran: string[]; moved: any[]; input: any };
+let state: { shared: Record<string, any>; props: any; layout?: any; closed: string[]; ran: [string, any][]; moved: any[]; input: any };
 const file = JSON.parse(readFileSync(new URL("../defaults/themes/kavex.json", import.meta.url), "utf8"));
 const colors = { background: file.background, ...file.colors };
+let overlays: any[], terminals: any[], panes: any[];
 const InputState = {
   new: ({ value }: { value: string }) => {
-    const on: Record<string, () => void> = {};
-    state.input = { text: value, on: (name: string, f: () => void) => { on[name] = f; }, fire: (name: string) => on[name]?.(), value: () => state.input.text, focus: () => {}, set_selected_range: () => {} };
+    const on: Record<string, (event: unknown, context: any) => void> = {};
+    state.input = {
+      text: value, on: (name: string, f: typeof on[string]) => { on[name] = f; }, fire: (name: string) => on[name]?.({}, cx),
+      value: () => state.input.text, focus: () => {},
+      set_selected_range: (range: { start: number; end: number }) => { state.input.selection = range; },
+    };
     return state.input;
   },
 };
@@ -38,19 +43,22 @@ const icon = (path: string) => { const s = make(); s.el.calls.push(["path", [pat
 mock.module("gpui-kit", () => ({ View: class {}, div: make, svg: icon, image: make }));
 mock.module("gpui-base", () => ({ h_flex: make, v_flex: make, InputState, Input: { new: make } }));
 mock.module("herdr", () => ({
-  run: (name: string, args: any) => { state.ran.push(name); if (name === "tab.move") state.moved.push(args); },
+  run: (name: string, args: any) => { state.ran.push([name, args]); if (name === "tab.move") state.moved.push(args); },
   props: () => state.props,
   closeOverlay: (id: string) => void state.closed.push(id),
-  openOverlay: () => "overlay",
+  openOverlay: (spec: any) => { overlays.push(spec); return "overlay"; },
+  terminals: () => terminals,
+  panes: () => panes,
   theme: () => colors,
   keys: () => [],
   window: () => ({ platform: "linux" }),
-  spaces: () => [{ id: "s", active: true, tabs: ["a", "b", "c"].map((id) => ({ id })) }],
+  spaces: () => [{ id: "s", active: true, tabs: ["a", "b", "c"].map((id, i) => ({ id, name: String(i + 1) })) }],
   shared: (k: string) => state.shared[k],
   setShared: (k: string, v: any) => { state.shared[k] = v; },
   layout: () => state.layout,
 }));
 const { default: TabMenu } = await import("../defaults/mods/tab-menu/main.js");
+const { default: Prompt } = await import("../defaults/mods/prompt/main.js");
 
 const cx: any = { notify: () => {}, focus_handle: () => ({ focus: () => {} }), timer: { after: () => {} } };
 const open = (props: any) => {
@@ -59,13 +67,70 @@ const open = (props: any) => {
   view.init({}, cx);
   return { view, draw: () => view.render(cx).el as El };
 };
+const openPrompt = (props: any) => {
+  state.props = { ...props, overlay: "rename" };
+  const prompt = new Prompt();
+  prompt.init({}, cx);
+  expect(state.input.selection).toEqual({ start: 0, end: state.input.text.length });
+  return prompt;
+};
+const editName = (text: string) => {
+  state.input.text = text;
+  state.input.fire("change");
+};
 const click = (root: El, id: string) => handler(byId(root, id)!, "on_click")({}, cx);
 const rowNamed = (root: El, name: string) => all(root).find((e) => String(arg(e, "id")).startsWith("tm-") && words(e).includes(name))!;
 const ringOf = (root: El, id: string) => arg(byId(root, id)!, "border_color");
 
 const GROUP = { name: "auth", color: "blue", folded: false, tabs: ["b"] };
 beforeEach(() => {
+  overlays = [];
+  terminals = [];
+  panes = [];
   state = { shared: { "tab.groups": { auth: GROUP } }, props: {}, closed: [], ran: [], moved: [], input: null };
+});
+
+test("a parked worker can be colored, renamed, reset and cleared without touching the parent or sibling", () => {
+  const worker = "remote/t7:42", spec = { agent: true, worker, title: "Check Escape handling" };
+  terminals = [{ address: "remote/t7", state: "live", created_ms: 42 }];
+  state.shared["tab.colors"] = { a: "blue" };
+  const sibling = { "remote/t8:43": { name: "Sibling", color: "lime" } };
+  state.shared["agents.workers"] = sibling;
+  const { draw } = open(spec);
+  expect(words(draw())).toEqual(["Rename"]);
+  click(draw(), "color-lilac");
+  expect(ringOf(draw(), "color-lilac")).toBe(colors.foreground);
+  const rename = (name: string, save = true) => {
+    click(open(spec).draw(), "tm-0");
+    const dialog = overlays.at(-1);
+    expect(dialog.mod).toBe("prompt");
+    expect(dialog.props.worker).toBe(worker);
+    const prompt = openPrompt(dialog.props);
+    const initial = state.input.text;
+    editName(name);
+    if (save) state.input.fire("submit");
+    else prompt.key({ key: "escape" }, { stop_propagation() {} });
+    return initial;
+  };
+  expect(rename(spec.title)).toBe(spec.title);
+  expect(state.shared["agents.workers"][worker]).toEqual({ color: "lilac" });
+  expect(rename("  Local review  ")).toBe(spec.title);
+  expect(rename("Discard", false)).toBe("Local review");
+  expect(state.shared["agents.workers"]).toEqual({ ...sibling, [worker]: { color: "lilac", name: "Local review" } });
+  click(open(spec).draw(), "color-none");
+  expect(state.shared["agents.workers"][worker]).toEqual({ name: "Local review" });
+  rename("   ");
+  expect(state.shared["agents.workers"]).toEqual(sibling);
+  expect(state.shared["tab.colors"]).toEqual({ a: "blue" });
+  expect(state.ran).toEqual([]);
+});
+
+test("an open worker menu can't write to a replacement at the same address", () => {
+  terminals = [{ address: "t7", state: "live", created_ms: 22 }];
+  const { draw } = open({ agent: true, worker: "t7:21" });
+  click(draw(), "color-peach");
+  expect(state.shared["agents.workers"]).toBeUndefined();
+  expect(state.shared["tab.colors"]).toBeUndefined();
 });
 
 test("a color on a tab fills that tab and moves nothing", () => {
@@ -78,18 +143,102 @@ test("a color on a tab fills that tab and moves nothing", () => {
   expect(ringOf(draw(), "color-blue")).toBe(`${colors.surface}00`);
 });
 
-test("the swatches are blue, teal and rose, then no color; saved violet shows as rose", () => {
-  const row = all(open({ tabs: ["a"], space: "s" }).draw()).find((e) => e.kids.some((k) => mine(k) && arg(mine(k)!, "id") === "color-blue"))!;
-  const ids = row.kids.map((k) => mine(k) && arg(mine(k)!, "id")).filter((id) => String(id).startsWith("color-"));
-  expect(ids).toEqual(["color-blue", "color-teal", "color-violet", "color-none"]);
-  const fill = (id: string) => arg(all(byId(row, id)!).find((e) => arg(e, "size") === 16)!, "bg");
-  expect([fill("color-blue"), fill("color-teal"), fill("color-violet")]).toEqual([colors.group_blue, colors.group_teal, colors.group_rose]);
+test("agents, terminal tabs and groups share one row of eight colors and a clear button", () => {
+  const palette = ["blue", "cyan", "teal", "lime", "peach", "coral", "rose", "lilac"];
+  for (const asked of [{ tabs: ["a"] }, { tabs: ["a"], agent: true }, { group: "auth" }]) {
+    const { draw } = open(asked);
+    const row = all(draw()).find(e => arg(e, "accessibility_label") === (asked.group ? "Group color" : "Tab color"))!;
+    const dots = row.kids.map(k => mine(k)!);
+    expect(dots.map(el => arg(el, "tooltip"))).toEqual([...palette.map(c => c[0].toUpperCase() + c.slice(1)), "No color"]);
+    expect(dots.reduce((w, dot) => w + arg(dot, "size"), 0) + arg(row, "gap") * (dots.length - 1)).toBeLessThanOrEqual(270 - 14);
+    for (const [i, name] of palette.entries()) {
+      const id = name === "rose" ? "color-violet" : "color-" + name;
+      expect(arg(dots[i], "id")).toBe(id);
+      expect(arg(mine(dots[i].kids[0])!, "bg")).toBe(colors["group_" + name]);
+      click(draw(), id);
+      expect(ringOf(draw(), id)).toBe(colors.foreground);
+    }
+  }
+});
+
+test("an agent's menu offers only its own tab color and Rename, even with multiple tabs picked", () => {
+  state.shared["tabs.picked"] = ["a", "b"];
+  state.shared["tab.colors"] = { a: "blue" };
+  const title = "Check 🔎 keyboard shortcuts";
+  const { draw } = open({ agent: true, tabs: ["remote/t"], space: "remote/s", title });
+  expect(words(draw())).toEqual(["Rename"]);
+  click(draw(), "color-lilac");
+  expect(state.shared["tab.colors"]).toEqual({ a: "blue", "remote/t": "lilac" });
+  expect(state.closed).toEqual([]);
+  expect(state.ran).toEqual([]);
+  click(draw(), "color-none");
+  expect(state.shared["tab.colors"]).toEqual({ a: "blue" });
+  click(draw(), "tm-0");
+  expect(state.closed).toEqual(["ov"]);
+  const dialog = overlays.at(-1);
+  openPrompt(dialog.props);
+  expect(state.input.text).toBe(title);
+  state.input.fire("submit");
+  expect(state.closed).toEqual(["ov", "rename"]);
+  expect(state.ran).toEqual([]);
+  openPrompt(dialog.props);
+  editName(state.input.text + " on macOS");
+  state.input.fire("submit");
+  expect(state.ran).toEqual([["tab.rename", { id: "remote/t", name: title + " on macOS" }]]);
+  expect(state.shared["tabs.picked"]).toEqual(["a", "b"]);
+});
+
+test("terminal Rename selects the full agent title and keeps receiving updates after an unchanged save", () => {
+  const command = { name: "tab.rename", args: { id: "b" } };
+  panes = [{ tab: "b", terminal: "t1", status: "idle", title: "✳ Review keyboard shortcuts" }];
+  openPrompt({ command, value: "" });
+  expect(state.input.text).toBe("Review keyboard shortcuts");
+  state.input.fire("submit");
+  expect(state.ran).toEqual([]);
+  terminals = [{ address: "t1", report: { conversation_title: "Shortcut fixes" } }];
+  openPrompt({ command, value: "" });
+  expect(state.input.text).toBe("Shortcut fixes");
+  editName("Ship shortcut fixes");
+  state.input.fire("submit");
+  expect(state.ran).toEqual([["tab.rename", { id: "b", name: "Ship shortcut fixes" }]]);
+});
+
+test("a numbered tab starts selected, stays automatic on unchanged save and accepts a new name or reset", () => {
+  const command = { name: "tab.rename", args: { id: "b" } };
+  click(open({ tabs: ["b"], space: "s" }).draw(), "tm-0");
+  expect(state.ran.pop()).toEqual([command.name, command.args]);
+  openPrompt({ command, value: "" });
+  expect(state.input.text).toBe("2");
+  state.input.fire("submit");
+  expect(state.ran).toEqual([]);
+  openPrompt({ command, value: "" });
+  editName("Run checks");
+  state.input.fire("submit");
+  expect(state.ran.pop()).toEqual(["tab.rename", { id: "b", name: "Run checks" }]);
+  openPrompt({ command, value: "Run checks" });
+  expect(state.input.text).toBe("Run checks");
+  editName("");
+  state.input.fire("submit");
+  expect(state.ran.pop()).toEqual(["tab.rename", { id: "b", name: "" }]);
+});
+
+test("Enter and Space on a swatch apply only the color, even when Rename is highlighted", () => {
+  const { draw } = open({ agent: true, tabs: ["b"], space: "s" });
+  handler(draw(), "on_key_down")({ key: "down" }, cx);
+  for (const [key, id] of [["enter", "cyan"], ["space", "peach"]]) {
+    let stopped = false;
+    handler(byId(draw(), "color-" + id)!, "on_key_down")({ key }, { ...cx, stop_propagation: () => { stopped = true; } });
+    expect(stopped).toBe(true);
+    expect(state.shared["tab.colors"]).toEqual({ b: id });
+  }
+  expect(state.closed).toEqual([]);
+  expect(state.ran).toEqual([]);
 });
 
 test("none takes the color off, and picked tabs change together", () => {
   state.shared["tab.colors"] = { a: "blue", b: "teal" };
   const { draw } = open({ tabs: ["a", "b"], space: "s" });
-  expect(words(draw())).toContain("Tab colors");
+  expect(all(draw()).some(el => arg(el, "accessibility_label") === "Tab colors")).toBe(true);
   expect(ringOf(draw(), "color-none")).toBe(`${colors.surface}00`);
   click(draw(), "color-none");
   expect(state.shared["tab.colors"]).toEqual({});
@@ -167,7 +316,7 @@ test("a group's color applies live, and none clears its tabs but keeps its name'
   expect(ringOf(draw(), "color-violet")).toBe(colors.foreground);
   click(draw(), "color-none");
   expect(state.shared["tab.groups"].auth).toEqual({ ...GROUP, color: "violet", fill: false });
-  expect(words(draw())).toContain("Group color");
+  expect(all(draw()).some(el => arg(el, "accessibility_label") === "Group color")).toBe(true);
 });
 
 test("none on a tab in a filled group keeps that tab clear, and shows as chosen", () => {

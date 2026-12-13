@@ -16,7 +16,7 @@ function dollars(model, speed, region, tokens) {
 }
 
 export const claude = {
-  filter: '"type":"assistant"',
+  filter: ['"type":"assistant"', '"type":"ai-title"', '"type":"custom-title"'].join("\n"),
 
   async locate({ term, machine }) {
     const pid = term.foreground?.pid;
@@ -45,7 +45,13 @@ export const claude = {
   // A message comes on several lines, one per block, and counts once. A helper's early lines
   // hold a part-way output count, so the biggest is the real one. "<synthetic>" lines are
   // Claude's own notices, with no usage to speak of.
-  add(facts, line, helper) {
+  add(facts, line, helper, file) {
+    if (!helper && !line.isSidechain && (line.type === "ai-title" || line.type === "custom-title")) {
+      if (line.sessionId && !file.endsWith(`/${line.sessionId}.jsonl`)) return;
+      if (line.type === "custom-title") facts.customTitle = line.customTitle;
+      else facts.title = line.aiTitle;
+      return;
+    }
     const message = line.message, usage = message?.usage;
     if (line.type !== "assistant" || !usage || message.model === "<synthetic>") return;
     const input = usage.input_tokens ?? 0, output = usage.output_tokens ?? 0;

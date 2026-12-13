@@ -180,9 +180,8 @@ test("raw float percentages from Antigravity round cleanly for sidebar rows and 
   expect(sessions.contextOf("t1")).toBe(41);
   expect(saved["agents.contexts"]).toEqual({ t1: 41 });
   expect(fitRow(248, {
-    name: "Antigravity", number: 1, machine: null, kids: 0,
-    percent: `${sessions.contextOf("t1")}%`, time: "11m", loud: null, open: null, hovered: false, pin: "Pin",
-  })).toEqual({ percent: true, time: true });
+    machine: null, context: sessions.contextOf("t1"), time: "11m", word: null,
+  })).toMatchObject({ percent: true, time: true });
   const text = dropdown(colors, sessions.shown("t1")).words.join(" ");
   expect(text).toContain("41.36%");
   expect(text).not.toContain("41.36457443237305");
