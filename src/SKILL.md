@@ -253,8 +253,8 @@ titles, or choose **No color** to clear the background.
 Automatic titles leave tab names unchanged. Hover to read the full title or pin the agent.
 The lower line shows the context percentage and time since the last status change when space allows.
 A spinning ring around the logo signals work in progress. Other status icons appear last on
-the lower line. Click the status icon or elapsed time
-to show the status word. "Needs you" and "Failed" are always spelled out. If the time
+the lower line. Idle shows a pause icon and the word "Idle". "Needs you" and "Failed"
+are also always spelled out. Click the elapsed time or checkmark to toggle Working or Done. If the time
 doesn't fit, hover the icon or title to see it.
 
 Claude Code, Codex, Pi and Antigravity CLI (`agy`) can show session context and API cost in the

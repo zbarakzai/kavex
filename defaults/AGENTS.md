@@ -238,11 +238,11 @@ on this screen in `shared("spaces.recent")`.
   While a title is unavailable, the row reads "Untitled conversation".
   Automatic titles stay in the sidebar and never rename tabs. Hover the title to read it in full.
   Hover the row to pin or unpin it. A spinning ring around the logo indicates Working.
-  A checkmark indicates Done and a hollow circle indicates Idle.
+  A checkmark indicates Done. Idle shows a pause icon and the word "Idle".
   Status comes last on the second line. The time before it shows how long that agent or nested
   worker has been in its current state.
-  Hover the time or status icon to read the status or click to keep the word visible. "Needs you" and "Failed"
-  stay visible. When space is tight, hover the icon or title to see the elapsed time.
+  Click the time or checkmark to toggle the Working or Done label. "Idle", "Needs you" and "Failed"
+  stay visible. When space is tight, hover the status or title to see the elapsed time.
   The branch button beside the title counts all live sub-agents, including nested ones.
   Click it or press Enter or Space while focused to fold or expand the list. When folded,
   the button turns amber for "Needs you" or red for "Failed".

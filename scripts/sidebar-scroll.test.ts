@@ -257,10 +257,17 @@ test("expanded agent states, the sub-agent count and pins use the Kavex outline 
   const palette = [null, colors.status_idle_fg, colors.status_done_fg, colors.status_needs_fg, colors.status_failed_fg];
   states.forEach((status, i) => {
     if (status === "working") return;
-    const icon = outline(byId(root, `meta-a${i}`), `mods/agents/icons/${status}.svg`);
+    const icon = outline(byId(root, `meta-a${i}`), `mods/agents/icons/${status === "idle" ? "pause" : status}.svg`);
     expect(arg(icon, "text_color")).toBe(palette[i]);
   });
-  expect(arg(byId(root, "status-a1"), "tooltip")).toBe("Idle");
+  for (const id of ["a1", "child"]) {
+    const status = byId(root, `status-${id}`);
+    expect(arg(mine(status.kids.at(-2))!, "path")).toBe("mods/agents/icons/pause.svg");
+    const label = mine(status.kids.at(-1))!;
+    expect(label.kids).toEqual(["Idle"]);
+    expect(arg(label, "text_color")).toBe(colors.status_idle_fg);
+    expect(arg(status, "on_click")).toBeUndefined();
+  }
   outline(byId(root, "fold-a0"), "mods/agents/icons/sub-agents.svg");
   view.hovered = "a4";
   outline(byId(draw(), "pin-a4"), "mods/workspace-chrome/icons/kx/pin.svg");
@@ -370,7 +377,7 @@ test("hover and pin controls never obscure an urgent status, and the status icon
   arg(byId(draw(), "ag-a0"), "on_hover")(true, cx);
   expect(byId(draw(), "pin-a0")).toBeDefined();
   expect(all(byId(draw(), "meta-a0")).some(el => el.kids.includes("Needs you"))).toBe(true);
-  state.agents[0].status = "idle";
+  state.agents[0].status = "done";
   for (const open of [true, false]) {
     arg(byId(draw(), "status-a0"), "on_click")({}, cx);
     expect(Boolean(byId(draw(), "status-a0-word"))).toBe(open);
@@ -457,8 +464,8 @@ test("nested timers follow each worker independently, including while folded", (
   expect(view.changed.child.at).toBeGreaterThanOrEqual(start);
   view.folded.delete("a0");
   const reopened = draw();
-  expect(meta(reopened, "child")).toContain("now");
-  expect(meta(reopened, "helper")).toContain("3m");
+  expect(meta(reopened, "child")).toEqual(["now", "Idle"]);
+  expect(meta(reopened, "helper")).toEqual(["3m", "Idle"]);
   expect(meta(reopened, "a0")).toContain("15m");
   state.terminals[1].status = "blocked";
   const blocked = draw();

@@ -789,12 +789,12 @@ test("Claude names arrive before usage and a custom name survives later automati
   expect(name()).toEqual(["Untitled conversation"]);
 });
 
-test("only the percent and time sit beneath the title when hovering to pin", async () => {
+test("the muted percent and time precede Idle when hovering to pin", async () => {
   const { view, draw } = await one([JSON.stringify({ type: "ai-title", aiTitle: "Inspect sessions" }), said({ id: "m1", read: 100000 })]);
   view.changed.t1 = { s: "idle", at: Date.now() - 300000 };
   const row = byId(draw(), "ag-t1")!;
   expect(words(byId(row, "title-t1")!)).toEqual(["Inspect sessions"]);
-  expect(words(byId(row, "meta-t1")!)).toEqual(["10%", "5m"]);
+  expect(words(byId(row, "meta-t1")!)).toEqual(["10%", "5m", "Idle"]);
   const percent = all(row).find((e) => e.kids.includes("10%"))!;
   const time = byId(row, "status-t1")!;
   for (const field of [percent, time]) {
