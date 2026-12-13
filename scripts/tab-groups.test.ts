@@ -1,5 +1,6 @@
 import { test, expect } from "bun:test";
 import { readFile } from "node:fs/promises";
+import { tabAgents, titleKey } from "../defaults/mods/tabs/titles.js";
 import { COLUMN, GAP, HUES, INNER, away, clicked, columnHome, columnOrder, columnRuns, columnSlots, columnStops, failed, firstAmongGroups, gathered, groupOf, home, labeled, landed, leastUsed, moves, nearest, nearestY, nextColor, pruned, reopening, runs, sectionHeight, shownIn, shows, slots } from "../defaults/mods/tabs/groups.js";
 
 const blank = { groups: {}, colors: {}, folders: [] };
@@ -359,11 +360,18 @@ test("a press that closed its own button's popup doesn't open it again", () => {
   expect(reopening(undefined, "x", 1000)).toBe(false);
 });
 
-test("the color key steps through the three, then clears", () => {
-  const steps = (filled: boolean) => [{}, { a: "blue" }, { a: "violet" }, { a: "teal" }, { a: "none" }].map((colors) => nextColor(colors, "a", filled));
-  expect(steps(false)).toEqual([{ a: "blue" }, { a: "violet" }, { a: "teal" }, {}, { a: "blue" }]);
-  expect(steps(true)[3]).toEqual({ a: "none" });
-  expect(nextColor({ a: "teal", b: "blue" }, "a", false)).toEqual({ b: "blue" });
+test("the color key keeps the original first three steps, cycles through every color and clears", () => {
+  expect(HUES.slice(0, 3)).toEqual(["blue", "violet", "teal"]);
+  for (const filled of [true, false]) {
+    let state: Record<string, string> = { b: "blue" };
+    for (const color of HUES) {
+      state = nextColor(state, "a", filled);
+      expect(state).toEqual({ a: color, b: "blue" });
+    }
+    state = nextColor(state, "a", filled);
+    expect(state).toEqual(filled ? { a: "none", b: "blue" } : { b: "blue" });
+    expect(nextColor(state, "a", filled)).toEqual({ a: "blue", b: "blue" });
+  }
 });
 
 test("a new group goes past the loose tabs, ahead of every other group", () => {
@@ -375,6 +383,39 @@ test("a new group goes past the loose tabs, ahead of every other group", () => {
 test("a new group's color is the one least used, the first of equals", () => {
   expect(leastUsed(HUES, {})).toBe("blue");
   expect(leastUsed(HUES, { x: { color: "blue" }, y: { color: "teal" } })).toBe("violet");
+});
+
+test("Agents, the tab bar, the column and Rename resolve titles identically", async () => {
+  const source = (mod: string) => readFile(new URL(`../defaults/mods/${mod}/titles.js`, import.meta.url), "utf8");
+  const expected = await source("agents");
+  for (const mod of ["tabs", "tabs-column", "prompt"]) expect(await source(mod)).toBe(expected);
+});
+
+test("a split tab follows the focused agent, ignoring parked workers, shells and other spaces", () => {
+  const tab = { id: "a", name: "1", named: false };
+  const space = { name: "Project", tabs: [tab] };
+  const panes = [
+    { tab: "a", terminal: "shell", title: "Shell", status: null, focused: false },
+    { tab: "a", terminal: "t1", title: "✳ First task", status: "idle", focused: false, program: { key: "pi" } },
+    { tab: "a", terminal: "remote/t2", title: "Second task", status: "working", focused: true, program: { key: "codex" } },
+    { tab: "b", terminal: "t3", title: "Unrelated", status: "working", focused: false },
+  ];
+  const second = { address: "remote/t2", created_ms: 42, program: panes[2].program, labels: { "kavex.session": "one" } };
+  const terms = [second, { address: "worker", parent: "t1", title: "Worker task" }];
+  const titles = { [titleKey(second)]: "Session name" };
+  const agents = () => tabAgents(space, panes, terms, titles);
+  const current = () => shows(tab, panes, agents());
+  expect(agents().size).toBe(1);
+  expect(current().name).toBe("Session name");
+  expect(current().program).toBe(panes[2].program);
+  second.created_ms++;
+  expect(current().name).toBe("Second task");
+  panes[2].focused = false;
+  panes[0].focused = true;
+  expect(current().name).toBe("First task");
+  expect(current().program).toBe(panes[1].program);
+  tab.named = true;
+  expect(current().name).toBe("1");
 });
 
 test("a tab's word and how it shows come from its panes", () => {

@@ -205,5 +205,3 @@ test("notes identify Kavex Browser and include the exact CLI session only for lo
   ], { session: "3-preview" });
   expect(batch.match(/Kavex Browser session: 3-preview\./g)).toHaveLength(1);
 });
-
-

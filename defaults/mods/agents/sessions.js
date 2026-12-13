@@ -8,6 +8,8 @@
 
 import { agents, hc, machines, setShared, shared, terminals, watchFolder } from "herdr";
 import { AGENTS } from "./adapters.js";
+import { codexTitles } from "./codex.js";
+import { titleKey } from "./titles.js";
 import { BLOCK, NO_FILE, due, machineOn } from "./machine.js";
 
 const LABEL = "kavex.session";
@@ -52,6 +54,7 @@ export class Sessions {
     this.reading = new Map();
     this.last = new Map();
     this.machines = new Map();
+    this.indexes = new Map();
   }
 
   start(cx) {
@@ -92,6 +95,14 @@ export class Sessions {
     return state === "waiting" ? "–" : typeof context?.percent === "number" ? Math.round(context.percent) : null;
   }
 
+  // A reused terminal must not inherit the previous conversation's title,
+  // even for the frame between a label change and the next session pass.
+  titleOf(term) {
+    if (!term) return null;
+    const session = this.live.get(term.address);
+    return session?.title && session.titleKey === titleKey(term) ? session.title : null;
+  }
+
   // A pass that's still reading is left alone. `reading` holds a time because a stopped script
   // can't clear a flag, and it names the one pass per machine that may touch a session: one the
   // machine slept through wakes to find itself replaced, and leaves its old lines unread.
@@ -112,6 +123,13 @@ export class Sessions {
         return !agent.snapshot || (!this.only && agent.setup !== undefined && shared(SETUP)?.[onMachine(on, term.program.key)] !== agent.setup);
       });
       pass.machine = needsMachine ? await this.machine(on).catch(() => null) : null;
+      if (!this.only && pass.machine) {
+        const labels = listed.filter(t => t.program.key === "codex").map(t => t.labels?.[LABEL]);
+        const indexes = await codexTitles(pass.machine, labels, this.indexes.get(on));
+        if (!this.current(pass)) return;
+        this.indexes.set(on, indexes);
+        pass.titles = new Map([...indexes.values()].flatMap(index => [...index.names]));
+      }
       for (const term of listed) {
         if (!pass.machine && !AGENTS[term.program.key].snapshot) continue;
         if (!this.only && pass.machine) this.setUp(pass.machine, term.program.key, AGENTS[term.program.key], cx);
@@ -129,6 +147,18 @@ export class Sessions {
     const said = [...this.live.keys()].sort().map((address) => [address, this.contextOf(address)]);
     const contexts = Object.fromEntries(said.filter(([, context]) => context !== null));
     if (JSON.stringify(contexts) !== JSON.stringify(shared(CONTEXTS) ?? {})) setShared(CONTEXTS, contexts);
+    // Consult the current panes after async reads. A slow remote pass can outlive a local tab.
+    // Live terminal reports are already visible to both tab layouts.
+    const titles = {};
+    for (const a of agents()) {
+      const session = this.live.get(a.address);
+      if (session?.title && session.titleKey) titles[session.titleKey] = session.title;
+    }
+    const previous = shared("agents.titles") ?? {};
+    const keys = Object.keys(titles);
+    if (keys.length !== Object.keys(previous).length || keys.some(key => titles[key] !== previous[key])) {
+      setShared("agents.titles", titles);
+    }
   }
 
   async machine(on) {
@@ -175,18 +205,25 @@ export class Sessions {
         if (JSON.stringify(session?.result) !== JSON.stringify(found.result)) cx.notify();
         return;
       }
-      if (found && found.id !== session?.id) {
-        session = { ...found, facts: agent.facts(), files: new Map(), torn: new Set(), changes: 1, done: 0 };
+      if (found && (found.file !== session?.file || session.program !== term.program.key)) {
+        if (session?.title) cx.notify();
+        session = { ...found, program: term.program.key, facts: agent.facts(), files: new Map(), torn: new Set(), changes: 1, done: 0 };
         this.live.set(term.address, session);
       } else if (found && found.total !== session.total) {
         session.total = found.total;
         session.changes++;
       }
       if (agent.reports && !session?.file) return this.unreported(term, agent, cx);
+      if (found) session.titleKey = titleKey(term);
       if (!session || (session.done === session.changes && this.folders.has(session.folder) && !agent.keepsOpen)) return;
       const { changes } = session;
       const had = JSON.stringify(session.result);
       const result = await this.read(session, agent, pass);
+      const title = pass.titles?.get(session.file) ?? (session.facts.customTitle || session.facts.title);
+      if (title !== session.title) {
+        session.title = title;
+        cx.notify();
+      }
       if (result) session.done = changes;
       session.result = result ?? session.result ?? EMPTY;
       if (!pass.on) this.watch(session, cx);

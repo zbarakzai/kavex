@@ -61,7 +61,7 @@ mock.module("herdr", () => ({
   hc: async (args: string[]) => {
     if (args[0] === "get") {
       coreReads.push(args);
-      return ok(coreTerminal);
+      return ok(openTerminals.find(t => t.address === args[1]) ?? coreTerminal);
     }
     return ok({ core: { id: "core-one", name: "This name is mutable" } });
   },
@@ -121,6 +121,7 @@ const cx = {
   timer: { every(ms: number) { timers.push(ms); } },
   async sleep() {},
   focus_handle: () => ({ focus() { focuses++; } }),
+  read_from_clipboard() { return clipboard.at(-1); },
   write_to_clipboard(text: string) { clipboard.push(text); },
 };
 async function settle() {
@@ -695,3 +696,83 @@ test("the real machine installer stages the bundled files and operates on a scra
     if (/^integration-ui-[a-zA-Z0-9]+$/.test(owned)) rmSync(app, { recursive: true, force: true });
   }
 }, 45_000);
+
+test("Resume uses the saved space and tab name even if a different space is active", async () => {
+  shownSpaces.push({ id: "origin", machine: null, active: false });
+  status.invocations = [{ agent: "codex", phase: "lost", ownerAlive: false, canResume: true, revision: 8,
+    terminalId: "t-gone", enrollmentId: "e1", recordId: "r1", manualCommand: { cwd: "/repo" },
+    location: { space: "origin", tab: "tb1", where: "Project Alpha / Tests" } }];
+  const draw = await open(Recovery);
+  await click(draw, "recovery-open-e1");
+  expect(commands[0]?.[0]).toBe("tab.new");
+  expect(commands[0]?.[1]).toMatchObject({ space: "origin", name: "Tests", folder: "/repo", background: false });
+  expect(words(draw())).toContain("Project Alpha / Tests");
+});
+
+test("Ask can resume all kept terminals and focuses the first one in its own space", async () => {
+  const second = { ...pending, terminalId: "t2", enrollmentId: "e2", attemptId: "a2", agent: "codex" };
+  status.invocations = [{ ...pending, agent: "claude" }, second];
+  openTerminals = [{ ...keptTerminal, address: "t2", labels: { "kavex.recovery-enrollment": "e2" } } as any];
+  shownPanes = [
+    { pane: "p1", terminal: "t1", tab: "tb1", program: { shell: false } },
+    { pane: "p2", terminal: "t2", tab: "tb2", program: { shell: false } },
+  ];
+  const draw = await open(Recovery);
+  await click(draw, "recovery-resume-all");
+  expect(calls.filter(args => args[4] === "decide").map(args => args.slice(5))).toEqual([["a1", "7", "resume"], ["a2", "7", "resume"]]);
+  expect(commands).toContainEqual(["pane.focus", { pane: "p1" }]);
+});
+
+test("every launcher agent can resume a verified selection from Recovery", async () => {
+  const catalog = JSON.parse(readFileSync(new URL("../defaults/programs.json", import.meta.url), "utf8"));
+  const agents = Object.keys(catalog.programs).filter(key => catalog.programs[key].run);
+  status.invocations = agents.map(agent => ({
+    agent, terminalId: "t-" + agent, enrollmentId: agent, phase: "lost", revision: 3,
+    ownerAlive: false, recordId: agent, canResume: true, resumeKey: agent,
+  }));
+  openTerminals = status.invocations.map((row: any) => ({ address: row.terminalId }));
+  const draw = await open(Recovery);
+  for (const agent of agents) expect(button(draw(), "recovery-open-" + agent)).toBeDefined();
+  await click(draw, "recovery-resume-all");
+  expect(calls.filter(args => args[4] === "resume-claim").map(args => args[6])).toEqual(agents);
+});
+
+test("a missing session reference requires an explicit ID for the displayed enrollment", async () => {
+  status.invocations = [{
+    agent: "gemini", terminalId: "t8", enrollmentId: "e8", phase: "unknown", ownerAlive: true, revision: 7,
+    selectionKind: "id", canResume: false, location: { where: "Atlas / Eight" },
+  }];
+  const draw = await open(Recovery);
+  expect(words(draw())).toContain("Atlas / Eight");
+  expect(button(draw(), "recovery-open-e8")).toBeUndefined();
+  clipboard.push("gemini --resume latest");
+  await click(draw, "recovery-select-e8");
+  expect(calls.some(args => args[4] === "select")).toBe(false);
+  clipboard.push("12345678-1234-1234-1234-123456789abc");
+  await click(draw, "recovery-select-e8");
+  expect(calls.find(args => args[4] === "select")?.slice(4)).toEqual(["select", "core-one", "e8", "7", clipboard.at(-1)]);
+  expect(commands).toEqual([]);
+});
+
+test("a missing space is recreated from its saved name, tab and folder", async () => {
+  status.invocations = [{ agent: "copilot", phase: "ended", ownerAlive: false, canResume: true, revision: 2,
+    terminalId: "old", enrollmentId: "gone", recordId: "r", manualCommand: { cwd: "/repo" },
+    location: { space: "closed", tab: "old-tab", where: "River / Wind" } }];
+  const draw = await open(Recovery);
+  await click(draw, "recovery-open-gone");
+  expect(commands[0]?.[0]).toBe("space.new");
+  expect(commands[0]?.[1]).toMatchObject({ machine: null, name: "River", tab: "Wind", folder: "/repo" });
+});
+
+test("a missing terminal reuses its surviving tab without closing a sibling shell", async () => {
+  const sibling = { pane: "existing", terminal: "t9", tab: "old-tab", program: { shell: true } };
+  shownPanes = [sibling];
+  status.invocations = [{ agent: "pi", phase: "lost", ownerAlive: false, canResume: true, revision: 2,
+    terminalId: "old", enrollmentId: "gone", recordId: "r", manualCommand: { cwd: "/repo" },
+    location: { space: "local-space", tab: sibling.tab, where: "River / Wind" } }];
+  const draw = await open(Recovery);
+  observeResume = () => shownPanes.push({ ...sibling, pane: "another", terminal: "t10" });
+  await click(draw, "recovery-open-gone");
+  expect(commands.map(([command]) => command)).toEqual(["pane.split"]);
+  expect(commands[0]?.[1]).toMatchObject({ pane: sibling.pane });
+});

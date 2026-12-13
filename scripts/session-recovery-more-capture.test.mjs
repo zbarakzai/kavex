@@ -81,7 +81,8 @@ test('Codex plans an existing hook in the effective home without changing args o
   assert.deepEqual(launch.argv, original);
   assert.doesNotMatch(JSON.stringify(launch.env), /anything/);
   assert.deepEqual(readFileSync(hooks), before);
-  assert.match(f.plan('codex', ['codex'], '0.172.0').reason, /no-daemon/);
+  assert.deepEqual(f.plan('codex', ['codex'], '0.172.0').argv, ['codex', '--no-daemon']);
+  assert.equal(f.plan('codex', ['codex'], '0.171.0').supported, false);
   assert.match(f.plan('codex', ['codex', '--no-daemon', 'exec', 'task'], '0.172.0').reason, /launch options/);
   assert.match(f.plan('codex', original, '0.172.0', { env: { ...f.env, CODEX_HOME: 'relative' } }).reason, /absolute/);
   assert.match(f.plan('codex', original, '0.172.0', { env: { ...f.env, CODEX_HOME: f.cwd } }).reason, /hook/);
@@ -270,6 +271,8 @@ test('Antigravity uses only the native CLI title identity and keeps exact cwd an
   const row = f.store.status(owner.coreId).invocations[0];
   assert.equal(row.automatic, false);
   assert.deepEqual(row.manualCommand, { argv: ['agy', '--conversation', first], cwd: f.cwd, env: {}, unsetEnv: [] });
+  assert.equal(await captureNativeReport('antigravity', { ...event, conversation_id: second, session_id: second }, env), true);
+  assert.equal(f.store.status(owner.coreId).invocations[0].manualCommand.argv.at(-1), second);
 });
 
 test('Antigravity declines disabled or replaced title setup and unrecordable flags', t => {
@@ -426,6 +429,14 @@ test('OpenCode observes only the selected lead session and saves a historical re
     argv: ['opencode', '--session', parent], cwd: f.cwd, env: {},
     unsetEnv: ['OPENCODE_CONFIG_DIR', 'XDG_CONFIG_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME'],
   });
+  const next = 'ses_888888888888AB1234567abcde';
+  sessions.set(next, { id: next, directory: f.cwd });
+  current = { name: 'session', params: { sessionID: next } };
+  const deadline = Date.now() + 5000;
+  while (f.store.status(owner.coreId).invocations[0].manualCommand?.argv.at(-1) !== next) {
+    assert.ok(Date.now() < deadline, 'session switch was not recorded');
+    await new Promise(resolve => setTimeout(resolve, 20));
+  }
 });
 
 test('OpenCode accepts the physical lead directory and keeps the requested launch alias in the recipe', async t => {
@@ -476,4 +487,32 @@ test('provider aliases are resolved in JS without identifying a model as its lau
   for (const [program, agent] of Object.entries(aliases)) assert.equal(captureAgentForCommand(executable(program)), agent);
   assert.equal(captureAgentForCommand(executable('deepseek')), null);
   assert.equal(captureAgentForCommand('codex --no-daemon'), null);
+});
+
+test('the default Codex menu launch on 0.177.3 captures the exact thread with local hooks', async t => {
+  const f = fixture(t);
+  const plan = f.plan('codex', ['codex', 'a task'], '0.177.3');
+  assert.equal(plan.supported, true, plan.reason);
+  assert.deepEqual(plan.argv, ['codex', '--no-daemon', 'a task']);
+  const env = f.begin('codex', plan);
+  const payload = codexPayload(f);
+  f.write(payload.transcript_path, '{}\n');
+  assert.equal(await captureNativeReport('codex', payload, env), true);
+  assert.deepEqual(f.store.status(owner.coreId).invocations[0].manualCommand.argv, ['codex', 'resume', '--no-daemon', first]);
+  for (const args of [['exec'], ['--remote', 'unix://'], ['resume', '--last'], ['--disable', 'hooks']]) {
+    assert.equal(f.plan('codex', ['codex', ...args], '0.177.3').supported, false);
+  }
+});
+
+test('Codex 0.177 follows /new in a resumed terminal and rejects an older callback', async t => {
+  const f = fixture(t);
+  const env = f.begin('codex', f.plan('codex', ['codex', 'resume', first], '0.177.3'));
+  const original = codexPayload(f, first, { source: 'resume' });
+  const next = codexPayload(f, second);
+  for (const payload of [original, next]) f.write(payload.transcript_path, '{}\n');
+  assert.equal(await captureNativeReport('codex', { ...next, source: 'resume' }, env, 900), false);
+  assert.equal(await captureNativeReport('codex', original, env, 1000), true);
+  assert.equal(await captureNativeReport('codex', next, env, 1010), true);
+  assert.equal(await captureNativeReport('codex', original, env, 1005), false);
+  assert.deepEqual(f.store.status(owner.coreId).invocations[0].manualCommand.argv, ['codex', 'resume', '--no-daemon', second]);
 });

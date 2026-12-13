@@ -1,7 +1,7 @@
 // Used by both the Recovery panel (the app's mod runtime) and the machine-side
 // helper (Node). It has no imports, so either runtime can load it.
 
-// Saved sessions that Resume can open in a new tab.
+// Older helpers only offered Resume for these agents. Current helpers report canResume.
 export const clickAgents = new Set(["claude", "codex", "antigravity"]);
 // Phases whose exact session can be copied or resumed once its owner is gone.
 export const copyPhases = new Set(["active", "lost", "failed", "skipped", "workspace-only", "blocked", "resolved"]);

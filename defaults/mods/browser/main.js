@@ -39,10 +39,12 @@ const charWidth = (ch) => {
 };
 // Compact inline composer starts at 380 px (44 px tall) and immediately expands to a 420 px
 // full-width writing canvas with a bottom action bar once text grows or breaks onto a new line.
-const NOTE_WIDTH = 380, NOTE_EXPANDED_WIDTH = 420, NOTE_CONTROLS = 112, NOTE_ROWS = 6;
+const NOTE_WIDTH = 380, NOTE_EXPANDED_WIDTH = 420, NOTE_CONTROLS = 136, NOTE_ROWS = 6;
 const NOTE_LINE = 20, NOTE_BUTTON = 28, NOTE_FOOTER = 40;
 const NOTE_CONTEXT = "KavexBrowserNote";
 const SEND_NOTE = "kavex-browser-send-note";
+const CANCEL_NOTE = "kavex-browser-cancel-note";
+const cancelLabel = draft => draft.submitting ? "Close editor" : draft.editing ? "Cancel edit" : "Cancel annotation";
 const tokenKey = (tokens) => tokens.map(span => span.token.id).join("\0");
 const sameTheme = (a, b) => {
   if (!a || !b) return false;
@@ -254,9 +256,11 @@ export default class Browser extends View {
     this.addressInput.on("submit", (_e, cx) => this.go(cx));
     this.addressInput.on("focus", (_e, cx) => { this.addressFocused = true; cx.notify(); });
     this.addressInput.on("blur", (_e, cx) => { this.addressFocused = false; cx.notify(); });
-    // Match at the native textarea's Input depth so its ordinary Enter
-    // binding does not insert a newline before sending. Shift+Enter stays native.
-    cx.bind_keys?.([{ keystroke: "enter", action: SEND_NOTE, context: NOTE_CONTEXT + " > Input" }]);
+    // Match at the native textarea's Input depth. Shift+Enter stays native.
+    cx.bind_keys?.([
+      { keystroke: "enter", action: SEND_NOTE, context: NOTE_CONTEXT + " > Input" },
+      { keystroke: "escape", action: CANCEL_NOTE, context: NOTE_CONTEXT + " > Input" },
+    ]);
     cx.timer.after(0, (cx) => this.start(cx));
   }
 
@@ -523,6 +527,11 @@ export default class Browser extends View {
     else this.handle.focus();
   }
 
+  focusDraft() {
+    const { draft, menu } = this.noteContext();
+    if (draft && !menu && (this.page.inspecting || draft.editing)) draft.input.focus();
+  }
+
   go(cx, raw = this.addressInput.value(), moveFocus = true, localStartup = false) {
     if (!String(raw ?? "").trim()) return;
     let url;
@@ -687,6 +696,7 @@ export default class Browser extends View {
         else if (method === "stop") tab.page.loading = false;
         if (tab === this.tab) {
           if (method === "inspect" && params.enabled && !this.draft) this.focusPreview();
+          else if (method === "inspect" || method === "reload") this.focusDraft();
           this.restoreDesignAnchor(tab);
           this.syncAnnotations(cx, tab);
         }
@@ -1035,13 +1045,16 @@ export default class Browser extends View {
     return { pending, current };
   }
 
-  cancelNote(cx) {
-    if (this.sending) return;
-    this.clearDesignPick(cx);
+  cancelNote(cx, draft = this.draft) {
     const context = this.noteContext();
-    context.draft?.input.release?.();
+    if (!draft || context.draft !== draft || !this.ownsSelection(this.tab)) return;
+    this.clearDesignPick(cx);
+    draft.input.release?.();
+    context.filing = false;
     context.draft = null;
     context.menu = null;
+    context.picker = context.reviewing = false;
+    if (!context.sending) context.feedback = null;
     this.syncAnnotations(cx);
     this.focusPreview();
     cx.notify();
@@ -1101,10 +1114,12 @@ export default class Browser extends View {
     cx.spawn(async (cx) => {
       try {
         const filed = await filing.pending;
+        // Escape can discard this draft and start another save while capture is pending.
+        if (context.draft !== draft) return;
         context.filing = false;
         commit(filing.current() ? filed : withFilingScreenshot(note, null), cx);
       } finally {
-        context.filing = false;
+        if (context.draft === draft) context.filing = false;
         if (tab.closed) context.draft?.input.release?.();
         if (this.ownsSelection(tab) && space() === id) this.syncAnnotations(cx);
         cx.notify();
@@ -1130,12 +1145,12 @@ export default class Browser extends View {
   }
 
   removePin(id, cx) {
-    if (this.sending || this.draft?.pin.id === id) return;
     const current = space(), pin = this.pins().find((pin) => pin.id === id);
     if (!pin) return;
     this.writePins(current, this.storedPins(current).filter((item) => item !== pin));
     const context = this.noteContext();
     if (context.onlyPin === id) context.onlyPin = null;
+    if (context.draft?.pin.id === id) return this.cancelNote(cx);
     if (context.menu === "queue" && !this.pins(current).length) {
       context.menu = null;
       context.picker = false;
@@ -1242,12 +1257,20 @@ export default class Browser extends View {
         if (compose) {
           const filing = this.prepareFiling(tab, id, compose.draft, notes[0]);
           const filed = filing.pending ? await filing.pending : filing.note;
+          if (context.draft !== compose.draft) {
+            context.feedback = null;
+            return;
+          }
           if (filing.current && !filing.current()) throw new Error("The preview changed before the note could be sent. The draft was kept.");
           notes = [filed];
         }
         const wait = typeof cx?.timer?.after === "function"
           ? (ms) => new Promise((resolve) => cx.timer.after(ms, () => resolve()))
           : undefined;
+        if (compose) {
+          compose.draft.submitting = true;
+          cx.notify();
+        }
         const deliveryOptions = {
           ...(wait ? { wait } : {}),
           ...(tab.session ? { session: tab.session } : {}),
@@ -1282,6 +1305,7 @@ export default class Browser extends View {
       } catch (error) {
         context.feedback = { error: true, text: `Couldn't send to ${name}. ${prettyError(error)}` };
       } finally {
+        if (compose) compose.draft.submitting = false;
         for (const pin of queued) this.pendingPins.delete(pin);
         context.sending = false;
         if (tab.closed) {
@@ -1342,13 +1366,16 @@ export default class Browser extends View {
         if (context.menu === "browser") this.browserMenuFocus.focus();
       }
       else if (context.menu === "browser") this.dismissChromeMenu(cx);
-      else if (context.menu) { context.menu = null; context.reviewing = false; }
-      else if (this.diagnostic && this.page.inspecting) this.diagnostic = null;
+      else if (context.menu) {
+        cx.stop_propagation?.();
+        return this.annotationMenu(context.menu, cx);
+      }
       else if (this.addressFocused && !this.page.inspecting) { this.displayAddress(this.tab.displayedAddress); this.focusPreview(); }
       else if (this.draft) {
         cx.stop_propagation?.();
         return this.cancelNote(cx);
-      } else if (this.region || this.capture) this.cancelRegion();
+      } else if (this.diagnostic && this.page.inspecting) this.diagnostic = null;
+      else if (this.region || this.capture) this.cancelRegion();
       else if (context.reviewing) context.reviewing = false;
       else if (this.page.inspecting) this.command("inspect", cx, { enabled: false });
       else if (this.diagnostic) this.diagnostic = null;
@@ -1797,6 +1824,7 @@ export default class Browser extends View {
     context.menu = context.menu === mode ? null : mode;
     context.picker = false;
     context.reviewing = false;
+    if (!context.menu) this.focusDraft();
     cx.notify();
   }
 
@@ -1807,7 +1835,7 @@ export default class Browser extends View {
     // Only this tab's notes: a gone tab's notes have moved to the tab that took its place, and a
     // closed agent's are in Saved notes.
     const pending = this.batch(id, tab).filter(pin => this.pinBelongs(pin, tab));
-    if (!pending.length && !design) return null;
+    if (!pending.length && !design && !context.draft) return null;
     const target = this.recipient(this.recipients(id), id, tab);
     const eligible = pending.filter(pin => this.pinMatches(pin, tab, target));
     const count = eligible.length || pending.length;
@@ -1831,12 +1859,12 @@ export default class Browser extends View {
           button => activateButton(button.cursor_pointer().hover(style => style.opacity(0.88)),
             cx => { if (context.menu !== "queue") this.annotationMenu("queue", cx); }, k)))
       .child(div().w(1).h(14).flex_none().bg(count ? fg : k.hover_strong).when(count > 0, el => el.opacity(0.22)))
-      .child(h_flex().id("browser-annotation-queue").role("button").accessibility_label("Show pending annotations")
+      .child(activateButton(h_flex().id("browser-annotation-queue").role("button").accessibility_label("Show pending annotations")
         .tooltip("Show pending annotations").size(28).flex_none().items_center().justify_center()
+        .text_color(count ? fg : k.foreground)
         .when(context.menu === "queue", el => el.bg(pressed))
-        .when(count > 0, el => activateButton(el.cursor_pointer().hover(style => style.bg(pressed)),
-          cx => this.annotationMenu("queue", cx), k))
-        .child(svg(ICONS + "chevron-down.svg").size(12)));
+        .cursor_pointer().hover(style => style.bg(pressed))
+        .child(svg(ICONS + "chevron-down.svg").size(12)), cx => this.annotationMenu("queue", cx), k));
   }
 
   // The design bar: leave, the hint with its keys in bold, Send, then device view, console and more.
@@ -1866,7 +1894,6 @@ export default class Browser extends View {
   }
 
   exitDesign(cx) {
-    if (this.sending) return;
     if (this.draft) this.cancelNote(cx);
     const context = this.noteContext();
     context.menu = null;
@@ -1907,6 +1934,7 @@ export default class Browser extends View {
       .font_family(MONO).text_size(11).child(div().min_w(0).truncate().child(text));
     const editor = v_flex().relative().flex_1().min_w(0).h(layout.field).key_context(NOTE_CONTEXT)
       .on_action(SEND_NOTE, (_e, cx) => { cx.stop_propagation(); apply(cx); })
+      .on_action(CANCEL_NOTE, (_e, cx) => this.key({ key: "escape" }, cx))
       .child(Textarea.new(draft.input).accessibility_label("Describe the change").w_full().h(layout.field).px(2)
         .bg(k.popover).text_color(k.foreground).text_size(13).line_height(`${NOTE_LINE}px`)
         .token(({ token, selected, line_height }) => h_flex().w(chipWidth(token.label) + 4).h(line_height).pr(4).items_center()
@@ -1915,6 +1943,8 @@ export default class Browser extends View {
       .when(Boolean(layout.placeholderLeft), el => el.child(div().absolute().left(layout.placeholderLeft).right(0).top(0)
         .truncate().text_size(13).line_height(`${NOTE_LINE}px`).text_color(k.muted).child("Describe the change")));
     const actionId = this.batchEdits ? "browser-note-add" : "browser-send-note";
+    const cancel = iconControl(k, "browser-note-cancel", cancelLabel(draft), hero("x-mark"),
+      cx => this.cancelNote(cx, draft), { size: 24 });
     const actionGlyph = busy ? spinner(k, expanded ? 12 : 14, ready ? k.solid_foreground : k.text_secondary)
       : icon(this.batchEdits ? hero(draft.editing ? "document-check" : "plus") : kx("arrowup"));
 
@@ -1923,7 +1953,8 @@ export default class Browser extends View {
         .when(draft.pin.kind === "region", row => row.child(chip("Region").flex_none().self_start()
           .mt((NOTE_BUTTON - 18) / 2)))
         .child(editor)
-        .child(h_flex().h(NOTE_BUTTON).flex_none().gap(8).items_center()
+        .child(h_flex().h(NOTE_BUTTON).flex_none().gap(4).items_center()
+          .child(cancel)
           .child(this.batchToggle(k, draft))
           .child(h_flex().id(actionId).role("button").accessibility_label(label).tooltip(label)
             .size(NOTE_BUTTON).flex_none().items_center().justify_center().rounded_full()
@@ -1945,6 +1976,7 @@ export default class Browser extends View {
       .child(h_flex().id("browser-note-footer").w_full().h(NOTE_FOOTER - 1).flex_none().px(10).pb(2).gap(8).items_center()
         .child(this.batchToggle(k, draft))
         .child(div().flex_1().min_w(0))
+        .child(cancel)
         .child(div().flex_none().font_family(MONO).text_size(10.5).text_color(k.text_faint).child("⇧↵"))
         .child(h_flex().id(actionId).role("button").accessibility_label(label).tooltip(label)
           .h(26).pl(9).pr(11).gap(5).flex_none().items_center().justify_center().rounded(13).text_size(12)
@@ -1976,7 +2008,7 @@ export default class Browser extends View {
       || content.tokens.length >= 2
       || Boolean(status || notice)
       || inlineMeasure.rows > 1
-      || inlineMeasure.singleLineWidth > inlineWidth - 18;
+      || inlineMeasure.singleLineWidth > inlineWidth - 12;
     const placeholderLeft = hasText || content.tokens.length !== 1 ? 0
       : chipWidth(content.tokens[0].token.label) + 9;
     if (!expanded) {
@@ -2075,9 +2107,8 @@ export default class Browser extends View {
   }
 
   // The menus over the page: Browser options (the page tools with no button of their own), the
-  // queue (Send ▾) and annotation settings, which names the recipient. The comment itself has only
-  // Batch and its send or + button: Esc discards it, and Batch queues it. A menu needs a definite height to scroll, so each part brings its
-  // height along.
+  // queue (Send ▾) and annotation settings, which names the recipient. A menu needs a definite
+  // height to scroll, so each part brings its height along.
   inspectorMenu(k, context) {
     const tab = this.tab, id = this.currentSpace(), draft = this.draft, pending = this.pins(id, tab);
     const mode = context.menu;
@@ -2085,7 +2116,11 @@ export default class Browser extends View {
     const target = all ? this.recipient(all, id, tab) : null;
     const parts = [];
     const row = (rowId, label, action, opts) => parts.push([menuRow(k, rowId, label, action, opts), MENU_ROW]);
-    if (mode === "queue") parts.push(this.notes(k));
+    if (mode === "queue") {
+      if (draft) row("browser-cancel-draft", cancelLabel(draft), cx => this.cancelNote(cx, draft), { path: hero("x-mark") });
+      else if (!pending.length) parts.push([div().h(MENU_ROW).px(9).flex_none().text_color(k.muted).child("No queued notes"), MENU_ROW]);
+      parts.push(this.notes(k));
+    }
     // Design mode has its own button in the address row.
     if (mode === "browser") {
       if (pending.some(pin => !this.pinBelongs(pin, tab))) {
@@ -2100,7 +2135,7 @@ export default class Browser extends View {
       row("browser-restart", "Restart preview", cx => { this.dismissChromeMenu(cx); this.command("restart", cx); }, { disabled: !this.started });
     }
     if (mode === "settings") {
-      row("browser-annotation-open-queue", "Show pending annotations", cx => this.annotationMenu("queue", cx), { disabled: !pending.length });
+      row("browser-annotation-open-queue", "Show pending annotations", cx => this.annotationMenu("queue", cx));
       row("browser-region", this.region ? "Cancel region" : "Capture region", cx => {
         this.annotationMenu("settings", cx); this.toggleRegion(cx);
       }, { disabled: Boolean(draft || this.capture || this.sending) });
@@ -2205,7 +2240,7 @@ export default class Browser extends View {
             .child(iconControl(k, "browser-edit-" + pin.id, "Edit note " + (i + 1), hero("pencil-square"),
               (cx) => { if (current()) this.editPin(pin.id, cx); }, { size: 24, disabled: Boolean(draft || sending) }))
             .child(iconControl(k, "browser-remove-" + pin.id, "Remove note " + (i + 1), hero("x-mark"),
-              (cx) => { if (current()) this.removePin(pin.id, cx); }, { size: 24, disabled: sending || draft?.pin.id === pin.id })))))
+              (cx) => { if (current()) this.removePin(pin.id, cx); }, { size: 24 })))))
         // All notes and Review draft share a line; Assign and Send take the menu's width.
         .when(!draft, (el) => el.child(v_flex().pt(4).px(4).gap(4)
           .child(h_flex().gap(4).items_center().justify_end()
@@ -2405,10 +2440,6 @@ export default class Browser extends View {
     this._frame = { id, tab: this.tab, recipients: null, pins: null };
     try {
       const k = this.themeLook(), context = this.noteContext(this.tab, id), design = this.page.inspecting;
-      if (context.menu === "queue" && !this.pins(id, this.tab).length && !context.picker && !context.sending) {
-        context.menu = null;
-        context.reviewing = false;
-      }
       const draft = context.draft ?? null, error = this.page.error;
       const responsive = this.tab.devicePreview, dock = this.devtoolsSurface;
       const showDock = this.tab.devtoolsWanted;
@@ -2458,7 +2489,7 @@ export default class Browser extends View {
           .child(pageOverlay(div().id("browser-annotation-menu-backdrop").absolute().inset(0))
             .on_click((_event, cx) => {
               if (context.menu === "browser") this.dismissChromeMenu(cx);
-              else { context.menu = null; context.picker = false; context.reviewing = false; cx.notify(); }
+              else this.annotationMenu(context.menu, cx);
             }))
           .child(this.inspectorMenu(k, context)))
         .when(Boolean(this.deviceMenu), el => el

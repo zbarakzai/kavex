@@ -7,7 +7,8 @@ const element = () => new Proxy({}, { get: (_t, _k, self) => () => self });
 mock.module("gpui-kit", () => ({ div: element, image: element, svg: element }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element }));
 mock.module("herdr", () => ({ layout: () => null, run: () => {}, shared: () => null }));
-const { look, groupHue, popoverOn } = await import("../defaults/mods/spaces/look.js");
+const { look, GROUP_COLORS, groupHue, popoverOn } = await import("../defaults/mods/spaces/look.js");
+const { HUES } = await import("../defaults/mods/tabs/groups.js");
 const { TURN } = await import("../defaults/mods/agents/loader.js");
 const { fileIconPath, folderIconPath } = await import("../defaults/mods/files/filetypes.js");
 
@@ -26,7 +27,7 @@ test("every mod's look.js is the same file", () => {
 });
 
 test("mods that share a file keep the same copy", () => {
-  for (const [file, mods] of [["groups.js", ["tabs", "tabs-column", "tab-menu"]], ["filetypes.js", ["files", "changes"]], ["tooltip.js", ["agents", "spaces", "workspace-chrome"]], ["symbols-theme.js", ["files", "changes"]], ["panel.js", ["files", "changes"]], ["checks.js", ["usage", "workspace-chrome"]], ["codex-probe.js", ["usage", "workspace-chrome"]], ["provider-cli.js", ["usage", "workspace-chrome"]], ["provider-network.js", ["usage", "workspace-chrome"]], ["provider-plans.js", ["usage", "workspace-chrome"]], ["provider-readers.js", ["usage", "workspace-chrome"]], ["provider-host.js", ["usage", "workspace-chrome"]], ["provider-owner.js", ["usage", "workspace-chrome"]], ["provider-opencode.js", ["usage", "workspace-chrome"]], ["copilot-probe.js", ["usage", "workspace-chrome"]]] as const) {
+  for (const [file, mods] of [["worker.js", ["agents", "tab-menu", "prompt"]], ["groups.js", ["tabs", "tabs-column", "tab-menu"]], ["filetypes.js", ["files", "changes"]], ["tooltip.js", ["agents", "spaces", "workspace-chrome"]], ["symbols-theme.js", ["files", "changes"]], ["panel.js", ["files", "changes"]], ["checks.js", ["usage", "workspace-chrome"]], ["codex-probe.js", ["usage", "workspace-chrome"]], ["provider-cli.js", ["usage", "workspace-chrome"]], ["provider-network.js", ["usage", "workspace-chrome"]], ["provider-plans.js", ["usage", "workspace-chrome"]], ["provider-readers.js", ["usage", "workspace-chrome"]], ["provider-host.js", ["usage", "workspace-chrome"]], ["provider-owner.js", ["usage", "workspace-chrome"]], ["provider-opencode.js", ["usage", "workspace-chrome"]], ["copilot-probe.js", ["usage", "workspace-chrome"]]] as const) {
     expect(new Set(mods.map((mod) => readFileSync(join(root, "mods", mod, file), "utf8"))).size, file).toBe(1);
   }
 });
@@ -98,7 +99,16 @@ test("no framed overlay paints its own background over the rounded frame", () =>
   for (const screen of screens) expect(readFileSync(join(root, screen, "main.js"), "utf8"), screen).not.toContain(".bg(t.popover)");
 });
 
-test("a group saved under an old color keeps the nearest of the three, never the accent or amber", () => {
+test("every keyboard color has a distinct swatch and tint in both themes", () => {
+  for (const name of ["kavex", "kavex-light"]) {
+    const k = look(JSON.parse(readFileSync(join(root, "themes", name + ".json"), "utf8")).colors);
+    const hues = HUES.map(color => groupHue(k, color));
+    expect(new Set(hues)).toEqual(new Set(GROUP_COLORS.map(key => k.groups[key])));
+    for (const part of ["text", "tint", "row"]) expect(new Set(hues.map(hue => hue[part])).size).toBe(8);
+  }
+});
+
+test("groups saved under legacy color names keep their original mappings", () => {
   const k = look(kavex.colors);
   expect(groupHue(k, "violet").text).toBe("#F48FB1");
   expect(groupHue(k, "rose").text).toBe("#F48FB1");

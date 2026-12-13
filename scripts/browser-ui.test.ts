@@ -290,10 +290,11 @@ function open() { const view = new Browser(); view.init({}, cx); return view; }
 function submitAddress(view: any) {
   withCallContext(cx => view.addressInput.listeners.get("submit")({}, cx));
 }
-function noteKey(view: any, key: "enter" | "shift-enter") {
+function noteKey(view: any, key: "enter" | "shift-enter" | "escape") {
   render(view);
   const binding = keyBindings.find((row) => row.keystroke === key && row.context === noteKeyContext + " > Input");
   const handler = binding && actionHandlers.get(binding.action);
+  if (key === "escape") expect(handler).toBeDefined();
   if (handler) withCallContext((cx) => handler({}, cx));
   else {
     // The native Textarea's unbound Enter variants insert a line before emitting submit.
@@ -1068,7 +1069,7 @@ test("design mode replaces browsing chrome with a compact one-line editor", () =
   expect(renderedIds.has("browser-tabs")).toBe(true);
   expect(renderedIds.has("browser-design-frame")).toBe(true);
   expect(renderedText.has("main > section > p")).toBe(false);
-  expect(renderedIds.has("browser-note-cancel")).toBe(false);
+  expect(clickHandlers.has("browser-note-cancel")).toBe(true);
   expect(renderedIds.has("browser-note-copy")).toBe(false);
   expect(renderedIds.has("browser-anchored-editor")).toBe(true);
   expect(parseFloat(String(renderedSizing.get("browser-anchored-editor")?.h)) / 100 * 400).toBeLessThan(54);
@@ -2146,14 +2147,18 @@ test("a tab's notes show only in that tab; a closed or restarted tab's notes mov
   await tasks.at(-1);
   expect(view.pins()).toEqual([expect.objectContaining({ note: "Use less padding.", number: 1 })]);
 
-  // Another tab on the same page shows none of them: no pin, no queue, no count.
+  // The dropdown stays accessible but doesn't expose the other tab's notes.
   const b = view.addTab(cx);
   view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
   expect(view.tab).toBe(b);
   expect(view.pins()).toEqual([]);
   expect(view.paintedPins(b, view.currentSpace())).toEqual([]);
   render(view);
-  expect(clickHandlers.has("browser-annotation-queue")).toBe(false);
+  expect(clickHandlers.has("browser-send")).toBe(false);
+  click(view, "browser-annotation-queue");
+  expect(render(view).has("No queued notes")).toBe(true);
+  expect(renderedIds.has("browser-pin-list")).toBe(false);
+  openMenuClose(view);
 
   // Closing tab A moves its note here, number kept; it waits to be assigned before it can be sent.
   view.closeTab(a, cx);
@@ -2260,6 +2265,86 @@ test("browser tab shows a loading spinner while a page is loading and clears whe
   view.receive({ event: "state", data: { ...state, loading: false, title: "Loaded App" } }, cx, tab);
   render(view);
   expect(renderedIds.has("browser-tab-loading-" + tab.id)).toBe(false);
+});
+
+test("batch annotations can be cancelled after reload or leaving Design, including the pin being edited", async () => {
+  const view = open();
+  liveDraft(view);
+  view.toggleBatch(cx);
+  noteKey(view, "enter");
+  await tasks.at(-1);
+  const [pin] = view.pins();
+  view.receive({ event: "annotation-open", data: { id: pin.id } }, cx);
+  view.noteInput.writeText("Unfinished edit.");
+  view.receive({ event: "state", data: { ...state, inspecting: true, loading: true } }, cx);
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  click(view, "browser-design-mode");
+  await tasks.at(-1);
+  view.noteInput.focused = false;
+  state = { ...state, inspecting: true };
+  click(view, "browser-design-mode");
+  await tasks.at(-1);
+  expect(view.noteInput.focused).toBe(true);
+  click(view, "browser-annotation-queue");
+  view.noteInput.focused = false;
+  view.receive({ event: "escape" }, cx);
+  expect(view.noteInput.focused).toBe(true);
+  expect(view.noteContext().menu).toBeNull();
+  click(view, "browser-annotation-queue");
+  click(view, "browser-cancel-draft");
+  expect(view.draft).toBeNull();
+  expect(view.pins()).toEqual([pin]);
+  expect(pin.note).toBe("Use less padding.");
+  expect(annotations.at(-1)?.selected).toEqual([]);
+
+  view.receive({ event: "annotation-open", data: { id: pin.id } }, cx);
+  click(view, "browser-annotation-queue");
+  click(view, "browser-remove-" + pin.id);
+  expect(view.draft).toBeNull();
+  expect(view.pins()).toEqual([]);
+  expect(annotations.at(-1)).toMatchObject({ pins: [], selected: [] });
+  expect(view.noteContext().menu).toBeNull();
+
+  // Even a lone draft can be dismissed while Design is off.
+  draftNote(view);
+  view.receive({ event: "state", data: { ...state, inspecting: false } }, cx);
+  click(view, "browser-annotation-queue");
+  click(view, "browser-cancel-draft");
+  view.receive({ event: "state", data: state }, cx);
+  expect(view.draft).toBeNull();
+  expect(sends).toEqual([]);
+});
+
+test("page Escape cancels an in-progress batch save and a late capture cannot revive it", async () => {
+  const view = open();
+  liveDraft(view);
+  view.toggleBatch(cx);
+  noteKey(view, "enter");
+  const filing = tasks.at(-1);
+  view.receive({ event: "escape" }, cx);
+  expect(view.draft).toBeNull();
+  expect(view.sending).toBe(false);
+  draftNote(view, "New draft.");
+  await filing;
+  expect(view.pins()).toEqual([]);
+  expect(view.draftPin().note).toBe("New draft.");
+  noteKey(view, "escape");
+  expect(view.draft).toBeNull();
+  expect(view.page.inspecting).toBe(true);
+  draftNote(view, "A longer\ncomment.");
+  click(view, "browser-note-cancel");
+  expect(view.draft).toBeNull();
+
+  // A direct send can still be cancelled until the capture is handed to delivery.
+  view.toggleBatch(cx);
+  draftNote(view);
+  noteKey(view, "enter");
+  const capture = tasks.at(-1);
+  click(view, "browser-annotation-queue");
+  click(view, "browser-cancel-draft");
+  await capture;
+  expect(view.draft).toBeNull();
+  expect(sends).toEqual([]);
 });
 
 test("removing the last queued annotation closes the Send dropdown and backdrop dismisses open menus", () => {

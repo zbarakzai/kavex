@@ -1,7 +1,52 @@
-import { HC_PLACES, isObject, quoted, settingsIn } from "./machine.js";
+import { BLOCK, HC_PLACES, NO_FILE, isObject, quoted, settingsIn } from "./machine.js";
 import { PRICES, priced } from "./prices.js";
 
 const SESSION_FILE = /^(.+[\\/]sessions)[\\/]\d{4}[\\/]\d{2}[\\/]\d{2}[\\/]rollout-[^\\/]*?([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\.jsonl$/;
+
+// Codex appends names and renames to the index beside its sessions folder.
+// Filter on the agent's machine, once per index per pass, even with several
+// terminals in the same project. A different set of threads needs a fresh read.
+export async function codexTitles(machine, labels, previous) {
+  const groups = new Map(), titles = new Map();
+  for (const label of labels) {
+    const match = typeof label === "string" && label.match(SESSION_FILE);
+    if (!match) continue;
+    const [, folder, id] = match;
+    const file = folder.replace(/sessions$/, "session_index.jsonl");
+    if (!groups.has(file)) groups.set(file, new Map());
+    groups.get(file).set(id, label);
+  }
+  for (const [file, threads] of groups) {
+    const filter = [...threads.keys()].sort().join("\n");
+    const saved = previous?.get(file);
+    const known = saved?.filter === filter ? saved.size : "";
+    const names = new Map();
+    try {
+      for (let block = 0; ; block += machine.window) {
+        const { code, stdout } = await machine.lines(file, block, machine.window, filter, known);
+        if (code === NO_FILE) break;
+        const [length, ...lines] = stdout.split("\n");
+        const size = Number(length);
+        if (!length || !Number.isSafeInteger(size)) throw new Error("Missing index size");
+        if (size === known) { titles.set(file, saved); break; }
+        for (const line of lines) {
+          if (!line) continue;
+          try {
+            const { id, thread_name } = JSON.parse(line);
+            if (threads.has(id) && typeof thread_name === "string") names.set(threads.get(id), thread_name);
+          } catch {} // a partial last line will be retried when the index grows
+        }
+        if (size <= (block + machine.window) * BLOCK) {
+          titles.set(file, { filter, size, names });
+          break;
+        }
+      }
+    } catch {
+      if (saved?.filter === filter) titles.set(file, saved);
+    }
+  }
+  return titles;
+}
 
 // Codex keeps this much out of both sides of the sum in its "% context left". The percent here is
 // 100 minus that figure, so it reads a few points under used over total.

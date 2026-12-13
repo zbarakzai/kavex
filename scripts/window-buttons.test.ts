@@ -31,14 +31,14 @@ const shipped = readFileSync(new URL("../defaults/layouts/main.json", import.met
 const colors = JSON.parse(readFileSync(new URL("../defaults/themes/kavex.json", import.meta.url), "utf8")).colors;
 const WINDOWS = { platform: "windows", titlebar: "none", buttons: true, maximized: false, fullscreen: false, active: true };
 
-let state: { window: any; layout: any; shared: Record<string, any>; ran: [string, unknown][]; focus: string; agent?: string };
+let state: { window: any; layout: any; shared: Record<string, any>; ran: [string, unknown][]; focus: string; agent?: string; pane?: any; tab?: any };
 const icon = (path: string) => { const s = make(); s.el.calls.push(["path", [path]]); return s; };
 mock.module("gpui-kit", () => ({ View: class {}, div: make, image: make, svg: icon }));
 mock.module("gpui-base", () => ({ h_flex: make, v_flex: make, HoverCard: { new: (id: string) => make().id(id) } }));
 mock.module("herdr", () => ({
-  spaces: () => [{ id: "s", active: true, machine: null, tabs: [{ id: "a", name: "a", active: true, status: null }] }],
+  spaces: () => [{ id: "s", active: true, machine: null, tabs: [{ id: "a", name: "a", active: true, status: null, ...state.tab }] }],
   knownAgents: async () => [],
-  panes: () => [{ tab: "a", pane: "p", terminal: "t", focused: true, program: { name: "a" } }],
+  panes: () => [{ tab: "a", pane: "p", terminal: "t", focused: true, program: { name: "a" }, ...state.pane }],
   terminals: () => [],
   focused: () => ({ terminal: state.focus, agent: state.agent }),
   machines: () => [{ name: null, layout: "ready" }],
@@ -83,6 +83,31 @@ beforeEach(() => {
   } });
   state = { window: WINDOWS, layout: null, shared: {}, ran: [], focus: "t" };
   show({});
+});
+
+test("the terminal bar, column and current tab show the same full title through rename and reset", () => {
+  const title = "Restore the browser annotation dropdown after a refresh without losing the current draft";
+  state.pane = { status: "idle", title };
+  const expectName = (expected: string) => {
+    for (const [mod, id] of [[Tabs, "tab-a"], [TabsColumn, "column-a"], [Tabs, "tab-current"]] as const) {
+      show({ column: id === "tab-current" });
+      state.shared["tabs.placement"] = id === "tab-current" ? "right" : "top";
+      const label = all(byId(draw(mod), id)!).find(el => el.kids.includes(expected))!;
+      expect(has(label, "truncate")).toBe(true);
+      expect(arg(label, "tooltip")).toBe(expected);
+    }
+  };
+  expectName(title);
+  state.tab = { name: "My task", named: true };
+  state.pane.title = "New title";
+  expectName("My task");
+  state.tab = { name: "1", named: false };
+  expectName("New title");
+  state.pane.title = "Working…";
+  expectName("Untitled conversation");
+  state.pane.status = null;
+  expectName("1");
+  expect(state.ran.some(([cmd]) => cmd === "tab.rename")).toBe(false);
 });
 
 test("legacy open Browser is adopted only once across remounts", () => {

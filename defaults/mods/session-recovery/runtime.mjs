@@ -1,21 +1,21 @@
-import { spawn } from 'node:child_process';
-import { createHash, randomBytes } from 'node:crypto';
+import { execFileSync, spawn } from 'node:child_process';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { accessSync, closeSync, constants, lstatSync, mkdirSync, openSync, readSync, realpathSync, statSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, normalize, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { buildResumeCommand, recoveryCapability } from './adapters.js';
+import { buildResumeCommand, recoveryCapability, resumeAgentForProgram } from './adapters.js';
 import { isEntryPoint } from './entry.mjs';
 import { holdOwnerLifetime, ownerLifetimeEnded } from './owner-lifetime.mjs';
-import { clickAgents, copyPhases, envValue, hostPath as sharedHostPath, maxManualPacketLength, uuid } from './shared.js';
+import { copyPhases, envValue, hostPath as sharedHostPath, maxManualPacketLength, uuid } from './shared.js';
 
 const runtimePath = fileURLToPath(import.meta.url);
 const windows = process.platform === 'win32';
 const version = 1;
 const schemaVersion = 4;
-const invocationMetadata = ['pi_file_key', 'launcher', 'owner_lifetime'];
+const invocationMetadata = ['pi_file_key', 'launcher', 'owner_lifetime', 'location', 'selection'];
 const pollMs = 200;
 const recentLaunchMs = 60_000;
 const captureDeadlineMs = 30_000;
@@ -24,6 +24,7 @@ const maxReportBytes = 16_384;
 const maxProbeReasonLength = 400;
 const modes = new Set(['ask', 'auto', 'workspace-only']);
 const ownerPhases = new Set(['unknown', 'active', 'ending', 'pending', 'approved', 'starting', 'awaiting-capture', 'unconfirmed']);
+const hookAgents = new Set(['claude', 'codex', 'antigravity', 'opencode', 'opencode2']);
 const clickTicketMs = 20_000;
 const control = /[\x00-\x1f\x7f-\x9f]/u;
 const opaque = /^[a-f0-9]{32}$/u;
@@ -51,6 +52,41 @@ function validOwner(owner) {
   return [owner?.coreId, owner?.terminalId, owner?.enrollmentId].every(value => typeof value === 'string' && ownerPart.test(value));
 }
 
+// The core keeps these labels with the terminal across a restart. Launch
+// environment overrides, in contrast, belong to the original process only.
+function hc(env, ...args) {
+  try {
+    const executable = windows ? windowsProgram('hc.exe', dirname(runtimePath), env) : 'hc';
+    if (!executable) return null;
+    const childEnv = overlayEnv(env, {}, ['OSC7577_TOKEN', 'KAVEX_RECOVERY_REPORT_TOKEN']);
+    return JSON.parse(execFileSync(executable, [...args, '--json'], {
+      cwd: dirname(runtimePath), env: childEnv, stdio: ['ignore', 'pipe', 'ignore'], encoding: 'utf8', timeout: 2000,
+      killSignal: 'SIGKILL', windowsHide: true, maxBuffer: 1024 * 1024,
+    }));
+  } catch { return null; }
+}
+
+function keptTerminal(env) {
+  const id = env.HC_TERMINAL_ID;
+  if (!id || !ownerPart.test(id)) return null;
+  const terminal = hc(env, 'get', id);
+  return terminal?.address === id && terminal.keep && terminal.state === 'live' ? terminal : null;
+}
+
+function terminalLocation(env, owner, enroll = false) {
+  const terminal = keptTerminal(env);
+  const labels = terminal?.labels;
+  const space = labels?.['kavex.space'];
+  const tab = labels?.['kavex.tab'];
+  if (!space || !tab || !ownerPart.test(space) || !ownerPart.test(tab)) return null;
+  if (enroll && !labels['kavex.recovery-enrollment']) {
+    // A ticket starts through the ordinary pane/tab commands.
+    if (!hc(env, 'label', owner.terminalId, 'kavex.recovery-enrollment=' + owner.enrollmentId)) return null;
+  } else if (labels['kavex.recovery-enrollment'] !== owner.enrollmentId) return null;
+  const where = typeof labels.where === 'string' ? labels.where.slice(0, 1024) : undefined;
+  return { space, tab, where };
+}
+
 function sameOwner(row, owner) {
   return row.core_id === owner.coreId && row.terminal_id === owner.terminalId && row.enrollment_id === owner.enrollmentId;
 }
@@ -65,11 +101,19 @@ function unresolvedOwner(row) {
 }
 
 function clickMayHaveSpawned(row) {
-  return row.native === 0 && row.source_record_id === null && row.launched_ms !== null;
+  return row.source_record_id === null && row.launched_ms !== null;
+}
+
+function mayReopen(row) {
+  return row.phase === 'ended' || copyPhases.has(row.phase) ||
+    (row.launched_ms === null && ['pending', 'approved', 'starting', 'abandoned'].includes(row.phase));
 }
 
 function clickKey(record) {
-  return sha256(JSON.stringify([record.agent, record.locator.value.toLowerCase()]));
+  const { agent, locator } = record;
+  const key = locator.kind === 'file' ? physicalFileKey(locator.value) ?? pathKey(locator.value)
+    : uuid.test(locator.value) ? locator.value.toLowerCase() : locator.value;
+  return sha256(JSON.stringify([agent === 'opencode2' ? 'opencode' : agent, key]));
 }
 
 function defaultDbPath(env) {
@@ -443,7 +487,7 @@ class RecoveryStore {
       .get(owner.coreId, owner.terminalId);
   }
 
-  addInvocation(owner, agent, pid, native, phase, { token = null, source = null, launcher = source?.launcher ?? null, policyRevision = null, detail = null } = {}) {
+  addInvocation(owner, agent, pid, native, phase, { token = null, source = null, launcher = source?.launcher ?? null, location = source?.location ?? null, policyRevision = null, detail = null } = {}) {
     const id = randomId();
     let lifetime = null;
     if (this.trackLifetime && pid === process.pid && ownerPhases.has(phase)) {
@@ -452,11 +496,11 @@ class RecoveryStore {
     }
     this.db.prepare(`INSERT INTO invocations (
       id, version, core_id, terminal_id, enrollment_id, agent, pid, owner_lifetime, native, current,
-      phase, detail, source_record_id, exact_key, session_key, pi_file_key, launcher, token_hash, policy_revision, updated_ms
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      phase, detail, source_record_id, exact_key, session_key, pi_file_key, launcher, location, token_hash, policy_revision, updated_ms
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
       .run(id, version, owner.coreId, owner.terminalId, owner.enrollmentId, agent, pid, lifetime, Number(native),
         phase, detail, source?.record_id ?? null, source?.exact_key ?? null, source?.session_key ?? null,
-        source?.pi_file_key ?? null, launcher, token ? sha256(token) : null, policyRevision, this.now());
+        source?.pi_file_key ?? null, launcher, location, token ? sha256(token) : null, policyRevision, this.now());
     return id;
   }
 
@@ -469,7 +513,7 @@ class RecoveryStore {
       updated_ms = ? WHERE id = ?`).run(this.now(), id);
   }
 
-  start(owner, agent, pid, native, launcher = null) {
+  start(owner, agent, pid, native, launcher = null, location = null, selection = null) {
     if (!validOwner(owner)) return refusal('invalid-owner');
     if (!recoveryCapability(agent).exactCommand) return refusal('unsupported-agent');
     return this.write(() => {
@@ -477,9 +521,35 @@ class RecoveryStore {
       if (current && this.ownerLive(current)) return refusal('owner-live');
       if (current) this.supersede(current.id);
       const token = newToken();
-      const id = this.addInvocation(owner, agent, pid, native, 'unknown', { token, launcher });
+      const id = this.addInvocation(owner, agent, pid, native, 'unknown', { token, launcher, location: location && JSON.stringify(location) });
+      if (selection) {
+        this.db.prepare('UPDATE invocations SET selection = ?, token_hash = NULL WHERE id = ?')
+          .run(JSON.stringify(selection), id);
+        if (selection.locator) this.saveSelection(this.invocation(id), selection.locator.value);
+      }
       return { ok: true, id, token };
     });
+  }
+
+  select(core, enrollment, revision, value) {
+    return this.write(() => {
+      const row = this.db.prepare('SELECT * FROM invocations WHERE core_id = ? AND enrollment_id = ? AND current = 1')
+        .get(core, enrollment);
+      if (!row?.selection || row.record_id || row.revision !== revision) return refusal('stale-record');
+      return this.saveSelection(row, value);
+    });
+  }
+
+  saveSelection(row, value) {
+    const context = JSON.parse(row.selection);
+    const format = recoveryCapability(row.agent).exactCommand;
+    const kind = format === 'id-or-file' ? (hostPath(value) ? 'file' : 'id') : format;
+    const event = { ...context, sequence: 1, locator: { kind, value }, automatic: false };
+    const saved = this.recordExact(row, event, context.profileEnv);
+    if (saved.ok && row.phase !== 'unknown') {
+      this.transition(row.id, row.phase === 'unconfirmed' ? 'lost' : row.phase, row.detail);
+    }
+    return saved;
   }
 
   ownerLive(row) {
@@ -533,9 +603,12 @@ class RecoveryStore {
   }
 
   recordExact(row, event, env) {
-    const { locator, cwd, profileEnv, launchContext, automatic = false } = event;
+    const { locator, cwd, profileEnv, launchContext } = event;
     const clicked = clickMayHaveSpawned(row);
-    if (clicked && automatic) return refusal('invalid-event');
+    if (clicked && event.automatic && row.agent !== 'pi') return refusal('invalid-event');
+    // Only a managed, pinned launch with a matching kept terminal may
+    // promote a hook's exact UUID to an in-place recovery command.
+    const automatic = event.automatic === true || Boolean(row.native && row.launcher && row.location && hookAgents.has(row.agent));
     const record = { agent: row.agent, locator, cwd, profileEnv, launchContext };
     const command = this.validation(record);
     if (!command.ok) return command;
@@ -567,7 +640,7 @@ class RecoveryStore {
       }
     }
     // Changing eligibility also fences a replay already held for this session.
-    if (!current || (clicked && !row.capture_seen) || current.automatic !== Number(automatic)) {
+    if (!current || (!row.capture_seen && (clicked || row.source_record_id)) || current.automatic !== Number(automatic)) {
       recordId = randomId();
       generation++;
       this.db.prepare('INSERT INTO recipes VALUES (?, ?, ?, ?, ?, ?)').run(recordId, version, row.id, generation, Number(automatic), payload);
@@ -590,6 +663,12 @@ class RecoveryStore {
     try { record = JSON.parse(recipe.payload); } catch { return refusal('invalid-record'); }
     const command = this.validation(record);
     if (!command.ok) return command;
+    // A Copilot workspace is allocated before sign-in. An ID without
+    // an event log is rejected by --resume and cannot be copied either.
+    if (row.agent === 'copilot' && row.selection) {
+      const log = JSON.parse(row.selection).eventLog;
+      if (log && !fileExists(log)) return refusal('session-not-saved');
+    }
     const canonical = canonicalRecipe(record);
     if (canonical === null) return refusal('identity-unavailable');
     const key = exactKey(canonical, pathKey);
@@ -634,6 +713,15 @@ class RecoveryStore {
       this.db.prepare(`UPDATE invocations SET spawned_ms = ?, revision = revision + 1, updated_ms = ?
         WHERE id = ? AND current = 1 AND launched_ms IS NOT NULL AND spawned_ms IS NULL
           AND phase IN ('awaiting-capture', 'active', 'ending', 'unconfirmed', 'unknown')`).run(now, now, id);
+      // Codex may wait until the next user turn to run SessionStart. A
+      // pinned UUID from a previous capture is already a valid selection.
+      // Retain it across a second loss without fabricating a hook report.
+      const row = this.invocation(id);
+      if (row?.current && row.agent === 'codex' && row.phase === 'awaiting-capture' && row.native &&
+          row.location && row.launcher && row.pinned_key && row.record_id && row.spawned_ms !== null) {
+        this.db.prepare('UPDATE recipes SET automatic = 1 WHERE id = ? AND invocation_id = ?').run(row.record_id, id);
+        this.transition(id, 'active');
+      }
     });
   }
 
@@ -646,7 +734,7 @@ class RecoveryStore {
       const row = this.invocation(recipe.invocation_id);
       if (!row || !sameOwner(row, owner)) return refusal('wrong-owner');
       if (this.db.prepare('SELECT 1 FROM invocations WHERE source_record_id = ?').get(recordId)) return refusal('already-attempted');
-      if (!row.current || row.phase !== 'active' || row.record_id !== recordId || !row.native || !recipe.automatic) {
+      if (!row.current || !['active', 'lost'].includes(row.phase) || row.record_id !== recordId || !row.native || !recipe.automatic) {
         return refusal('stale-record');
       }
       if (this.ownerLive(row)) return refusal('owner-live');
@@ -664,8 +752,18 @@ class RecoveryStore {
       const phase = detail ? 'blocked' : { 'workspace-only': 'workspace-only', ask: 'pending', auto: 'approved' }[policy.mode];
       this.supersede(row.id);
       const id = this.addInvocation(owner, row.agent, pid, true, phase, { source: row, policyRevision: policy.revision, detail });
+      // A skipped, blocked or Manual attempt still needs a current recipe
+      // for the person's Resume button. Never consume their last usable ID.
+      if (validated.ok && row.location) this.copyRecipe(id, recipe, row);
       return detail ? refusal(detail) : { ok: true, id, revision: 0, phase };
     });
+  }
+
+  copyRecipe(id, recipe, source) {
+    const recordId = randomId();
+    this.db.prepare('INSERT INTO recipes VALUES (?, ?, ?, 0, 0, ?)').run(recordId, version, id, recipe.payload);
+    this.db.prepare('UPDATE invocations SET record_id = ?, exact_key = ?, session_key = ?, pi_file_key = ? WHERE id = ?')
+      .run(recordId, source.exact_key, source.session_key, source.pi_file_key, id);
   }
 
   recentLaunch(row) {
@@ -809,9 +907,16 @@ class RecoveryStore {
   }
 
   finish(id, phase, detail = null) {
-    this.write(() => {
+    return this.write(() => {
       const row = this.invocation(id);
       if (!row?.current) return;
+      // The core parks a kept PTY by sending SIGHUP, then saves its last
+      // signed command. Keep ownership until exit and preserve the recipe.
+      if (row.phase === 'active' && row.location &&
+          (detail === 'supervisor-signal' || detail === 'child-signal') && (row.selection || this.recipe(row.record_id)?.automatic)) {
+        this.transition(id, phase === 'unconfirmed' ? 'active' : 'lost', detail);
+        return true;
+      }
       if (row.phase === 'unconfirmed') {
         if (phase === 'ended' || phase === 'failed') this.finishRow(id, phase, detail);
         return;
@@ -831,12 +936,27 @@ class RecoveryStore {
   }
 
   clickMatches(core, record) {
-    return this.db.prepare(`SELECT inv.* FROM invocations AS inv
+    // UUIDs are case insensitive. A provider's opaque ID need not be.
+    // File aliases may have different paths, including Pi hard links.
+    const { agent, locator } = record;
+    const file = locator.kind === 'file';
+    const fold = uuid.test(locator.value);
+    const family = agent === 'opencode2' ? 'opencode' : agent;
+    const key = clickKey(record);
+    const rows = this.db.prepare(`SELECT inv.*, recipe.payload, ticket.session_key AS ticket_key,
+      json_extract(CASE WHEN json_valid(recipe.payload) THEN recipe.payload END, '$.locator.value') AS selected_id
+      FROM invocations AS inv
       LEFT JOIN click_resumes AS ticket ON ticket.invocation_id = inv.id
-      LEFT JOIN recipes AS recipe ON recipe.id = inv.record_id
-      WHERE inv.core_id = ? AND inv.agent = ? AND (ticket.session_key = ? OR
-        lower(json_extract(CASE WHEN json_valid(recipe.payload) THEN recipe.payload END, '$.locator.value')) = ?)`)
-      .all(core, record.agent, clickKey(record), record.locator.value.toLowerCase());
+      LEFT JOIN recipes AS recipe ON recipe.id = coalesce(inv.record_id, inv.source_record_id)
+      WHERE inv.core_id = ? AND (inv.agent = ? OR (? = 'opencode' AND inv.agent = 'opencode2'))
+        AND (ticket.session_key = ? OR ? OR CASE WHEN ? THEN lower(selected_id) ELSE selected_id END = ?)`)
+      .all(core, family, family, key, Number(file), Number(fold), fold ? locator.value.toLowerCase() : locator.value);
+    if (!file) return rows;
+    const identity = physicalFileKey(locator.value);
+    return rows.filter(row => {
+      if (row.ticket_key === key || (agent === 'pi' && identity && row.pi_file_key === identity)) return true;
+      try { return row.payload && clickKey(JSON.parse(row.payload)) === key; } catch { return false; }
+    });
   }
 
   clickDuplicate(core, record, ignoreTicket = '', ignoreInvocation = '') {
@@ -853,10 +973,9 @@ class RecoveryStore {
     if (!row?.current || row.core_id !== core || row.revision !== expectedRevision || row.record_id !== recordId) {
       return refusal('stale-record');
     }
-    if (!clickAgents.has(row.agent) || recipe.automatic) return refusal('unsupported-agent');
     if (this.ownerLive(row)) return refusal('owner-live');
     if (unresolvedOwner(row)) return refusal('duplicate-session');
-    if (row.phase !== 'ended' && !copyPhases.has(row.phase)) return refusal('stale-record');
+    if (!mayReopen(row)) return refusal('stale-record');
     const valid = this.validatedRecipe(recipe, row, recipe.generation);
     if (!valid.ok) return valid;
     try { if (!statSync(valid.command.cwd).isDirectory()) return refusal('cwd-unavailable'); }
@@ -904,16 +1023,13 @@ class RecoveryStore {
       }
       const token = newToken();
       const id = this.addInvocation(owner, source.record.agent, pid, false, 'starting', { token });
-      const recordId = randomId();
-      this.db.prepare('INSERT INTO recipes VALUES (?, ?, ?, 0, 0, ?)').run(recordId, version, id, source.recipe.payload);
-      this.db.prepare('UPDATE invocations SET record_id = ?, exact_key = ?, session_key = ? WHERE id = ?')
-        .run(recordId, source.row.exact_key, source.row.session_key, id);
+      this.copyRecipe(id, source.recipe, source.row);
       this.db.prepare('UPDATE click_resumes SET invocation_id = ? WHERE ticket_hash = ?').run(id, claim.ticket_hash);
       return { ...source, id, owner, token };
     });
   }
 
-  allowResumeSpawn(ticket, prepared, capture) {
+  allowResumeSpawn(ticket, prepared, capture, placement = null) {
     return this.write(() => {
       const { id } = prepared;
       const claim = this.resumeTicket(ticket);
@@ -930,6 +1046,10 @@ class RecoveryStore {
       if (code) {
         this.finishRow(id, 'failed', code);
         return refusal(code);
+      }
+      if (placement) {
+        this.db.prepare('UPDATE invocations SET location = ?, launcher = ?, native = ? WHERE id = ?')
+          .run(JSON.stringify(placement.location), placement.launcher, Number(placement.native), id);
       }
       this.db.prepare(`UPDATE invocations SET phase = ?, detail = ?, launched_ms = ?, pinned_key = ?,
         token_hash = CASE WHEN ? THEN token_hash ELSE NULL END, revision = revision + 1, updated_ms = ? WHERE id = ?`)
@@ -950,7 +1070,7 @@ class RecoveryStore {
     if (['failed', 'resolved'].includes(row.phase) || (ownerPhases.has(row.phase) && !this.ownerLive(row))) {
       return { ok: true, state: 'failed', detail: row.detail ?? 'owner-gone' };
     }
-    return { ok: true, state: row.spawned_ms !== null || row.phase === 'ended' ? 'opened' : 'starting' };
+    return { ok: true, terminalId: row.terminal_id, state: row.spawned_ms !== null || row.phase === 'ended' ? 'opened' : 'starting' };
   }
 
   status(coreId, terminalId, enrollmentId) {
@@ -976,10 +1096,10 @@ class RecoveryStore {
         unsetEnv: recoveryCapability(manual.record.agent).profileEnvKeys.filter(key => !Object.hasOwn(manual.record.profileEnv, key)),
       } : null;
       const uncertain = unresolvedOwner(row);
-      const click = row.current === 1 && row.record_id && producer?.id === row.id && manual?.ok && clickAgents.has(row.agent) && !recipe.automatic;
-      const canResume = Boolean(click && !ownerAlive && !uncertain && (row.phase === 'ended' || copyPhases.has(row.phase)) &&
+      const click = row.current === 1 && row.record_id && producer?.id === row.id && manual?.ok;
+      const canResume = Boolean(click && !ownerAlive && !uncertain && mayReopen(row) &&
         !this.clickDuplicate(coreId, manual.record));
-      const needsAttention = row.phase === 'unconfirmed' || row.phase === 'abandoned' || (unresolved && !ownerAlive) ||
+      const needsAttention = row.phase === 'unconfirmed' || ((unresolved || row.phase === 'abandoned') && !ownerAlive && !canResume) ||
         (clickMayHaveSpawned(row) && uncertain && !ownerAlive) ||
         (awaiting && this.now() - (row.spawned_ms ?? row.launched_ms) >= captureDeadlineMs);
       const canCopy = row.current === 1 && copyPhases.has(row.phase) && manualCommand !== null &&
@@ -987,7 +1107,10 @@ class RecoveryStore {
         !this.duplicate({ ...producer, id: row.id, pi_file_key: manual.fileKey });
       return {
         terminalId: row.terminal_id, enrollmentId: row.enrollment_id, agent: row.agent,
-        phase: clickMayHaveSpawned(row) && uncertain && !ownerAlive ? 'unconfirmed' : row.phase, detail: row.detail, recordId,
+        location: row.location && JSON.parse(row.location),
+        selectionKind: row.selection && !recordId ? recoveryCapability(row.agent).exactCommand : null,
+        phase: clickMayHaveSpawned(row) && uncertain && !ownerAlive ? 'unconfirmed' : row.phase,
+        detail: manual?.code === 'session-not-saved' ? manual.code : row.detail, recordId,
         attemptId: row.source_record_id || uncertain ? row.id : null, revision: row.revision, generation: row.generation,
         native: Boolean(row.native), automatic: row.phase === 'active' && Boolean(recipe?.automatic) && Boolean(manual?.ok),
         ownerAlive, canResolve: uncertain && !ownerAlive, canCopy, updatedMs: row.updated_ms,
@@ -1093,13 +1216,23 @@ async function loadCaptureDispatch() {
     import('./capture-more.js').catch(() => null),
   ]);
   return {
+    selectionFor(agent, argv, cwd, env) {
+      // A bare launcher can still record placement when its hook isn't
+      // available. Do not change a declined launch with custom options.
+      if ((hookAgents.has(agent) || agent === 'pi') && argv.length !== 1) return null;
+      if ((agent === 'opencode' || agent === 'opencode2') &&
+          ['OPENCODE_DB', 'OPENCODE_CONFIG_CONTENT', 'OPENCODE_WORKSPACE_ID', 'OPENCODE_TEST_HOME', 'OPENCODE_TUI_CONFIG']
+            .some(key => envValue(env, key))) return null;
+      return primary?.explicitSelection?.(agent, argv, cwd, env);
+    },
     agentFor(program) {
       const name = basename(program);
       const key = windows ? name.replace(/\.(?:exe|ps1|cmd|bat)$/iu, '').toLowerCase() : name;
-      return key === 'pi' || key === 'claude' ? key : more?.captureAgentForCommand?.(program) ?? null;
+      return resumeAgentForProgram(key) ?? more?.captureAgentForCommand?.(program) ?? null;
     },
     plannerFor(agent) {
-      return agent === 'pi' || agent === 'claude' ? primary?.prepareCaptureLaunch : more?.prepareCaptureMore;
+      if (agent === 'pi' || agent === 'claude') return primary?.prepareCaptureLaunch;
+      if (hookAgents.has(agent) || agent === 'dsh') return more?.prepareCaptureMore;
     },
   };
 }
@@ -1149,22 +1282,22 @@ function scriptLauncher(program, cwd, env) {
   }
 }
 
-function agentVersion(agent, executable, cwd, env) {
-  return new Promise(resolveVersion => {
+function agentOutput(executable, option, cwd, env, limit = 4096) {
+  return new Promise(resolveOutput => {
     let child;
     try {
-      child = spawnAgent([executable, '--version'], cwd, env, {
+      child = spawnAgent([executable, option], cwd, env, {
         stdio: ['ignore', 'pipe', 'ignore'], windowsHide: true,
       });
     } catch {
-      resolveVersion(null);
+      resolveOutput(null);
       return;
     }
     let output = '';
-    const complete = version => {
+    const complete = value => {
       clearTimeout(deadline);
       child.stdout.destroy();
-      resolveVersion(version);
+      resolveOutput(value);
     };
     const stop = () => {
       child.kill('SIGKILL');
@@ -1174,18 +1307,46 @@ function agentVersion(agent, executable, cwd, env) {
     const deadline = setTimeout(stop, 4000);
     child.stdout.on('data', chunk => {
       output += chunk;
-      if (Buffer.byteLength(output) > 4096) stop();
+      if (Buffer.byteLength(output) > limit) stop();
     });
     child.once('error', () => complete(null));
-    child.once('close', code => {
-      let text = output.trim();
-      if (agent === 'codex') text = text.replace(/^codex-cli /u, '');
-      if (agent === 'antigravity') text = text.replace(/^agy /u, '');
-      if (agent === 'claude') text = text.replace(/ \(Claude Code\)$/u, '');
-      const version = /^v?(\d+\.\d+\.\d+)$/u.exec(text)?.[1];
-      complete(code === 0 ? version ?? null : null);
-    });
+    child.once('close', code => complete(code === 0 ? output.trim() : null));
   });
+}
+
+async function agentVersion(agent, executable, cwd, env) {
+  let text = await agentOutput(executable, '--version', cwd, env);
+  if (!text) return null;
+  if (agent === 'codex') text = text.replace(/^codex-cli /u, '');
+  if (agent === 'antigravity') text = text.replace(/^agy /u, '');
+  if (agent === 'claude') text = text.replace(/ \(Claude Code\)$/u, '');
+  return /^v?(\d+\.\d+\.\d+)$/u.exec(text)?.[1] ?? null;
+}
+
+// Allocate only for a bare interactive start, after enrollment, never at
+// probe time. Older CLIs without the selection feature keep their original
+// invocation and the person can still supply an ID in Recovery.
+async function selectFreshSession(capture, env) {
+  const { command, selection } = capture;
+  if (!selection || selection.locator || command.argv.length !== 1 ||
+      !['copilot', 'cursor'].includes(selection.agent)) return;
+  const [program] = command.argv;
+  const childEnv = overlayEnv(env, {}, ['OSC7577_TOKEN', 'KAVEX_RECOVERY_REPORT_TOKEN', 'KAVEX_RECOVERY_CAPTURE_CONTEXT']);
+  const help = await agentOutput(program, '--help', command.cwd, childEnv, 128 * 1024);
+  if (!help) return;
+  let value;
+  if (selection.agent === 'copilot' && /--session-id <id>[^-]*UUID\s+for a new session/u.test(help)) {
+    const home = selection.profileEnv.COPILOT_HOME ?? join(envValue(env, windows ? 'USERPROFILE' : 'HOME') || homedir(), '.copilot');
+    if (!hostPath(home)) return;
+    value = randomUUID();
+    selection.eventLog = join(home, 'session-state', value, 'events.jsonl');
+    command.argv = [program, '--session-id=' + value];
+  } else if (selection.agent === 'cursor' && help.includes('create-chat') && help.includes('--resume [chatId]')) {
+    value = await agentOutput(program, 'create-chat', command.cwd, childEnv);
+    if (!uuid.test(value ?? '')) return;
+    command.argv = [program, '--resume', value];
+  } else return;
+  selection.locator = { kind: 'id', value };
 }
 
 async function capturedCommand(dispatch, agent, command, env, phase, database, savedLauncher = null) {
@@ -1197,8 +1358,8 @@ async function capturedCommand(dispatch, agent, command, env, phase, database, s
   const { cwd } = command;
   const effectiveEnv = overlayEnv(env, command.env);
   const resolveProgram = windows ? windowsProgram : unixProgram;
-  const replayingPi = phase === 'recover' && agent === 'pi';
-  const executable = replayingPi ? recordedLauncher(savedLauncher) : resolveProgram(command.argv[0], cwd, effectiveEnv);
+  const replaying = phase === 'recover';
+  const executable = replaying ? recordedLauncher(savedLauncher) : resolveProgram(command.argv[0], cwd, effectiveEnv);
   if (!executable || dispatch.agentFor(executable) !== agent) return unavailable;
   if (windows && agent === 'claude' && /\.(?:ps1|cmd|bat)$/iu.test(executable)) return unavailable;
   const argv = [executable, ...command.argv.slice(1)];
@@ -1210,11 +1371,13 @@ async function capturedCommand(dispatch, agent, command, env, phase, database, s
     return plan.supported ? unavailable : { ...unavailable, reason: plan.reason };
   }
   if (windows && !windowsScriptArgumentsRepresentable(argv, effectiveEnv)) return unavailable;
-  const launcher = agent === 'pi' ? launcherIdentity(executable) : null;
-  if (agent === 'pi' && (launcher === null || (replayingPi && launcher !== savedLauncher))) return unavailable;
+  const launcher = launcherIdentity(executable);
+  if ((agent === 'pi' && launcher === null) || (replaying && launcher !== savedLauncher)) return unavailable;
   const probeEnv = overlayEnv(effectiveEnv, {}, ['OSC7577_TOKEN', 'KAVEX_RECOVERY_REPORT_TOKEN', 'KAVEX_RECOVERY_CAPTURE_CONTEXT']);
   const version = await agentVersion(agent, executable, cwd, probeEnv);
   if (!version) return unavailable;
+  // The same checked interactive resume flags used by the Resume button.
+  if (replaying && hookAgents.has(agent)) options.phase = 'start';
   const result = planner(agent, argv, { ...options, version });
   if (!result.supported) return { ...unavailable, reason: result.reason };
   if (windows && !windowsScriptArgumentsRepresentable(result.argv, effectiveEnv)) return unavailable;
@@ -1247,11 +1410,13 @@ function manualPacket(encoded, launcher) {
       !Object.values(env).every(manualPath) || !Array.isArray(unsetEnv)) return null;
   try { if (!statSync(cwd).isDirectory()) return null; } catch { return null; }
   const { exactCommand, profileEnvKeys } = recoveryCapability(agent);
-  if (exactCommand !== 'id' && exactCommand !== 'file') return null;
+  if (!exactCommand) return null;
   const profileKeys = new Set([...Object.keys(env), ...unsetEnv]);
   if (Object.keys(env).length + unsetEnv.length !== profileEnvKeys.length ||
       !profileEnvKeys.every(key => profileKeys.has(key))) return null;
-  const locator = { kind: exactCommand, value: argv.at(-1) };
+  const value = argv.at(-1).replace(/^--resume=/u, '');
+  const kind = exactCommand === 'id-or-file' ? (manualPath(value) ? 'file' : 'id') : exactCommand;
+  const locator = { kind, value };
   if (locator.kind === 'file' && (!manualPath(locator.value) || !fileExists(locator.value))) return null;
 
   // Decode only the explicit replay options. The registry still validates the
@@ -1270,6 +1435,9 @@ function manualPacket(encoded, launcher) {
     case 'codex': launchContext = { mode: 'no-daemon', profile: option('--profile') }; break;
     case 'opencode':
     case 'opencode2': launchContext = { mode: argv.includes('--standalone') ? 'standalone' : 'legacy' }; break;
+    case 'hermes': launchContext = { profile: option('--profile'), mode: argv.includes('--tui') ? 'tui' : argv.includes('--cli') ? 'cli' : undefined }; break;
+    case 'omp': launchContext = { profile: option('--profile') }; break;
+    case 'mastracode': launchContext = argv.includes('--thread') ? { mode: 'legacy-thread' } : {}; break;
     case 'dsh': launchContext = { launcher: argv[0], profile: option('--profile') }; break;
   }
   const context = Object.fromEntries(Object.entries(launchContext).filter(([, value]) => value !== undefined));
@@ -1306,12 +1474,16 @@ function nativeToken(stdout, env) {
   return stdout.isTTY ? envValue(env, 'OSC7577_TOKEN') : undefined;
 }
 
-export function oscFrame(token, { recordId, cwd, pid = process.pid, now = Date.now() } = {}) {
+export function oscFrame(token, { recordId, cwd, database, pid = process.pid, now = Date.now() } = {}) {
   if (!token || !Number.isSafeInteger(pid) || pid <= 0 || !Number.isFinite(now) || now < 1000) return null;
   const encode = value => Buffer.from(value, 'utf8').toString('base64');
   let action = 'clear=1';
   if (recordId !== undefined) {
     const argv = [process.execPath, runtimePath, 'recover', recordId];
+    if (database !== undefined) {
+      if (!hostPath(database)) return null;
+      argv.push(database);
+    }
     if (!opaque.test(recordId) || ![process.execPath, runtimePath, cwd].every(hostPath)) return null;
     action = `argv=${argv.map(encode).join(',')}:cwd=${encode(cwd)}`;
   }
@@ -1325,9 +1497,10 @@ function notice(message) {
 }
 
 export async function supervise(store, id, token, command, { env = process.env, stdout = process.stdout, ordinary = false } = {}) {
-  const native = store && nativeToken(stdout, env);
+  const native = store && token && nativeToken(stdout, env);
   let reported = null;
   let stopping = false;
+  let parked = false;
   let child;
   let timer;
   const emit = frame => {
@@ -1335,13 +1508,13 @@ export async function supervise(store, id, token, command, { env = process.env, 
     try { return writeSync(stdout.fd, frame) === Buffer.byteLength(frame); } catch { return false; }
   };
   const clear = () => {
-    if (reported && emit(oscFrame(native))) reported = null;
+    if (!parked && reported && emit(oscFrame(native))) reported = null;
   };
   const poll = () => {
     try {
       const record = store.nativeRecord(id);
       if (record?.recordId === reported) return;
-      if (record && emit(oscFrame(native, record))) reported = record.recordId;
+      if (record && emit(oscFrame(native, { ...record, database: store.path }))) reported = record.recordId;
       else clear();
     } catch {
       // If durable state cannot be read, do not leave an advertised recipe armed.
@@ -1351,7 +1524,7 @@ export async function supervise(store, id, token, command, { env = process.env, 
   const stop = signal => {
     if (stopping) return;
     stopping = true;
-    try { store?.finish(id, 'unconfirmed', 'supervisor-signal'); } catch { notice('the shutdown could not be recorded.'); }
+    try { parked = store?.finish(id, 'unconfirmed', 'supervisor-signal'); } catch { notice('the shutdown could not be recorded.'); }
     clear();
     if (child) child.kill(signal);
   };
@@ -1396,7 +1569,7 @@ export async function supervise(store, id, token, command, { env = process.env, 
     try {
       for (let attempt = 0; ; attempt++) {
         try {
-          store?.finish(id, phase, detail);
+          parked = store?.finish(id, phase, detail);
           break;
         } catch (error) {
           if (error.errcode !== 5 || attempt === 2) throw error;
@@ -1460,18 +1633,34 @@ async function recover(store, owner, recordId, env, database) {
   return supervise(store, attempt.id, prepared.token, capture.command, { env });
 }
 
+// Keep the agent's own native restart channel intact on launches that
+// only record placement and a manually selected session.
+async function planLaunch(dispatch, agent, original, env, database) {
+  const capture = await capturedCommand(dispatch, agent, original, env, 'start', database);
+  if (capture.ok || !agent || dispatch.agentFor(original.argv[0]) !== agent) return capture;
+  const { cwd, argv } = original;
+  const selection = dispatch.selectionFor(agent, argv, cwd, env);
+  if (!selection) return capture;
+  const program = (windows ? windowsProgram : unixProgram)(argv[0], cwd, env);
+  if (!program || (windows && !windowsScriptArgumentsRepresentable([program, ...argv.slice(1)], env))) return capture;
+  return { ok: true, selection, launcher: launcherIdentity(program), reason: capture.reason, command: { ...original, argv: [program, ...argv.slice(1)] } };
+}
+
 async function start(owner, agent, argv, env, database) {
   const original = { argv, cwd: process.cwd(), env: {} };
   const ordinary = () => supervise(null, null, null, original, { env, ordinary: true });
   if (!validOwner(owner) || !hostPath(database)) return ordinary();
   const dispatch = await loadCaptureDispatch();
-  const capture = await capturedCommand(dispatch, agent, original, env, 'start', database);
+  const capture = await planLaunch(dispatch, agent, original, env, database);
   if (!capture.ok) return ordinary();
   let store;
   try { store = openStore(database); } catch { return ordinary(); }
   let entry = null;
   try {
-    entry = store.start(owner, agent, process.pid, Boolean(nativeToken(process.stdout, env)), capture.launcher);
+    const location = terminalLocation(env, owner);
+    await selectFreshSession(capture, env);
+    entry = store.start(owner, agent, process.pid, !capture.selection && Boolean(nativeToken(process.stdout, env)),
+      capture.launcher, location, capture.selection);
   } catch {
     // A busy or unreadable database must not cost the person their agent.
   }
@@ -1482,7 +1671,7 @@ async function start(owner, agent, argv, env, database) {
     return ordinary();
   }
   try {
-    return await supervise(store, entry.id, entry.token, capture.command, { env });
+    return await supervise(store, entry.id, capture.selection ? null : entry.token, capture.command, { env });
   } finally {
     store.close();
   }
@@ -1503,7 +1692,8 @@ async function clickResume(store, database, ticket, env) {
     return refusal(code);
   };
   const dispatch = await loadCaptureDispatch();
-  const executable = (windows ? windowsProgram : unixProgram)(command.argv[0], command.cwd, effectiveEnv);
+  const executable = recordedLauncher(prepared.row.launcher) ??
+    (windows ? windowsProgram : unixProgram)(command.argv[0], command.cwd, effectiveEnv);
   if (!executable || dispatch.agentFor(executable) !== record.agent) return reject('program-unavailable');
   const argv = [executable, ...command.argv.slice(1)];
   if (windows && !windowsScriptArgumentsRepresentable(argv, effectiveEnv)) return reject('manual-arguments-unrepresentable');
@@ -1511,7 +1701,14 @@ async function clickResume(store, database, ticket, env) {
   // Capture is optional here. The explicit request already names the exact
   // saved session, so a slow or unsupported hook never sends extra input.
   const capture = await capturedCommand(dispatch, record.agent, exact, effectiveEnv, 'start', database);
-  const allowed = store.allowResumeSpawn(ticket, prepared, capture.ok);
+  const location = terminalLocation(env, owner, true);
+  const native = Boolean(location && capture.ok && capture.launcher && nativeToken(process.stdout, env));
+  if (native || (!capture.ok && !hookAgents.has(record.agent) && record.agent !== 'pi' && nativeToken(process.stdout, env))) {
+    effectiveEnv.OSC7577_TOKEN = nativeToken(process.stdout, env);
+  }
+  const allowed = store.allowResumeSpawn(ticket, prepared, capture.ok, location && {
+    location, native, launcher: capture.launcher ?? null,
+  });
   if (!allowed.ok) return allowed;
   return supervise(store, prepared.id, capture.ok ? prepared.token : null, capture.ok ? capture.command : exact, { env: effectiveEnv });
 }
@@ -1542,6 +1739,18 @@ async function main([action, ...args], env) {
     const store = openStore(database);
     try { return await clickResume(store, database, ticket, env); } finally { store.close(); }
   }
+  if (action === 'recover' && args.length === 2) {
+    const [recordId, database] = args;
+    if (!opaque.test(recordId) || !hostPath(database) || !nativeToken(process.stdout, env)) return refusal('invalid-arguments');
+    const terminal = keptTerminal(env);
+    const owner = { terminalId: terminal?.address, enrollmentId: terminal?.labels?.['kavex.recovery-enrollment'],
+      coreId: hc(env, 'server', 'status')?.core?.id };
+    if (!validOwner(owner) || !databaseReady(database, owner.coreId)) return refusal('wrong-owner');
+    const restored = { ...env, KAVEX_RECOVERY_DB: database, KAVEX_RECOVERY_CORE_ID: owner.coreId,
+      KAVEX_RECOVERY_ENROLLMENT_ID: owner.enrollmentId };
+    const store = openStore(database);
+    try { return await recover(store, owner, recordId, restored, database); } finally { store.close(); }
+  }
   const owner = ownerFromEnv(env);
   const [first, second, third, ...rest] = args;
   const database = defaultDbPath(env);
@@ -1553,9 +1762,9 @@ async function main([action, ...args], env) {
     if (!databaseReady(database, owner.coreId)) return refusal('database-unavailable');
     const dispatch = await loadCaptureDispatch();
     const agent = generic ? dispatch.agentFor(argv[0]) : first;
-    const capture = await capturedCommand(dispatch, agent, { argv, cwd: process.cwd(), env: {} }, env, 'start', database);
-    if (!capture.ok) {
-      const failure = refusal(capture.code);
+    const capture = await planLaunch(dispatch, agent, { argv, cwd: process.cwd(), env: {} }, env, database);
+    if (!capture.ok || (generic && capture.selection && capture.reason)) {
+      const failure = capture.ok ? { ok: true, agent, manual: true } : refusal(capture.code);
       const { reason } = capture;
       if (generic && typeof reason === 'string' && reason.length <= maxProbeReasonLength &&
           reason.isWellFormed() && reason.trim() && !control.test(reason) && !/[\u2028\u2029]/u.test(reason)) {
@@ -1579,6 +1788,8 @@ async function main([action, ...args], env) {
         return await recover(store, owner, first, env, database);
       case 'status':
         return args.length >= 1 && args.length <= 3 ? store.status(first, second, third) : refusal('invalid-arguments');
+      case 'select':
+        return args.length === 4 ? store.select(first, second, revision(third), rest[0]) : refusal('invalid-arguments');
       case 'resume-claim':
         return args.length === 3 ? store.claimResume(first, second, revision(third)) : refusal('invalid-arguments');
       case 'resume-result':

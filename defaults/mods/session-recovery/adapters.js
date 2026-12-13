@@ -118,7 +118,7 @@ const adapters = new Map(Object.entries({
   opencode: openCode("opencode"),
   opencode2: openCode("opencode2"),
   cursor: command(withLocator("cursor-agent", "--resume")),
-  copilot: command(value => ["copilot", `--resume=${value}`], { idPattern: uuid }),
+  copilot: command(value => ["copilot", `--resume=${value}`], { idPattern: uuid, profileEnvKeys: ["COPILOT_HOME"] }),
   amp: command(withLocator("amp", "threads", "continue"), { idPattern: ampThread }),
   grok: command(withLocator("grok", "--resume")),
   antigravity: command(withLocator("agy", "--conversation"), {
@@ -178,6 +178,22 @@ const adapters = new Map(Object.entries({
   zcode: command(withLocator("zcode", "--resume")),
   jcode: command(withLocator("jcode", "--resume")),
 }));
+
+// Recovery resolves executables by basename, including launchers whose
+// published command differs from the agent family name.
+const launchers = new Map();
+for (const [agent, adapter] of adapters) {
+  if (!adapter.exactCommand) continue;
+  const context = agent === "codex" ? { mode: "no-daemon" }
+    : agent.startsWith("opencode") ? { mode: "shared" }
+      : agent === "dsh" ? { launcher: "dsh-tui" } : {};
+  launchers.set(adapter.argv("", context)[0], agent);
+}
+launchers.set("dsh", "dsh");
+
+export function resumeAgentForProgram(name) {
+  return launchers.get(name) ?? null;
+}
 
 export function recoveryCapability(agent) {
   const adapter = adapters.get(agent);

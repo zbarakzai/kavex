@@ -119,9 +119,10 @@ on this screen in `shared("spaces.recent")`.
   live folders (`panes()[i].cwd`), not the folder it was made in: new
   tabs start where its focused pane is, and the default mods take a
   space's repo from its first terminal.
-- A **tab** is a piece of work in a space: its terminals and how they're
-  split right and down. One nobody named is called by its place (1, 2,
-  ...), as in Kavex; `tab.rename` names it ("fix login"). A space
+- A **tab** is a piece of work in a space with terminals split right and down.
+  `tab.rename` gives it a name ("fix login"). For unnamed tabs, `ls` and `spaces()`
+  return the tab's position (1, 2, ...). The tab bar and Tabs column show an
+  agent's conversation title when the tab has an agent. A space
   has one or more; closing the last one closes the space (it stays in
   `recent`).
 - A tab can be **settled** (`tab.settle`): put away on this screen, still running;
@@ -131,11 +132,11 @@ on this screen in `shared("spaces.recent")`.
 - Tabs can be **grouped** in the `tabs` bar above the terminals. Groups use shared state,
   so any mod can read or edit them and
   the bar makes the tabs follow: `shared("tab.groups")` is `{ id: { name, color,
-  fill?, folded, tabs: [tab ids] } }`. A group's color is `blue`, `violet` (drawn rose) or `teal`,
-  never amber, which means "you"; a group saved under another color shows the nearest of
-  them. A group's color is its name's text; with `fill: true`, set when a person picks a color, it's
-  also the background of the tabs in it in the column, never of its name.
-  `shared("tab.colors")` is `{ tab id: color }`, the same three: a tab's own background, which
+  fill?, folded, tabs: [tab ids] } }`. The palette is `blue`, `cyan`, `teal`, `lime`, `peach`,
+  `coral`, `violet` (drawn rose) and `lilac`. Amber means "Needs you".
+  The group's name uses its color. With `fill: true`, set when a person picks a color, its
+  tabs in the column and their Agents rows also use that background.
+  `shared("tab.colors")` is `{ tab id: color }` from the same palette. A tab's own background
   wins over its group's; `"none"` keeps a tab clear in a filled group. Setting either moves nothing. `shared("tab.folders")`, older per-folder colors, are kept but no
   longer drawn. A group's tabs stay side by side (strays are moved with `tab.move`).
   A folded group's tabs are settled, so `tab.next`,
@@ -219,21 +220,49 @@ on this screen in `shared("spaces.recent")`.
   file or URL goes to the system (on Windows a program or script is shown in Explorer, not run). Bare addresses refer to the machine of the terminal showing them;
   use `machine/address` for another machine. Names and non-live addresses aren't links.
 - **The Agents list** (the `agents` mod, under Spaces) groups agents by space, Pinned first; click a
-  group's name to fold it to a count, amber when one needs you. Its sort button orders the groups by
-  urgency (Priority) or keeps their order (Grouped by space); the same menu’s **This space only** filter shows just the current space,
-  kept in `shared("agents.scope")` (`"space"` or `"all"`). A row spells out only "Needs you" and
-  "Failed"; idle and working are a small dot that opens into its word when clicked. Hover offers Pin.
+  group's name to fold it to a count, amber when one needs you. **Sort agents** offers **Priority**
+  (urgent first), **Grouped by space** (space and tab order) and **Manual** (saved drag order).
+  Drag an agent by its title to reorder it within its space. Nested workers stay with their parent.
+  Drag a space heading to move its entire group. Rows slide apart to show where you'll drop.
+  Release an agent over a different space to cancel. Dropping into a new position selects Manual.
+  Pinned stays first. Pinned agents can swap with other pins from the same space.
+  This changes the Agents list and agent navigation only. The sort menu's **This space only**
+  filter shows just the current space, kept in `shared("agents.scope")` (`"space"` or `"all"`).
+  Right-click an agent to color or rename its tab. The row and terminal tab share the change,
+  including any other agents in the same tab. Right-click a nested worker to change just its
+  row. Its name and color are kept in `shared("agents.workers")` for that terminal run and
+  reappear when it is parked again. Choose **No color** to clear the background.
+  Rename selects the full displayed name. Type to replace it or move the cursor to edit it.
+  Saving without edits keeps automatic names live. Save an empty name to restore the automatic title.
+  The mod follows Claude Code and Pi session names,
+  matches Codex thread IDs in `session_index.jsonl` beside the sessions folder, and falls back to
+  titles reported by the agent or terminal. The logo identifies the provider.
+  While a title is unavailable, the row reads "Untitled conversation".
+  The tab bar, Tabs column and Rename dialog follow the same automatic title.
+  With several agents in a tab, the focused agent supplies the title and logo, falling
+  back to the first agent in pane order. The Agents mod shares current session names
+  in `shared("agents.titles")` so the tabs can display them without saving a manual name.
+  Hover a title to read it in full.
+  Hover the row to pin or unpin it. A spinning ring around the logo indicates Working.
+  A checkmark indicates Done. Idle shows a pause icon and the word "Idle".
+  Status comes last on the second line. The time before it shows how long that agent or nested
+  worker has been in its current state.
+  Click the time or checkmark to toggle the Working or Done label. "Idle", "Needs you" and "Failed"
+  stay visible. When space is tight, hover the status or title to see the elapsed time.
+  The branch button beside the title counts all live sub-agents, including nested ones.
+  Click it or press Enter or Space while focused to fold or expand the list. When folded,
+  the button turns amber for "Needs you" or red for "Failed".
   A space row shows an amber dot when one of its agents needs you, else a spinner while one works.
 - **Session context**: a Claude Code, Codex, Pi or Antigravity row in the agents list, and such a sub-agent's, on
-  any machine, shows how full its session's context is as a small percent between the name and the
-  time, amber from 80%. An agent's logo shows a spinning ring only while the agent is actively
+  any machine, shows how full its session's context is on the second line when space allows.
+  The percentage and time use secondary text. The session dropdown shows the full bar.
+  An agent's logo shows a spinning ring only while the agent is actively
   working (no ring when idle, done, needs you, or failed). Its tab in the right-hand Tabs panel shows the same context percent, the fullest agent if the
   tab has several, read from `shared("agents.contexts")`, `{ address: percent or "–" }`, which the
-  agents list keeps. Clicking its logo opens a dropdown that follows the session: the model running
+  agents list keeps. Clicking the logo or context percentage opens a dropdown that follows the session: the model running
   now, a context bar with tokens used, the total and the percent, the API cost, and input, output and
-  cached tokens. It neither focuses the agent nor folds anything; the sub-agent count pill opens and
-  closes the sub-agents. Any
-  other agent shows no percent, and its logo acts like its row.
+  cached tokens. Opening it leaves focus and the sub-agent list unchanged.
+  Any other agent shows no percent, and its logo acts like its row.
   - **States:** a new agent shows no percent and "No usage yet". `–` is an agent that hasn't reported
     its session, with what to do in its dropdown. A session that can't be read shows no percent and no
     error, and its logo acts like its row.
@@ -298,35 +327,40 @@ on this screen in `shared("spaces.recent")`.
 
 ## Session recovery
 
-**Settings > Recovery** (or `app.settings {section: "recovery"}`),
-then turn on **Save sessions**: this computer only, with Node.js 22.13 or later and
-SQLite. Agents started by Kavex commands (`space.new`, `tab.new`, `pane.split`,
-`terminal.open` with the agent in `argv`) can enroll; an agent typed in a
-shell keeps its ordinary behavior, and a split still closes when its agent
-exits. Turning off **Save sessions** stops new enrollment and keeps saved sessions. A machine-side helper
-keeps exact session records in its own SQLite database (not the
-`kavex.session` labels), in any layout and with the window closed.
+Turn on **Save sessions** in **Settings > Recovery** or open it with
+`app.settings {section: "recovery"}`. This computer needs Node.js 22.13 or
+later with SQLite. New Kavex launches through `space.new`, `tab.new`,
+`pane.split` and `terminal.open` with the agent in `argv` can enroll. A
+command typed in a shell keeps its ordinary behavior. Turning saving off
+keeps existing records. The helper saves the space, tab, terminal, folder
+and exact session reference on the terminal's machine, including while
+the window is closed. The database lives at
+`$XDG_STATE_HOME/kavex/session-recovery/recovery.sqlite` (default
+`~/.local/state`) or under `%LOCALAPPDATA%\kavex\session-recovery` on Windows.
+The agent keeps its own conversation history.
 
-- **After an interruption**, per core: **Ask** (default) offers **Resume** or
-  **Skip** for a live pending attempt in its terminal, **Automatic** resumes
-  eligible sessions, **Manual** leaves the shell for manual recovery.
-  Same-terminal replay covers Pi 1.7.0 and needs a core with native recovery
-  (released core 0.1.22 has none). Kavex never reopens a session whose exit it
-  saw, so a graceful shutdown can end recovery. Pi, Crush and Hermes can also
-  report to the core themselves.
-- **Saved references**: Claude Code 2.1.332+ in 2.1 (a direct executable on
-  Windows), Codex 0.172.0 with `--no-daemon` and the approved Kavex
-  `SessionStart` hook, Antigravity CLI 1.4.4+ in 1.x (titles on, current
-  title bridge), OpenCode 1.19.6's private TUI. Claude Code's follows `/clear`
-  and an in-app `/resume`; the others' can be historical after a session switch. Other agents, versions and modes, DeepSeek Harness,
-  and a Windows CMD launch whose capture arguments would pass CMD's length
-  limit use the ordinary launch.
-- **Resume** opens a saved Claude Code, Codex or Antigravity session in its own
-  tab while that tab is open, beside its terminal (a shell the core restored
-  there closes once the agent runs), else in a new local tab, even one that
-  ended. **Resume all** reopens only sessions an interruption left in a tab
-  that is still open: a clean exit or a closed tab needs its own **Resume**.
-  A session closed with its tab reads **Tab closed**; one open again elsewhere, **Resumed**.
+- **Ask** (default) offers **Resume** or **Skip** in the original kept terminal.
+  **Automatic** starts eligible sessions there after a loss. **Manual** leaves
+  the restored shell available. Same-terminal replay needs a compatible core
+  and an exact report before the interruption. A clean exit ends replay.
+- Supported interactive profiles include Pi 1.7.0, Claude Code 2.1.332+ in
+  2.1 (direct executable on Windows), Codex 0.172+ in 0.x with the approved
+  Kavex `SessionStart` hook, Antigravity CLI 1.4.4+ in 1.x with the current
+  title bridge, and OpenCode 1.19.6's private TUI with the Kavex plugin.
+  Managed Codex launches use `--no-daemon`. Send a first message so Codex
+  can report its session. Newer Codex versions (0.177+) report thread switches.
+- **Resume** accepts any verified exact command in the recovery registry.
+  For launchers without a hook, a bare launch can offer **Paste ID** or
+  **Paste path**. Copy the exact reference from that agent. Cursor and
+  Copilot can preselect an ID when their CLI supports it. These selections
+  are manual and can become historical after switching sessions. Native
+  Pi, Crush and Hermes reports follow the core's own behavior.
+- **Resume all** includes waiting terminals and interrupted sessions whose
+  tabs are still open. A clean exit or closed tab needs an individual click.
+  If in-place replay is unavailable, the agent opens beside the old
+  terminal or in a new tab in the saved local space. A restored shell closes
+  after the agent starts. Recovery never chooses the newest chat by folder
+  or resends a prompt. Unsaved input and in-flight work can be lost.
 - **Updating the helper**: Kavex stages the shipped helper at start when it
   changed (agents already running keep theirs); turning **Save sessions** off
   and on does the same. Setup is verified once per Settings visit and reused for later
@@ -393,9 +427,11 @@ Shift+Enter adds a line. Press **Batch** in the comment to have Enter or **+** s
 numbered pin instead. Click a pin to reopen it; clicking another pin saves the open one's
 edit and opens that one. Or use the counted **Send**
 button and its dropdown in browsing or Design Mode to inspect, assign, or send
-queued notes. The dropdown opens the queue without sending. Changing the
-recipient doesn't move queued notes. Annotation settings provide recipient
-selection and browser recovery.
+queued notes. The dropdown works even with an empty queue. Cancel the open
+comment with **Esc**, its **×**, or the **Send** dropdown, including after
+a reload or Design mode toggle. **Cancel edit** keeps the saved pin. **Remove**
+deletes it even while editing. Changing the recipient doesn't move queued
+notes. Annotation settings provide recipient selection and browser recovery.
 Notes, their Send count and page markers belong only to the Browser tab they
 were made in. Closing a tab moves its notes, numbers kept, to the tab that takes
 its place; after a restart they move to the reopened tab. Moved notes must be
@@ -969,7 +1005,7 @@ The main ones:
   props?}` for a tab whose only pane is a mod (a file, a board; split a shell
   in beside it like any tab), `tab.close {id?, confirmed?}` (closing the last tab
   closes its space and asks first unless confirmed),
-  `tab.rename {id?, name}` ("": its number again), `tab.move {id, index}`,
+  `tab.rename {id?, name}` ("" restores the conversation title or tab number), `tab.move {id, index}`,
   `tab.select {index | id}`, `tab.next`, `tab.prev`,
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
   skip settled tabs).
