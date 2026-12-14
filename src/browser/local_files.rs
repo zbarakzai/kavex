@@ -9,10 +9,13 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+mod site;
+use site::Site;
+
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
-static SERVERS: LazyLock<Mutex<HashMap<PathBuf, u16>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+static SERVERS: LazyLock<Mutex<HashMap<Site, u16>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
 
 pub(crate) fn is_html_file(path: &Path) -> bool {
     path.extension()
@@ -20,8 +23,7 @@ pub(crate) fn is_html_file(path: &Path) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm") || e.eq_ignore_ascii_case("xhtml"))
 }
 
-/// Start (or reuse) a loopback-only HTTP server for the nearest static site
-/// (`index.html`), or just the selected file's directory for standalone pages.
+/// Start (or reuse) a loopback-only HTTP server scoped to this preview.
 pub(crate) fn serve_html_file(path: &Path) -> Result<String, String> {
     if !is_html_file(path) {
         return Err("Only local .html or .htm files can be opened in Browser.".into());
@@ -34,14 +36,9 @@ pub(crate) fn serve_html_file(path: &Path) -> Result<String, String> {
     let folder = canonical
         .parent()
         .ok_or_else(|| format!("{} has no parent directory.", canonical.display()))?;
-    let root = folder
-        .ancestors()
-        // Don't widen the preview to an entire volume because of an index.html.
-        .take_while(|dir| dir.parent().is_some())
-        .find(|dir| dir.join("index.html").is_file())
-        .unwrap_or(folder);
+    let site = Site::for_page(&canonical, folder);
     let route = canonical
-        .strip_prefix(root)
+        .strip_prefix(&site.root)
         .expect("the site root is an ancestor of the page")
         .iter()
         .map(|segment| segment.to_str().map(percent_encode))
@@ -49,13 +46,13 @@ pub(crate) fn serve_html_file(path: &Path) -> Result<String, String> {
         .ok_or_else(|| "The file path is not valid UTF-8.".to_owned())?
         .join("/");
 
-    let port = ensure_server(root)?;
+    let port = ensure_server(site)?;
     Ok(format!("http://127.0.0.1:{port}/{route}"))
 }
 
-fn ensure_server(root: &Path) -> Result<u16, String> {
+fn ensure_server(site: Site) -> Result<u16, String> {
     let mut map = SERVERS.lock().unwrap();
-    if let Some(&port) = map.get(root) {
+    if let Some(&port) = map.get(&site) {
         return Ok(port);
     }
     let listener = TcpListener::bind(("127.0.0.1", 0))
@@ -64,23 +61,23 @@ fn ensure_server(root: &Path) -> Result<u16, String> {
         .local_addr()
         .map_err(|e| format!("Could not read preview server port: {e}"))?
         .port();
-    let served_root = root.to_path_buf();
+    let served = std::sync::Arc::new(site.clone());
     std::thread::Builder::new()
         .name(format!("kavex-html-{port}"))
         .spawn(move || {
             for stream in listener.incoming().flatten() {
-                let dir = served_root.clone();
+                let site = served.clone();
                 std::thread::spawn(move || {
-                    handle_connection(stream, &dir);
+                    handle_connection(stream, &site);
                 });
             }
         })
         .map_err(|e| format!("Could not spawn preview server thread: {e}"))?;
-    map.insert(root.to_path_buf(), port);
+    map.insert(site, port);
     Ok(port)
 }
 
-fn handle_connection(mut stream: TcpStream, root: &Path) {
+fn handle_connection(mut stream: TcpStream, site: &Site) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
@@ -125,7 +122,7 @@ fn handle_connection(mut stream: TcpStream, root: &Path) {
         return;
     };
 
-    let mut candidate = root.join(rel);
+    let mut candidate = site.root.join(rel);
     if candidate.is_dir() {
         candidate = candidate.join("index.html");
     }
@@ -133,7 +130,7 @@ fn handle_connection(mut stream: TcpStream, root: &Path) {
         write_status(&mut stream, 404, "Not Found");
         return;
     };
-    if !canonical.starts_with(root) || !canonical.is_file() {
+    if !site.allows(&canonical) || !canonical.is_file() {
         write_status(&mut stream, 403, "Forbidden");
         return;
     }
@@ -273,6 +270,74 @@ mod tests {
         let mut buf = String::new();
         s.read_to_string(&mut buf).unwrap();
         buf
+    }
+
+    #[test]
+    fn no_index_page_loads_parent_assets_without_serving_unrelated_files() {
+        let dir = std::env::temp_dir().join(format!("kavex-html-no-index-{}", std::process::id()));
+        let site = dir.join(".learning");
+        let lessons = site.join("lessons");
+        let assets = site.join("shared assets");
+        std::fs::create_dir_all(&lessons).unwrap();
+        std::fs::create_dir_all(&assets).unwrap();
+        let lesson = lessons.join("lesson one.html");
+        let html = r#"<link rel="stylesheet" href="../shared%20assets/course.css?v=1">
+<script type=module src='../shared%20assets/quiz.js'></script>"#;
+        std::fs::write(&lesson, html).unwrap();
+        std::fs::write(assets.join("course.css"), "body { color: red; }").unwrap();
+        std::fs::write(assets.join("quiz.js"), "import './helper.mjs';").unwrap();
+        std::fs::write(assets.join("helper.mjs"), "export {};").unwrap();
+        std::fs::write(assets.join("private.txt"), "private").unwrap();
+        std::fs::write(site.join("private.txt"), "private").unwrap();
+        std::fs::write(dir.join("outside.js"), "outside").unwrap();
+
+        let url = serve_html_file(&lesson).unwrap();
+        let (addr, path) = url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+        assert_eq!(path, "lessons/lesson%20one.html");
+        assert!(http_get(addr, &format!("/{path}")).ends_with(html));
+        let css = http_get(addr, "/shared%20assets/course.css?v=1");
+        assert!(css.contains("Content-Type: text/css; charset=utf-8"));
+        assert!(css.ends_with("body { color: red; }"));
+        let js = http_get(addr, "/shared%20assets/quiz.js");
+        assert!(js.contains("Content-Type: text/javascript; charset=utf-8"));
+        assert!(js.ends_with("import './helper.mjs';"));
+        assert!(http_get(addr, "/shared%20assets/helper.mjs").ends_with("export {};"));
+        assert!(http_get(addr, "/shared%20assets/private.txt").starts_with("HTTP/1.1 403 "));
+        assert!(!http_get(addr, "/private.txt").starts_with("HTTP/1.1 200 "));
+        assert!(http_get(addr, "/%2e%2e/outside.js").starts_with("HTTP/1.1 403 "));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn inferred_sites_only_share_the_assets_each_page_links() {
+        let dir = std::env::temp_dir().join(format!("kavex-html-depth-{}", std::process::id()));
+        let site = dir.join("project");
+        let folder = site.join("pages/nested");
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(site.join(".git")).unwrap();
+        std::fs::write(dir.join("outside.js"), "outside").unwrap();
+        std::fs::write(site.join("theme.css"), "body {}").unwrap();
+        std::fs::write(site.join("other.js"), "other").unwrap();
+        let first = folder.join("first.html");
+        let second = folder.join("second.html");
+        std::fs::write(&first, r#"
+            <!-- <script src="../../other.js"></script> -->
+            <script>const markup = '<img src="../../other.js">'</script>
+            <script src="../../../outside.js"></script>
+            <LINK rel=stylesheet HREF=../../theme.css>
+        "#).unwrap();
+        std::fs::write(&second, r#"<script src="../../other.js"></script>"#).unwrap();
+        let url = serve_html_file(&first).unwrap();
+        assert_eq!(url, serve_html_file(&first).unwrap());
+        let (addr, path) = url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+        assert_eq!(path, "pages/nested/first.html");
+        assert!(http_get(addr, "/theme.css").ends_with("body {}"));
+        let second_url = serve_html_file(&second).unwrap();
+        let (other, _) = second_url.strip_prefix("http://").unwrap().split_once('/').unwrap();
+        assert!(http_get(other, "/other.js").ends_with("other"));
+        assert!(http_get(addr, "/other.js").starts_with("HTTP/1.1 403 "));
+        assert!(http_get(other, "/theme.css").starts_with("HTTP/1.1 403 "));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
