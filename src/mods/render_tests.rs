@@ -1114,7 +1114,7 @@ fn browser_annotation_wraps_above_footer(cx: &mut TestAppContext) {
         window.draw(cx).clear(cx);
         assert!(target(window).is_none(), "target jumped straight to full size");
     });
-    context.advance_clock(std::time::Duration::from_millis(50));
+    context.executor().advance_clock(std::time::Duration::from_millis(50));
     context.update(|window, cx| {
         window.draw(cx).clear(cx);
         let scale = window.scale_factor();
@@ -1123,7 +1123,7 @@ fn browser_annotation_wraps_above_footer(cx: &mut TestAppContext) {
                 && q.border_widths.top.0 >= 2. * scale && q.border_color.a > 0.9
         }), "missing intermediate frame");
     });
-    context.advance_clock(std::time::Duration::from_millis(120));
+    context.executor().advance_clock(std::time::Duration::from_millis(120));
     let bounds = context.update(|window, cx| {
         window.draw(cx).clear(cx);
         let (bounds, border) = target(window).expect("missing expanded target");

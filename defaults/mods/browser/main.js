@@ -2450,7 +2450,7 @@ export default class Browser extends View {
         .child(error ? this.pageError(k, error) : this.started ? BrowserSurface.new(this.tab.id).size_full() : this.emptyState(k))
         .when(resizeDevice, el => el.children(this.gripElements(k)))
         .when(Boolean(draft && (design || draft.editing)), el => el.child(pageOverlay(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock")).absolute()
-          .flex_none().rounded(14).bg(k.popover).border_1().border_color(k.border).shadow_lg()
+          .flex_none()
           .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width)
             .when(anchor.below, el => el.top(anchor.offset)).when(!anchor.below, el => el.bottom(anchor.offset)))
           .when(!anchor, el => el.right(8).bottom(8).w(dockWidth ?? layout.width).max_w("95%"))
@@ -2459,7 +2459,10 @@ export default class Browser extends View {
             this.noteSize = size;
             cx.notify();
           })
-          .child(this.compactNote(k, draft, layout))
+          // GPUI paints borders after children. Keep the editor's border
+          // below the drop target by putting them in sibling layers.
+          .child(div().w_full().flex_none().rounded(14).bg(k.popover).border_1().border_color(k.border)
+            .shadow_lg().overflow_hidden().child(this.compactNote(k, draft, layout)))
           .child(this.fileDropHint(k, layout, ({ paths }, cx) => {
             cx.stop_propagation();
             this.updateFiles(draft, [...draft.filePaths, ...paths], cx);
