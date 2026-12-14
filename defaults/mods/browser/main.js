@@ -1952,11 +1952,14 @@ export default class Browser extends View {
       const parts = path.split(path.startsWith("/") ? "/" : /[\\/]/).filter(Boolean);
       return { path, name: parts.pop() || path, folder: parts.pop() };
     });
-    return scrollRows("browser-note-files", files.length, FILE_ROW, draft.fileRows * FILE_ROW)
-      .mx(NOTE_PAD).rounded(10).bg(k.pill)
+    const rule = soft(k.foreground, "24");
+    // Keep both edges outside the scrollable rows so the last row stays whole.
+    return scrollRows("browser-note-files", files.length, FILE_ROW, draft.fileRows * FILE_ROW + 2, 0, 2)
+      .mx(NOTE_PAD).rounded(10).border_1().border_color(rule).bg(k.pill)
       .children(files.map(({ path, name, folder }, index) => {
         const duplicate = folder && files.some(file => file.name === name && file.path !== path);
         return h_flex().h(FILE_ROW).flex_none().min_w(0).gap(8).pl(10).pr(6).items_center()
+          .when(index > 0, row => row.border_t_1().border_color(rule))
           .child(h_flex().flex_1().min_w(0).gap(8).items_center().tooltip(path)
             .child(svg(kx("file")).size(15).flex_none().text_color(k.text_secondary))
             .child(div().min_w(0).truncate().text_size(12).text_color(k.foreground).child(name))
