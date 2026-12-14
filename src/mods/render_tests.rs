@@ -1028,7 +1028,7 @@ fn settings_keep_notes_in_the_whats_new_window(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn browser_annotation_wraps_above_footer(cx: &mut TestAppContext) {
-    use gpui::{ParentElement as _, Styled as _, px};
+    use gpui::{ExternalPaths, FileDropEvent, InputEvent, ParentElement as _, Styled as _, px};
     struct Preview(gpui::AnyView);
     impl gpui::Render for Preview {
         fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
@@ -1076,7 +1076,7 @@ fn browser_annotation_wraps_above_footer(cx: &mut TestAppContext) {
             let (card, field, divider) = (bounds(226.), bounds(200.), bounds(204.));
             assert!(divider.origin.y.0 - field.bottom().0 >= 18. * scale, "no room for the draft notice");
             assert!(card.bottom().0 - divider.origin.y.0 >= 40. * scale, "footer clipped");
-            (card.size.height.0 / scale, field.size.height.0 / scale)
+            (card.size.height.0 / scale, field.size.height.0 / scale, field.center().map(|v| px(v.0 / scale)))
         })
     };
     let short = measure(context);
@@ -1088,6 +1088,19 @@ fn browser_annotation_wraps_above_footer(cx: &mut TestAppContext) {
     assert_eq!(wrapped.0 - short.0, wrapped.1 - short.1);
     context.simulate_keystrokes(&vec!["backspace"; 29].join(" "));
     assert_eq!(measure(context), short);
+
+    // Target the native textarea itself, inside the overlay over the page.
+    context.update(|window, cx| {
+        let position = short.2;
+        let paths = ExternalPaths(["/tmp/a design.png", "/tmp/reference.css"].into_iter().map(Into::into).collect());
+        window.dispatch_event(FileDropEvent::Entered { position, paths }.to_platform_input(), cx);
+        window.draw(cx).clear(cx);
+        window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+    });
+    context.run_until_parked();
+    let dropped = measure(context);
+    assert!(dropped.0 >= short.0 + 48., "missing reference rows: {short:?} -> {dropped:?}");
+    assert_eq!(dropped.1, short.1, "paths should not be typed into the message");
 }
 
 #[gpui::test]

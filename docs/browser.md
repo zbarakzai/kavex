@@ -87,6 +87,13 @@ alone. New chips appear at the caret, with the words on either side
 preserved. Select a chip and press Backspace or Delete to remove it. Drag on the
 page to annotate a region, or choose **Capture region** in annotation settings.
 
+Drop files or images from your desktop or Kavex’s Files panel onto the comment
+to include their local paths. You can reference up to 12 distinct paths per
+note. Hover over a filename to check the full path or click its **×** to remove
+it. The paths stay with the note in Batch mode and appear in **Copy draft**.
+Kavex sends only the paths for dropped files. It never opens or uploads them.
+The agent can use the paths if it has access to those files.
+
 By default, **Enter** or the send arrow submits your comment to the named local
 agent. **Shift+Enter** adds a line. A new tab uses the active eligible agent
 until you choose or bind a recipient. The send arrow names its destination in

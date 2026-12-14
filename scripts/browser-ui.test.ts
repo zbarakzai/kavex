@@ -32,6 +32,7 @@ let regionMode: boolean[], copies: string[], execCalls: { cmd: string; args: str
 type ClickHandler = (event: unknown, context: typeof cx) => void;
 type SizeHandler = (size: { width: number; height: number }, context: typeof cx) => void;
 let clickHandlers: Map<string, ClickHandler>;
+let dropHandlers: Map<string, ClickHandler>;
 let overlayPointerHandlers: Map<string, ClickHandler>;
 let keyHandlers: Map<string, ClickHandler>;
 let focusedHandle: object | undefined;
@@ -67,6 +68,7 @@ function element(initialId?: string) {
       if (key === "id") return (value: string) => { id = value; renderedIds.add(value); return node; };
       if (key === "accessibility_label") return (label: string) => { renderedLabels.set(id, label); return node; };
       if (key === "on_click") return (handler: ClickHandler) => { clickHandlers.set(id, handler); return node; };
+      if (key === "on_drop") return (handler: ClickHandler) => { dropHandlers.set(id, handler); return node; };
       if (key === "on_size_change") return (handler: SizeHandler) => {
         sizeHandlers.set(id, handler);
         return node;
@@ -225,6 +227,7 @@ function withCallContext<T>(run: (context: typeof cx) => T, base = cx): T {
 }
 function render(view: any) {
   clickHandlers.clear();
+  dropHandlers.clear();
   sizeHandlers.clear();
   moveHandlers.clear();
   surfaceIds.length = 0;
@@ -339,6 +342,7 @@ beforeEach(() => {
   regionMode = []; copies = []; execCalls = [];
   clickHandlers = new Map();
   sizeHandlers = new Map();
+  dropHandlers = new Map();
   moveHandlers = new Map();
   surfaceIds = [];
   browserFocusIds = [];
@@ -1681,6 +1685,97 @@ test("a primary drag can capture a region without arming the Region button", asy
   expect(sends).toEqual([]);
 });
 
+function dropFiles(view: any, paths: string[]) {
+  render(view);
+  const drop = dropHandlers.get("browser-anchored-editor") ?? dropHandlers.get("browser-note-dock");
+  expect(drop).toBeDefined();
+  let consumed = false;
+  withCallContext(cx => drop!({ paths }, cx), { ...cx, stop_propagation() { consumed = true; } });
+  expect(consumed).toBe(true);
+}
+
+test("dropping references preserves the comment, disambiguates filenames and removes just the chosen path", async () => {
+  const view = open();
+  liveDraft(view, "Compare these.");
+  const before = view.noteInput.content();
+  const a = "/Users/Me/Light/Logo 2.png", b = "C:\\Design\\Dark\\Logo 2.png";
+  dropFiles(view, [a, a, b]);
+  dropFiles(view, [b, "https://example.com/not-a-file", "relative", ""]);
+  expect(view.noteInput.content()).toEqual(before);
+  expect(view.draft.filePaths).toEqual([a, b]);
+  expect([...render(view)]).toEqual(expect.arrayContaining(["Logo 2.png", "Light", "Dark", "2 paths"]));
+  expect(renderedLabels.get("browser-note-remove-file-0")).toContain(a);
+  click(view, "browser-note-remove-file-0");
+  expect(view.draft.filePaths).toEqual([b]);
+  click(view, "browser-send-note");
+  await tasks.at(-1);
+  expect(sends[0][2]).toContain(b);
+  expect(sends[0][2]).not.toContain(a);
+  expect(JSON.stringify(annotations)).not.toContain("Logo 2.png");
+  expect(screenshotPaths(submitted[0])).not.toContain(b);
+});
+
+test("reference edits during capture and send stay in the open draft", async () => {
+  const view = open();
+  liveDraft(view);
+  const a = "/tmp/before.png", b = "/tmp/after.png";
+  dropFiles(view, [a]);
+  queueDraft(view);
+  dropFiles(view, [b]);
+  await Promise.all(tasks);
+  expect(view.pins()[0].filePaths).toEqual([a]);
+  expect(view.draft.filePaths).toEqual([a, b]);
+  click(view, "browser-send-note");
+  click(view, "browser-note-remove-file-0");
+  await Promise.all(tasks);
+  expect(sends[0][2]).toContain(a);
+  expect(sends[0][2]).toContain(b);
+  expect(view.draft.filePaths).toEqual([b]);
+});
+
+test("a cancelled edit leaves the saved references intact and batch copy and send use the saved paths", async () => {
+  const view = open();
+  liveDraft(view);
+  const path = "/tmp/colours.css";
+  dropFiles(view, [path]);
+  queueDraft(view);
+  await Promise.all(tasks);
+  const id = view.pins()[0].id;
+  view.editPin(id, cx);
+  click(view, "browser-note-remove-file-0");
+  noteKey(view, "escape");
+  view.editPin(id, cx);
+  expect(view.draft.filePaths).toEqual([path]);
+  noteKey(view, "escape");
+  pick(view);
+  await Promise.all(tasks);
+  openMenu(view, "queue");
+  expect(render(view).has("1 path")).toBe(true);
+  click(view, "browser-review");
+  click(view, "browser-copy-draft");
+  expect(copies[0].split(path)).toHaveLength(2);
+  click(view, "browser-send");
+  await Promise.all(tasks);
+  expect(sends[0][2]).toEqual(copies[0]);
+});
+
+test("file rows scroll in a short preview, oversized drops are atomic, stale drops ignore a replacement draft", () => {
+  const view = open();
+  view.previewSize = { width: 320, height: 210 };
+  draftNote(view);
+  const paths = Array.from({ length: 12 }, (_, i) => `/tmp/${i}.png`);
+  dropFiles(view, paths);
+  dropFiles(view, ["/tmp/extra.txt"]);
+  expect(view.draft.filePaths).toEqual(paths);
+  expect([...render(view)].join(" ")).toContain("up to 12 paths");
+  expect(renderedSizing.get("browser-note-files")).toMatchObject({ h: 28, overflow_y_scrollbar: true });
+  const stale = [...dropHandlers.values()][0];
+  noteKey(view, "escape");
+  draftNote(view);
+  stale({ paths }, cx);
+  expect(view.draft.filePaths).toEqual([]);
+});
+
 test("text entered while the previous version is sending stays in a draft", async () => {
   const view = open();
   draftNote(view);
@@ -1890,6 +1985,7 @@ test("an edited queued region can be sent directly without consuming another que
   view.receive({ event: "region", data: { rect } }, cx);
   await tasks.at(-1);
   view.noteInput.writeText("Unedited crop.");
+  dropFiles(view, ["/tmp/palette.jpg"]);
   queueDraft(view);
   pick(view);
   await tasks.at(-1);
@@ -1899,6 +1995,7 @@ test("an edited queued region can be sent directly without consuming another que
   click(view, "browser-send-note");
   await tasks.at(-1);
   expect(sends[0][2]).toContain("Crop just the label.");
+  expect(sends[0][2]).toContain("/tmp/palette.jpg");
   expect(sends[0][2]).toContain("C:/scratch/region.png");
   expect(sends[0][2]).not.toContain("Unedited crop.");
   expect(view.pins()).toEqual([expect.objectContaining({ kind: "element", note: "Use less padding." })]);

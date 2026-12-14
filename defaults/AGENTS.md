@@ -420,6 +420,11 @@ remove it. Hold Cmd (Ctrl on Windows and Linux) and click to use the page, such
 as opening a menu; let go to annotate inside it. Escape closes the active menu or draft
 before leaving Design Mode.
 
+Drop local files or images from the desktop or Files panel onto a comment to
+reference up to 12 paths. Hover for the full path or use the row’s × to remove it.
+Kavex includes the paths in the note and leaves the files on disk. Browser
+screenshots are handled separately.
+
 Enter or the send arrow sends the comment to the named local agent.
 Claude Code can receive notes at its prompt while background tasks are still
 running; agents actively working or waiting for confirmation cannot.

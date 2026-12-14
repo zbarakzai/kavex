@@ -2,7 +2,7 @@ import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
 import * as herdr from "herdr";
 import { BrowserSurface, browserActivate, browserRelease, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, terminals, panes, focused, spaces, window, layout, props, shared, run, theme, notify } from "herdr";
-import { addressFor, cleanText, eligibleRecipients, errorHint, evidenceRect, filingScreenshot, makePin, makeRegionPin, MAX_PINS, noteMessage, withFilingScreenshot } from "./state.js";
+import { addressFor, cleanText, eligibleRecipients, errorHint, evidenceRect, filingScreenshot, localPaths, makePin, makeRegionPin, MAX_PINS, noteMessage, withFilingScreenshot } from "./state.js";
 import { describeRuntimeError } from "./runtime-setup.js";
 import { noteAnchor } from "./note-anchor.js";
 import { insertChip, readComment, removeChip, seedComment } from "./note-runs.js";
@@ -41,6 +41,9 @@ const charWidth = (ch) => {
 // full-width writing canvas with a bottom action bar once text grows or breaks onto a new line.
 const NOTE_WIDTH = 380, NOTE_EXPANDED_WIDTH = 420, NOTE_CONTROLS = 136, NOTE_ROWS = 6;
 const NOTE_LINE = 20, NOTE_BUTTON = 28, NOTE_FOOTER = 40;
+const FILE_ROW = 28, MAX_FILES = 12;
+const draftContent = draft => ({ ...draft.input.content(), filePaths: draft.filePaths });
+const pathCount = paths => paths.length === 1 ? "1 path" : `${paths.length} paths`;
 const NOTE_CONTEXT = "KavexBrowserNote";
 const SEND_NOTE = "kavex-browser-send-note";
 const CANCEL_NOTE = "kavex-browser-cancel-note";
@@ -918,10 +921,21 @@ export default class Browser extends View {
 
   fitNoteRows(draft) {
     const height = (this.previewSize?.height ?? Infinity) / herdr.settings().zoom;
-    const rows = Math.max(2, Math.min(NOTE_ROWS, Math.floor((height - 96) / NOTE_LINE)));
+    draft.fileRows = Math.min(draft.filePaths.length, height < 260 ? 1 : 3);
+    const rows = Math.max(2, Math.min(NOTE_ROWS, Math.floor((height - 96 - draft.fileRows * FILE_ROW) / NOTE_LINE)));
     if (rows === draft.maxRows) return;
     draft.maxRows = rows;
     draft.input.set_auto_grow(1, rows);
+  }
+
+  updateFiles(draft, paths, cx) {
+    if (this.draft !== draft || !this.ownsSelection(this.tab) || draft.space !== space()) return;
+    const files = localPaths(paths);
+    draft.fileError = files.length > MAX_FILES ? `Drop fewer files. Each note can reference up to ${MAX_FILES} paths.` : "";
+    if (!draft.fileError) draft.filePaths = files;
+    this.fitNoteRows(draft);
+    draft.input.focus();
+    cx.notify();
   }
 
   editNote(pin, id, editing) {
@@ -932,7 +946,7 @@ export default class Browser extends View {
     context.feedback = null;
     const input = TextareaState.new({ placeholder: "Describe the change" });
     const evidence = new Map(evidenceFor(pin).map(item => [item.id, item]));
-    const draft = context.draft = { pin, space: id, editing, input, evidence, tokenKey: "",
+    const draft = context.draft = { pin, space: id, editing, input, evidence, tokenKey: "", filePaths: localPaths(pin.filePaths),
       get elements() {
         const elements = [], seen = new Set();
         for (const { token } of input.tokens()) {
@@ -979,7 +993,7 @@ export default class Browser extends View {
           this.savePin(cx, cx => this.openPin(id, cx));
           return;
         }
-      } else if (readComment(previous.input.content(), previous.evidence).note) return;
+      } else if (previous.filePaths.length || readComment(previous.input.content(), previous.evidence).note) return;
       previous.input.release?.();
     }
     this.openPin(id, cx);
@@ -1021,13 +1035,14 @@ export default class Browser extends View {
     saveValue(QUEUE, JSON.stringify(Object.fromEntries(this.queue)));
   }
 
-  draftPin(content = this.noteInput.content()) {
+  draftPin(content = draftContent(this.draft)) {
     const { pin, evidence } = this.draft;
     const { runs, elements, note } = readComment(content, evidence);
     const normalized = elements.map(({ elements: _elements, delivery: _delivery, number: _number, note: _note,
-      commentRich: _commentRich, ...element }) => element);
-    if (pin.kind !== "element") return { ...pin, note };
-    return { ...pin, ...normalized[0], id: pin.id, note, commentRich: runs, elements: normalized };
+      commentRich: _commentRich, filePaths: _filePaths, ...element }) => element);
+    const filed = { ...pin, note, filePaths: content.filePaths };
+    if (pin.kind !== "element") return filed;
+    return { ...filed, ...normalized[0], id: pin.id, commentRich: runs, elements: normalized };
   }
 
   prepareFiling(tab, id, draft, note) {
@@ -1082,7 +1097,7 @@ export default class Browser extends View {
     const tab = this.tab, draft = this.draft, context = this.noteContext();
     const { pin, space: id, editing } = draft, pins = this.storedPins(id);
     if (editing ? !pins.includes(pin) : pins.length >= MAX_PINS) return;
-    const content = draft.input.content(), note = this.draftPin(content), snapshot = JSON.stringify(content);
+    const content = draftContent(draft), note = this.draftPin(content), snapshot = JSON.stringify(content);
     if (pin.kind === "element" && !note.elements.length) return;
     if (!editing) {
       const target = this.recipient();
@@ -1099,7 +1114,7 @@ export default class Browser extends View {
       this.writePins(id, editing ? saved.map(item => item === pin ? filed : item) : [...saved, filed]);
       this.saveTabs();
       if (context.draft !== draft) return;
-      if (!tab.closed && JSON.stringify(draft.input.content()) !== snapshot) {
+      if (!tab.closed && JSON.stringify(draftContent(draft)) !== snapshot) {
         draft.pin = filed;
         draft.editing = true;
         context.feedback = { text: "Note queued. Your newer edit is still a draft." };
@@ -1149,6 +1164,7 @@ export default class Browser extends View {
 
   submitNote(cx, tab, id, target, draft) {
     if (!this.ownsSelection(tab) || id !== space() || draft !== this.draft || !readComment(draft.input.content(), draft.evidence).note) return;
+    draft.fileError = "";
     if (this.batchEdits) this.savePin(cx);
     else this.sendDraft(cx, tab, id, target, draft);
   }
@@ -1236,7 +1252,7 @@ export default class Browser extends View {
 
   sendDraft(cx, tab, id, target, draft) {
     if (!this.ownsSelection(tab) || space() !== id || this.draft !== draft || this.noteContext(tab, id).picker) return;
-    const content = draft.input.content(), note = this.draftPin(content);
+    const content = draftContent(draft), note = this.draftPin(content);
     if (!note.note || (note.kind === "element" && !note.elements.length)) return;
     this.send(cx, tab, id, target, [note], draft.editing ? [draft.pin] : [], { draft, snapshot: JSON.stringify(content) });
   }
@@ -1296,7 +1312,7 @@ export default class Browser extends View {
         }
         let newerEdit = false;
         if (compose && context.draft === compose.draft) {
-          newerEdit = JSON.stringify(compose.draft.input.content()) !== compose.snapshot;
+          newerEdit = JSON.stringify(draftContent(compose.draft)) !== compose.snapshot;
           if (!newerEdit && this.ownsSelection(tab) && space() === id && this.designAnchor?.pin === compose.draft.pin.id) {
             this.clearDesignPick(cx);
           }
@@ -1926,6 +1942,23 @@ export default class Browser extends View {
     }, k);
   }
 
+  fileReferences(k, draft) {
+    const paths = draft.filePaths;
+    return scrollRows("browser-note-files", paths.length, FILE_ROW, draft.fileRows * FILE_ROW).mx(10).mb(6)
+      .children(paths.map((path, index) => {
+        const parts = path.split(path.startsWith("/") ? "/" : /[\\/]/).filter(Boolean);
+        const name = parts.pop() || path, folder = parts.pop();
+        return h_flex().h(FILE_ROW).flex_none().min_w(0).gap(6).pl(6).pr(3).items_center().rounded(8)
+          .hover(s => s.bg(k.pill))
+          .child(h_flex().flex_1().min_w(0).gap(6).items_center().tooltip(path)
+            .child(icon(kx("file")).text_color(k.accent_text))
+            .child(div().min_w(0).truncate().font_family(MONO).text_size(11).text_color(k.foreground).child(name))
+            .when(Boolean(folder), el => el.child(div().max_w("35%").truncate().text_size(11).text_color(k.muted).child(folder))))
+          .child(iconControl(k, "browser-note-remove-file-" + index, "Remove reference to " + path, hero("x-mark"),
+            cx => this.updateFiles(draft, draft.filePaths.filter(item => item !== path), cx), { size: 24 }));
+      }));
+  }
+
   // The annotation composer: starts as a single crisp inline row and morphs immediately into a
   // full-width multi-line writing canvas with a dedicated bottom action bar as the message grows.
   compactNote(k, draft, layout) {
@@ -1976,6 +2009,7 @@ export default class Browser extends View {
       .child(h_flex().w_full().flex_none().min_w(0).px(12).pt(11).pb(8).gap(6).items_start()
         .when(draft.pin.kind === "region", row => row.child(chip("Region").flex_none().mt(1)))
         .child(editor))
+      .when(draft.filePaths.length > 0, col => col.child(this.fileReferences(k, draft)))
       .when(Boolean(layout.status || layout.notice), col => col
         .child(v_flex().w_full().flex_none().px(12).pb(7).gap(3)
           .when(Boolean(layout.status), el => el.child(div().h(18).flex_none().truncate().text_size(12).text_color(k.muted).child(layout.status)))
@@ -1984,7 +2018,8 @@ export default class Browser extends View {
       .child(div().h(1).mx(10).flex_none().bg(k.border))
       .child(h_flex().id("browser-note-footer").w_full().h(NOTE_FOOTER - 1).flex_none().px(10).pb(2).gap(8).items_center()
         .child(this.batchToggle(k, draft))
-        .child(div().flex_1().min_w(0))
+        .child(div().flex_1().min_w(0).when(draft.filePaths.length > 0, el => el.truncate().text_size(11).text_color(k.muted)
+          .tooltip("Only the file paths are shared").child(pathCount(draft.filePaths))))
         .child(cancel)
         .child(div().flex_none().font_family(MONO).text_size(10.5).text_color(k.text_faint).child("⇧↵"))
         .child(h_flex().id(actionId).role("button").accessibility_label(label).tooltip(label)
@@ -2007,7 +2042,8 @@ export default class Browser extends View {
     const status = !hasText && !busy ? "" : context.filing ? "Saving…" : context.sending ? "Sending…"
       : !hasEvidence ? "Select an element" : this.batchEdits && full ? "Queue full"
       : !this.batchEdits && !canSend ? (target ? "Assign this note before sending" : "No local recipient") : "";
-    const notice = context.feedback?.error || context.feedback?.text?.includes("newer edit") ? context.feedback : null;
+    const notice = draft.fileError ? { error: true, text: draft.fileError }
+      : context.feedback?.error || context.feedback?.text?.includes("newer edit") ? context.feedback : null;
     // This estimate only chooses between inline controls and the footer. GPUI
     // lays out the actual rows, including inline tokens, at the rendered width.
     const scale = herdr.settings().zoom;
@@ -2019,7 +2055,7 @@ export default class Browser extends View {
       if (used > inlineWidth - 12) break;
       if (ch !== "\uFFFC") used += ch === "\t" ? 18 : charWidth(ch);
     }
-    const expanded = content.text.includes("\n") || content.tokens.length >= 2
+    const expanded = draft.filePaths.length > 0 || content.text.includes("\n") || content.tokens.length >= 2
       || Boolean(status || notice) || used > inlineWidth - 12;
     const placeholderLeft = hasText || content.tokens.length !== 1 ? 0
       : chipWidth(content.tokens[0].token.label) + 9;
@@ -2156,6 +2192,8 @@ export default class Browser extends View {
               .cursor_pointer().on_click((_event, cx) => { if (current()) this.selectPin(chosen === pin.id ? null : pin.id, cx); }).child(pin.note || pinLabel(pin)))
             .when(!this.pinMatches(pin, tab, target), (row) => row.child(div().max_w(110).flex_none().truncate().text_size(12).text_color(k.muted)
               .child(pin.delivery?.target ? `For ${agentName(pin.delivery.target)}` : "Unassigned")))
+            .when(Array.isArray(pin.filePaths) && pin.filePaths.length > 0, row => row.child(div().flex_none().text_size(11).text_color(k.text_secondary)
+              .tooltip(pin.filePaths.join("\n")).child(pathCount(pin.filePaths))))
             .when(Boolean(filingScreenshot(pin)), (row) => row.child(div().flex_none().px(7).py(1).rounded(8).bg(k.pill)
               .text_size(11).text_color(k.muted).child("PNG")))
             .child(iconControl(k, "browser-edit-" + pin.id, "Edit note " + (i + 1), hero("pencil-square"),
@@ -2391,6 +2429,10 @@ export default class Browser extends View {
         .child(error ? this.pageError(k, error) : this.started ? BrowserSurface.new(this.tab.id).size_full() : this.emptyState(k))
         .when(resizeDevice, el => el.children(this.gripElements(k)))
         .when(Boolean(draft && (design || draft.editing)), el => el.child(pageOverlay(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock")).absolute()
+          .on_drop(({ paths }, cx) => {
+            cx.stop_propagation();
+            this.updateFiles(draft, [...draft.filePaths, ...paths], cx);
+          })
           .flex_none().rounded(14).bg(k.popover).border_1().border_color(k.border).shadow_lg().overflow_hidden()
           .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width)
             .when(anchor.below, el => el.top(anchor.offset)).when(!anchor.below, el => el.bottom(anchor.offset)))
