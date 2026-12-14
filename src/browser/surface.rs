@@ -1099,12 +1099,12 @@ impl Surface {
         }
         self.key("down", &Keystroke {
             key: "tab".into(),
-            key_char: None,
             modifiers: Modifiers { shift: backwards, ..Default::default() },
-        });
+            ..Default::default()
+        }, false);
     }
 
-    fn key(&self, kind: &str, stroke: &Keystroke) -> bool {
+    fn key(&self, kind: &str, stroke: &Keystroke, repeat: bool) -> bool {
         if matches!(
             stroke.key.as_str(),
             "shift" | "control" | "alt" | "cmd" | "super" | "fn"
@@ -1124,6 +1124,9 @@ impl Surface {
             return false;
         }
         let mut params = json!({"kind":kind,"key":stroke.key,"modifiers":modifiers(stroke.modifiers)});
+        if repeat {
+            params["repeat"] = json!(true);
+        }
         if printable {
             params["text"] = json!(stroke.key_char);
         }
@@ -1543,16 +1546,16 @@ impl Render for Surface {
                     cx.stop_propagation();
                 } else if this.dock {
                     if let Some(action) = clipboard_action(stroke) {
-                        if this.handle_clipboard(action, cx) || this.key("down", stroke) {
+                        if this.handle_clipboard(action, cx) || this.key("down", stroke, ev.is_held) {
                             cx.stop_propagation();
                         }
-                    } else if this.key("down", stroke) {
+                    } else if this.key("down", stroke, ev.is_held) {
                         cx.stop_propagation();
                     }
                 } else if stroke.key == "escape" {
                     if !this.session.inspecting() && !this.session.region.load(Relaxed) && this.drag.is_none() {
                         // Dismiss page popovers before the existing chrome focus fallback.
-                        this.key("down", stroke);
+                        this.key("down", stroke, ev.is_held);
                     }
                     let implicit_drag = this.drag.is_some() && !this.session.region.load(Relaxed);
                     this.session.region.store(false, Relaxed);
@@ -1596,10 +1599,10 @@ impl Render for Surface {
                     }
                     cx.stop_propagation();
                 } else if let Some(action) = clipboard_action(stroke) {
-                    if this.handle_clipboard(action, cx) || this.key("down", stroke) {
+                    if this.handle_clipboard(action, cx) || this.key("down", stroke, ev.is_held) {
                         cx.stop_propagation();
                     }
-                } else if this.key("down", stroke) {
+                } else if this.key("down", stroke, ev.is_held) {
                     cx.stop_propagation();
                 }
             }))
@@ -1610,7 +1613,7 @@ impl Render for Surface {
                     return;
                 }
                 if this.dock {
-                    if clipboard_action(stroke).is_some() || this.key("up", stroke) {
+                    if clipboard_action(stroke).is_some() || this.key("up", stroke, false) {
                         cx.stop_propagation();
                     }
                     return;
@@ -1629,7 +1632,7 @@ impl Render for Surface {
                         && !stroke.modifiers.shift
                         && matches!(stroke.key.as_str(), "l" | "r" | "t" | "w" | "[" | "]")
                     || clipboard_action(stroke).is_some()
-                    || this.key("up", stroke)
+                    || this.key("up", stroke, false)
                 {
                     cx.stop_propagation();
                 }

@@ -1178,8 +1178,41 @@ struct OsrSurfaceState {
     scale: f32,
     geom: Arc<Mutex<(u32, u32, f32)>>,
     shm: Option<ShmMapping>,
+    popup: Option<Popup>,
     next_slot: u8,
     browser: *mut c_void,
+}
+
+// CEF renders native <select> menus into a separate BGRA image. Keep just that
+// image so a page paint under an open menu cannot wipe out the highlight.
+#[derive(Default)]
+struct Popup {
+    origin: (i32, i32),
+    width: i32,
+    height: i32,
+    pixels: Vec<u8>,
+}
+
+impl Popup {
+    fn blit(&self, dst: &mut [u8], w: u32, h: u32, scale: f32) -> Option<CefRect> {
+        // OnPopupSize uses view coordinates. Both OnPaint buffers use device pixels.
+        let left = (self.origin.0 as f32 * scale).round() as i32;
+        let top = (self.origin.1 as f32 * scale).round() as i32;
+        let x = left.max(0);
+        let y = top.max(0);
+        let right = left.saturating_add(self.width).min(w as i32);
+        let bottom = top.saturating_add(self.height).min(h as i32);
+        if right <= x || bottom <= y {
+            return None;
+        }
+        let bytes = (right - x) as usize * 4;
+        for row in y..bottom {
+            let src = ((row - top) as usize * self.width as usize + (x - left) as usize) * 4;
+            let out = (row as usize * w as usize + x as usize) * 4;
+            dst[out..out + bytes].copy_from_slice(&self.pixels[src..src + bytes]);
+        }
+        Some(CefRect { x, y, width: right - x, height: bottom - y })
+    }
 }
 
 struct CefTab {
@@ -1470,6 +1503,44 @@ unsafe extern "C" fn render_get_screen_info(
     1
 }
 
+fn set_popup(tag: &HandlerTag, browser: *mut c_void, popup: Option<Popup>) {
+    let repaint = with_host(|host| {
+        let Some(tab) = host.tabs.get_mut(&tag.session) else { return false };
+        let surf = if tag.dock { &mut tab.dock } else { &mut tab.main };
+        std::mem::replace(&mut surf.popup, popup).is_some()
+    });
+    // Ask CEF to restore the page underneath a closed or repositioned popup.
+    if repaint == Some(true) {
+        unsafe {
+            let host = browser_get_host(browser);
+            if !host.is_null() {
+                host_invalidate(host, PET_VIEW);
+                cef_release(host);
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn render_on_popup_show(self_ptr: *mut c_void, browser: *mut c_void, show: c_int) {
+    if show == 0 {
+        let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_RENDER_HANDLER, HandlerTag>)).state };
+        set_popup(tag, browser, None);
+    }
+    unsafe { cef_release(browser) };
+}
+
+unsafe extern "C" fn render_on_popup_size(
+    self_ptr: *mut c_void,
+    browser: *mut c_void,
+    rect: *const CefRect,
+) {
+    if let Some(rect) = unsafe { rect.as_ref() } {
+        let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_RENDER_HANDLER, HandlerTag>)).state };
+        set_popup(tag, browser, Some(Popup { origin: (rect.x, rect.y), ..Default::default() }));
+    }
+    unsafe { cef_release(browser) };
+}
+
 unsafe extern "C" fn render_on_paint(
     self_ptr: *mut c_void,
     browser: *mut c_void,
@@ -1480,7 +1551,7 @@ unsafe extern "C" fn render_on_paint(
     width: c_int,
     height: c_int,
 ) {
-    if element_type == PET_VIEW && !buffer.is_null() && width > 0 && height > 0 {
+    if matches!(element_type, PET_VIEW | PET_POPUP) && !buffer.is_null() && width > 0 && height > 0 {
         let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_RENDER_HANDLER, HandlerTag>)).state };
         let w = width as u32;
         let h = height as u32;
@@ -1496,6 +1567,21 @@ unsafe extern "C" fn render_on_paint(
                 return;
             };
             let surf = if tag.dock { &mut tab.dock } else { &mut tab.main };
+            if element_type == PET_POPUP {
+                let Some(popup) = &mut surf.popup else { return };
+                popup.width = width;
+                popup.height = height;
+                popup.pixels.clear();
+                popup.pixels.extend_from_slice(src);
+                let Some(shm) = &mut surf.shm else { return };
+                let (w, h) = (shm.width, shm.height);
+                let slot = surf.next_slot;
+                if let Some(rect) = popup.blit(shm.slot_mut(slot as usize), w, h, surf.scale) {
+                    surf.next_slot = 1 - slot;
+                    host.writer.send_frame_notify(surf.surface_id, w, h, slot, &[rect]);
+                }
+                return;
+            }
             let resized = surf
                 .shm
                 .as_ref()
@@ -1526,16 +1612,10 @@ unsafe extern "C" fn render_on_paint(
                 || dirty_slice.iter().any(|r| {
                     r.x <= 0 && r.y <= 0 && r.width as u32 >= w && r.height as u32 >= h
                 });
-            if full_copy {
+            let full = [CefRect { x: 0, y: 0, width, height }];
+            let dirty = if full_copy {
                 dst.copy_from_slice(src);
-                let full = [CefRect {
-                    x: 0,
-                    y: 0,
-                    width: width,
-                    height: height,
-                }];
-                host.writer
-                    .send_frame_notify(surf.surface_id, w, h, slot, &full);
+                &full[..]
             } else {
                 let stride = (w as usize) * 4;
                 for r in dirty_slice {
@@ -1552,9 +1632,12 @@ unsafe extern "C" fn render_on_paint(
                         dst[off..off + row_bytes].copy_from_slice(&src[off..off + row_bytes]);
                     }
                 }
-                host.writer
-                    .send_frame_notify(surf.surface_id, w, h, slot, dirty_slice);
+                dirty_slice
+            };
+            if let Some(popup) = &surf.popup {
+                popup.blit(dst, w, h, surf.scale);
             }
+            host.writer.send_frame_notify(surf.surface_id, w, h, slot, dirty);
         });
     }
     unsafe { cef_release(browser) };
@@ -2082,6 +2165,14 @@ fn create_client(
                 as unsafe extern "C" fn(*mut c_void, *mut c_void, *mut CefScreenInfo) -> c_int,
         );
         (*render).set_fn(
+            OFF_RENDER_ON_POPUP_SHOW,
+            render_on_popup_show as unsafe extern "C" fn(*mut c_void, *mut c_void, c_int),
+        );
+        (*render).set_fn(
+            OFF_RENDER_ON_POPUP_SIZE,
+            render_on_popup_size as unsafe extern "C" fn(*mut c_void, *mut c_void, *const CefRect),
+        );
+        (*render).set_fn(
             OFF_RENDER_ON_PAINT,
             render_on_paint
                 as unsafe extern "C" fn(
@@ -2276,6 +2367,7 @@ fn ensure_tab_entry(
                 scale: s,
                 geom: main_geom.clone(),
                 shm: None,
+                popup: None,
                 next_slot: 0,
                 browser: ptr::null_mut(),
             },
@@ -2286,6 +2378,7 @@ fn ensure_tab_entry(
                 scale: ds,
                 geom: dock_geom,
                 shm: None,
+                popup: None,
                 next_slot: 0,
                 browser: ptr::null_mut(),
             },
@@ -2452,7 +2545,10 @@ fn dispatch_key_to_browser(browser: *mut c_void, params: &Value) {
     }
     let kind = params["kind"].as_str().unwrap_or("down");
     let key = params["key"].as_str().unwrap_or("");
-    let mods = cef_modifiers(&params["modifiers"]);
+    let mut mods = cef_modifiers(&params["modifiers"]);
+    if kind == "down" && params["repeat"] == true {
+        mods |= EVENTFLAG_IS_REPEAT;
+    }
     let (vk, ch) = windows_vk_for_key(key);
     let ch = params["text"].as_str().filter(|s| s.len() == 1)
         .map(|s| s.as_bytes()[0] as u16).or(ch);
@@ -3797,6 +3893,28 @@ fn run_cef_browser_host(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_menu_pixels_are_scaled_and_clipped_to_the_view() {
+        let mut popup = Popup {
+            origin: (-1, 1),
+            width: 4,
+            height: 2,
+            pixels: (1..=8).flat_map(|i| [i; 4]).collect(),
+        };
+        let mut page = [0; 4 * 3 * 4];
+        let r = popup.blit(&mut page, 4, 3, 2.).unwrap();
+        assert_eq!((r.x, r.y, r.width, r.height), (0, 2, 2, 1));
+        assert_eq!(&page[32..40], &[3, 3, 3, 3, 4, 4, 4, 4]);
+        assert_eq!(&page[..32], &[0; 32]);
+        popup.origin = (2, -1);
+        let r = popup.blit(&mut page, 4, 3, 1.).unwrap();
+        assert_eq!((r.x, r.y, r.width, r.height), (2, 0, 2, 1));
+        assert_eq!(&page[8..16], &[5, 5, 5, 5, 6, 6, 6, 6]);
+        popup.origin = (4, 1);
+        assert!(popup.blit(&mut page, 4, 3, 1.).is_none());
+        assert!(Popup::default().blit(&mut page, 4, 3, 1.).is_none());
+    }
 
     #[test]
     fn inspector_keeps_walks_and_clicks_in_order_but_collapses_mouse_motion() {
