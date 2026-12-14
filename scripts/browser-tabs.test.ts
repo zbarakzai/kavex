@@ -13,6 +13,8 @@ let request: (call: Call) => Page | Promise<Page>;
 let contextSpace: string, contextTerminal: string;
 let contextAgent: string | null, contextLayout: any, liveTerminals: string[], retainedTerminals: string[];
 let hostProps: Record<string, unknown>;
+type Opening = { serial: number; owner: [string, string]; url: string; localStartup: boolean; background: boolean; byTerminal?: boolean };
+let openings: Opening[];
 
 function element() {
   let id: string;
@@ -60,7 +62,8 @@ mock.module("herdr", () => ({
   agents: () => [], terminals: () => liveTerminals.map(address => ({ address })),
   panes: () => retainedTerminals.map(terminal => ({ terminal })),
   focused: () => ({ terminal: contextTerminal, agent: contextAgent }), spaces: () => [{ active: true, id: contextSpace }],
-  window: () => ({ platform: "windows" }), layout: () => contextLayout, props: () => hostProps, shared: () => null,
+  window: () => ({ platform: "windows" }), layout: () => contextLayout, props: () => hostProps,
+  shared: (key: string) => key === "browser.open" ? openings.shift() ?? null : null,
   run: (name: string, args?: unknown) => { commands.push({ name, args }); }, hc: () => { throw new Error("unexpected send"); }, notify: () => {},
 }));
 const { default: Browser } = await import("../defaults/mods/browser/main.js");
@@ -77,6 +80,7 @@ beforeEach(() => {
   contextAgent = null; contextLayout = null; liveTerminals = ["t1", "t2", "t3"];
   retainedTerminals = [];
   hostProps = {};
+  openings = [];
   clicks = new Map(); texts = []; surfaces = [];
   active = ""; released = []; focused = []; addressFocus = 0;
   calls = []; commands = []; tasks = []; timers = []; waiting = new Map();
@@ -213,6 +217,119 @@ test("spaces and agents keep separate live tabs without navigating on return", a
   expect(view.page.url).toBe(url("fleet"));
   expect(calls.filter(call => ["navigate", "reload", "state"].includes(call.method))).toEqual([]);
   expect(released).toEqual([]);
+});
+
+test("a background terminal opens its own preview without replacing my page or address edit", async () => {
+  const view = open(), mine = active;
+  await go(view, url("mine"));
+  view.addressInput.set_value("still typing");
+  const focus = addressFocus;
+  focused = []; calls = [];
+  openings.push({ serial: 1, owner: ["fleet", "t2"], url: url("worker"), localStartup: true, byTerminal: true, background: true });
+  view.receive({ event: "open" }, cx);
+  await tasks.at(-1);
+  runTimers(); render(view);
+  expect(view.page.url).toBe(url("mine"));
+  expect(view.addressInput.value()).toBe("still typing");
+  expect(surfaces).toEqual([mine]);
+  expect(active).toBe(mine);
+  expect(addressFocus).toBe(focus);
+  expect(focused).toEqual([]);
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject({ method: "navigate", params: { url: url("worker"), localStartup: true, owner: ["fleet", "t2"] } });
+  expect(calls[0].id).not.toBe(mine);
+  switchContext(view, "fleet", "t2");
+  expect(active).toBe(calls[0].id);
+  expect(view.page.url).toBe(url("worker"));
+  expect(calls).toHaveLength(1);
+  switchContext(view, "project", "t1");
+  expect(view.page.url).toBe(url("mine"));
+  expect(view.addressInput.value()).toBe("still typing");
+});
+
+test("a cold background open and another agent's request both load without focusing a blank panel", async () => {
+  openings.push(
+    { serial: 1, owner: ["project", "t2"], url: url("split"), localStartup: true, byTerminal: true, background: true },
+    { serial: 2, owner: ["fleet", "t3"], url: url("fleet"), localStartup: true, byTerminal: true, background: true },
+  );
+  const view = open(), mine = active;
+  await tasks.at(-1);
+  expect(addressFocus).toBe(0);
+  expect(view.page.url).toBe("");
+  expect(calls.map(c => c.params?.url)).toEqual([url("split"), url("fleet")]);
+  expect(new Set([mine, ...calls.map(c => c.id)]).size).toBe(3);
+  switchContext(view, "project", "t2");
+  expect(view.page.url).toBe(url("split"));
+  switchContext(view, "fleet", "t3");
+  expect(view.page.url).toBe(url("fleet"));
+});
+
+test("a cold background open leaves my saved page unloaded until I show Browser", async () => {
+  const body = { id: "panel-body", type: "stack", active: "files" };
+  contextLayout = { id: "panel", hidden: true, children: [body] };
+  localStorage.setItem('browser.last-address:["project","t1"]', url("saved"));
+  openings.push({ serial: 1, owner: ["project", "t2"], url: url("worker"), localStartup: true, byTerminal: true, background: true });
+  const view = open();
+  await tasks.at(-1);
+  render(view); runTimers(); // GPUI can render a retained hidden copy.
+  contextLayout.hidden = false;
+  render(view); runTimers();
+  expect(calls.map(c => c.params?.url)).toEqual([url("worker")]);
+  body.active = "browser";
+  render(view); runTimers();
+  await tasks.at(-1);
+  expect(view.page.url).toBe(url("saved"));
+  expect(calls.map(c => c.params?.url)).toEqual([url("worker"), url("saved")]);
+});
+
+test("a queued open follows the caller's selected Browser tab across a focus change", async () => {
+  const view = open(), first = active;
+  await go(view, url("reference"));
+  click(view, "browser-new-tab");
+  const second = active;
+  await go(view, url("previous"));
+  openings.push({ serial: 1, owner: ["project", "t1"], url: url("next"), localStartup: true, byTerminal: true, background: false });
+  switchContext(view, "project", "t2");
+  await go(view, url("mine"));
+  const mine = active;
+  calls = []; focused = [];
+  view.receive({ event: "open" }, cx);
+  await tasks.at(-1);
+  expect(active).toBe(mine);
+  expect(view.page.url).toBe(url("mine"));
+  expect(calls).toEqual([{ id: second, method: "navigate", params: { url: url("next"), localStartup: true, owner: ["project", "t1"] } }]);
+  switchContext(view, "project", "t1");
+  expect(active).toBe(second);
+  expect(view.tabs.map((tab: any) => [tab.id, tab.page.url])).toEqual([[first, url("reference")], [second, url("next")]]);
+  expect(focused).toEqual([]);
+});
+
+test("a standalone Browser opened in another space is pinned to the caller before mounting", async () => {
+  hostProps = { browserTab: true, browserOwner: ["fleet", "t2"] };
+  openings.push({ serial: 1, owner: ["fleet", "t2"], url: url("fleet"), localStartup: true, byTerminal: true, background: true });
+  const view = open();
+  await tasks.at(-1);
+  expect(view.owner).toBe(JSON.stringify(["fleet", "t2"]));
+  expect(view.tab.ownerSpace).toBe("fleet");
+  expect(view.page.url).toBe(url("fleet"));
+  expect(addressFocus).toBe(0);
+  expect(focused).toEqual([]);
+  switchContext(view, "fleet", "browser-mod-tab");
+  expect(view.page.url).toBe(url("fleet"));
+  expect(calls).toHaveLength(1);
+});
+
+test("opening without a URL in another terminal never focuses the visible address field", async () => {
+  const view = open();
+  await go(view, url("mine"));
+  const focus = addressFocus;
+  calls = [];
+  openings.push({ serial: 1, owner: ["fleet", "t2"], url: "", localStartup: true, byTerminal: true, background: true });
+  view.receive({ event: "open" }, cx);
+  runTimers();
+  expect(addressFocus).toBe(focus);
+  expect(view.page.url).toBe(url("mine"));
+  expect(calls).toEqual([]);
 });
 
 test("late navigation and popups stay with the original context", async () => {

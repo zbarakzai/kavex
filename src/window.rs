@@ -312,9 +312,9 @@ impl TerminalLaunch {
 /// Who waits for a command's reply.
 enum Caller {
     /// A key, click, menu or mod: a failure is shown under the command's name.
-    Person(String),
+    Person(String, Option<String>),
     /// `kavex do`: the reply goes back over the socket.
-    Control(std::sync::mpsc::Sender<Value>),
+    Control(std::sync::mpsc::Sender<Value>, Option<String>),
     Nobody,
 }
 
@@ -1699,6 +1699,32 @@ impl AppWindow {
         self.agent_block().is_some()
     }
 
+    // Same identity as Browser and Tabs: a shown agent or swapped terminal
+    // takes precedence, and a tab with only mod panes has its own fallback.
+    fn selected_browser_owner(&self) -> crate::browser::Owner {
+        let pane = self.model.focused_pane();
+        let target = self.shows_agent().then(|| self.shown_agent()).flatten()
+            .or_else(|| terminal_block(&self.chrome, self.focused_pane.as_deref())?.terminal().map(str::to_owned))
+            .or_else(|| self.swapped.get(pane.as_ref()?).cloned())
+            .or_else(|| self.model.address_of(pane.as_deref()?))
+            .or_else(|| self.model.active_tab().map(|tab| tab.id.clone()));
+        (self.model.active.clone().unwrap_or_default(), target)
+    }
+
+    fn browser_owner(&self, terminal: &str, selected: &crate::browser::Owner) -> Result<crate::browser::Owner, String> {
+        if selected.1.as_deref() == Some(terminal) {
+            return Ok(selected.clone());
+        }
+        // A sub-agent can be shown temporarily in its parent's pane. Never
+        // substitute the focused terminal when the caller has gone away.
+        let pane = self.model.pane_of(terminal)
+            .or_else(|| self.swapped.iter().find(|(_, t)| *t == terminal).map(|(p, _)| p.clone()))
+            .or_else(|| self.model.pane_of(&self.root_agent(terminal)));
+        let space = pane.as_deref().and_then(|p| self.model.space_of(p))
+            .ok_or_else(|| format!("no Browser context for terminal {terminal:?} in this window"))?;
+        Ok((space.id.clone(), Some(terminal.to_owned())))
+    }
+
     /// The mod listing agents chooses navigation order; model order is the fallback.
     fn agent_order(&self) -> Vec<String> {
         let m = &self.model;
@@ -1792,8 +1818,8 @@ impl AppWindow {
             let sub = cx.subscribe_in(&view, window, move |this, _, ev: &TerminalEvent, window, cx| match ev {
                 TerminalEvent::Peek(address) => this.peek_terminal(address, window, cx),
                 TerminalEvent::Preview(path) => this.preview_from_terminal(path.clone(), crate::mirror::machine(&addr).map(str::to_owned), window, cx),
-                TerminalEvent::OpenUrl(url) => this.run("browser.open", json!({ "url": url }), window, cx),
-                TerminalEvent::OpenHtml(path) => this.run("browser.open", json!({ "file": path }), window, cx),
+                TerminalEvent::OpenUrl(url) => this.command("browser.open", json!({ "url": url }), Caller::Person("browser.open".into(), Some(addr.clone())), window, cx),
+                TerminalEvent::OpenHtml(path) => this.command("browser.open", json!({ "file": path }), Caller::Person("browser.open".into(), Some(addr.clone())), window, cx),
                 TerminalEvent::TitleChanged => this.publish(cx),
                 TerminalEvent::Ended => this.terminal_ended(&block, window, cx),
                 TerminalEvent::ContextMenu(at) => {
@@ -1854,8 +1880,6 @@ impl AppWindow {
                 self.copies.insert(slot, copy);
             }
         }
-        self.publish_shown_copies();
-
         // Keyboard to the focused pane when it changes (never steal it from an open dialog).
         let model_pane = self.model.focused_pane();
         let block = terminal_block(&self.chrome, self.focused_pane.as_deref());
@@ -1867,6 +1891,7 @@ impl AppWindow {
         self.synced_model_pane = model_pane;
         let pane_changed = focused != self.focused_pane;
         self.focused_pane = focused.clone();
+        self.publish_shown_copies();
         let no_dialog = !self.overlays.iter().any(|o| o.kind.modal_keys());
         if terminal_block(&self.chrome, focused.as_deref()).is_some() {
             if pane_changed && no_dialog && let Some(f) = focused.as_deref().and_then(|p| self.pane_focus(p)) {
@@ -3240,7 +3265,7 @@ impl AppWindow {
     /// name is asked for.
     fn run(&mut self, name: &str, args: Value, window: &mut Window, cx: &mut Context<Self>) {
         // A click or key has nobody to read the reply: show why it failed.
-        self.command(name, args, Caller::Person(name.to_owned()), window, cx);
+        self.command(name, args, Caller::Person(name.to_owned(), None), window, cx);
     }
 
     /// Runs a command and gives `caller` its reply. While a terminal is
@@ -3251,8 +3276,7 @@ impl AppWindow {
             self.queued.push_back(Queued::Command(name.to_owned(), args, caller));
             return;
         }
-        let person = matches!(caller, Caller::Person(_));
-        let reply = self.run_as(name, args, person, window, cx);
+        let reply = self.run_as(name, args, &caller, window, cx);
         match &mut self.opening {
             // It started a terminal: the reply says where it went, once it's there.
             Some(opening) => opening.caller = caller,
@@ -3262,12 +3286,12 @@ impl AppWindow {
 
     fn deliver(&mut self, caller: Caller, reply: Value, window: &mut Window, cx: &mut Context<Self>) {
         match caller {
-            Caller::Person(name) => {
+            Caller::Person(name, _) => {
                 if let Some(error) = reply.get("error").and_then(Value::as_str) {
                     self.show_failure(&name, error, window, cx);
                 }
             }
-            Caller::Control(tx) => {
+            Caller::Control(tx, _) => {
                 let _ = tx.send(reply);
             }
             Caller::Nobody => {}
@@ -3297,7 +3321,7 @@ impl AppWindow {
     /// starts, as they did when starting one held the window: they belong to
     /// the pane it focuses. The pointer and other focus are never held.
     fn holds_key(&self, window: &Window) -> bool {
-        let asked = self.opening.as_ref().is_some_and(|o| matches!(o.caller, Caller::Person(_)));
+        let asked = self.opening.as_ref().is_some_and(|o| matches!(o.caller, Caller::Person(..)));
         asked && self.terms.values().any(|t| t.focus.is_focused(window))
     }
 
@@ -3308,7 +3332,8 @@ impl AppWindow {
 
     /// Runs a command and says what it made or why not. Scripts and agents
     /// (`person: false`) never get a dialog: a missing argument is an error.
-    fn run_as(&mut self, name: &str, mut args: Value, person: bool, window: &mut Window, cx: &mut Context<Self>) -> Value {
+    fn run_as(&mut self, name: &str, mut args: Value, caller: &Caller, window: &mut Window, cx: &mut Context<Self>) -> Value {
+        let person = matches!(caller, Caller::Person(..));
         let _span = crate::bench::named_span("cmd", name);
         // A mod someone edited under 0.1.0 still says project.* / context.*.
         let current = crate::keys::current(name);
@@ -3328,7 +3353,7 @@ impl AppWindow {
                 s.extend(extra.clone());
             }
             args = short;
-            return self.run_as(n, args, person, window, cx);
+            return self.run_as(n, args, caller, window, cx);
         }
         let Some(command) = crate::commands::find(name) else {
             // `<mod>.<command>` goes to that mod's nextCommand().
@@ -3366,7 +3391,7 @@ impl AppWindow {
             && let Err(error) = self.require_document(space.machine.as_deref())
         { return json!({"error":error}); }
         self.reply = None;
-        self.dispatch(name, &args, person, window, cx);
+        self.dispatch(name, &args, caller, window, cx);
         self.flush_documents(false, window, cx);
         self.reply.take().unwrap_or_else(|| json!({ "ok": true }))
     }
@@ -3396,7 +3421,8 @@ impl AppWindow {
         self.open_overlay(mods::new_overlay_id(), spec, window, cx);
     }
 
-    fn dispatch(&mut self, name: &str, a: &Value, person: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn dispatch(&mut self, name: &str, a: &Value, caller: &Caller, window: &mut Window, cx: &mut Context<Self>) {
+        let person = matches!(caller, Caller::Person(..));
         let active_ctx = self.model.active_tab().map(|c| c.id.clone());
         let was_opening = self.opening.is_some();
         match name {
@@ -3473,7 +3499,7 @@ impl AppWindow {
                 if p.tabs.len() == 1 {
                     let mut args = json!({ "id": p.id });
                     args["confirmed"] = a.get("confirmed").cloned().unwrap_or(Value::Null);
-                    return self.dispatch("space.close", &args, person, window, cx);
+                    return self.dispatch("space.close", &args, caller, window, cx);
                 }
                 let (addrs, _) = self.model.remove_tab(&id);
                 self.kill(&addrs, cx);
@@ -3549,7 +3575,7 @@ impl AppWindow {
                 }
                 if c.root.panes().len() == 1 {
                     let id = c.id.clone();
-                    return self.dispatch("tab.close", &json!({ "id": id }), person, window, cx);
+                    return self.dispatch("tab.close", &json!({ "id": id }), caller, window, cx);
                 }
                 let addr = self.model.address_of(&pane);
                 self.model.remove_pane(&pane);
@@ -3866,16 +3892,28 @@ impl AppWindow {
                 let file = json!({ "file": path, "on": on });
                 let shown = if self.files_panel_docked() {
                     mods::set_shared("files.open".into(), file);
-                    self.run_as("layout.select", json!({ "stack": "panel-body", "child": "files" }), false, window, cx);
-                    self.run_as("layout.show", json!({ "id": "panel" }), false, window, cx)
+                    self.run_as("layout.select", json!({ "stack": "panel-body", "child": "files" }), &Caller::Nobody, window, cx);
+                    self.run_as("layout.show", json!({ "id": "panel" }), &Caller::Nobody, window, cx)
                 } else if let Some(pane) = self.model.set_active_mod_props("files", file.clone()) {
                     json!({ "pane": pane })
                 } else {
-                    self.run_as("pane.split", preview_split(self.model.focused_pane(), file), false, window, cx)
+                    self.run_as("pane.split", preview_split(self.model.focused_pane(), file), &Caller::Nobody, window, cx)
                 };
                 self.reply = Some(shown);
             }
             "browser.open" => {
+                use crate::browser::OpenSource;
+                let (terminal, source) = match caller {
+                    Caller::Person(_, terminal) => (terminal.as_deref(), OpenSource::Person),
+                    Caller::Control(_, Some(terminal)) => (Some(terminal.as_str()), OpenSource::Terminal),
+                    _ => (None, OpenSource::Shell),
+                };
+                let selected = self.selected_browser_owner();
+                let owner = match terminal.map(|t| self.browser_owner(t, &selected)).transpose() {
+                    Ok(owner) => owner.unwrap_or_else(|| selected.clone()),
+                    Err(error) => return self.fail(error),
+                };
+                let background = owner != selected;
                 let file = Self::arg(a, "file").unwrap_or_default().trim().to_owned();
                 let url = if !file.is_empty() {
                     if !person {
@@ -3891,22 +3929,40 @@ impl AppWindow {
                 if !person && !url.is_empty() && !crate::browser::local_address(&url) {
                     return self.fail("Use an explicit localhost HTTP(S) URL to open a Browser from a shell.");
                 }
-                let slot = if self.chrome.find("panel-body").is_some_and(|panel| panel.children().iter().any(|node| {
+                let docked = self.chrome.find("panel-body").is_some_and(|panel| panel.children().iter().any(|node| {
                     node.id == "browser" && matches!(node.content(), Some(Content::Mod { name, .. }) if name == "browser")
-                })) {
-                    self.run_as("layout.select", json!({ "stack": "panel-body", "child": "browser" }), false, window, cx);
-                    let shown = self.run_as("layout.show", json!({ "id": "panel" }), false, window, cx);
-                    if shown.get("error").is_some() { self.reply = Some(shown); return; }
-                    Some("browser".to_owned())
+                }));
+                let slot = if docked {
+                    if !background {
+                        self.run_as("layout.select", json!({ "stack": "panel-body", "child": "browser" }), &Caller::Nobody, window, cx);
+                        let shown = self.run_as("layout.show", json!({ "id": "panel" }), &Caller::Nobody, window, cx);
+                        if shown.get("error").is_some() { self.reply = Some(shown); return; }
+                    }
+                    "browser".to_owned()
                 } else {
-                    let opened = self.run_as("tab.new", json!({ "name": "Browser", "mod": "browser", "props": {"browserTab": true} }), false, window, cx);
+                    let opened = self.run_as("tab.new", json!({
+                        "name": "Browser", "mod": "browser", "space": owner.0, "background": background,
+                        "props": { "browserTab": true, "browserOwner": owner }
+                    }), &Caller::Nobody, window, cx);
                     if opened.get("error").is_some() { self.reply = Some(opened); return; }
-                    opened.get("pane").and_then(Value::as_str).map(str::to_owned)
+                    let Some(pane) = Self::owned(&opened, "pane") else { return self.fail("Browser tab could not be opened") };
+                    pane
                 };
-                if let Some(copy) = slot.as_ref().and_then(|slot| self.copies.get(slot)) {
-                    crate::browser::open(copy.id, &url, !person);
-                } else {
+                // Normally a slot loads on first display. A background request
+                // needs its live page now, without showing or focusing the slot.
+                if background && !self.copies.contains_key(&slot)
+                    && let Some(inst) = self.owned_mods().remove(&slot)
+                {
+                    let copy = self.load(inst, window, cx);
+                    self.copies.insert(slot.clone(), copy);
+                    self.publish_shown_copies();
+                }
+                let Some(copy) = self.copies.get(&slot).filter(|copy| copy.root.is_some()) else {
                     return self.fail("Browser preview could not be opened");
+                };
+                crate::browser::open(copy.id, &url, &owner, source, background);
+                if docked && background {
+                    mods::send_command("tabs", &format!("browser.open:{}", json!(owner)));
                 }
                 self.reply = Some(json!({"ok":true,"slot":slot}));
             }
@@ -4235,7 +4291,17 @@ impl AppWindow {
     fn publish_shown_copies(&self) {
         let (_, shown) = self.visible();
         let copies = shown.iter().filter_map(|(s, i)| self.copies.get(s).filter(|c| c.inst == *i)).map(|c| c.id).collect();
-        crate::browser::visible(&copies);
+        let owners = self.copies.values().filter_map(|copy| {
+            if copy.inst.name != "browser" { return None; }
+            let props = &copy.inst.props;
+            let owner = if props["browserTab"] == true || !props["pane"].is_null() || !props["overlay"].is_null() {
+                serde_json::from_value(props.get("browserOwner")?.clone()).ok()?
+            } else {
+                self.selected_browser_owner()
+            };
+            Some((copy.id, owner))
+        }).collect();
+        crate::browser::visible(&copies, owners, self.copies.get("browser").map(|copy| copy.id));
         mods::set_shown_copies(copies);
     }
 
@@ -4318,14 +4384,18 @@ impl AppWindow {
             Request::Control { cmd, reply } => match cmd.get("do").and_then(Value::as_str) {
                 Some(name) => {
                     let args = cmd.get("args").cloned().unwrap_or(Value::Null);
-                    self.command(name, args, Caller::Control(reply), window, cx);
+                    self.command(name, args, Caller::Control(reply, Self::owned(&cmd, "terminal")), window, cx);
                 }
                 None => {
                     if let Some(method) = cmd.get("browser").and_then(Value::as_str) {
+                        let owner = match Self::arg(&cmd, "terminal").map(|t| self.browser_owner(t, &self.selected_browser_owner())).transpose() {
+                            Ok(owner) => owner,
+                            Err(error) => { let _ = reply.send(json!({"error":error})); return; }
+                        };
                         let method = method.to_owned();
                         let params = cmd["args"].clone();
                         cx.spawn(async move |_, _| {
-                            let value = crate::browser::agent(&method, params).await.unwrap_or_else(|error| json!({"error":error}));
+                            let value = crate::browser::agent(&method, params, owner.as_ref()).await.unwrap_or_else(|error| json!({"error":error}));
                             let _ = reply.send(value);
                         }).detach();
                     } else if let Some(path) = cmd.get("shot").and_then(Value::as_str)

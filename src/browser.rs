@@ -25,7 +25,7 @@ use std::process::{Child, Command, Stdio};
 #[cfg(any(target_os = "windows", target_os = "linux"))]
 use std::sync::atomic::AtomicU8;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -129,18 +129,36 @@ pub fn composite_native_surfaces(
     native_common::composite_surfaces(gpui_image, surfaces)
 }
 
+/// The same [space, terminal or fallback tab] pair the shipped mods use.
+pub type Owner = (String, Option<String>);
+
+pub enum OpenSource {
+    Person,
+    Shell,
+    Terminal,
+}
+
 thread_local! {
-    static OPEN: std::cell::RefCell<Option<(u64, Value)>> = const { std::cell::RefCell::new(None) };
+    static OPEN: std::cell::RefCell<HashMap<u64, VecDeque<Value>>> = Default::default();
+    static OWNERS: std::cell::RefCell<HashMap<u64, Owner>> = Default::default();
     static VIEWS: std::cell::RefCell<HashMap<String, Acquired>> = Default::default();
 }
 
-pub fn open(copy: u64, url: &str, local_startup: bool) {
-    let value = json!({"url":url,"serial":OPEN_SEQUENCE.fetch_add(1, Relaxed) + 1,"localStartup":local_startup});
-    OPEN.with_borrow_mut(|open| *open = Some((copy, value.clone())));
-    // A new copy reads the snapshot at startup; an existing copy handles the
-    // signal in its async event callback rather than mutating state in render.
-    for session in all_sessions().into_iter().filter(|s| s.copy == copy) {
-        session.event("open", value.clone());
+pub fn open(copy: u64, url: &str, owner: &Owner, source: OpenSource, background: bool) {
+    let value = json!({
+        "url": url, "serial": OPEN_SEQUENCE.fetch_add(1, Relaxed) + 1,
+        "localStartup": !matches!(source, OpenSource::Person),
+        "byTerminal": matches!(source, OpenSource::Terminal),
+        "owner": owner, "background": background,
+    });
+    OPEN.with_borrow_mut(|open| open.entry(copy).or_default().push_back(value));
+    // The copy drains all pending opens at startup or on a wakeup. A signal
+    // on the active tab suffices even if the target has no session yet.
+    if let Some(session) = all_sessions()
+        .into_iter()
+        .find(|s| s.copy == copy && s.selected.load(Relaxed))
+    {
+        session.event("open", Value::Null);
     }
 }
 
@@ -149,11 +167,7 @@ pub(crate) fn serve_local_html(path: &Path) -> Result<String, String> {
 }
 
 pub fn opening(copy: u64) -> Option<Value> {
-    OPEN.with_borrow(|open| {
-        open.as_ref()
-            .filter(|(owner, _)| *owner == copy)
-            .map(|(_, v)| v.clone())
-    })
+    OPEN.with_borrow_mut(|open| open.get_mut(&copy)?.pop_front())
 }
 
 pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
@@ -225,10 +239,23 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
             {
                 validate_method(&method).map_err(HostError::new)?;
             }
-            let params = args
+            let mut params = args
                 .get(2)
                 .map(crate::mods::from_host)
                 .unwrap_or(Value::Null);
+            if method == "navigate" {
+                // A background tab isn't activated for display, so the Browser
+                // mod returns the owner captured when its open was dispatched.
+                let owner = params.as_object_mut().and_then(|p| p.remove("owner"));
+                if params["localStartup"] == true && let Some(key) = owner {
+                    let owner = serde_json::from_value(key)
+                        .map_err(|_| HostError::new("invalid Browser owner"))?;
+                    session.open_for(owner).map_err(HostError::new)?;
+                    params["_ownerOpen"] = json!(true);
+                } else {
+                    session.agent_open.store(false, Relaxed);
+                }
+            }
             Ok(async move {
                 let value = session.request(&method, params).await.map_err(HostError::new)?;
                 if method == "devtoolsOpen" {
@@ -319,7 +346,15 @@ fn view(copy: u64, args: ComponentArgs<'_>, cx: &mut App) -> AnyElement {
 
 fn activate_session(copy: u64, id: &str, shown: bool) -> Result<String, String> {
     let session = get(copy, id)?;
-    select(&session, shown);
+    let owner = OWNERS.with_borrow(|owners| owners.get(&copy).cloned());
+    if let Some(owner) = owner.as_ref() {
+        session.owner.get_or_init(|| owner.clone());
+    }
+    select(&session, shown && session.owner.get() == owner.as_ref());
+    // The old selected tab might have closed before processing its wakeup.
+    if OPEN.with_borrow(|open| open.get(&copy).is_some_and(|queue| !queue.is_empty())) {
+        session.event("open", Value::Null);
+    }
     Ok(session.key.clone())
 }
 
@@ -344,6 +379,8 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
     let session = Arc::new(Session {
         key,
         copy,
+        owner: OnceLock::new(),
+        agent_open: AtomicBool::new(false),
         selected: AtomicBool::new(false),
         shown: AtomicBool::new(false),
         retired: Mutex::new(false),
@@ -378,6 +415,9 @@ fn select(session: &Session, copy_shown: bool) {
         .into_iter()
         .filter(|s| s.copy == session.copy && s.key != session.key)
     {
+        if previous.owner.get() == session.owner.get() {
+            previous.agent_open.store(false, Relaxed);
+        }
         if previous.selected.swap(false, Relaxed) {
             previous.update_visibility(false);
         }
@@ -387,10 +427,19 @@ fn select(session: &Session, copy_shown: bool) {
     session.touched();
 }
 
-pub fn visible(copies: &std::collections::HashSet<u64>) {
+pub fn visible(
+    copies: &std::collections::HashSet<u64>,
+    owners: HashMap<u64, Owner>,
+    dock: Option<u64>,
+) {
     for session in all_sessions() {
-        session.update_visibility(copies.contains(&session.copy));
+        session.sync_visibility(
+            owners.get(&session.copy),
+            copies.contains(&session.copy),
+            dock == Some(session.copy),
+        );
     }
+    OWNERS.set(owners);
 }
 
 fn all_sessions() -> Vec<Arc<Session>> {
@@ -412,6 +461,7 @@ fn release(session: &Session) {
     let mut retired = session.retired.lock().unwrap();
     *retired = true;
     session.shown.store(false, Relaxed);
+    session.agent_open.store(false, Relaxed);
     session.clear_highlight();
     #[cfg(target_os = "windows")]
     if webview2::is_enabled() {
@@ -459,11 +509,8 @@ pub fn close_copy(copy: u64, window: &mut Window, cx: &mut App) {
     for session in all_sessions().into_iter().filter(|s| s.copy == copy) {
         release(&session);
     }
-    OPEN.with_borrow_mut(|open| {
-        if open.as_ref().is_some_and(|(owner, _)| *owner == copy) {
-            *open = None;
-        }
-    });
+    OPEN.with_borrow_mut(|open| open.remove(&copy));
+    OWNERS.with_borrow_mut(|owners| owners.remove(&copy));
 }
 
 pub fn shutdown() {
@@ -532,14 +579,13 @@ fn terminate_helper_process(child: &mut Child, timeout: Duration) {
     let _ = child.wait();
 }
 
-pub async fn agent(method: &str, params: Value) -> Reply {
+pub async fn agent(method: &str, params: Value, owner: Option<&Owner>) -> Reply {
     let sessions = all_sessions();
-    let usable = |s: &&Arc<Session>| s.generation.load(Relaxed) != 0 && s.shown.load(Relaxed);
     if method == "list" {
         return Ok(Value::Array(
             sessions
                 .iter()
-                .filter(usable)
+                .filter(|s| s.available_to(owner))
                 .filter_map(|s| {
                     let state = s.state.lock().unwrap().clone();
                     local_address(state["url"].as_str()?)
@@ -549,23 +595,31 @@ pub async fn agent(method: &str, params: Value) -> Reply {
         ));
     }
     validate_method(method)?;
-    let session = agent_target(&sessions, params["session"].as_str())
+    let session = agent_target(&sessions, params["session"].as_str(), owner)
         .ok_or("no active Browser preview; open a local page in Kavex first")?;
     if method == "navigate" && !params["url"].as_str().is_some_and(local_address) {
-        return Err("agent browser commands are limited to visible localhost previews".into());
+        return Err("agent browser commands are limited to localhost previews".into());
     }
     let mut params = params.as_object().cloned().unwrap_or_default();
     params.remove("session");
     params.insert("localOnly".into(), Value::Bool(true));
+    // Never trust a caller-provided override of backend visibility checks.
+    params.insert(
+        "_ownerOpen".into(),
+        json!(owner.is_some() && session.agent_open.load(Relaxed)),
+    );
     session.request(method, Value::Object(params)).await
 }
 
-fn agent_target<'a>(sessions: &'a [Arc<Session>], asked: Option<&str>) -> Option<&'a Arc<Session>> {
+fn agent_target<'a>(
+    sessions: &'a [Arc<Session>],
+    asked: Option<&str>,
+    owner: Option<&Owner>,
+) -> Option<&'a Arc<Session>> {
     sessions
         .iter()
         .filter(|session| {
-            session.shown.load(Relaxed)
-                && session.generation.load(Relaxed) != 0
+            session.available_to(owner)
                 && asked.is_none_or(|key| key == session.key)
                 && session.state.lock().unwrap()["url"]
                     .as_str()
@@ -668,6 +722,10 @@ impl EmulationState {
 struct Session {
     key: String,
     copy: u64,
+    // Each mod tab stays with its original owner, even when another terminal
+    // is selected. Only a terminal-initiated open can keep working offscreen.
+    owner: OnceLock<Owner>,
+    agent_open: AtomicBool,
     recent: AtomicU64,
     selected: AtomicBool,
     shown: AtomicBool,
@@ -703,22 +761,45 @@ struct Dock {
 }
 
 impl Session {
+    fn open_for(&self, owner: Owner) -> Result<(), String> {
+        if self.owner.get_or_init(|| owner.clone()) != &owner {
+            return Err("the Browser preview belongs to another terminal".into());
+        }
+        self.agent_open.store(true, Relaxed);
+        Ok(())
+    }
+
+    fn available_to(&self, owner: Option<&Owner>) -> bool {
+        if self.generation.load(Relaxed) == 0 {
+            return false;
+        }
+        match owner {
+            // An external shell retains the visible-only behavior.
+            None => self.shown.load(Relaxed),
+            Some(owner) => {
+                self.owner.get() == Some(owner)
+                    && (self.shown.load(Relaxed) || self.agent_open.load(Relaxed))
+            }
+        }
+    }
+
     fn touched(&self) {
         self.recent.store(RECENCY.fetch_add(1, Relaxed), Relaxed);
     }
 
     async fn request(self: &Arc<Self>, method: &str, mut params: Value) -> Reply {
+        if params["localOnly"] == true
+            && !self.shown.load(Relaxed)
+            && !(params["_ownerOpen"] == true && self.agent_open.load(Relaxed))
+        {
+            return Err("the Browser preview is no longer available to this terminal".into());
+        }
         #[cfg(target_os = "windows")]
         if webview2::is_enabled() {
             {
                 let retired = self.retired.lock().unwrap();
                 if *retired {
                     return Err("the browser preview closed".into());
-                }
-                if params["localOnly"] == true && !self.shown.load(Relaxed) {
-                    return Err(
-                        "agent browser commands are limited to visible localhost previews".into(),
-                    );
                 }
                 self.generation.store(u64::MAX, Relaxed);
                 if method == "navigate" {
@@ -740,11 +821,6 @@ impl Session {
                 if *retired {
                     return Err("the browser preview closed".into());
                 }
-                if params["localOnly"] == true && !self.shown.load(Relaxed) {
-                    return Err(
-                        "agent browser commands are limited to visible localhost previews".into(),
-                    );
-                }
                 self.generation.store(u64::MAX, Relaxed);
                 if method == "navigate" {
                     self.touched();
@@ -765,11 +841,6 @@ impl Session {
                 if *retired {
                     return Err("the browser preview closed".into());
                 }
-                if params["localOnly"] == true && !self.shown.load(Relaxed) {
-                    return Err(
-                        "agent browser commands are limited to visible localhost previews".into(),
-                    );
-                }
                 self.generation.store(u64::MAX, Relaxed);
                 if method == "navigate" {
                     self.touched();
@@ -787,11 +858,6 @@ impl Session {
             let retired = self.retired.lock().unwrap();
             if *retired {
                 return Err("the browser preview closed".into());
-            }
-            if params["localOnly"] == true && !self.shown.load(Relaxed) {
-                return Err(
-                    "agent browser commands are limited to visible localhost previews".into(),
-                );
             }
             let service = service(true)?.ok_or("browser helper unavailable")?;
             if self.generation.swap(service.generation, Relaxed) != service.generation {
@@ -977,6 +1043,17 @@ impl Session {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
+    }
+
+    fn sync_visibility(&self, owner: Option<&Owner>, shown: bool, docked: bool) {
+        // Hide the old page immediately, before the mod's deferred tab switch.
+        // Explicitly hiding the current owner's dock also ends agent access.
+        // A standalone Browser tab just went offscreen when switching tabs.
+        let here = owner == self.owner.get();
+        if docked && here && !shown && self.shown.load(Relaxed) {
+            self.agent_open.store(false, Relaxed);
+        }
+        self.update_visibility(here && shown);
     }
 
     fn update_visibility(&self, copy_shown: bool) {
@@ -2228,10 +2305,10 @@ mod tests {
         }
         let sessions = [older.clone(), latest.clone()];
         assert_eq!(
-            agent_target(&sessions, None).map(|s| s.key.as_str()),
+            agent_target(&sessions, None, None).map(|s| s.key.as_str()),
             Some(older.key.as_str())
         );
-        assert!(agent_target(&sessions, Some(&latest.key)).is_none());
+        assert!(agent_target(&sessions, Some(&latest.key), None).is_none());
     }
 
     #[test]

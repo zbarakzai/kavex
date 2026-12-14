@@ -81,6 +81,14 @@ export default class Tabs extends View {
   }
 
   command(name, cx) {
+    if (name.startsWith("browser.open:[")) {
+      // Remember an offscreen open without running layout commands against
+      // whoever is working here. Focus may have caught up before delivery.
+      const owner = name.slice("browser.open:".length);
+      this.rememberBrowser(owner, true);
+      if (this.panelOwner === owner) this.panelOwner = null;
+      return;
+    }
     const place = () => name.split(":")[1].split(",").map((n) => Number(n) / settings().zoom);
     if (name.startsWith("drag:")) {
       this.follow(...place());
@@ -394,6 +402,12 @@ export default class Tabs extends View {
     run(want ? "layout.show" : "layout.hide", { id: "tabs-column" });
   }
 
+  rememberBrowser(owner, open) {
+    if (this.browserPanels[owner] === open) return;
+    this.browserPanels[owner] = open;
+    localStorage.setItem("browser.panels", JSON.stringify(this.browserPanels));
+  }
+
   // Files and Changes follow the space. Browser visibility follows its selected
   // terminal too, including splits and agents displayed in a focused-agent pane.
   syncPanel(space, panel, body, enabled, root) {
@@ -407,8 +421,7 @@ export default class Tabs extends View {
       if (!(first && !(space.id in this.panels))) {
         // Adopt an upgraded layout only for the first owner, never for every agent.
         if (first && this.panels[space.id] === "browser" && !Object.keys(this.browserPanels).length) {
-          this.browserPanels[owner] = true;
-          localStorage.setItem("browser.panels", JSON.stringify(this.browserPanels));
+          this.rememberBrowser(owner, true);
         }
         const stored = this.browserPanels[owner] ? "browser"
           : this.panels[space.id] === "browser" ? null : this.panels[space.id] ?? null;
@@ -427,10 +440,9 @@ export default class Tabs extends View {
       this.pending = null;
     }
     const browsing = now === "browser";
-    if (this.browserPanels[owner] !== browsing) {
-      this.browserPanels[owner] = browsing;
-      localStorage.setItem("browser.panels", JSON.stringify(this.browserPanels));
-    }
+    this.rememberBrowser(owner, browsing);
+    // Another terminal's Browser must not erase the space's Files/Changes view.
+    if (browsing && this.panels[space.id] != null) return;
     if (this.panels[space.id] === now) return;
     this.panels[space.id] = now;
     localStorage.setItem("panels", JSON.stringify(this.panels));

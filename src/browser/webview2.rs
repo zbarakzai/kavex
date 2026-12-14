@@ -1037,7 +1037,9 @@ fn close_session_ui(key: &str) {
         });
         if let Some(tab) = host.tabs.remove(key) {
             let mut t = tab.borrow_mut();
-            return_focus_to_host(t.hwnd);
+            if t.visible || t.dock.as_ref().is_some_and(|dock| dock.visible) {
+                return_focus_to_host(t.hwnd);
+            }
             if let Some(d) = t.dock.take() {
                 let _ = d.controller.close();
             }
@@ -1288,6 +1290,17 @@ async fn ensure_tab(
             height: 700,
             scale: init_scale,
         });
+
+    // A terminal can open its page before this tab has ever been painted.
+    // Give scripts and screenshots a real viewport without attaching a visual.
+    if pending_layout.is_none() {
+        let _ = controller.set_bounds(WinRect {
+            left: 0,
+            top: 0,
+            right: (init_vp.width as f32 * init_scale) as i32,
+            bottom: (init_vp.height as f32 * init_scale) as i32,
+        });
+    }
 
     let tab = Rc::new(RefCell::new(WebViewTab {
         session: session.clone(),
@@ -3388,7 +3401,8 @@ async fn handle_request(
             return Err(LOCAL_ERROR.into());
         };
         let tb = t.borrow();
-        if !tb.visible || !local_address(&tab_url_locked(&tb)) {
+        let owned = params["_ownerOpen"] == true && session.agent_open.load(Relaxed);
+        if (!tb.visible && !owned) || !local_address(&tab_url_locked(&tb)) {
             return Err(LOCAL_ERROR.into());
         }
     }
@@ -3509,9 +3523,9 @@ async fn handle_request(
                 t.hover_point = None;
                 t.hover_walked = false;
                 t.hover_key.clear();
-                if enabled {
+                if enabled && t.visible {
                     return_focus_to_host(t.hwnd);
-                } else {
+                } else if !enabled {
                     t.selected.clear();
                     t.pins.clear();
                     t.annotation_key.clear();

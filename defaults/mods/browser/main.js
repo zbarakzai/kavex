@@ -221,9 +221,10 @@ export default class Browser extends View {
     const host = props(), pinned = host?.pane || host?.browserTab || host?.overlay;
     // A standalone copy can initialize before its new mod tab's focus is
     // published. Its per-copy store pins the original owner across remounts.
-    this.owner = (pinned && savedValue("browser.host-owner")) || ownerKey(space());
+    this.owner = (host?.browserTab && host.browserOwner && JSON.stringify(host.browserOwner))
+      || (pinned && savedValue("browser.host-owner")) || ownerKey(space());
     if (pinned) saveValue("browser.host-owner", this.owner);
-    const context = this.loadContext(this.owner, space());
+    const context = this.loadContext(this.owner, host?.browserOwner?.[0] ?? space());
     this.tabs = context.tabs;
     this.tab = context.tab;
     this.deviceInputs = Object.fromEntries(["width", "height"].map(axis => {
@@ -235,7 +236,7 @@ export default class Browser extends View {
     }));
     this.queue = readQueue();
     this.pendingPins = new Set();
-    this.claimLegacyPins(space());
+    this.claimLegacyPins(context.space);
     this.adoptNotes(context);
     this.batchEdits = savedValue(BATCH_MODE) === "true";
     const dockWidth = Number(savedValue(DEVTOOLS_WIDTH));
@@ -337,7 +338,7 @@ export default class Browser extends View {
     if (typeof session === "string" && session) tab.session = session;
   }
 
-  switchContext(key, spaceId, cx) {
+  switchContext(key, spaceId, cx, navigating = false) {
     if (key === this.owner) return;
     this.tab.filingRevision++;
     this.cancelRegion();
@@ -358,7 +359,7 @@ export default class Browser extends View {
     this.restoreDesignAnchor(this.tab);
     this.tab.annotations = undefined;
     this.syncAnnotations(cx, this.tab);
-    if (!this.tab.started && this.tab.lastAddress) this.go(cx, this.tab.lastAddress, false);
+    if (!navigating && !this.started && this.lastAddress) this.restoreAddress(cx);
     this.saveTabs();
     cx.notify();
   }
@@ -372,7 +373,7 @@ export default class Browser extends View {
   }
 
   saveTabs(owner = this.owner) {
-    this._saveTabsToken = (this._saveTabsToken ?? 0) + 1;
+    if (owner === this.owner) this._saveTabsToken = (this._saveTabsToken ?? 0) + 1;
     const context = this.contexts.get(owner);
     if (!context) return;
     if (owner === this.owner) context.tab = this.tab;
@@ -386,14 +387,31 @@ export default class Browser extends View {
   start(cx) {
     if (this.watching) return;
     this.watching = true;
-    this.activateTab(this.tab);
-    for (const tab of this.tabs) this.watch(tab, cx);
-    this.restoreDevice(this.tab, cx);
+    const id = space(), selected = this.selectedOwner(id);
+    if (this.owner !== selected) this.switchContext(selected, id, cx, true);
+    else {
+      this.activateTab(this.tab);
+      for (const tab of this.tabs) this.watch(tab, cx);
+      this.restoreDevice(this.tab, cx);
+    }
     const open = this.readOpen(cx);
     if (open === "navigate") return;
     if (this.started) this.restore(cx);
-    else if (this.lastAddress) this.go(cx, this.lastAddress, false);
-    else if (!open) this.focusAddress();
+    else if (this.lastAddress) this.restoreAddress(cx);
+    else if (!open && !this.dockHidden()) this.focusAddress();
+  }
+
+  dockHidden() {
+    const host = props();
+    if (host?.pane || host?.browserTab || host?.overlay) return false;
+    const panel = findNode(layout(), "panel");
+    return panel && (panel.hidden || findNode(panel, "panel-body")?.active !== "browser");
+  }
+
+  restoreAddress(cx) {
+    // A terminal can start the mod while this owner's panel is closed.
+    if (this.dockHidden()) this.restoreOnShow = this.tab;
+    else this.go(cx, this.lastAddress, false);
   }
 
   watch(tab, cx) {
@@ -473,23 +491,29 @@ export default class Browser extends View {
   }
 
   readOpen(cx) {
-    const open = shared("browser.open");
-    if (open?.serial == null || String(open.serial) === this.openSerial) return false;
-    const id = space();
-    this.switchContext(this.selectedOwner(id), id, cx);
-    this.openSerial = String(open.serial);
-    // The window's request is transient. Consume it once even if the mod view
-    // is recreated as the same panel is moved or the layout changes.
-    try {
-      if (sessionStorage.getItem("browser.open.serial") === this.openSerial) return false;
-      sessionStorage.setItem("browser.open.serial", this.openSerial);
-    } catch {}
-    if (open.url) {
-      this.go(cx, open.url, false, open.localStartup === true);
-      return "navigate";
+    // Multiple terminals can ask before the first event (or even init) runs.
+    // The signal wakes the copy. Each request carries its own original owner.
+    let result = false;
+    for (;;) {
+      const open = shared("browser.open");
+      if (open?.serial == null || String(open.serial) === this.openSerial) return result;
+      this.openSerial = String(open.serial);
+      const id = space(), selected = this.selectedOwner(id);
+      const key = open.owner ? JSON.stringify(open.owner) : selected;
+      const context = this.loadContext(key, open.owner?.[0] ?? id);
+      if (key === selected) this.switchContext(key, context.space, cx, Boolean(open.url));
+      const tab = key === this.owner ? this.tab : context.tab;
+      const here = key === selected && !open.background;
+      if (open.url) {
+        this.watch(tab, cx);
+        this.go(cx, open.url, false, tab, open);
+        if (tab === this.tab) result = "navigate";
+      } else if (here) {
+        this.focusAddress();
+        result ||= "address";
+      }
+      result ||= "background";
     }
-    this.focusAddress();
-    return "address";
   }
 
   restore(cx) {
@@ -532,30 +556,32 @@ export default class Browser extends View {
     if (draft && !menu && (this.page.inspecting || draft.editing)) draft.input.focus();
   }
 
-  go(cx, raw = this.addressInput.value(), moveFocus = true, localStartup = false) {
+  go(cx, raw = this.addressInput.value(), moveFocus = true, tab = this.tab, open) {
     if (!String(raw ?? "").trim()) return;
     let url;
     try { url = addressFor(raw); }
     catch (error) {
       // A mistyped address is shown under the field, with the address that failed in it (an open
       // request's isn't there yet); the page below stays as it was.
-      if (raw !== this.addressInput.value()) this.addressInput.set_value(raw);
-      this.tab.addressError = prettyError(error);
+      if (tab === this.tab && raw !== this.addressInput.value()) this.addressInput.set_value(raw);
+      tab.addressError = prettyError(error);
       cx.notify();
       return;
     }
-    const tab = this.tab;
-    this.navigateTab(tab, url, cx, localStartup);
+    this.navigateTab(tab, url, cx, open);
     // The first navigation mounts the surface. Focus it after that render
     // only for a person submitting the address, not for restore or CLI open.
     if (moveFocus) cx.timer.after(0, () => { if (this.tab === tab) this.focusPreview(); });
   }
 
-  navigateTab(tab, url, cx, localStartup = false) {
+  navigateTab(tab, url, cx, open) {
     tab.lastAddress = url;
     tab.addressError = null;
     this.displayAddress(url, tab);
-    this.command("navigate", cx, localStartup ? { url, localStartup: true } : { url }, tab);
+    const params = { url };
+    if (open?.localStartup) params.localStartup = true;
+    if (open?.byTerminal) params.owner = open.owner;
+    this.command("navigate", cx, params, tab);
   }
 
   applyPage(details, tab = this.tab) {
@@ -2436,6 +2462,13 @@ export default class Browser extends View {
       }
       // Never paint another context's page while the selection change lands.
       return div().size_full();
+    }
+    if (this.restoreOnShow === this.tab && !this.dockHidden()) {
+      const tab = this.tab;
+      this.restoreOnShow = null;
+      cx.timer.after(0, cx => {
+        if (this.ownsSelection(tab) && !tab.started) this.restoreAddress(cx);
+      });
     }
     this._frame = { id, tab: this.tab, recipients: null, pins: null };
     try {

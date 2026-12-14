@@ -84,7 +84,7 @@ function localUrl(value) {
   }
 }
 
-const localError = 'Browser agent actions are limited to visible loopback pages (localhost, 127.0.0.1 or [::1]).'
+const localError = 'Browser agent actions are limited to visible loopback pages and localhost previews opened by this terminal.'
 
 
 export function normalizeUrl(input) {
@@ -552,7 +552,10 @@ export class BrowserController {
     const settings = this.#prepared.get(id)
     const local = params.localOnly === true
     const startup = params.localStartup === true
-    if (local && (!localMethods.has(method) || !existing || !this.#visible.has(id) || !localUrl(this.#tabUrl(existing)))) {
+    // Kavex sets this flag only for the matching terminal's own open. Keep
+    // page access independent from presentation and frame capture.
+    const available = () => this.#visible.has(id) || params._ownerOpen === true
+    if (local && (!localMethods.has(method) || !existing || !available() || !localUrl(this.#tabUrl(existing)))) {
       throw new Error(localError)
     }
     // Annotation data is visual state of an already open human preview.
@@ -568,7 +571,7 @@ export class BrowserController {
     }
     const url = method === 'navigate' ? normalizeUrl(params.url) : undefined
     if (local && url !== undefined && !localUrl(url)) throw new Error(localError)
-    if (startup && (method !== 'navigate' || local || !this.#visible.has(id) || !localUrl(url))) {
+    if (startup && (method !== 'navigate' || local || !available() || !localUrl(url))) {
       throw new Error(localError)
     }
     if (method === 'close') {
@@ -620,7 +623,7 @@ export class BrowserController {
       !(method === 'pointer' && ['move', 'leave', 'clear'].includes(params.kind))) {
       await this.#restrict(tab, false)
     }
-    if (local && !this.#visible.has(id)) throw new Error(localError)
+    if (local && !available()) throw new Error(localError)
     if (!local && this.#visible.has(id) &&
         (method === 'pointer' && ['down', 'click'].includes(params.kind) && params.button !== 'right' ||
          method === 'key' && ['down', 'press'].includes(params.kind))) {
@@ -637,7 +640,7 @@ export class BrowserController {
         if (local) {
           const { entries, currentIndex } = await this.#history(tab)
           const next = entries[currentIndex + (method === 'back' ? -1 : 1)]
-          if (!this.#visible.has(id) || next && !localUrl(next.url)) throw new Error(localError)
+          if (!available() || next && !localUrl(next.url)) throw new Error(localError)
         }
         return this.#navigation(tab, () => method === 'back' ?
           tab.page.goBack(this.#navigateOptions()) : tab.page.goForward(this.#navigateOptions()))
@@ -721,7 +724,7 @@ export class BrowserController {
       if (this.#closing) throw new Error('The browser helper is closing.')
       if (params.localOnly === true) throw new Error(localError)
       // Selection must take effect even while a navigation or page launch is
-      // queued. Retained background tabs don't stream or accept agent commands.
+      // queued. Retained background tabs don't stream.
       const shown = params.visible === true
       if (shown) this.#visible.add(id)
       else this.#visible.delete(id)
