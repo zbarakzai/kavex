@@ -1706,6 +1706,9 @@ test("dropping references preserves the comment, disambiguates filenames and rem
   expect(view.draft.filePaths).toEqual([a, b]);
   expect([...render(view)]).toEqual(expect.arrayContaining(["Logo 2.png", "Light", "Dark"]));
   expect(renderedText.has("2 paths")).toBe(false);
+  expect(renderedSizing.get("browser-note-files")?.h).toBe(72);
+  expect(renderedSizing.get("browser-note-footer")?.h).toBe(56);
+  expect(renderedSizing.get("browser-send-note")?.h).toBe(32);
   expect(renderedLabels.get("browser-note-remove-file-0")).toContain(a);
   click(view, "browser-note-remove-file-0");
   expect(view.draft.filePaths).toEqual([b]);
@@ -1772,7 +1775,7 @@ test("file rows scroll in a short preview, oversized drops are atomic, stale dro
   expect(view.draft.filePaths).toEqual(paths);
   expect([...render(view)].join(" ")).toContain("up to 12 paths");
   expect(renderedText.has("12 paths")).toBe(true);
-  expect(renderedSizing.get("browser-note-files")).toMatchObject({ h: 28, overflow_y_scrollbar: true });
+  expect(renderedSizing.get("browser-note-files")).toMatchObject({ h: 36, overflow_y_scrollbar: true });
   const stale = [...dropHandlers.values()][0];
   noteKey(view, "escape");
   draftNote(view);

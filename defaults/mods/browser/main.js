@@ -39,9 +39,9 @@ const charWidth = (ch) => {
 };
 // Compact inline composer starts at 380 px (44 px tall) and immediately expands to a 420 px
 // full-width writing canvas with a bottom action bar once text grows or breaks onto a new line.
-const NOTE_WIDTH = 380, NOTE_EXPANDED_WIDTH = 420, NOTE_CONTROLS = 88, NOTE_ROWS = 6;
-const NOTE_LINE = 20, NOTE_BUTTON = 28, NOTE_FOOTER = 40;
-const FILE_ROW = 28, MAX_FILES = 12;
+const NOTE_WIDTH = 380, NOTE_EXPANDED_WIDTH = 420, NOTE_CONTROLS = 92, NOTE_ROWS = 6;
+const NOTE_LINE = 20, NOTE_BUTTON = 30, NOTE_PAD = 12, NOTE_FOOTER = 32 + 2 * NOTE_PAD;
+const FILE_ROW = 36, MAX_FILES = 12;
 const draftContent = draft => ({ ...draft.input.content(), filePaths: draft.filePaths });
 const pathCount = paths => paths.length === 1 ? "1 path" : `${paths.length} paths`;
 const NOTE_CONTEXT = "KavexBrowserNote";
@@ -921,8 +921,12 @@ export default class Browser extends View {
 
   fitNoteRows(draft) {
     const height = (this.previewSize?.height ?? Infinity) / herdr.settings().zoom;
-    draft.fileRows = Math.min(draft.filePaths.length, height < 260 ? 1 : 3);
-    const rows = Math.max(2, Math.min(NOTE_ROWS, Math.floor((height - 96 - draft.fileRows * FILE_ROW) / NOTE_LINE)));
+    // Keep a third line in short text-only previews. References also
+    // need room for file errors and spacing above the footer.
+    const reserved = NOTE_FOOTER + 2 * NOTE_PAD + (draft.filePaths.length ? 36 : 16);
+    const room = height - reserved;
+    draft.fileRows = Math.min(draft.filePaths.length, 3, Math.max(1, Math.floor((room - 2 * NOTE_LINE) / FILE_ROW)));
+    const rows = Math.max(2, Math.min(NOTE_ROWS, Math.floor((room - draft.fileRows * FILE_ROW) / NOTE_LINE)));
     if (rows === draft.maxRows) return;
     draft.maxRows = rows;
     draft.input.set_auto_grow(1, rows);
@@ -1933,8 +1937,8 @@ export default class Browser extends View {
     const on = this.batchEdits;
     return activateButton(h_flex().id("browser-batch-edits").role("button").accessibility_label(on ? "Batch edits on" : "Batch edits off")
       .tooltip(on ? "Batch on · Switch to direct sending" : "Batch notes · Queue changes to send together")
-      .h(26).gap(5).flex_none().items_center().justify_center().rounded(13).text_size(12)
-      .when(compact, el => el.w(26)).when(!compact, el => el.pl(7).pr(9))
+      .h(compact ? 26 : 30).gap(6).flex_none().items_center().justify_center().rounded(15).text_size(12)
+      .when(compact, el => el.w(26)).when(!compact, el => el.pl(9).pr(11))
       .bg(on ? k.accent_text_soft : k.clear).text_color(on ? k.accent_text : k.text_secondary)
       .cursor_pointer().hover(style => style.bg(on ? soft(k.accent, "3d") : k.pill).text_color(k.foreground))
       .child(icon(kx("layers"))).when(!compact, el => el.child("Batch")), cx => {
@@ -1949,16 +1953,16 @@ export default class Browser extends View {
       return { path, name: parts.pop() || path, folder: parts.pop() };
     });
     return scrollRows("browser-note-files", files.length, FILE_ROW, draft.fileRows * FILE_ROW)
-      .mx(10).mb(7).rounded(9).bg(k.pill)
+      .mx(NOTE_PAD).rounded(10).bg(k.pill)
       .children(files.map(({ path, name, folder }, index) => {
         const duplicate = folder && files.some(file => file.name === name && file.path !== path);
-        return h_flex().h(FILE_ROW).flex_none().min_w(0).gap(6).pl(8).pr(3).items_center()
-          .child(h_flex().flex_1().min_w(0).gap(7).items_center().tooltip(path)
-            .child(svg(kx("file")).size(14).flex_none().text_color(k.text_secondary))
+        return h_flex().h(FILE_ROW).flex_none().min_w(0).gap(8).pl(10).pr(6).items_center()
+          .child(h_flex().flex_1().min_w(0).gap(8).items_center().tooltip(path)
+            .child(svg(kx("file")).size(15).flex_none().text_color(k.text_secondary))
             .child(div().min_w(0).truncate().text_size(12).text_color(k.foreground).child(name))
             .when(Boolean(duplicate), el => el.child(div().max_w("35%").truncate().text_size(11).text_color(k.text_secondary).child(folder))))
           .child(iconControl(k, "browser-note-remove-file-" + index, "Remove reference to " + path, hero("x-mark"),
-            cx => this.updateFiles(draft, draft.filePaths.filter(item => item !== path), cx), { size: 22, color: k.muted }));
+            cx => this.updateFiles(draft, draft.filePaths.filter(item => item !== path), cx), { size: 24, color: k.muted }));
       }));
   }
 
@@ -1967,7 +1971,7 @@ export default class Browser extends View {
   fileDropHint(k, layout, receive) {
     const reach = 56, ease = { duration: 150, easing: "ease-out" };
     const width = (this.noteSize?.width / layout.scale || layout.width) + reach * 2;
-    const height = (this.noteSize?.height / layout.scale || 44) + reach * 2;
+    const height = (this.noteSize?.height / layout.scale || 50) + reach * 2;
     // Keep the card centered as it grows. Changing the measured size starts
     // a new motion identity so editing the note never animates the hitbox.
     return v_flex().id("browser-note-drop-hint").absolute().inset(0).items_center().justify_center()
@@ -1997,7 +2001,9 @@ export default class Browser extends View {
     };
     const chip = text => h_flex().h(18).px(7).items_center().rounded(7).bg(k.accent_text_soft).text_color(k.accent_text)
       .font_family(MONO).text_size(11).child(div().min_w(0).truncate().child(text));
-    const editor = v_flex().relative().flex_1().min_w(0).pb(4).key_context(NOTE_CONTEXT)
+    // Center the first line beside the 24px close button. Its height must
+    // match that row so every additional line adds the full line height.
+    const editor = v_flex().relative().flex_1().min_w(0).pb(expanded ? 2 : 5).key_context(NOTE_CONTEXT)
       .on_action(SEND_NOTE, (_e, cx) => { cx.stop_propagation(); apply(cx); })
       .on_action(CANCEL_NOTE, (_e, cx) => this.key({ key: "escape" }, cx))
       .child(Textarea.new(draft.input).accessibility_label("Describe the change").w_full().flex_none().px(2)
@@ -2010,45 +2016,49 @@ export default class Browser extends View {
     const actionId = this.batchEdits ? "browser-note-add" : "browser-send-note";
     const cancel = iconControl(k, "browser-note-cancel", cancelLabel(draft), hero("x-mark"),
       cx => this.cancelNote(cx, draft), { size: 24, color: k.muted });
-    const actionGlyph = busy ? spinner(k, expanded ? 12 : 14, ready ? k.solid_foreground : k.text_secondary)
+    const actionBg = ready ? k.accent_text : k.accent_text_soft;
+    const actionFg = ready ? k.popover : k.accent_text;
+    const actionGlyph = busy ? spinner(k, 14, actionFg)
       : icon(this.batchEdits ? hero(draft.editing ? "document-check" : "plus") : kx("arrowup"));
 
     if (!expanded) {
-      return h_flex().id("browser-note-compact").w_full().flex_none().pl(11).pr(7).py(7).gap(8).items_end()
+      return h_flex().id("browser-note-compact").w_full().flex_none().pl(12).pr(9).py(9).gap(8).items_end()
         .when(draft.pin.kind === "region", row => row.child(chip("Region").flex_none().self_start()
           .mt((NOTE_BUTTON - 18) / 2)))
         .child(editor)
-        .child(h_flex().h(NOTE_BUTTON).flex_none().gap(4).items_center()
+        .child(h_flex().h(NOTE_BUTTON).flex_none().gap(6).items_center()
           .child(cancel)
           .child(this.batchToggle(k, draft, true))
           .child(h_flex().id(actionId).role("button").accessibility_label(label).tooltip(shortcut)
             .size(NOTE_BUTTON).flex_none().items_center().justify_center().rounded_full()
-            .bg(ready ? k.solid : k.pill).text_color(ready ? k.solid_foreground : k.text_faint)
+            .bg(actionBg).text_color(actionFg)
             .when(ready, el => activateButton(el.cursor_pointer().hover(style => style.opacity(0.88)), apply, k))
             .child(actionGlyph)));
     }
 
+    const files = draft.filePaths.length > 0, feedback = Boolean(layout.status || layout.notice);
+    const roomy = files && (this.previewSize?.height ?? Infinity) / layout.scale >= 260;
     return v_flex().id("browser-note-expanded").w_full().flex_none()
-      .child(h_flex().w_full().flex_none().min_w(0).px(12).pt(11).pb(8).gap(6).items_start()
-        .when(draft.pin.kind === "region", row => row.child(chip("Region").flex_none().mt(1)))
-        .child(editor))
-      .when(draft.filePaths.length > 0, col => col.child(this.fileReferences(k, draft)))
-      .when(Boolean(layout.status || layout.notice), col => col
-        .child(v_flex().w_full().flex_none().px(12).pb(7).gap(3)
+      .child(h_flex().w_full().flex_none().min_w(0).p(NOTE_PAD).gap(8).items_start()
+        .when(draft.pin.kind === "region", row => row.child(chip("Region").flex_none().mt(3)))
+        .child(editor.mt(2).when(roomy, el => el.min_h(2 * NOTE_LINE)))
+        .child(cancel))
+      .when(files, col => col.child(this.fileReferences(k, draft)))
+      .when(feedback, col => col
+        .child(v_flex().w_full().flex_none().px(NOTE_PAD).pt(files ? NOTE_PAD : 0).pb(NOTE_PAD).gap(3)
           .when(Boolean(layout.status), el => el.child(div().h(18).flex_none().truncate().text_size(12).text_color(k.muted).child(layout.status)))
           .when(Boolean(layout.notice), el => el.child(div().min_h(18).max_h(72).overflow_hidden().flex_none().text_size(12).line_height("18px")
             .text_color(layout.notice.error ? k.failed_text : k.muted).tooltip(layout.notice.text).child(layout.notice.text)))))
-      .child(div().h(1).mx(10).flex_none().bg(k.border))
-      .child(h_flex().id("browser-note-footer").w_full().h(NOTE_FOOTER - 1).flex_none().px(10).pb(2).gap(8).items_center()
-        .child(this.batchToggle(k, draft))
+      .when(!files || feedback, col => col.child(div().h(1).mx(NOTE_PAD).flex_none().bg(k.border)))
+      .child(h_flex().id("browser-note-footer").w_full().h(NOTE_FOOTER).flex_none().px(NOTE_PAD).gap(6).items_center()
+        .child(this.batchToggle(k, draft, layout.narrow))
         .child(div().flex_1().min_w(0).when(draft.filePaths.length > draft.fileRows, el => el.truncate().text_size(11).text_color(k.muted)
           .tooltip("Only the file paths are shared").child(pathCount(draft.filePaths))))
-        .child(cancel)
         .child(h_flex().id(actionId).role("button").accessibility_label(label).tooltip(shortcut)
-          .h(26).px(13).flex_none().items_center().justify_center().rounded(13).text_size(12)
-          .bg(ready ? k.solid : k.pill).text_color(ready ? k.solid_foreground : k.text_faint)
-          .when(ready, el => activateButton(el.font_semibold().cursor_pointer().hover(style => style.opacity(0.88)), apply, k))
-          .child(busy ? actionGlyph : actionWord)));
+          .h(32).px(14).gap(6).flex_none().items_center().justify_center().rounded(16).text_size(12).font_semibold()
+          .bg(actionBg).text_color(actionFg)
+          .when(ready, el => activateButton(el.cursor_pointer().hover(style => style.opacity(0.88)), apply, k))
+          .child(actionGlyph).child(actionWord)));
   }
 
   composeLayout(draft, context) {
@@ -2069,7 +2079,7 @@ export default class Browser extends View {
     // lays out the actual rows, including inline tokens, at the rendered width.
     const scale = herdr.settings().zoom;
     const compactWidth = Math.min(NOTE_WIDTH, (this.noteSize?.width ?? Infinity) / scale);
-    const inlineWidth = compactWidth - 2 - 18 - 8 - NOTE_CONTROLS - 4;
+    const inlineWidth = compactWidth - 2 - 21 - 8 - NOTE_CONTROLS - 4;
     let used = draft.pin.kind === "region" ? chipWidth("Region") + 6 : 0;
     for (const { token } of content.tokens) used += chipWidth(token.label) + 4;
     for (const ch of content.text) {
@@ -2080,7 +2090,7 @@ export default class Browser extends View {
       || Boolean(status || notice) || used > inlineWidth - 12;
     const placeholderLeft = hasText || content.tokens.length !== 1 ? 0
       : chipWidth(content.tokens[0].token.label) + 9;
-    return { target, ready, status, notice, expanded, placeholderLeft, scale,
+    return { target, ready, status, notice, expanded, placeholderLeft, scale, narrow: compactWidth < 260,
       width: expanded ? NOTE_EXPANDED_WIDTH : NOTE_WIDTH };
   }
 
@@ -2428,7 +2438,7 @@ export default class Browser extends View {
       const picked = this.designAnchor, layout = this.composeLayout(draft, context);
       // The page and size observers use window pixels. Script lengths scale
       // with app zoom, while percentages returned by noteAnchor do not.
-      this._lastAnchorHeight = layout ? this.noteSize?.height ?? 44 * layout.scale : 0;
+      this._lastAnchorHeight = layout ? this.noteSize?.height ?? 50 * layout.scale : 0;
       this._lastAnchorWidth = layout ? layout.width * layout.scale : NOTE_WIDTH;
       const vp = picked?.geometry?.viewport, device = this.tab.device;
       const zoom = responsive ? this.deviceZoom : undefined;

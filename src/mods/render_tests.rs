@@ -1069,18 +1069,18 @@ fn browser_annotation_wraps_above_footer(cx: &mut TestAppContext) {
         }
         context.update(|window, _| {
             let scale = window.scale_factor();
-            // The 240px page leaves 7px on either side of the card. The field
-            // and divider are inset 13px and 11px respectively.
+            // A 240px page leaves 7px on each side. The 226px card has a 1px
+            // border, 12px padding and a 24px close button with an 8px gap.
             let quads = window.painted_quads();
             let bounds = |width: f32| quads.iter().find(|q| (q.bounds.size.width.0 / scale - width).abs() < 1.).unwrap().bounds;
-            let (card, field) = (bounds(226.), bounds(200.));
+            let (card, field) = (bounds(226.), bounds(168.));
             // The reference tray shares the divider's horizontal margins.
             let divider = quads.iter().find(|q| {
-                (q.bounds.size.width.0 / scale - 204.).abs() < 1.
+                (q.bounds.size.width.0 / scale - 200.).abs() < 1.
                     && (q.bounds.size.height.0 / scale - 1.).abs() < 0.5
             }).expect("missing footer divider").bounds;
             assert!(divider.origin.y.0 - field.bottom().0 >= 18. * scale, "no room for the draft notice: {field:?}, {divider:?}");
-            assert!(card.bottom().0 - divider.origin.y.0 >= 40. * scale, "footer clipped");
+            assert!(card.bottom().0 - divider.origin.y.0 >= 56. * scale, "footer clipped");
             (card.size.height.0 / scale, field.size.height.0 / scale, field.center().map(|v| px(v.0 / scale)))
         })
     };
