@@ -1073,8 +1073,13 @@ fn browser_annotation_wraps_above_footer(cx: &mut TestAppContext) {
             // and divider are inset 13px and 11px respectively.
             let quads = window.painted_quads();
             let bounds = |width: f32| quads.iter().find(|q| (q.bounds.size.width.0 / scale - width).abs() < 1.).unwrap().bounds;
-            let (card, field, divider) = (bounds(226.), bounds(200.), bounds(204.));
-            assert!(divider.origin.y.0 - field.bottom().0 >= 18. * scale, "no room for the draft notice");
+            let (card, field) = (bounds(226.), bounds(200.));
+            // The reference tray shares the divider's horizontal margins.
+            let divider = quads.iter().find(|q| {
+                (q.bounds.size.width.0 / scale - 204.).abs() < 1.
+                    && (q.bounds.size.height.0 / scale - 1.).abs() < 0.5
+            }).expect("missing footer divider").bounds;
+            assert!(divider.origin.y.0 - field.bottom().0 >= 18. * scale, "no room for the draft notice: {field:?}, {divider:?}");
             assert!(card.bottom().0 - divider.origin.y.0 >= 40. * scale, "footer clipped");
             (card.size.height.0 / scale, field.size.height.0 / scale, field.center().map(|v| px(v.0 / scale)))
         })
