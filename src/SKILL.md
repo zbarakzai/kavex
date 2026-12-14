@@ -192,7 +192,7 @@ In narrow panels, Device preview and DevTools move into Browser options.
 
 With the page focused, Cmd/Ctrl+L selects the address, Cmd/Ctrl+R reloads,
 Cmd/Ctrl+T opens a tab and Cmd/Ctrl+W closes it. Cmd/Ctrl+[ and Cmd/Ctrl+]
-go back and forward.
+go back and forward. Cmd/Ctrl+Shift+D enters Design mode.
 
 The **Design** button at the end of the address row turns on **Design mode**
 with an accent frame and a design bar. Click an element to write a comment

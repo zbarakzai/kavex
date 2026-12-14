@@ -153,10 +153,11 @@ async function fixture(t, observe = () => {}) {
   return `http://127.0.0.1:${server.address().port}`
 }
 
-function launch(dir) {
+function launch(dir, displayScale) {
   const runtime = process.env.KAVEX_TEST_CHROMIUM
   const proc = spawn(process.execPath, [helperFile, '--profile', dir, ...(runtime ? ['--chromium', runtime] : [])], {
     stdio: ['pipe', 'pipe', 'pipe'],
+    env: displayScale ? { ...process.env, KAVEX_DISPLAY_SCALE: String(displayScale) } : process.env,
     windowsHide: true,
   })
   const requests = new Map()
@@ -680,6 +681,22 @@ test('design clears a blank hit and keeps the walked target through a small clic
   assert.equal(pick.modifiers.alt, true)
 })
 
+async function checkCanvasWheel(child, deltaX, deltaY, ctrl = false) {
+  const before = (await child.call('snapshot')).title
+  await child.call('pointer', {
+    kind: 'wheel', x: 20, y: 10, deltaX, deltaY, modifiers: ctrl ? ['control'] : [],
+  })
+  const received = await waitFor(async () => {
+    const { title } = await child.call('snapshot')
+    return title !== before && title.includes('/') && title
+  })
+  const [dx, dy, held] = received.split('/')
+  // Chromium stores scaled deltas as single-precision numbers.
+  assert.ok(Math.abs(Number(dx) - deltaX) < 0.00001, `wheel x expected ${deltaX}, got ${received}`)
+  assert.ok(Math.abs(Number(dy) - deltaY) < 0.00001, `wheel y expected ${deltaY}, got ${received}`)
+  assert.equal(held, String(ctrl))
+}
+
 test('canvas receives double click, auto-repeat and two-axis modified wheel', async t => {
   const url = await fixture(t)
   const child = launch(await profile(t))
@@ -691,8 +708,30 @@ test('canvas receives double click, auto-repeat and two-axis modified wheel', as
   assert.equal(await title(), 'Double')
   for (const kind of ['down', 'down', 'up']) await child.call('key', { kind, key: 'ArrowDown' })
   assert.equal(await title(), 'ArrowDown held')
-  await child.call('pointer', { kind: 'wheel', x: 20, y: 10, deltaX: 12, deltaY: -7, modifiers: ['control'] })
-  await waitFor(async () => await title() === '12/-7/true')
+  await checkCanvasWheel(child, 12, -7, true)
+})
+
+test('fractional diagonal wheel motion reaches the canvas in CSS pixels at every preview density', async t => {
+  const url = await fixture(t)
+  for (const hostScale of [1, 1.5, 2]) {
+    const child = launch(await profile(t), hostScale)
+    await child.call('navigate', { url: url + '/canvas-menu' })
+    let deltaX = 0
+    const check = async () => {
+      // Distinct values prevent the previous event from satisfying this check.
+      deltaX += 0.125
+      await checkCanvasWheel(child, deltaX, -0.75)
+    }
+    await check()
+    for (const dpr of [1, 1.5, 2, 0]) {
+      await child.call('emulation', { enabled: true, width: 480, height: 320, dpr })
+      await check()
+    }
+    await child.call('emulation', { enabled: false })
+    await check()
+    await child.call('resize', { width: 500, height: 340, scale: 1 })
+    await check()
+  }
 })
 
 test('normal browser input, diagnostics, and region screenshot use the same rendered page', async t => {

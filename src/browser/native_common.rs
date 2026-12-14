@@ -35,6 +35,24 @@ pub(super) fn next_pin_number(pins: &[Value]) -> u64 {
     pins.iter().filter_map(|pin| pin["number"].as_u64()).max().unwrap_or(0).saturating_add(1)
 }
 
+// Both Chromium guests use the DevTools input protocol. These bits differ
+// from CEF's event flags and Win32's virtual key flags.
+pub(super) fn cdp_modifier_mask(mods: Option<&Value>) -> i32 {
+    let mut mask = 0;
+    if let Some(arr) = mods.and_then(Value::as_array) {
+        for m in arr.iter().filter_map(Value::as_str) {
+            match m.to_ascii_lowercase().as_str() {
+                "alt" => mask |= 1,
+                "control" | "ctrl" => mask |= 2,
+                "meta" => mask |= 4,
+                "shift" => mask |= 8,
+                _ => {}
+            }
+        }
+    }
+    mask
+}
+
 // Chromium expects Windows virtual keys on both platforms. CEF also needs
 // the original XKB keycode to distinguish the physical key on Linux.
 pub(super) fn chromium_virtual_key(key: &str) -> (i32, Option<u16>) {

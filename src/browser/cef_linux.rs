@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use super::cef_ffi::*;
 use super::native_common::{
     LOCAL_ERROR, MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, SELECT_ALL_JS, STYLE_FIELDS,
-    crop_bgra_to_css_rect, next_evidence_filename, normalize_url, now_ms, rect_key,
+    cdp_modifier_mask, crop_bgra_to_css_rect, next_evidence_filename, normalize_url, now_ms, rect_key,
 };
 use super::{EmulationState, FrameUpdate, Session, Viewport, find, local_address};
 
@@ -760,6 +760,12 @@ pub(crate) fn sync_surface_layout(
     }
 }
 
+pub(super) fn set_focus(session: &Arc<Session>, dock: bool, focused: bool) {
+    if is_enabled() && session.shown.load(Relaxed) {
+        fire_request(session.clone(), "focus", json!({"dock": dock, "focused": focused}));
+    }
+}
+
 pub(crate) fn set_visibility(session_key: &str, visible: bool) {
     if let Ok(Some(client)) = ensure_client(false) {
         let _ = client.send_json(&json!({
@@ -1179,6 +1185,7 @@ struct OsrSurfaceState {
     geom: Arc<Mutex<(u32, u32, f32)>>,
     shm: Option<ShmMapping>,
     popup: Option<Popup>,
+    wheel_remainder: super::native_common::WheelRemainder,
     next_slot: u8,
     browser: *mut c_void,
 }
@@ -1283,6 +1290,32 @@ impl CefTab {
         Some((id, self.main.browser, bytes))
     }
 
+    // CEF 156's wheel API sends an end event at the old position 500 ms
+    // later. It can close a <select> opened in the meantime. CDP completes
+    // the page wheel event immediately. Popups and DevTools are separate
+    // widgets and still need CEF's own routing.
+    fn queue_page_wheel(&mut self, params: &Value) -> Option<(i64, *mut c_void, Vec<u8>)> {
+        if self.main.popup.is_some() {
+            return None;
+        }
+        // The page should receive CSS pixels even when the preview has a
+        // different device density than the host.
+        let ratio = if self.emulation["enabled"] == true
+            && let Some(dpr) = self.emulation["dpr"].as_f64().filter(|dpr| *dpr > 0.)
+        {
+            dpr / self.main.scale as f64
+        } else {
+            1.
+        };
+        self.queue_cdp("Input.dispatchMouseEvent", json!({
+            "type": "mouseWheel",
+            "x": params["x"], "y": params["y"],
+            "deltaX": params["deltaX"].as_f64().unwrap_or_default() * ratio,
+            "deltaY": params["deltaY"].as_f64().unwrap_or_default() * ratio,
+            "modifiers": cdp_modifier_mask(params.get("modifiers")),
+        }), None)
+    }
+
     fn queue_eval_js(
         &mut self,
         expr: String,
@@ -1340,9 +1373,9 @@ impl CefTab {
 
 /// Dispatch a prepared CDP packet outside any `HOST` `RefCell` borrow so
 /// synchronous CEF callbacks can never collide with an active borrow.
-fn dispatch_cdp(session: &str, packet: Option<(i64, *mut c_void, Vec<u8>)>) {
+fn dispatch_cdp(session: &str, packet: Option<(i64, *mut c_void, Vec<u8>)>) -> bool {
     let Some((id, browser, bytes)) = packet else {
-        return;
+        return false;
     };
     let host = unsafe { browser_get_host(browser) };
     let ok = if host.is_null() {
@@ -1359,6 +1392,7 @@ fn dispatch_cdp(session: &str, packet: Option<(i64, *mut c_void, Vec<u8>)>) {
             cb(Err("failed to dispatch DevTools message".into()));
         }
     }
+    ok
 }
 
 struct HostState {
@@ -1849,6 +1883,7 @@ unsafe extern "C" fn load_on_load_start(
             if let Some(tab) = host.tabs.get_mut(&tag.session) {
                 tab.inspector.reset();
                 tab.annotations.clear();
+                tab.main.popup = None;
                 tab.region_evidence.clear();
                 tab.loading = true;
                 tab.error = None;
@@ -2368,6 +2403,7 @@ fn ensure_tab_entry(
                 geom: main_geom.clone(),
                 shm: None,
                 popup: None,
+                wheel_remainder: Default::default(),
                 next_slot: 0,
                 browser: ptr::null_mut(),
             },
@@ -2379,6 +2415,7 @@ fn ensure_tab_entry(
                 geom: dock_geom,
                 shm: None,
                 popup: None,
+                wheel_remainder: Default::default(),
                 next_slot: 0,
                 browser: ptr::null_mut(),
             },
@@ -2465,7 +2502,7 @@ fn cef_modifiers(mods: &Value) -> u32 {
     flags
 }
 
-fn dispatch_pointer_to_browser(browser: *mut c_void, params: &Value) {
+fn dispatch_pointer_to_browser(session: &str, dock: bool, browser: *mut c_void, params: &Value) {
     if browser.is_null() {
         return;
     }
@@ -2502,9 +2539,19 @@ fn dispatch_pointer_to_browser(browser: *mut c_void, params: &Value) {
             }
             "up" => host_send_mouse_click_event(host, &ev, btn, true, count),
             "wheel" => {
-                let dx = (-params["deltaX"].as_f64().unwrap_or(0.0)).round() as c_int;
-                let dy = (-params["deltaY"].as_f64().unwrap_or(0.0)).round() as c_int;
-                host_send_mouse_wheel_event(host, &ev, dx, dy);
+                // Only the native CEF API needs whole units. Keep fractional
+                // motion on each axis until it adds up to a unit.
+                let (dx, dy) = with_host(|state| {
+                    let tab = state.tabs.get_mut(session)?;
+                    let surf = if dock { &mut tab.dock } else { &mut tab.main };
+                    Some(surf.wheel_remainder.accumulate(
+                        -params["deltaX"].as_f64().unwrap_or(0.) as f32,
+                        -params["deltaY"].as_f64().unwrap_or(0.) as f32,
+                    ))
+                }).flatten().unwrap_or_default();
+                if dx != 0 || dy != 0 {
+                    host_send_mouse_wheel_event(host, &ev, dx, dy);
+                }
             }
             _ => {}
         }
@@ -2825,8 +2872,30 @@ fn refresh_annotations(session: &str) {
 
 fn handle_host_fire(session: &str, method: &str, params: Value) {
     match method {
+        "focus" => {
+            // OSR has no native child window to notify Chromium of a blur.
+            let dock = params["dock"] == true;
+            let browser = with_host(|host| take_browser_ref(host, session, dock)).unwrap_or(ptr::null_mut());
+            if !browser.is_null() {
+                unsafe {
+                    let host = browser_get_host(browser);
+                    if !host.is_null() {
+                        host_set_focus(host, params["focused"] == true);
+                        cef_release(host);
+                    }
+                    cef_release(browser);
+                }
+            }
+        }
         "pointer" => {
             let kind = params["kind"].as_str().unwrap_or("");
+            if kind == "wheel" {
+                let packet = with_host(|host| host.tabs.get_mut(session)?.queue_page_wheel(&params))
+                    .flatten();
+                if dispatch_cdp(session, packet) {
+                    return;
+                }
+            }
             let browser = with_host(|host| {
                 let tab = host.tabs.get_mut(session)?;
                 if !tab.inspecting || tab.passing || kind == "wheel" {
@@ -2859,7 +2928,7 @@ fn handle_host_fire(session: &str, method: &str, params: Value) {
             }).flatten();
             if let Some(b) = browser {
                 if !b.is_null() {
-                    dispatch_pointer_to_browser(b, &params);
+                    dispatch_pointer_to_browser(session, false, b, &params);
                     unsafe { cef_release(b) };
                 }
             } else {
@@ -2869,7 +2938,7 @@ fn handle_host_fire(session: &str, method: &str, params: Value) {
         "devtoolsPointer" => {
             let b = with_host(|host| take_browser_ref(host, session, true)).unwrap_or(ptr::null_mut());
             if !b.is_null() {
-                dispatch_pointer_to_browser(b, &params);
+                dispatch_pointer_to_browser(session, true, b, &params);
                 unsafe { cef_release(b) };
             }
         }
@@ -2878,6 +2947,13 @@ fn handle_host_fire(session: &str, method: &str, params: Value) {
             let inspecting = with_host(|host| {
                 let tab = host.tabs.get_mut(session)?;
                 if !tab.inspecting { return None }
+                // The page saw these modifiers go down before Design mode
+                // took the keyboard. Let PageModifiers finish the chord.
+                if params["kind"] == "up"
+                    && matches!(params["key"].as_str(), Some("shift" | "control" | "alt" | "meta"))
+                {
+                    return None;
+                }
                 if matches!(params["key"].as_str(), Some("space" | " ")) {
                     tab.passing = params["kind"] != "up";
                     tab.inspector.reset();
@@ -3662,6 +3738,8 @@ fn handle_host_command(msg: Value) {
                         host_was_hidden(bh, !visible);
                         if visible {
                             host_invalidate(bh, PET_VIEW);
+                        } else {
+                            host_set_focus(bh, false);
                         }
                         cef_release(bh);
                     }

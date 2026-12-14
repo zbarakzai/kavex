@@ -420,6 +420,7 @@ export class PageContext {
   #frameEpoch = 0
   #displayScale = 1
   #launchScale = 1
+  #viewportDpr = 1
   #desktopViewport
   #emulation = { enabled: false }
   #displayMetrics
@@ -671,7 +672,10 @@ export class PageContext {
       this.#uaProfile = uaProfile
     }
     if (!enabled && this.#displayScale === 1) {
-      if (this.#displayMetrics !== undefined) await this.#cdp.send('Emulation.clearDeviceMetricsOverride')
+      if (this.#displayMetrics !== undefined) {
+        await this.#cdp.send('Emulation.clearDeviceMetricsOverride')
+        this.#viewportDpr = this.#launchScale
+      }
       this.#displayMetrics = undefined
       return
     }
@@ -684,6 +688,7 @@ export class PageContext {
       // Chromium restores metrics on the CDP session that captures a clip.
       // Use the same device metrics so capture cannot replace the layout.
       await this.#cdp.send('Emulation.setDeviceMetricsOverride', metrics)
+      this.#viewportDpr = dpr || this.#launchScale
       this.#displayMetrics = key
     }
   }
@@ -724,7 +729,10 @@ export class PageContext {
         this.#resizing = true
         try {
           await this.#withRaster(async () => {
-            if (layoutChanged) await this.#page.setViewportSize(viewport)
+            if (layoutChanged) {
+              await this.#page.setViewportSize(viewport)
+              this.#viewportDpr = 1 // Playwright restores its context's device scale.
+            }
             // Both sessions own a CDP metrics override. Reassert ours
             // after Playwright updates the backing viewport.
             if (layoutChanged && this.#displayMetrics !== undefined) this.#displayMetrics = ''
@@ -1493,7 +1501,12 @@ export class PageContext {
       }
       if (kind === 'down') { await mouse.down({ button, clickCount }); this.#pageButtons.add(button) }
       if (kind === 'up') { await mouse.up({ button, clickCount }); this.#pageButtons.delete(button) }
-      if (kind === 'wheel') await mouse.wheel(deltaX, deltaY)
+      if (kind === 'wheel') {
+        // Chromium converts wheel distances from the host density to the
+        // current viewport density. The input is already in CSS pixels.
+        const ratio = this.#viewportDpr / this.#launchScale
+        await mouse.wheel(deltaX * ratio, deltaY * ratio)
+      }
     })
     return null
   }

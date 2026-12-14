@@ -97,11 +97,11 @@ pub(super) struct Surface {
     native_host_view: usize,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     had_native_focus: bool,
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     blur_hooked: bool,
     #[cfg(target_os = "windows")]
     wheel_units: (f32, f32),
-    #[cfg(any(windows, target_os = "linux"))]
+    #[cfg(windows)]
     wheel_remainder: super::native_common::WheelRemainder,
 }
 
@@ -495,11 +495,11 @@ impl Surface {
             native_host_view: 0,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             had_native_focus: false,
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             blur_hooked: false,
             #[cfg(target_os = "windows")]
             wheel_units: super::webview2::wheel_scroll_units(),
-            #[cfg(any(windows, target_os = "linux"))]
+            #[cfg(windows)]
             wheel_remainder: Default::default(),
         }
     }
@@ -565,8 +565,38 @@ impl Surface {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn ensure_blur_hook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blur_hooked {
+            return;
+        }
+        self.blur_hooked = true;
+        cx.on_focus(&self.focus, window, |this, _, _| {
+            super::cef_linux::set_focus(&this.session, this.dock, true);
+        }).detach();
+        cx.on_blur(&self.focus, window, |this, _, _| {
+            this.page_keys.update(&this.session, this.dock, Modifiers::default());
+            if std::mem::take(&mut this.browsing) {
+                this.session.input("key", json!({"kind":"up","key":"space"}));
+            }
+            // Keep the page's open menu while a Design note has the keyboard.
+            if this.dock || !this.session.inspecting() {
+                super::cef_linux::set_focus(&this.session, this.dock, false);
+            }
+        }).detach();
+        cx.observe_window_activation(window, |this, window, _| {
+            if this.focus.is_focused(window) {
+                let active = window.is_window_active();
+                if !active {
+                    this.page_keys.update(&this.session, this.dock, Modifiers::default());
+                }
+                super::cef_linux::set_focus(&this.session, this.dock, active);
+            }
+        }).detach();
+    }
+
     pub(super) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         self.ensure_blur_hook(window, cx);
         self.focus.focus(window, cx);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -939,12 +969,6 @@ impl Surface {
             let scale_x = f32::from(bounds.size.width) / viewport.width as f32;
             let scale_y = f32::from(bounds.size.height) / viewport.height as f32;
             let delta = (wheel.0 / scale_x, wheel.1 / scale_y);
-            #[cfg(target_os = "linux")]
-            let delta = if super::cef_linux::is_enabled() {
-                let (dx, dy) = self.wheel_remainder.accumulate(delta.0, delta.1);
-                if dx == 0 && dy == 0 { return; }
-                (dx as f32, dy as f32)
-            } else { delta };
             params["deltaX"] = json!(delta.0);
             params["deltaY"] = json!(delta.1);
         }
@@ -1280,7 +1304,7 @@ impl Render for Surface {
         let selecting_region = !dock && self.session.region.load(Relaxed);
         let inspecting = !dock && self.session.inspecting();
         #[cfg(target_os = "linux")]
-        if !focused || inspecting || selecting_region {
+        if inspecting || selecting_region {
             self.page_keys.update(&session, dock, Modifiers::default());
         }
         let browsing = self.browsing;
@@ -1289,7 +1313,10 @@ impl Render for Surface {
         #[cfg(target_os = "macos")]
         let native_mode = super::webkit_macos::is_enabled();
         #[cfg(target_os = "linux")]
-        let native_mode = super::cef_linux::is_enabled();
+        let native_mode = {
+            self.ensure_blur_hook(window, cx);
+            super::cef_linux::is_enabled()
+        };
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let native_mode = false;
         #[cfg(target_os = "macos")]

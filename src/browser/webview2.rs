@@ -25,7 +25,7 @@ use super::native_common::{
     CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_EW, CURSOR_HAND, CURSOR_IBEAM, CURSOR_MOVE,
     CURSOR_NESW, CURSOR_NOT_ALLOWED, CURSOR_NS, CURSOR_NWSE, CURSOR_WAIT, LOCAL_ERROR,
     MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, SELECT_ALL_JS, STYLE_FIELDS, crop_and_save_png,
-    normalize_url, now_ms, origin_rect, rect_key,
+    cdp_modifier_mask, normalize_url, now_ms, origin_rect, rect_key,
 };
 pub(crate) use super::native_common::CapturedSurface;
 use super::webview2_com::{
@@ -2776,22 +2776,6 @@ async fn cdp_clipboard(wv: &WebView2, action: &str, text: &str) -> Result<Value,
     .await?;
     let copied = resp["result"]["value"].as_str().unwrap_or("").to_owned();
     Ok(json!({ "text": copied }))
-}
-
-fn cdp_modifier_mask(mods: Option<&Value>) -> i32 {
-    let mut mask = 0;
-    if let Some(arr) = mods.and_then(Value::as_array) {
-        for m in arr.iter().filter_map(Value::as_str) {
-            match m.to_ascii_lowercase().as_str() {
-                "alt" => mask |= 1,
-                "control" | "ctrl" => mask |= 2,
-                "meta" => mask |= 4,
-                "shift" => mask |= 8,
-                _ => {}
-            }
-        }
-    }
-    mask
 }
 
 // The composition controller normally owns keyboard focus. When GPUI

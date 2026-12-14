@@ -39,6 +39,11 @@ menu.onpointerup = e => {
 }
 menu.onwheel = e => {
   e.preventDefault()
+  if (e.deltaX && e.deltaY) {
+    const rounded = n => Math.round(n * 1000) / 1000
+    document.title = 'diagonal ' + rounded(e.deltaX) + ' ' + rounded(e.deltaY)
+    return
+  }
   document.title = e.deltaX ? 'horizontal ' + Math.sign(e.deltaX) :
     'wheel ' + Math.sign(e.deltaY) + ' ' + e.ctrlKey
 }
@@ -250,6 +255,37 @@ fn live_browser_canvas_input() {
                 .to_platform_input(),
             );
             expect_title(&session, cx, "horizontal 1").await;
+            #[cfg(target_os = "linux")]
+            {
+                let diagonal = |cx: &mut AsyncApp, x, y| {
+                    send(
+                        cx,
+                        ScrollWheelEvent {
+                            position,
+                            delta: ScrollDelta::Pixels(point(px(x), px(y))),
+                            ..Default::default()
+                        }
+                        .to_platform_input(),
+                    );
+                };
+                diagonal(cx, -0.25, 0.75);
+                expect_title(&session, cx, "diagonal 0.25 -0.75").await;
+                // Keep preview zoom at 100% so only the device density changes.
+                session
+                    .request(
+                        "emulation",
+                        json!({"enabled":true, "width":480, "height":320, "dpr":2, "scale":1}),
+                    )
+                    .await
+                    .expect("device preview");
+                cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+                diagonal(cx, -3., 9.);
+                expect_title(&session, cx, "diagonal 3 -9").await;
+                session.request("emulation", json!({"enabled":false})).await.expect("desktop preview");
+                cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+                diagonal(cx, -1.5, 0.5);
+                expect_title(&session, cx, "diagonal 1.5 -0.5").await;
+            }
             send(cx, PinchEvent { position, delta: -0.25, ..Default::default() }.to_platform_input());
             expect_title(&session, cx, "wheel 1 true").await;
             send(cx, down(position, 1));
@@ -337,6 +373,20 @@ fn live_browser_canvas_input() {
                 expect_title(&session, cx, "second c").await;
                 gpui_linux::with_xkb_keycode(23, || key(cx, "tab", None, Modifiers::shift()));
                 expect_title(&session, cx, "focused editor").await;
+                // Open a native menu immediately after scrolling the canvas.
+                // A delayed wheel-end at the old coordinates used to dismiss it.
+                let wheel_point = point(px(50.), px(75.));
+                send(cx, motion(50., 75.));
+                send(
+                    cx,
+                    ScrollWheelEvent {
+                        position: wheel_point,
+                        delta: ScrollDelta::Pixels(point(px(0.), px(-14.))),
+                        ..Default::default()
+                    }
+                    .to_platform_input(),
+                );
+                expect_title(&session, cx, "wheel 1 false").await;
                 let closed = menu_pixels(&session, cx, |_| true).await;
                 let select = point(px(305.), px(25.));
                 send(cx, motion(305., 25.));
@@ -345,14 +395,38 @@ fn live_browser_canvas_input() {
                 let opened = menu_pixels(&session, cx, |pixels| pixels != closed).await;
                 send(cx, motion(305., 84.));
                 menu_pixels(&session, cx, |pixels| pixels != opened && pixels != closed).await;
+                // Cross Chromium's 500 ms wheel-transaction timeout before clicking.
+                cx.background_executor().timer(Duration::from_millis(650)).await;
                 let option = point(px(305.), px(84.));
                 send(cx, down(option, 1));
                 send(cx, up(option, 1));
                 expect_title(&session, cx, "selected Orange").await;
                 menu_pixels(&session, cx, |pixels| pixels == closed).await;
+                send(cx, motion(305., 25.));
+                send(cx, down(select, 1));
+                send(cx, up(select, 1));
+                menu_pixels(&session, cx, |pixels| pixels != closed).await;
+                // A hidden test window need not be active, so GPUI can omit
+                // its blur callback. Exercise the same OSR focus transition.
+                cef_linux::set_focus(&session, false, false);
+                menu_pixels(&session, cx, |pixels| pixels == closed).await;
+                // Refocus the page for keyboard annotation.
+                let blank = point(px(370.), px(160.));
+                send(cx, motion(370., 160.));
+                send(cx, down(blank, 1));
+                send(cx, up(blank, 1));
+                gpui_linux::with_xkb_keycode(50, || send(cx, change(Modifiers::shift())));
+                expect_title(&session, cx, "down ShiftLeft true").await;
             }
             session.request("inspect", json!({"enabled":true})).await.expect("Design mode");
             assert!(session.inspecting());
+            #[cfg(target_os = "linux")]
+            {
+                // Switching modes while a shortcut is held releases the page's modifiers.
+                cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx)).unwrap();
+                expect_title(&session, cx, "up ShiftLeft false").await;
+                send(cx, gpui::ModifiersChangedEvent::default().to_platform_input());
+            }
             let clip = session
                 .request(
                     "screenshot",
