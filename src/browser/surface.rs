@@ -87,6 +87,8 @@ pub(super) struct Surface {
     in_page: bool,
     // Only a down delivered to the page may capture a drag or its release.
     page_buttons: Vec<MouseButton>,
+    #[cfg(target_os = "linux")]
+    page_keys: super::cef_linux::PageModifiers,
     browsing: bool,
     was_inspecting: bool,
     #[cfg(target_os = "windows")]
@@ -483,6 +485,8 @@ impl Surface {
             over_pin: false,
             in_page: false,
             page_buttons: Vec::new(),
+            #[cfg(target_os = "linux")]
+            page_keys: Default::default(),
             browsing: false,
             was_inspecting: false,
             #[cfg(target_os = "windows")]
@@ -501,6 +505,8 @@ impl Surface {
     }
 
     pub(super) fn release_frame(&mut self, window: &mut Window) {
+        #[cfg(target_os = "linux")]
+        self.page_keys.update(&self.session, self.dock, Modifiers::default());
         self.cancel_page_drag();
         self.leave_page();
         #[cfg(target_os = "windows")]
@@ -1143,7 +1149,7 @@ impl Surface {
     }
 }
 
-fn modifiers(state: Modifiers) -> Vec<&'static str> {
+pub(super) fn modifiers(state: Modifiers) -> Vec<&'static str> {
     [
         (state.control, "control"),
         (state.alt, "alt"),
@@ -1273,6 +1279,10 @@ impl Render for Surface {
         let entity = cx.entity();
         let selecting_region = !dock && self.session.region.load(Relaxed);
         let inspecting = !dock && self.session.inspecting();
+        #[cfg(target_os = "linux")]
+        if !focused || inspecting || selecting_region {
+            self.page_keys.update(&session, dock, Modifiers::default());
+        }
         let browsing = self.browsing;
         #[cfg(target_os = "windows")]
         let native_mode = super::webview2::is_enabled();
@@ -1531,6 +1541,10 @@ impl Render for Surface {
                 cx.stop_propagation();
             }))
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+                #[cfg(target_os = "linux")]
+                if this.dock || !this.session.inspecting() && !this.session.region.load(Relaxed) {
+                    this.page_keys.update(&this.session, this.dock, ev.modifiers);
+                }
                 this.set_browsing(pass_through_held(ev.modifiers), window, cx);
             }))
             // The shell resolves these actions before on_key_down. Keep focus

@@ -1138,12 +1138,11 @@ impl X11Client {
                     drop(state);
 
                     let focused_window = self.get_window(focused_window_id)?;
-                    focused_window.handle_input(PlatformInput::ModifiersChanged(
-                        ModifiersChangedEvent {
-                            modifiers,
-                            capslock,
-                        },
-                    ));
+                    let input = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                        modifiers,
+                        capslock,
+                    });
+                    crate::with_xkb_keycode(event.keycode.into(), || focused_window.handle_input(input));
                 }
 
                 if new_layout != old_layout {

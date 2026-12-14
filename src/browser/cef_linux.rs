@@ -2419,6 +2419,36 @@ fn take_browser_ref(host: &HostState, session: &str, dock: bool) -> *mut c_void 
     b
 }
 
+// XKB sends modifier changes separately from ordinary key events. Canvas tools
+// listen for these edges even when no letter follows (for example Shift-drag).
+#[derive(Default)]
+pub(super) struct PageModifiers([Option<u32>; 4]);
+
+impl PageModifiers {
+    pub(super) fn update(&mut self, session: &Session, dock: bool, state: gpui::Modifiers) {
+        let keys = [
+            ("shift", state.shift),
+            ("control", state.control),
+            ("alt", state.alt),
+            ("meta", state.platform),
+        ];
+        for (code, (key, down)) in self.0.iter_mut().zip(keys) {
+            if code.is_some() == down {
+                continue;
+            }
+            let native = if down {
+                *code.insert(gpui_linux::current_xkb_keycode().unwrap_or_default())
+            } else {
+                code.take().unwrap_or_default()
+            };
+            session.surface_input(dock, "key", json!({
+                "kind": if down { "down" } else { "up" },
+                "key": key, "nativeKeyCode": native, "modifiers": super::surface::modifiers(state),
+            }));
+        }
+    }
+}
+
 fn cef_modifiers(mods: &Value) -> u32 {
     let mut flags = 0u32;
     if let Some(arr) = mods.as_array() {
@@ -2440,6 +2470,10 @@ fn windows_vk_for_key(key: &str) -> (c_int, Option<u16>) {
         "backspace" => (0x08, None),
         "tab" => (0x09, Some(0x09)),
         "enter" | "return" => (0x0D, Some(0x0D)),
+        "shift" => (0x10, None),
+        "control" => (0x11, None),
+        "alt" => (0x12, None),
+        "meta" => (0x5B, None),
         "escape" | "esc" => (0x1B, None),
         "space" | " " => (0x20, Some(0x20)),
         "pageup" => (0x21, None),
@@ -2626,13 +2660,21 @@ struct InspectorInput {
     pending: VecDeque<InspectorQuery>,
     busy: bool,
     epoch: u64,
+    reset_epoch: u64,
 }
 
 struct InspectorQuery {
+    epoch: u64,
     at: (f64, f64),
     action: &'static str,
     direction: Option<&'static str>,
     modifiers: Value,
+}
+
+impl InspectorQuery {
+    fn is_pick(&self) -> bool {
+        matches!(self.action, "pick" | "pick-current")
+    }
 }
 
 impl InspectorInput {
@@ -2640,12 +2682,20 @@ impl InspectorInput {
         self.pointer = Default::default();
         self.pending.clear();
         self.epoch += 1;
+        self.reset_epoch = self.epoch;
     }
 
     fn leave(&mut self) {
         self.pointer = Default::default();
-        self.pending.retain(|q| q.action != "hover");
+        // A queued keyboard pick needs the preceding hover and parent/child
+        // walks to resolve its target. Only the pick may surface after leave.
+        let keep = self.pending.iter().rposition(InspectorQuery::is_pick).map_or(0, |i| i + 1);
+        self.pending.truncate(keep);
         self.epoch += 1;
+    }
+
+    fn accepts(&self, query: &InspectorQuery) -> bool {
+        query.epoch == self.epoch || (query.is_pick() && query.epoch >= self.reset_epoch)
     }
 
     fn hover(&mut self, x: f64, y: f64) {
@@ -2656,12 +2706,14 @@ impl InspectorInput {
             self.pending.pop_back();
         }
         self.pending.push_back(InspectorQuery {
+            epoch: self.epoch,
             at: (x, y), action: "hover", direction: None, modifiers: Value::Null,
         });
     }
 
     fn pick(&mut self, at: (f64, f64), modifiers: Value, walked: bool) {
         self.pending.push_back(InspectorQuery {
+            epoch: self.epoch,
             at, action: if walked { "pick-current" } else { "pick" },
             direction: None, modifiers: super::native_common::pick_modifiers(&modifiers),
         });
@@ -2683,6 +2735,7 @@ impl InspectorInput {
         };
         self.pointer.walked = true;
         self.pending.push_back(InspectorQuery {
+            epoch: self.epoch,
             at, action: "walk", direction: Some(direction), modifiers: Value::Null,
         });
     }
@@ -2696,7 +2749,6 @@ fn run_inspector_query(session: &str) {
         }
         let query = tab.inspector.pending.pop_front()?;
         tab.inspector.busy = true;
-        let epoch = tab.inspector.epoch;
         let url = tab.url.clone();
         let sess = session.to_owned();
         tab.queue_read_page(
@@ -2708,9 +2760,9 @@ fn run_inspector_query(session: &str) {
                 let more = with_host(|host| {
                     let tab = host.tabs.get_mut(&sess)?;
                     tab.inspector.busy = false;
-                    let picking = matches!(query.action, "pick" | "pick-current");
+                    let picking = query.is_pick();
                     if tab.visible && tab.inspecting && !tab.passing && tab.url == url
-                        && (picking || tab.inspector.epoch == epoch)
+                        && tab.inspector.accepts(&query)
                     {
                         let mut data = res.unwrap_or(Value::Null);
                         if data["element"].is_object() {
@@ -3932,11 +3984,19 @@ mod tests {
         assert_eq!(input.pending[2].action, "pick-current");
         assert_eq!(input.pending[2].modifiers["shift"], true);
         let epoch = input.epoch;
+        input.key(&json!({"kind":"down","key":"up"}));
         input.leave();
         assert_ne!(input.epoch, epoch);
         assert!(input.pointer.point.is_none());
-        assert_eq!(input.pending.len(), 2);
+        assert_eq!(input.pending.len(), 3);
+        assert!(!input.accepts(&input.pending[0]));
+        assert!(!input.accepts(&input.pending[1]));
+        let pick = input.pending.pop_back().unwrap();
+        assert!(input.accepts(&pick));
+        input.hover(101., 2.);
+        assert!(input.accepts(input.pending.back().unwrap()));
         input.reset();
+        assert!(!input.accepts(&pick), "reloading the same URL must invalidate an old pick");
         input.key(&json!({"kind":"down","key":"enter"}));
         assert!(input.pending.is_empty());
     }

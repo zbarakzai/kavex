@@ -42,10 +42,14 @@ menu.onwheel = e => {
     'wheel ' + Math.sign(e.deltaY) + ' ' + e.ctrlKey
 }
 window.onkeydown = e => {
+  if (e.key === 'Shift') document.title = 'down ' + e.code + ' ' + e.shiftKey
   if (e.key === 'k' || e.key === 'Escape') {
     e.preventDefault()
     document.title = 'key ' + e.key + ' ' + e.code + (e.repeat ? ' repeat' : '')
   }
+}
+window.onkeyup = e => {
+  if (e.key === 'Shift') document.title = 'up ' + e.code + ' ' + e.shiftKey
 }
 document.querySelector('#editor').oninput = e => { document.title = 'text ' + e.target.value }
 document.querySelector('#next').oninput = e => { document.title = 'second ' + e.target.value }
@@ -260,6 +264,13 @@ fn live_browser_canvas_input() {
             expect_title(&session, cx, "row 2 buttons 0").await;
             #[cfg(target_os = "linux")]
             {
+                let change = |modifiers| gpui::ModifiersChangedEvent {
+                    modifiers, capslock: Default::default(),
+                }.to_platform_input();
+                gpui_linux::with_xkb_keycode(62, || send(cx, change(Modifiers::shift())));
+                expect_title(&session, cx, "down ShiftRight true").await;
+                send(cx, change(Modifiers::default()));
+                expect_title(&session, cx, "up ShiftRight false").await;
                 let k = Keystroke { key: "k".into(), key_char: Some("k".into()), modifiers };
                 let press = |is_held| {
                     KeyDownEvent { keystroke: k.clone(), is_held, prefer_character_input: false }

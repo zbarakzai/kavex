@@ -289,7 +289,8 @@ impl Render for BrowserScene {
                 forward_event_for_tab(9010, "up", Some(ev.button), false);
             })
             .on_mouse_move(|ev, _, _| {
-                forward_event_for_tab(9010, "move", ev.pressed_button, false);
+                // Model holding Cmd to interact through Design mode.
+                forward_event_for_tab(9010, "move", ev.pressed_button, ev.modifiers.platform);
             })
             .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .on_hover(|inside, _, _| {
@@ -356,6 +357,7 @@ async fn check_macos_webview_gestures_and_shortcuts(
                   menu.onclick = () => { window.__row = 'open' };
                   menu.onpointermove = e => {
                     window.__row = String(Math.floor(e.offsetY / 30));
+                    window.__meta = e.metaKey;
                     ctx.clearRect(0, 0, 300, 180);
                     ctx.fillRect(0, Number(window.__row) * 30, 300, 30);
                   };
@@ -412,6 +414,15 @@ async fn check_macos_webview_gestures_and_shortcuts(
         assert_eq!(row, expected, "canvas menu at {positions:?}");
     }
     println!("macos webview canvas hover, leave and re-entry passed");
+
+    wv.send_test_mouse("cmd-move", 65., 135.);
+    let mut hovered = String::new();
+    for _ in 0..40 {
+        cx.background_executor().timer(Duration::from_millis(25)).await;
+        hovered = eval_webview_js(&wv, "window.__row + ':' + window.__meta").await;
+        if hovered == "4:false" { break; }
+    }
+    assert_eq!(hovered, "4:false", "Design mode should reserve Cmd while hovering the page");
 
     wv.send_test_scroll(-14, 9);
     let mut scroll = String::new();

@@ -1888,14 +1888,19 @@ impl NativeWebView {
                 "down" => NSEventType::NSLeftMouseDown,
                 "up" => NSEventType::NSLeftMouseUp,
                 "drag" => NSEventType::NSLeftMouseDragged,
-                "move" => NSEventType::NSMouseMoved,
+                "move" | "cmd-move" => NSEventType::NSMouseMoved,
                 _ => panic!("unknown test mouse event"),
             };
             let info: id = msg_send![class!(NSProcessInfo), processInfo];
             let timestamp: f64 = msg_send![info, systemUptime];
-            let click_count = if kind == "move" { 0isize } else { 1isize };
+            let click_count = if matches!(ty, NSEventType::NSMouseMoved) { 0isize } else { 1isize };
+            let flags = if kind == "cmd-move" {
+                NSEventModifierFlags::NSCommandKeyMask
+            } else {
+                NSEventModifierFlags::empty()
+            };
             let event: id = msg_send![class!(NSEvent),
-                mouseEventWithType: ty location: location modifierFlags: 0usize
+                mouseEventWithType: ty location: location modifierFlags: flags
                 timestamp: timestamp windowNumber: number context: nil
                 eventNumber: 1isize clickCount: click_count pressure: 0.0f32];
             assert!(!event.is_null());
@@ -2481,12 +2486,16 @@ unsafe fn without_command(event: id) -> id {
         let ty: NSEventType = msg_send![event, type];
         if !matches!(
             ty,
-            NSEventType::NSLeftMouseDown
+            NSEventType::NSMouseMoved
+                | NSEventType::NSLeftMouseDown
                 | NSEventType::NSLeftMouseUp
                 | NSEventType::NSLeftMouseDragged
                 | NSEventType::NSRightMouseDown
                 | NSEventType::NSRightMouseUp
                 | NSEventType::NSRightMouseDragged
+                | NSEventType::NSOtherMouseDown
+                | NSEventType::NSOtherMouseUp
+                | NSEventType::NSOtherMouseDragged
         ) {
             return event;
         }
@@ -2494,7 +2503,11 @@ unsafe fn without_command(event: id) -> id {
         let timestamp: f64 = msg_send![event, timestamp];
         let window_number: NSInteger = msg_send![event, windowNumber];
         let number: NSInteger = msg_send![event, eventNumber];
-        let clicks: NSInteger = msg_send![event, clickCount];
+        let clicks: NSInteger = if matches!(ty, NSEventType::NSMouseMoved) {
+            0
+        } else {
+            msg_send![event, clickCount]
+        };
         let pressure: f32 = msg_send![event, pressure];
         let copy: id = msg_send![class!(NSEvent),
             mouseEventWithType: ty

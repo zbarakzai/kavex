@@ -392,6 +392,7 @@ pub(crate) struct WaylandClientState {
     button_pressed: Option<MouseButton>,
     mouse_focused_window: Option<WaylandWindowStatePtr>,
     keyboard_focused_window: Option<WaylandWindowStatePtr>,
+    modifier_keycode: Option<u32>,
     loop_handle: LoopHandle<'static, ()>,
     cursor_style: Option<CursorStyle>,
     cursor_hidden_window: Option<WaylandWindowStatePtr>,
@@ -1080,6 +1081,7 @@ impl WaylandConnection {
             button_pressed: None,
             mouse_focused_window: None,
             keyboard_focused_window: None,
+            modifier_keycode: None,
             loop_handle: handle.clone(),
             enter_token: None,
             cursor_style: None,
@@ -2016,6 +2018,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
             wl_keyboard::Event::Leave { surface, .. } => {
                 let keyboard_focused_window = get_window(&mut state, &surface.id());
                 state.keyboard_focused_window = None;
+                state.modifier_keycode = None;
                 state.enter_token.take();
                 // Prevent keyboard events from repeating after opening e.g. a file chooser and closing it quickly
                 state.repeat.current_id += 1;
@@ -2052,10 +2055,15 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     modifiers: state.modifiers,
                     capslock: state.capslock,
                 });
+                let keycode = state.modifier_keycode.take();
                 drop(state);
 
                 if let Some(focused_window) = focused_window {
-                    focused_window.handle_input(input);
+                    if let Some(code) = keycode {
+                        crate::with_xkb_keycode(code, || focused_window.handle_input(input));
+                    } else {
+                        focused_window.handle_input(input);
+                    }
                 }
 
                 if group != old_layout {
@@ -2080,9 +2088,14 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                 let keymap_state = state.keymap_state.as_ref().unwrap();
                 let keycode = Keycode::from(key + MIN_KEYCODE);
                 let keysym = keymap_state.key_get_one_sym(keycode);
+                // A modifier's logical state arrives in the following Modifiers event.
+                if keysym.is_modifier_key() {
+                    state.modifier_keycode = Some(keycode.raw());
+                    return;
+                }
 
                 match key_state {
-                    wl_keyboard::KeyState::Pressed if !keysym.is_modifier_key() => {
+                    wl_keyboard::KeyState::Pressed => {
                         let mut keystroke =
                             keystroke_from_xkb(keymap_state, state.modifiers, keycode);
                         let mut composed_text = None;
@@ -2190,7 +2203,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             crate::with_xkb_keycode(keycode.raw(), || focused_window.handle_input(input));
                         }
                     }
-                    wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
+                    wl_keyboard::KeyState::Released => {
                         let input = PlatformInput::KeyUp(KeyUpEvent {
                             keystroke: keystroke_from_xkb(keymap_state, state.modifiers, keycode),
                         });
