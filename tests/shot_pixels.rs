@@ -10,6 +10,7 @@ impl Render for Scene {
             .bg(rgb(0x123456));
         #[cfg(target_os = "macos")]
         let root = root.on_mouse_move(|ev, _, _| {
+            eprintln!("[DEBUG-86] GPUI move {:?}", ev.position);
             assert!(gpui_macos::webview::forward_event_for_tab(9010, "move", ev.pressed_button, false));
         }).on_hover(|inside, _, _| {
             if !inside {
@@ -316,6 +317,9 @@ async fn check_macos_webview_gestures_and_shortcuts(
                 r#"<!doctype html><html><body style="margin:0;width:2000px;height:2000px"><script>
                 window.__wheel = [];
                 window.__row = 'none';
+                window.__trace = [];
+                for (const type of ['mousemove', 'pointermove', 'mouseover', 'mouseout'])
+                    window.addEventListener(type, e => window.__trace.push([type, e.clientX, e.clientY, e.target.tagName]));
                 document.addEventListener('DOMContentLoaded', () => {
                   const menu = document.querySelector('canvas');
                   const ctx = menu.getContext('2d');
@@ -347,7 +351,7 @@ async fn check_macos_webview_gestures_and_shortcuts(
     let mut loaded = false;
     for _ in 0..40 {
         cx.background_executor().timer(Duration::from_millis(50)).await;
-        let ready = eval_webview_js(&wv, "Array.isArray(window.__wheel) ? 'yes' : 'no'").await;
+        let ready = eval_webview_js(&wv, "document.querySelector('canvas')?.onpointermove ? 'yes' : 'no'").await;
         if ready == "yes" {
             loaded = true;
             break;
@@ -370,6 +374,7 @@ async fn check_macos_webview_gestures_and_shortcuts(
             row = eval_webview_js(&wv, "window.__row").await;
             if row == expected { break; }
         }
+        eprintln!("[DEBUG-86] {row} expected {expected}, {}", eval_webview_js(&wv, "JSON.stringify([innerWidth, innerHeight, document.visibilityState, window.__trace])").await);
         assert_eq!(row, expected, "canvas highlight after pointer at {positions:?}");
     }
     println!("macos webview canvas hover, leave and re-entry passed");
