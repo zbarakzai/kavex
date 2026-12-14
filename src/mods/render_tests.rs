@@ -1089,11 +1089,32 @@ fn browser_annotation_wraps_above_footer(cx: &mut TestAppContext) {
     context.simulate_keystrokes(&vec!["backspace"; 29].join(" "));
     assert_eq!(measure(context), short);
 
-    // Drop directly after typing, without a mouse move in the window. A file
-    // dragged in from another app only sends file-drop events to the textarea.
+    // A file coming from outside the window can follow keyboard input directly.
+    // The hint's border sits just inside the card and never takes layout space.
+    let hint_visible = |window: &gpui::Window| {
+        let scale = window.scale_factor();
+        window.painted_quads().iter().any(|q| {
+            (q.bounds.size.width.0 / scale - 224.).abs() < 1.
+                && (q.bounds.size.height.0 / scale - (short.0 - 2.)).abs() < 1.
+                && q.border_color.a > 0.9 && q.border_widths.top.0 > 0.
+        })
+    };
     context.update(|window, cx| {
         let position = short.2;
         let paths = ExternalPaths(["/tmp/a design.png", "/tmp/reference.css"].into_iter().map(Into::into).collect());
+        assert!(!hint_visible(window));
+        window.dispatch_event(FileDropEvent::Entered { position, paths: paths.clone() }.to_platform_input(), cx);
+        window.draw(cx).clear(cx);
+        assert!(hint_visible(window), "no file target over the active editor");
+        window.dispatch_event(FileDropEvent::Pending { position: gpui::point(px(5.), px(5.)) }.to_platform_input(), cx);
+        window.draw(cx).clear(cx);
+        assert!(!hint_visible(window), "target stuck after leaving the editor");
+        window.dispatch_event(FileDropEvent::Pending { position }.to_platform_input(), cx);
+        window.draw(cx).clear(cx);
+        assert!(hint_visible(window));
+        window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+        window.draw(cx).clear(cx);
+        assert!(!hint_visible(window), "target stuck after cancelling the drag");
         window.dispatch_event(FileDropEvent::Entered { position, paths }.to_platform_input(), cx);
         window.draw(cx).clear(cx);
         window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);

@@ -3496,7 +3496,9 @@ impl Interactivity {
                     }
 
                     for (state_type, build_drag_over_style) in &self.drag_over_styles {
-                        if *state_type == drag.value.as_ref().type_id() && hitbox.is_hovered(window)
+                        // Match the drop listener even if the last input was a keystroke.
+                        if *state_type == drag.value.as_ref().type_id()
+                            && hitbox.id.is_hovered_ignoring_last_input(window)
                         {
                             style.refine(&build_drag_over_style(drag.value.as_ref(), window, cx));
                         }

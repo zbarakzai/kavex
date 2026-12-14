@@ -542,7 +542,8 @@ test("normal browsing can reopen and save a queued note without sending it", () 
   const id = view.pins()[0].id;
   openMenu(view, "queue");
   click(view, "browser-edit-" + id);
-  expect(render(view).has("Batch")).toBe(true);
+  render(view);
+  expect(renderedLabels.get("browser-batch-edits")).toBe("Batch edits off");
   expect(renderedIds.has("browser-note-dock")).toBe(true);
   expect(renderedIds.has("browser-toolbar")).toBe(true);
   view.noteInput.writeText("Revised from the browsing queue.");
@@ -1703,10 +1704,12 @@ test("dropping references preserves the comment, disambiguates filenames and rem
   dropFiles(view, [b, "https://example.com/not-a-file", "relative", ""]);
   expect(view.noteInput.content()).toEqual(before);
   expect(view.draft.filePaths).toEqual([a, b]);
-  expect([...render(view)]).toEqual(expect.arrayContaining(["Logo 2.png", "Light", "Dark", "2 paths"]));
+  expect([...render(view)]).toEqual(expect.arrayContaining(["Logo 2.png", "Light", "Dark"]));
+  expect(renderedText.has("2 paths")).toBe(false);
   expect(renderedLabels.get("browser-note-remove-file-0")).toContain(a);
   click(view, "browser-note-remove-file-0");
   expect(view.draft.filePaths).toEqual([b]);
+  expect(render(view).has("Dark")).toBe(false);
   click(view, "browser-send-note");
   await tasks.at(-1);
   expect(sends[0][2]).toContain(b);
@@ -1768,6 +1771,7 @@ test("file rows scroll in a short preview, oversized drops are atomic, stale dro
   dropFiles(view, ["/tmp/extra.txt"]);
   expect(view.draft.filePaths).toEqual(paths);
   expect([...render(view)].join(" ")).toContain("up to 12 paths");
+  expect(renderedText.has("12 paths")).toBe(true);
   expect(renderedSizing.get("browser-note-files")).toMatchObject({ h: 28, overflow_y_scrollbar: true });
   const stale = [...dropHandlers.values()][0];
   noteKey(view, "escape");
@@ -2481,6 +2485,9 @@ test("annotation composer starts compact and immediately expands with organized 
   render(view);
   expect(renderedIds.has("browser-note-compact")).toBe(true);
   expect(renderedIds.has("browser-note-expanded")).toBe(false);
+  expect(renderedText.has("Batch")).toBe(false);
+  expect(renderedLabels.get("browser-batch-edits")).toBe("Batch edits off");
+  expect(renderedIds.has("browser-note-drop-hint")).toBe(true);
   const compactWidth = parseFloat(String(renderedSizing.get("browser-anchored-editor")?.w)) / 100 * view.previewSize.width;
   expect(compactWidth).toBeCloseTo(380, 0);
   expect(renderedSizing.get("browser-anchored-editor")?.h).toBeUndefined();
@@ -2491,6 +2498,8 @@ test("annotation composer starts compact and immediately expands with organized 
   expect(renderedIds.has("browser-note-expanded")).toBe(true);
   expect(renderedIds.has("browser-note-footer")).toBe(true);
   expect(renderedIds.has("browser-batch-edits")).toBe(true);
+  expect(renderedText.has("Batch")).toBe(true);
+  expect(renderedText.has("⇧↵")).toBe(false);
   expect(renderedIds.has("browser-send-note")).toBe(true);
   const expandedWidth = parseFloat(String(renderedSizing.get("browser-anchored-editor")?.w)) / 100 * view.previewSize.width;
   expect(expandedWidth).toBeCloseTo(420, 0);

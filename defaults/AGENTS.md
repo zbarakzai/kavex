@@ -421,15 +421,16 @@ as opening a menu; let go to annotate inside it. Escape closes the active menu o
 before leaving Design Mode.
 
 Drop local files or images from the desktop or Files panel onto a comment to
-reference up to 12 paths. Hover for the full path or use the row’s × to remove it.
+reference up to 12 paths. Release when **Drop to reference files** appears.
+Hover for the full path or use the row’s × to remove it.
 Kavex includes the paths in the note and leaves the files on disk. Browser
 screenshots are handled separately.
 
-Enter or the send arrow sends the comment to the named local agent.
+Enter or the send button sends the comment to the named local agent.
 Claude Code can receive notes at its prompt while background tasks are still
 running; agents actively working or waiting for confirmation cannot.
-Shift+Enter adds a line. Press **Batch** in the comment to have Enter or **+** save a
-numbered pin instead. Click a pin to reopen it; clicking another pin saves the open one's
+Shift+Enter adds a line. Use the layers icon to enable **Batch**. Enter or **+**
+(**Add** in the expanded editor) saves a numbered pin. Click a pin to reopen it; clicking another pin saves the open one's
 edit and opens that one. Or use the counted **Send**
 button and its dropdown in browsing or Design Mode to inspect, assign, or send
 queued notes. The dropdown works even with an empty queue. Cancel the open
@@ -1369,6 +1370,9 @@ Chained builders with GPUI's snake_case names: `div()`, `h_flex()`,
 in init, `.track_focus(this.h).on_key_down((e, cx) => …)`, `this.h.focus()`.
 `.on_drop((event, cx) => …)` on a plain layout element receives external files as
 `event.paths` (absolute paths).
+`.file_drag_over(s => s.border_color(t.accent))` styles a layout element while
+files are over it. Use a pre-existing border to keep the target still. Paths
+are available only on drop.
 `.drag_paths(path, …)` on a plain layout element drags those absolute paths:
 a terminal types them in, as it does for files from outside, and `.on_drop`
 receives them. Files and folders on this machine in the Files panel drag this way.

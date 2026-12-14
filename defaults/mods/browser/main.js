@@ -39,7 +39,7 @@ const charWidth = (ch) => {
 };
 // Compact inline composer starts at 380 px (44 px tall) and immediately expands to a 420 px
 // full-width writing canvas with a bottom action bar once text grows or breaks onto a new line.
-const NOTE_WIDTH = 380, NOTE_EXPANDED_WIDTH = 420, NOTE_CONTROLS = 136, NOTE_ROWS = 6;
+const NOTE_WIDTH = 380, NOTE_EXPANDED_WIDTH = 420, NOTE_CONTROLS = 88, NOTE_ROWS = 6;
 const NOTE_LINE = 20, NOTE_BUTTON = 28, NOTE_FOOTER = 40;
 const FILE_ROW = 28, MAX_FILES = 12;
 const draftContent = draft => ({ ...draft.input.content(), filePaths: draft.filePaths });
@@ -1929,46 +1929,58 @@ export default class Browser extends View {
   }
 
   // Batch, pressed or not: on, Enter adds the note to the batch that the bar's Send sends.
-  batchToggle(k, draft) {
+  batchToggle(k, draft, compact = false) {
     const on = this.batchEdits;
     return activateButton(h_flex().id("browser-batch-edits").role("button").accessibility_label(on ? "Batch edits on" : "Batch edits off")
-      .h(26).pl(8).pr(10).gap(5).flex_none().items_center().rounded(13).text_size(12)
-      .bg(on ? k.accent_text_soft : k.pill).text_color(on ? k.accent_text : k.muted)
-      .when(on, el => el.font_semibold())
-      .cursor_pointer().hover(style => style.text_color(on ? k.accent_text : k.foreground))
-      .child(icon(kx(on ? "check" : "layers"))).child("Batch"), cx => {
+      .tooltip(on ? "Batch on · Switch to direct sending" : "Batch notes · Queue changes to send together")
+      .h(26).gap(5).flex_none().items_center().justify_center().rounded(13).text_size(12)
+      .when(compact, el => el.w(26)).when(!compact, el => el.pl(7).pr(9))
+      .bg(on ? k.accent_text_soft : k.clear).text_color(on ? k.accent_text : k.text_secondary)
+      .cursor_pointer().hover(style => style.bg(on ? soft(k.accent, "3d") : k.pill).text_color(k.foreground))
+      .child(icon(kx("layers"))).when(!compact, el => el.child("Batch")), cx => {
       this.toggleBatch(cx);
       if (draft && draft === this.draft) draft.input.focus();
     }, k);
   }
 
   fileReferences(k, draft) {
-    const paths = draft.filePaths;
-    return scrollRows("browser-note-files", paths.length, FILE_ROW, draft.fileRows * FILE_ROW).mx(10).mb(6)
-      .children(paths.map((path, index) => {
-        const parts = path.split(path.startsWith("/") ? "/" : /[\\/]/).filter(Boolean);
-        const name = parts.pop() || path, folder = parts.pop();
-        return h_flex().h(FILE_ROW).flex_none().min_w(0).gap(6).pl(6).pr(3).items_center().rounded(8)
-          .hover(s => s.bg(k.pill))
-          .child(h_flex().flex_1().min_w(0).gap(6).items_center().tooltip(path)
-            .child(icon(kx("file")).text_color(k.accent_text))
-            .child(div().min_w(0).truncate().font_family(MONO).text_size(11).text_color(k.foreground).child(name))
-            .when(Boolean(folder), el => el.child(div().max_w("35%").truncate().text_size(11).text_color(k.muted).child(folder))))
+    const files = draft.filePaths.map(path => {
+      const parts = path.split(path.startsWith("/") ? "/" : /[\\/]/).filter(Boolean);
+      return { path, name: parts.pop() || path, folder: parts.pop() };
+    });
+    return scrollRows("browser-note-files", files.length, FILE_ROW, draft.fileRows * FILE_ROW)
+      .mx(10).mb(7).rounded(9).bg(k.pill)
+      .children(files.map(({ path, name, folder }, index) => {
+        const duplicate = folder && files.some(file => file.name === name && file.path !== path);
+        return h_flex().h(FILE_ROW).flex_none().min_w(0).gap(6).pl(8).pr(3).items_center()
+          .child(h_flex().flex_1().min_w(0).gap(7).items_center().tooltip(path)
+            .child(svg(kx("file")).size(14).flex_none().text_color(k.text_secondary))
+            .child(div().min_w(0).truncate().text_size(12).text_color(k.foreground).child(name))
+            .when(Boolean(duplicate), el => el.child(div().max_w("35%").truncate().text_size(11).text_color(k.text_secondary).child(folder))))
           .child(iconControl(k, "browser-note-remove-file-" + index, "Remove reference to " + path, hero("x-mark"),
-            cx => this.updateFiles(draft, draft.filePaths.filter(item => item !== path), cx), { size: 24 }));
+            cx => this.updateFiles(draft, draft.filePaths.filter(item => item !== path), cx), { size: 22, color: k.muted }));
       }));
   }
 
-  // The annotation composer: starts as a single crisp inline row and morphs immediately into a
-  // full-width multi-line writing canvas with a dedicated bottom action bar as the message grows.
+  // Paint over the existing card without reflowing the editor or moving the drop target.
+  fileDropHint(k, expanded) {
+    return div().id("browser-note-drop-hint").absolute().inset(0).rounded(13).bg(k.popover)
+      .opacity(0).file_drag_over(s => s.opacity(1))
+      .child(v_flex().size_full().items_center().justify_center().gap(3).rounded(13)
+        .border_1().border_color(k.accent).bg(k.accent_text_soft)
+        .child(h_flex().items_center().gap(7).text_color(k.accent_text).text_size(13).font_semibold()
+          .child(icon(hero("arrow-down-tray"))).child("Drop to reference files"))
+        .when(expanded, el => el.child(div().text_size(11).text_color(k.text_secondary).child("Only paths are shared"))));
+  }
+
   compactNote(k, draft, layout) {
     const tab = this.tab, id = this.currentSpace(), context = this.noteContext(tab, id);
     const { target, ready, expanded } = layout;
     const busy = noteBusy(context);
     const label = this.batchEdits ? (draft.editing ? "Save note" : "Add to stack")
       : target ? "Send note to " + agentName(target) : "Send note";
-    const actionWord = busy ? (context.filing ? "Saving…" : "Sending…")
-      : this.batchEdits ? (draft.editing ? "Save" : "Add") : "Send";
+    const actionWord = this.batchEdits ? (draft.editing ? "Save" : "Add") : "Send";
+    const shortcut = label + " · Enter to submit · Shift+Enter for a new line";
     const apply = cx => {
       if (ready) this.submitNote(cx, tab, id, target, draft);
     };
@@ -1986,7 +1998,7 @@ export default class Browser extends View {
         .truncate().text_size(13).line_height(`${NOTE_LINE}px`).text_color(k.muted).child("Describe the change")));
     const actionId = this.batchEdits ? "browser-note-add" : "browser-send-note";
     const cancel = iconControl(k, "browser-note-cancel", cancelLabel(draft), hero("x-mark"),
-      cx => this.cancelNote(cx, draft), { size: 24 });
+      cx => this.cancelNote(cx, draft), { size: 24, color: k.muted });
     const actionGlyph = busy ? spinner(k, expanded ? 12 : 14, ready ? k.solid_foreground : k.text_secondary)
       : icon(this.batchEdits ? hero(draft.editing ? "document-check" : "plus") : kx("arrowup"));
 
@@ -1997,8 +2009,8 @@ export default class Browser extends View {
         .child(editor)
         .child(h_flex().h(NOTE_BUTTON).flex_none().gap(4).items_center()
           .child(cancel)
-          .child(this.batchToggle(k, draft))
-          .child(h_flex().id(actionId).role("button").accessibility_label(label).tooltip(label)
+          .child(this.batchToggle(k, draft, true))
+          .child(h_flex().id(actionId).role("button").accessibility_label(label).tooltip(shortcut)
             .size(NOTE_BUTTON).flex_none().items_center().justify_center().rounded_full()
             .bg(ready ? k.solid : k.pill).text_color(ready ? k.solid_foreground : k.text_faint)
             .when(ready, el => activateButton(el.cursor_pointer().hover(style => style.opacity(0.88)), apply, k))
@@ -2018,16 +2030,14 @@ export default class Browser extends View {
       .child(div().h(1).mx(10).flex_none().bg(k.border))
       .child(h_flex().id("browser-note-footer").w_full().h(NOTE_FOOTER - 1).flex_none().px(10).pb(2).gap(8).items_center()
         .child(this.batchToggle(k, draft))
-        .child(div().flex_1().min_w(0).when(draft.filePaths.length > 0, el => el.truncate().text_size(11).text_color(k.muted)
+        .child(div().flex_1().min_w(0).when(draft.filePaths.length > draft.fileRows, el => el.truncate().text_size(11).text_color(k.muted)
           .tooltip("Only the file paths are shared").child(pathCount(draft.filePaths))))
         .child(cancel)
-        .child(div().flex_none().font_family(MONO).text_size(10.5).text_color(k.text_faint).child("⇧↵"))
-        .child(h_flex().id(actionId).role("button").accessibility_label(label).tooltip(label)
-          .h(26).pl(9).pr(11).gap(5).flex_none().items_center().justify_center().rounded(13).text_size(12)
+        .child(h_flex().id(actionId).role("button").accessibility_label(label).tooltip(shortcut)
+          .h(26).px(13).flex_none().items_center().justify_center().rounded(13).text_size(12)
           .bg(ready ? k.solid : k.pill).text_color(ready ? k.solid_foreground : k.text_faint)
           .when(ready, el => activateButton(el.font_semibold().cursor_pointer().hover(style => style.opacity(0.88)), apply, k))
-          .child(actionGlyph)
-          .child(actionWord)));
+          .child(busy ? actionGlyph : actionWord)));
   }
 
   composeLayout(draft, context) {
@@ -2055,7 +2065,7 @@ export default class Browser extends View {
       if (used > inlineWidth - 12) break;
       if (ch !== "\uFFFC") used += ch === "\t" ? 18 : charWidth(ch);
     }
-    const expanded = draft.filePaths.length > 0 || content.text.includes("\n") || content.tokens.length >= 2
+    const expanded = compactWidth < 300 || draft.filePaths.length > 0 || content.text.includes("\n") || content.tokens.length >= 2
       || Boolean(status || notice) || used > inlineWidth - 12;
     const placeholderLeft = hasText || content.tokens.length !== 1 ? 0
       : chipWidth(content.tokens[0].token.label) + 9;
@@ -2442,7 +2452,8 @@ export default class Browser extends View {
             this.noteSize = size;
             cx.notify();
           })
-          .child(this.compactNote(k, draft, layout))));
+          .child(this.compactNote(k, draft, layout))
+          .child(this.fileDropHint(k, layout.expanded))));
       const viewport = v_flex().id("browser-viewport").relative().flex_1().min_h(0).min_w(0).overflow_hidden()
         .on_size_change(({ width, height }, cx) => {
           this.bodyWidth = width;

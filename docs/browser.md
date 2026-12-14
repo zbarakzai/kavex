@@ -87,23 +87,24 @@ alone. New chips appear at the caret, with the words on either side
 preserved. Select a chip and press Backspace or Delete to remove it. Drag on the
 page to annotate a region, or choose **Capture region** in annotation settings.
 
-Drop files or images from your desktop or Kavex’s Files panel onto the comment
-to include their local paths. You can reference up to 12 distinct paths per
+Drag files or images from your desktop or Kavex’s Files panel over the comment.
+Release when **Drop to reference files** appears, or move away to cancel.
+You can reference up to 12 distinct paths per
 note. Hover over a filename to check the full path or click its **×** to remove
 it. The paths stay with the note in Batch mode and appear in **Copy draft**.
 Kavex sends only the paths for dropped files. It never opens or uploads them.
 The agent can use the paths if it has access to those files.
 
-By default, **Enter** or the send arrow submits your comment to the named local
+By default, **Enter** or the send button submits your comment to the named local
 agent. **Shift+Enter** adds a line. A new tab uses the active eligible agent
-until you choose or bind a recipient. The send arrow names its destination in
+until you choose or bind a recipient. The send button names its destination in
 the tooltip. Use annotation settings to choose a different agent for this tab.
 A page-opened tab inherits its opener's bound recipient, but not its notes.
 If no eligible recipient is available, start a local agent in the same space or
 select another one. A failed send keeps your comment and page evidence for a retry.
 
-Turn on **Batch** in the comment to make **Enter** and
-**+** add a numbered pin to the current page instead. Kavex remembers the
+Turn on **Batch** using the layers icon. Then **Enter** or the **+** button
+(**Add** in the expanded editor) adds a numbered pin to the current page. Kavex remembers the
 setting. A comment with several chips is still one note. Click a pin to reopen
 the comment with its chips in order, or click the chevron beside the counted
 **Send** button in either browsing or Design Mode to see pending annotations.
