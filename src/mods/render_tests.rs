@@ -1027,6 +1027,70 @@ fn settings_keep_notes_in_the_whats_new_window(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn browser_annotation_wraps_above_footer(cx: &mut TestAppContext) {
+    use gpui::{ParentElement as _, Styled as _, px};
+    struct Preview(gpui::AnyView);
+    impl gpui::Render for Preview {
+        fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
+            gpui::div().w(px(760.)).h(px(650.)).child(self.0.clone())
+        }
+    }
+    cx.update(gpui_shell::init);
+    let staged = Staged::new();
+    let root = staged.wrapper("mods/browser", r#"
+        this.start = () => {};
+        this.page.inspecting = true;
+        this.tab.devicePreview = true;
+        this.tab.device = { ...this.tab.device, width: 240, height: 480, scale: 1 };
+        const pin = { id: "test", kind: "element", tag: "textarea", url: this.page.url,
+            rect: { x: 20, y: 30, width: 120, height: 28 }, note: "" };
+        this.editNote(pin, this.currentSpace(), false);
+        this.setDesignAnchor(this.draft, { element: pin, viewport: this.tab.device });
+        this.noteContext().feedback = { text: "Note queued. Your newer edit is still a draft." };
+        "#);
+    let runtime = ShellRuntime::new_isolated().unwrap();
+    let values = fixture(true, props(), updates("current", "current"));
+    gpui_shell::policy::set_default(Policy::new().with_storage_path(staged.0.join("store.json"))
+        .with_capabilities(Capabilities::new().storage(true).read_roots([staged.0.clone()]))
+        .with_host_module(module(values, Rc::default())).unwrap());
+    let context = cx.add_empty_window();
+    let _view = context.update(|window, cx| {
+        let root = runtime.try_load(&root, window, cx).unwrap();
+        let content = root.read(cx).content().clone();
+        window.replace_root(cx, |_, _| Preview(content));
+        root
+    });
+    gpui_shell::policy::set_default(Policy::new());
+    let measure = |context: &mut gpui::VisualTestContext| {
+        // Allow the preview size, wrapped rows and anchor placement to settle.
+        for _ in 0..3 {
+            context.update(|window, cx| window.draw(cx).clear(cx));
+            context.run_until_parked();
+        }
+        context.update(|window, _| {
+            let scale = window.scale_factor();
+            // The 240px page leaves 7px on either side of the card. The field
+            // and divider are inset 13px and 11px respectively.
+            let quads = window.painted_quads();
+            let bounds = |width: f32| quads.iter().find(|q| (q.bounds.size.width.0 / scale - width).abs() < 1.).unwrap().bounds;
+            let (card, field, divider) = (bounds(226.), bounds(200.), bounds(204.));
+            assert!(divider.origin.y.0 - field.bottom().0 >= 18. * scale, "no room for the draft notice");
+            assert!(card.bottom().0 - divider.origin.y.0 >= 40. * scale, "footer clipped");
+            (card.size.height.0 / scale, field.size.height.0 / scale)
+        })
+    };
+    let short = measure(context);
+    // A single unbroken word fits the old 420px estimate but wraps next to
+    // the inline token in the actual device preview.
+    context.simulate_input(&"W".repeat(29));
+    let wrapped = measure(context);
+    assert!(wrapped.1 >= short.1 + 20., "field did not grow: {short:?} -> {wrapped:?}");
+    assert_eq!(wrapped.0 - short.0, wrapped.1 - short.1);
+    context.simulate_keystrokes(&vec!["backspace"; 29].join(" "));
+    assert_eq!(measure(context), short);
+}
+
+#[gpui::test]
 fn changes_panel_does_not_resize_itself_back_when_narrowed(cx: &mut TestAppContext) {
     cx.update(gpui_shell::init);
     let staged = Staged::new();

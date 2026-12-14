@@ -916,13 +916,21 @@ export default class Browser extends View {
     });
   }
 
+  fitNoteRows(draft) {
+    const height = (this.previewSize?.height ?? Infinity) / herdr.settings().zoom;
+    const rows = Math.max(2, Math.min(NOTE_ROWS, Math.floor((height - 96) / NOTE_LINE)));
+    if (rows === draft.maxRows) return;
+    draft.maxRows = rows;
+    draft.input.set_auto_grow(1, rows);
+  }
+
   editNote(pin, id, editing) {
     const tab = this.tab, context = this.noteContext(tab, id);
     context.reviewing = false;
     context.picker = false;
     context.menu = null;
     context.feedback = null;
-    const input = TextareaState.new({ placeholder: "Describe the change", rows: 1 });
+    const input = TextareaState.new({ placeholder: "Describe the change" });
     const evidence = new Map(evidenceFor(pin).map(item => [item.id, item]));
     const draft = context.draft = { pin, space: id, editing, input, evidence, tokenKey: "",
       get elements() {
@@ -933,6 +941,7 @@ export default class Browser extends View {
         }
         return elements;
       } };
+    this.fitNoteRows(draft);
     seedComment(input, pin, evidence);
     draft.tokenKey = tokenKey(input.tokens());
     input.on("change", (_e, cx) => {
@@ -1932,12 +1941,12 @@ export default class Browser extends View {
     };
     const chip = text => h_flex().h(18).px(7).items_center().rounded(7).bg(k.accent_text_soft).text_color(k.accent_text)
       .font_family(MONO).text_size(11).child(div().min_w(0).truncate().child(text));
-    const editor = v_flex().relative().flex_1().min_w(0).h(layout.field).key_context(NOTE_CONTEXT)
+    const editor = v_flex().relative().flex_1().min_w(0).pb(4).key_context(NOTE_CONTEXT)
       .on_action(SEND_NOTE, (_e, cx) => { cx.stop_propagation(); apply(cx); })
       .on_action(CANCEL_NOTE, (_e, cx) => this.key({ key: "escape" }, cx))
-      .child(Textarea.new(draft.input).accessibility_label("Describe the change").w_full().h(layout.field).px(2)
+      .child(Textarea.new(draft.input).accessibility_label("Describe the change").w_full().flex_none().px(2)
         .bg(k.popover).text_color(k.foreground).text_size(13).line_height(`${NOTE_LINE}px`)
-        .token(({ token, selected, line_height }) => h_flex().w(chipWidth(token.label) + 4).h(line_height).pr(4).items_center()
+        .token(({ token, selected }) => h_flex().w(chipWidth(token.label) + 4).h(NOTE_LINE).pr(4).items_center()
           .child(chip(token.label).w(chipWidth(token.label)).when(selected, el => el.bg(soft(k.accent, "4d")))))
         .on_token_click(({ range }) => { draft.input.set_selected_range(range); draft.input.focus(); }))
       .when(Boolean(layout.placeholderLeft), el => el.child(div().absolute().left(layout.placeholderLeft).right(0).top(0)
@@ -1949,7 +1958,7 @@ export default class Browser extends View {
       : icon(this.batchEdits ? hero(draft.editing ? "document-check" : "plus") : kx("arrowup"));
 
     if (!expanded) {
-      return h_flex().id("browser-note-compact").size_full().flex_none().pl(11).pr(7).py(7).gap(8).items_end()
+      return h_flex().id("browser-note-compact").w_full().flex_none().pl(11).pr(7).py(7).gap(8).items_end()
         .when(draft.pin.kind === "region", row => row.child(chip("Region").flex_none().self_start()
           .mt((NOTE_BUTTON - 18) / 2)))
         .child(editor)
@@ -1963,14 +1972,14 @@ export default class Browser extends View {
             .child(actionGlyph)));
     }
 
-    return v_flex().id("browser-note-expanded").size_full().flex_none()
-      .child(h_flex().w_full().flex_1().min_h(0).min_w(0).px(12).pt(11).pb(8).gap(6).items_start()
+    return v_flex().id("browser-note-expanded").w_full().flex_none()
+      .child(h_flex().w_full().flex_none().min_w(0).px(12).pt(11).pb(8).gap(6).items_start()
         .when(draft.pin.kind === "region", row => row.child(chip("Region").flex_none().mt(1)))
         .child(editor))
       .when(Boolean(layout.status || layout.notice), col => col
         .child(v_flex().w_full().flex_none().px(12).pb(7).gap(3)
           .when(Boolean(layout.status), el => el.child(div().h(18).flex_none().truncate().text_size(12).text_color(k.muted).child(layout.status)))
-          .when(Boolean(layout.notice), el => el.child(div().min_h(18).flex_none().text_size(12).line_height("18px")
+          .when(Boolean(layout.notice), el => el.child(div().min_h(18).max_h(72).overflow_hidden().flex_none().text_size(12).line_height("18px")
             .text_color(layout.notice.error ? k.failed_text : k.muted).tooltip(layout.notice.text).child(layout.notice.text)))))
       .child(div().h(1).mx(10).flex_none().bg(k.border))
       .child(h_flex().id("browser-note-footer").w_full().h(NOTE_FOOTER - 1).flex_none().px(10).pb(2).gap(8).items_center()
@@ -1999,111 +2008,23 @@ export default class Browser extends View {
       : !hasEvidence ? "Select an element" : this.batchEdits && full ? "Queue full"
       : !this.batchEdits && !canSend ? (target ? "Assign this note before sending" : "No local recipient") : "";
     const notice = context.feedback?.error || context.feedback?.text?.includes("newer edit") ? context.feedback : null;
-    const regionPrefix = draft.pin.kind === "region" ? chipWidth("Region") + 6 : 0;
-    const surfaceWidth = (this.previewSize?.width ?? NOTE_EXPANDED_WIDTH + 14) - 14;
-    const compactCard = Math.min(NOTE_WIDTH, Math.max(160, surfaceWidth));
-    const inlineWidth = Math.max(60, compactCard - 2 - 18 - 8 - NOTE_CONTROLS - 4);
-    const inlineMeasure = this.measureNoteRows(content, inlineWidth, regionPrefix);
-    const expanded = content.text.includes("\n")
-      || content.tokens.length >= 2
-      || Boolean(status || notice)
-      || inlineMeasure.rows > 1
-      || inlineMeasure.singleLineWidth > inlineWidth - 12;
+    // This estimate only chooses between inline controls and the footer. GPUI
+    // lays out the actual rows, including inline tokens, at the rendered width.
+    const scale = herdr.settings().zoom;
+    const compactWidth = Math.min(NOTE_WIDTH, (this.noteSize?.width ?? Infinity) / scale);
+    const inlineWidth = compactWidth - 2 - 18 - 8 - NOTE_CONTROLS - 4;
+    let used = draft.pin.kind === "region" ? chipWidth("Region") + 6 : 0;
+    for (const { token } of content.tokens) used += chipWidth(token.label) + 4;
+    for (const ch of content.text) {
+      if (used > inlineWidth - 12) break;
+      if (ch !== "\uFFFC") used += ch === "\t" ? 18 : charWidth(ch);
+    }
+    const expanded = content.text.includes("\n") || content.tokens.length >= 2
+      || Boolean(status || notice) || used > inlineWidth - 12;
     const placeholderLeft = hasText || content.tokens.length !== 1 ? 0
       : chipWidth(content.tokens[0].token.label) + 9;
-    if (!expanded) {
-      return {
-        target, ready, status, notice, expanded: false,
-        width: NOTE_WIDTH,
-        field: NOTE_BUTTON - (NOTE_BUTTON - NOTE_LINE) / 2,
-        placeholderLeft,
-        height: 2 + 14 + NOTE_BUTTON,
-      };
-    }
-    const expandedCard = Math.min(NOTE_EXPANDED_WIDTH, Math.max(160, surfaceWidth));
-    const expandedTextWidth = Math.max(80, expandedCard - 2 - 24 - 4);
-    const maxRows = this.previewSize?.height
-      ? Math.max(2, Math.min(NOTE_ROWS, Math.floor((this.previewSize.height - 96) / NOTE_LINE)))
-      : NOTE_ROWS;
-    const measured = this.measureNoteRows(content, expandedTextWidth, regionPrefix);
-    const rows = Math.min(maxRows, Math.max(1, measured.rows));
-    // Extra 4 px below the last line keeps descenders and the active caret cleanly visible.
-    const field = rows * NOTE_LINE + 4;
-    const statusLines = status ? 1 : 0;
-    const noticeLines = notice ? Math.min(4, Math.max(1, Math.ceil(notice.text.length / 54))) : 0;
-    const lines = statusLines + noticeLines;
-    const statusHeight = lines > 0 ? 7 + lines * 18 + (statusLines && noticeLines ? 3 : 0) : 0;
-    return {
-      target, ready, status, notice, expanded: true,
-      width: NOTE_EXPANDED_WIDTH,
-      field,
-      placeholderLeft,
-      height: 2 + 19 + field + statusHeight + NOTE_FOOTER,
-    };
-  }
-
-  // Word-aware row measurement at 13 px proportional font, atomic chips included.
-  measureNoteRows(content, availableWidth, firstLinePrefix = 0) {
-    const maxLine = Math.max(48, availableWidth - 8);
-    const tokens = content.tokens, text = content.text;
-    const tokenAt = new Map();
-    for (const span of tokens) {
-      if (!tokenAt.has(span.range.start)) tokenAt.set(span.range.start, span);
-    }
-    let rows = 0, offset = 0, singleLineWidth = firstLinePrefix, paraIndex = 0;
-    while (true) {
-      const nl = text.indexOf("\n", offset);
-      const end = nl < 0 ? text.length : nl;
-      let lineX = paraIndex === 0 ? firstLinePrefix : 0;
-      let paraWidth = lineX;
-      rows += 1;
-      let i = offset;
-      while (i < end) {
-        const span = tokenAt.get(i);
-        if (span) {
-          const w = chipWidth(span.token.label) + 4;
-          paraWidth += w;
-          if (lineX > 0 && lineX + w > maxLine) {
-            rows += 1;
-            lineX = w;
-          } else {
-            lineX += w;
-          }
-          i = Math.max(i + 1, span.range.end);
-          continue;
-        }
-        const ch = text[i];
-        if (ch === " " || ch === "\t") {
-          const w = ch === "\t" ? 18 : charWidth(" ");
-          paraWidth += w;
-          lineX += w;
-          i++;
-          continue;
-        }
-        let wordWidth = 0;
-        while (i < end && !tokenAt.has(i) && text[i] !== " " && text[i] !== "\t") {
-          wordWidth += charWidth(text[i]);
-          i++;
-        }
-        paraWidth += wordWidth;
-        if (lineX > 0 && lineX + wordWidth > maxLine) {
-          rows += 1;
-          lineX = 0;
-        }
-        if (wordWidth > maxLine) {
-          const extra = Math.floor(wordWidth / maxLine);
-          rows += extra;
-          lineX = wordWidth - extra * maxLine;
-        } else {
-          lineX += wordWidth;
-        }
-      }
-      if (paraIndex === 0) singleLineWidth = paraWidth;
-      if (nl < 0) break;
-      offset = nl + 1;
-      paraIndex++;
-    }
-    return { rows, singleLineWidth };
+    return { target, ready, status, notice, expanded, placeholderLeft, scale,
+      width: expanded ? NOTE_EXPANDED_WIDTH : NOTE_WIDTH };
   }
 
   // The menus over the page: Browser options (the page tools with no button of their own), the
@@ -2446,24 +2367,39 @@ export default class Browser extends View {
       const toolError = this.tab.devtoolsError || this.tab.deviceError;
       const notice = (design && this.captureError) || ((design || context.feedback?.error) && context.feedback?.text);
       const picked = this.designAnchor, layout = this.composeLayout(draft, context);
-      this._lastAnchorHeight = layout?.height ?? 0;
-      this._lastAnchorWidth = layout?.width ?? NOTE_WIDTH;
+      // The page and size observers use window pixels. Script lengths scale
+      // with app zoom, while percentages returned by noteAnchor do not.
+      this._lastAnchorHeight = layout ? this.noteSize?.height ?? 44 * layout.scale : 0;
+      this._lastAnchorWidth = layout ? layout.width * layout.scale : NOTE_WIDTH;
       const vp = picked?.geometry?.viewport, device = this.tab.device;
       const zoom = responsive ? this.deviceZoom : undefined;
       const resizeDevice = responsive && device.preset === "responsive" && !error;
-      const anchor = design && !error && picked?.tab === this.tab && picked.space === id
+      const place = height => design && !error && picked?.tab === this.tab && picked.space === id
         && picked.pin === draft?.pin.id && (!responsive || (vp?.width === device.width && vp?.height === device.height))
-        && noteAnchor(picked.geometry, this.previewSize, layout.height, zoom, layout.width);
+        && noteAnchor(picked.geometry, this.previewSize, height, zoom, this._lastAnchorWidth);
+      const anchor = draft && place(this._lastAnchorHeight);
+      // Keep the same wrapping width if a tall card has to dock. Otherwise
+      // a wider, shorter dock can immediately fit back on the page and oscillate.
+      const dockWidth = draft && !anchor && place(1)?.width;
       const frame = v_flex().id("browser-page-frame").relative().size_full().min_h(0).min_w(0).overflow_hidden()
         .when(responsive, el => el.bg(k.well))
-        .on_size_change((size, cx) => { this.previewSize = size; if (resizeDevice || this.draft || this.deviceMenu === "scale") cx.notify(); })
+        .on_size_change((size, cx) => {
+          this.previewSize = size;
+          if (this.draft) this.fitNoteRows(this.draft);
+          if (resizeDevice || this.draft || this.deviceMenu === "scale") cx.notify();
+        })
         .child(error ? this.pageError(k, error) : this.started ? BrowserSurface.new(this.tab.id).size_full() : this.emptyState(k))
         .when(resizeDevice, el => el.children(this.gripElements(k)))
         .when(Boolean(draft && (design || draft.editing)), el => el.child(pageOverlay(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock")).absolute()
           .flex_none().rounded(14).bg(k.popover).border_1().border_color(k.border).shadow_lg().overflow_hidden()
-          .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width).h(anchor.height)
+          .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width)
             .when(anchor.below, el => el.top(anchor.offset)).when(!anchor.below, el => el.bottom(anchor.offset)))
-          .when(!anchor, el => el.right(8).bottom(8).w(layout.width).max_w("95%").h(layout.height))
+          .when(!anchor, el => el.right(8).bottom(8).w(dockWidth ?? layout.width).max_w("95%"))
+          .on_size_change((size, cx) => {
+            if (this.noteSize?.height === size.height && this.noteSize.width === size.width) return;
+            this.noteSize = size;
+            cx.notify();
+          })
           .child(this.compactNote(k, draft, layout))));
       const viewport = v_flex().id("browser-viewport").relative().flex_1().min_h(0).min_w(0).overflow_hidden()
         .on_size_change(({ width, height }, cx) => {
