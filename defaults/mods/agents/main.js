@@ -28,7 +28,10 @@ function find(node, id) {
 }
 
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
-const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+const narrow = () => {
+  const sidebar = find(layout(), "sidebar");
+  return Math.min(sidebar?.size?.px ?? Infinity, sidebar?.max ?? Infinity) < 160;
+};
 
 const RANK = { failed: 4, blocked: 4, done: 3, working: 2, idle: 1 };
 // Idle has a visible label too, but only these states call for attention on folded rows.

@@ -106,7 +106,10 @@ function lidNote() {
 }
 
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
-const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+const narrow = () => {
+  const sidebar = find(layout(), "sidebar");
+  return Math.min(sidebar?.size?.px ?? Infinity, sidebar?.max ?? Infinity) < 160;
+};
 
 const warning = () => nearLimit(shared("usage")?.entries, Date.now());
 const skillUpdates = () => Boolean(shared("skills.updates")?.length);

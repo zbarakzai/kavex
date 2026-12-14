@@ -422,28 +422,38 @@ fn fit_browser_panel(name: &str, chrome: &mut Node, file: &Node, viewport: Pixel
         return false;
     }
     let Some(panel) = chrome.children().iter().find(|n| n.id == "panel") else { return false };
-    let browser = panel.find("panel-body").and_then(Node::active_child).is_some_and(|child| child.id == "browser");
-    let max = if browser {
-        // The grid spans the whole window. On small windows leave room for
-        // the sidebar, gutters and the same 24 px work area as drag_split.
+    let browser = !panel.hidden && panel.find("panel-body").and_then(Node::active_child).is_some_and(|child| child.id == "browser");
+    let Some(stock) = file.find("panel") else { return false };
+    let mut sidebar_max = file.find("sidebar").and_then(|s| s.max);
+    let (min, max) = if browser {
+        // Reserve the same 24 px work area as drag_split. If the other four
+        // columns cannot fit the labeled sidebar, use the rail temporarily.
         let width = f32::from(viewport) / zoom;
         let gap = chrome.gap.unwrap_or(0.0);
         let padding = chrome.padding.map_or(0.0, |p| p.axes().1);
-        let sidebar = match chrome.find("sidebar").filter(|s| !s.hidden).and_then(|s| s.size) {
-            Some(Span::Px { px }) => px + gap,
-            _ => 0.0,
-        };
-        let available = width - 2.0 * padding - sidebar - gap - 24.0;
-        let min = panel.min.unwrap_or(24.0);
-        Some((width * 8.0 / 12.0).min(available).floor().max(min))
+        let mut max = (width * 8.0 / 12.0).floor();
+        if chrome.find("sidebar").is_some_and(|s| !s.hidden) {
+            let room = width - 2.0 * (padding + gap) - 24.0;
+            let budget = (room - max).floor();
+            let limit = if budget < SIDEBAR_EXPANDED { SIDEBAR_RAIL } else { budget };
+            sidebar_max = Some(sidebar_max.unwrap_or(limit).min(limit));
+            max = max.min((room - SIDEBAR_RAIL).floor());
+        }
+        let max = max.max(24.0);
+        (stock.min.map(|min| min.min(max)), Some(max))
     } else {
-        file.children().iter().find(|n| n.id == "panel").and_then(|p| p.max)
+        (stock.min, stock.max)
     };
-    if panel.max == max {
-        return false;
+    let mut changed = (panel.min, panel.max) != (min, max);
+    if changed {
+        let panel = chrome.find_mut("panel").unwrap();
+        (panel.min, panel.max) = (min, max);
     }
-    chrome.find_mut("panel").unwrap().max = max;
-    true
+    if let Some(sidebar) = chrome.find_mut("sidebar") && sidebar.max != sidebar_max {
+        sidebar.max = sidebar_max;
+        changed = true;
+    }
+    changed
 }
 
 /// Computes the dragged size of child `a`, honoring both siblings' min/max
@@ -5947,6 +5957,7 @@ mod tests {
         let file = super::default_layout("main");
         let mut main = file.clone();
         assert!(main.select("panel-body", "browser"));
+        main.find_mut("panel").unwrap().hidden = false;
         assert!(super::fit_browser_panel("main", &mut main, &file, px(2400.0), 1.0));
         let panel = main.find("panel").unwrap();
         // A 2400 px window with 272 px sidebar, 16 px padding and two 8 px gaps.
@@ -5965,6 +5976,7 @@ mod tests {
         let file = super::default_layout("main");
         let mut main = file.clone();
         main.select("panel-body", "browser");
+        main.find_mut("panel").unwrap().hidden = false;
         let mut fit = |name, width, zoom| {
             super::fit_browser_panel(name, &mut main, &file, px(width), zoom);
             main.find("panel").unwrap().max.unwrap()
@@ -5972,8 +5984,17 @@ mod tests {
         assert_eq!(fit("personal", 2400.0, 1.0), 1200.0);
         assert_eq!(fit("main", 1440.0, 1.0), 960.0);
         assert_eq!(fit("main", 3000.0, 1.25), 1600.0);
-        assert_eq!(fit("main", 900.0, 1.0), 572.0);
-        assert_eq!(fit("main", 600.0, 1.0), 330.0);
+        assert_eq!(fit("main", 900.0, 1.0), 600.0);
+        assert_eq!(fit("main", 600.0, 1.0), 400.0);
+        assert_eq!(fit("main", 480.0, 1.0), 320.0);
+        assert_eq!(main.find("panel").unwrap().min, Some(320.0));
+        assert_eq!(main.find("sidebar").unwrap().max, Some(super::SIDEBAR_RAIL));
+        assert_eq!(main.find("sidebar").unwrap().size, file.find("sidebar").unwrap().size);
+        main.find_mut("panel").unwrap().hidden = true;
+        super::fit_browser_panel("main", &mut main, &file, px(480.0), 1.0);
+        assert_eq!(main.find("sidebar").unwrap().max, Some(480.0));
+        assert_eq!(main.find("panel").unwrap().min, Some(330.0));
+        main.find_mut("panel").unwrap().hidden = false;
         for child in ["files", "changes"] {
             main.select("panel-body", child);
             super::fit_browser_panel("main", &mut main, &file, px(1440.0), 1.0);

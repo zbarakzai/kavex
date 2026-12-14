@@ -178,7 +178,8 @@ Contexts share Kavex's browser profile and cookies.
 
 In the main layout, drag the Browser's left edge freely up to two-thirds of
 the Kavex window. Expand uses the same limit and Restore returns to the previous
-width. Hiding the panel keeps its pages open. Edit the address and press Enter.
+width. The sidebar temporarily narrows on small windows. Hiding the panel
+keeps its pages open. Edit the address and press Enter.
 **Browser options** contains **Console** and **Network** snapshots and **Restart preview**.
 **Device preview** adds device presets, rotation, and Fit or fixed zoom.
 Choose **Responsive** to edit dimensions or drag a preview edge or corner.

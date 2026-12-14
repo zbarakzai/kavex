@@ -375,6 +375,7 @@ Open the globe in Kavex's tab bar, or run `kavex do browser.open --url http://lo
 Without a URL it opens the panel. In a layout without a Browser panel, it opens a Browser tab.
 In the main layout, drag the Browser's left edge freely up to two-thirds of
 the Kavex window. Expand uses the same limit and Restore returns to the previous width.
+On small windows the sidebar temporarily narrows to keep the Browser controls visible.
 Start your dev server separately. Enter an HTTP or HTTPS address and press Enter.
 Bare `localhost:5173` uses HTTP. The preview loads on this computer, not on the
 space's other machine, and does not use your regular browser profile.

@@ -39,7 +39,8 @@ Closing a Browser tab closes its page. If it was selected, the next tab to the
 right is selected, or the one to the left if there is no right neighbor. Closing
 the last tab leaves a fresh blank tab. In the main layout, drag the Browser's
 left edge to any width up to two-thirds of the Kavex window. The expand control
-uses that limit and restores the previous width on the next click. The panel button hides
+uses that limit and restores the previous width on the next click. In small
+windows the sidebar temporarily narrows or switches to icons. The panel button hides
 Browser without closing its live pages. Kavex remembers each context's selected
 address across app restarts, but not the tab set or history. Hidden pages stop
 preview capture while retaining their DOM; their scripts can still run. Contexts
