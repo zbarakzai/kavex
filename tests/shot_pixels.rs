@@ -10,10 +10,10 @@ impl Render for Scene {
             .bg(rgb(0x123456));
         #[cfg(target_os = "macos")]
         let root = root.on_mouse_move(|ev, _, _| {
-            gpui_macos::webview::forward_event_for_tab(9010, "move", ev.pressed_button, false);
+            assert!(gpui_macos::webview::forward_event_for_tab(9010, "move", ev.pressed_button, false));
         }).on_hover(|inside, _, _| {
             if !inside {
-                gpui_macos::webview::forward_event_for_tab(9010, "leave", None, false);
+                assert!(gpui_macos::webview::forward_event_for_tab(9010, "leave", None, false));
             }
         }).on_pinch(|_, _, cx| {
             if gpui_macos::webview::forward_event_for_tab(9010, "magnify", None, false) {

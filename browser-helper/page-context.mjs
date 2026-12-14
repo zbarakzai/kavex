@@ -1388,14 +1388,23 @@ export class PageContext {
     return null
   }
 
-  async pointer({ kind, x, y, button = 'left', modifiers, deltaX = 0, deltaY = 0, viewport }) {
+  async pointer({ kind, x, y, button = 'left', count, modifiers, deltaX = 0, deltaY = 0, viewport }) {
     coordinate(x, 'pointer x')
     coordinate(y, 'pointer y')
     if (!['move', 'down', 'up', 'click', 'wheel', 'leave', 'clear'].includes(kind)) throw new Error('Unknown pointer action.')
     if (!['left', 'middle', 'right'].includes(button)) throw new Error('Unknown pointer button.')
     if (kind === 'wheel') { coordinate(deltaX, 'wheel x'); coordinate(deltaY, 'wheel y') }
     if (kind === 'clear') { this.clearPick(); return null }
-    if (kind === 'leave') { this.#mousePos = null; this.#leave(true); return null }
+    if (kind === 'leave') {
+      this.#leave(true)
+      // Clearing the picker alone leaves Chromium's :hover and canvas pointer
+      // listeners on the last row. Keep menus frozen while picking, though.
+      if (this.#mousePos && (!this.#inspecting || this.#space)) {
+        await this.#withRaster(() => this.#page.mouse.move(-1, -1))
+      }
+      this.#mousePos = null
+      return null
+    }
     const size = this.#page.viewportSize()
     // Reject input through a stale raster while Chromium is resizing.
     if (viewport && (viewport.width !== size.width || viewport.height !== size.height)) {
@@ -1451,13 +1460,14 @@ export class PageContext {
           scale = visual.scale
         }
       }
-      const result = await this.#dispatchPointer(kind, x / scale, y / scale, button, modifiers, deltaX / scale, deltaY / scale)
+      const clickCount = Number.isSafeInteger(count) && count > 0 ? Math.min(count, 3) : 1
+      const result = await this.#dispatchPointer(kind, x / scale, y / scale, button, modifiers, deltaX / scale, deltaY / scale, clickCount)
       if (kind === 'wheel' && this.#inspecting) this.#triggerInspectRefresh()
       return result
     })
   }
 
-  async #dispatchPointer(kind, x, y, button, modifiers, deltaX, deltaY) {
+  async #dispatchPointer(kind, x, y, button, modifiers, deltaX, deltaY, clickCount) {
     if (this.#emulation.touch && button === 'left' && kind !== 'wheel' && !this.#pageButtons.has(button)) {
       this.#mousePos = null
       return this.#touch(kind, x, y, modifiers)
@@ -1465,7 +1475,7 @@ export class PageContext {
     await this.#modifiers(modifiers, async () => {
       const mouse = this.#page.mouse
       if (kind === 'click') {
-        await mouse.click(x, y, { button })
+        await mouse.click(x, y, { button, clickCount })
         this.#mousePos = { x, y }
         return
       }
@@ -1475,8 +1485,8 @@ export class PageContext {
         await mouse.move(x, y)
         this.#mousePos = { x, y }
       }
-      if (kind === 'down') { await mouse.down({ button }); this.#pageButtons.add(button) }
-      if (kind === 'up') { await mouse.up({ button }); this.#pageButtons.delete(button) }
+      if (kind === 'down') { await mouse.down({ button, clickCount }); this.#pageButtons.add(button) }
+      if (kind === 'up') { await mouse.up({ button, clickCount }); this.#pageButtons.delete(button) }
       if (kind === 'wheel') await mouse.wheel(deltaX, deltaY)
     })
     return null
@@ -1521,7 +1531,8 @@ export class PageContext {
         if (kind === 'press') {
           if (name.length > 1 && typeof text === 'string' && text && !specialKeys.has(raw)) await this.text(text)
           else await keyboard.press(name)
-        } else if (!this.#pressed.has(name)) {
+        } else {
+          // Playwright marks consecutive downs as repeat until the matching up.
           await keyboard.down(name)
           this.#pressed.add(name)
         }

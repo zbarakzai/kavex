@@ -39,7 +39,7 @@ export function coalesceQueued(prev, method, params) {
       prev.params.localStartup || params.localStartup) return null
   if (method === 'pointer' || method === 'devtoolsPointer') {
     if (prev.params.kind === 'move' && params.kind === 'move' &&
-        (prev.params.button ?? 'left') === (params.button ?? 'left') &&
+        prev.params.button === params.button &&
         Number.isFinite(prev.params.x) && Number.isFinite(prev.params.y) &&
         Number.isFinite(params.x) && Number.isFinite(params.y) &&
         modifiersKey(prev.params.modifiers) === modifiersKey(params.modifiers) &&

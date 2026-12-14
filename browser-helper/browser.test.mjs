@@ -75,6 +75,12 @@ async function fixture(t, observe = () => {}) {
           const canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d')
           let open = false
           canvas.onclick = e => { open = true; document.title = 'Open ' + e.detail }
+          canvas.ondblclick = () => { document.title = 'Double' }
+          window.onkeydown = e => { document.title = e.key + (e.repeat ? ' held' : ' pressed') }
+          canvas.onwheel = e => {
+            e.preventDefault()
+            document.title = [e.deltaX, e.deltaY, e.ctrlKey].join('/')
+          }
           canvas.onpointermove = e => {
             if (!open) return
             const row = Math.floor(e.offsetY / 30)
@@ -642,6 +648,21 @@ test('canvas menu follows the pointer and clears its highlight outside the previ
   assert.equal(await title(), 'Outside')
   await pointer('move', 125)
   assert.equal(await title(), 'Row 4 buttons 0')
+})
+
+test('canvas receives double click, auto-repeat and two-axis modified wheel', async t => {
+  const url = await fixture(t)
+  const child = launch(await profile(t))
+  await child.call('navigate', { url: url + '/canvas-menu' })
+  const title = async () => (await child.call('snapshot')).title
+  for (const count of [1, 2]) {
+    for (const kind of ['down', 'up']) await child.call('pointer', { kind, x: 20, y: 10, count })
+  }
+  assert.equal(await title(), 'Double')
+  for (const kind of ['down', 'down', 'up']) await child.call('key', { kind, key: 'ArrowDown' })
+  assert.equal(await title(), 'ArrowDown held')
+  await child.call('pointer', { kind: 'wheel', x: 20, y: 10, deltaX: 12, deltaY: -7, modifiers: ['control'] })
+  await waitFor(async () => await title() === '12/-7/true')
 })
 
 test('normal browser input, diagnostics, and region screenshot use the same rendered page', async t => {

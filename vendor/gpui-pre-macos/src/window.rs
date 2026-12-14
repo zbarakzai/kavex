@@ -135,6 +135,10 @@ unsafe fn build_classes() {
             let mut decl = ClassDecl::new("GPUIView", class!(NSView)).unwrap();
             decl.add_ivar::<*mut c_void>(WINDOW_STATE_IVAR);
             decl.add_method(sel!(dealloc), dealloc_view as extern "C" fn(&Object, Sel));
+            decl.add_method(
+                sel!(hitTest:),
+                hit_test_view as extern "C" fn(&Object, Sel, NSPoint) -> id,
+            );
 
             decl.add_method(
                 sel!(performKeyEquivalent:),
@@ -2601,6 +2605,13 @@ extern "C" fn dealloc_view(this: &Object, _: Sel) {
         drop_window_state(this);
         let _: () = msg_send![super(this, class!(NSView)), dealloc];
     }
+}
+
+extern "C" fn hit_test_view(this: &Object, _: Sel, position: NSPoint) -> id {
+    if crate::webview::routing_hover_through(this) {
+        return nil;
+    }
+    unsafe { msg_send![super(this, class!(NSView)), hitTest: position] }
 }
 
 fn add_mouse_tracking_area(native_view: &Objc2NSView) {
