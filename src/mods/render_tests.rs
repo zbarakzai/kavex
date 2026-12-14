@@ -1089,7 +1089,8 @@ fn browser_annotation_wraps_above_footer(cx: &mut TestAppContext) {
     context.simulate_keystrokes(&vec!["backspace"; 29].join(" "));
     assert_eq!(measure(context), short);
 
-    // Target the native textarea itself, inside the overlay over the page.
+    // Drop directly after typing, without a mouse move in the window. A file
+    // dragged in from another app only sends file-drop events to the textarea.
     context.update(|window, cx| {
         let position = short.2;
         let paths = ExternalPaths(["/tmp/a design.png", "/tmp/reference.css"].into_iter().map(Into::into).collect());
