@@ -421,7 +421,8 @@ as opening a menu; let go to annotate inside it. Escape closes the active menu o
 before leaving Design Mode.
 
 Drop local files or images from the desktop or Files panel onto a comment to
-reference up to 12 paths. Release when **Drop to reference files** appears.
+reference up to 12 paths. The comment grows as you approach. Release inside
+the purple target when its border brightens.
 Hover for the full path or use the row’s × to remove it.
 Kavex includes the paths in the note and leaves the files on disk. Browser
 screenshots are handled separately.

@@ -1095,33 +1095,71 @@ fn browser_annotation_wraps_above_footer(cx: &mut TestAppContext) {
     assert_eq!(measure(context), short);
 
     // A file coming from outside the window can follow keyboard input directly.
-    // The hint's border sits just inside the card and never takes layout space.
-    let hint_visible = |window: &gpui::Window| {
+    // The target grows independently of the measured editor. A near miss
+    // reveals it, but only the colored card can receive a drop.
+    let target = |window: &gpui::Window| {
         let scale = window.scale_factor();
-        window.painted_quads().iter().any(|q| {
-            (q.bounds.size.width.0 / scale - 224.).abs() < 1.
-                && (q.bounds.size.height.0 / scale - (short.0 - 2.)).abs() < 1.
+        window.painted_quads().iter().find(|q| {
+            (q.bounds.size.width.0 / scale - 254.).abs() < 1.
+                && (q.bounds.size.height.0 / scale - (short.0 + 28.)).abs() < 1.
                 && q.border_color.a > 0.9 && q.border_widths.top.0 > 0.
-        })
+        }).map(|q| (q.bounds.map(|v| px(v.0 / scale)), q.border_widths.top.0 / scale))
     };
+    let paths = ExternalPaths(["/tmp/a design.png", "/tmp/reference.css"].into_iter().map(Into::into).collect());
+    let position = short.2;
     context.update(|window, cx| {
-        let position = short.2;
-        let paths = ExternalPaths(["/tmp/a design.png", "/tmp/reference.css"].into_iter().map(Into::into).collect());
-        assert!(!hint_visible(window));
+        cx.set_reduce_motion(false);
+        assert!(target(window).is_none());
         window.dispatch_event(FileDropEvent::Entered { position, paths: paths.clone() }.to_platform_input(), cx);
         window.draw(cx).clear(cx);
-        assert!(hint_visible(window), "no file target over the active editor");
+        assert!(target(window).is_none(), "target jumped straight to full size");
+    });
+    context.advance_clock(std::time::Duration::from_millis(50));
+    context.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        assert!(window.painted_quads().iter().any(|q| {
+            (228.0..253.0).contains(&(q.bounds.size.width.0 / scale))
+                && q.border_widths.top.0 >= 2. * scale && q.border_color.a > 0.9
+        }), "missing intermediate frame");
+    });
+    context.advance_clock(std::time::Duration::from_millis(120));
+    let bounds = context.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let (bounds, border) = target(window).expect("missing expanded target");
+        assert_eq!(border, 2.);
         window.dispatch_event(FileDropEvent::Pending { position: gpui::point(px(5.), px(5.)) }.to_platform_input(), cx);
         window.draw(cx).clear(cx);
-        assert!(!hint_visible(window), "target stuck after leaving the editor");
+        assert!(target(window).is_none(), "target stuck after leaving the editor");
+        cx.set_reduce_motion(true);
         window.dispatch_event(FileDropEvent::Pending { position }.to_platform_input(), cx);
         window.draw(cx).clear(cx);
-        assert!(hint_visible(window));
+        assert!(target(window).is_some());
         window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
         window.draw(cx).clear(cx);
-        assert!(!hint_visible(window), "target stuck after cancelling the drag");
+        assert!(target(window).is_none(), "target stuck after cancelling the drag");
+        bounds
+    });
+    let center = bounds.center();
+    for position in [
+        gpui::point(bounds.left() - px(2.), center.y),
+        gpui::point(bounds.right() + px(2.), center.y),
+        gpui::point(center.x, bounds.top() - px(2.)),
+        gpui::point(center.x, bounds.bottom() + px(2.)),
+    ] {
+        context.update(|window, cx| {
+            window.dispatch_event(FileDropEvent::Entered { position, paths: paths.clone() }.to_platform_input(), cx);
+            window.draw(cx).clear(cx);
+            assert_eq!(target(window).expect("missing approach cue").1, 1.);
+            window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+        });
+        assert_eq!(measure(context), short, "near miss changed the draft");
+    }
+    context.update(|window, cx| {
+        let position = gpui::point(center.x, bounds.bottom() - px(6.));
         window.dispatch_event(FileDropEvent::Entered { position, paths }.to_platform_input(), cx);
         window.draw(cx).clear(cx);
+        assert_eq!(target(window).expect("new area must accept files").1, 2.);
         window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
     });
     context.run_until_parked();

@@ -296,6 +296,7 @@ fn takes_typed_children(component: &Component) -> bool {
 struct StateStyles {
     hover: Option<StyleRefinement>,
     file_drag_over: Option<StyleRefinement>,
+    file_drag_motion: Option<Rc<Cell<bool>>>,
     active: Option<StyleRefinement>,
     focus: Option<StyleRefinement>,
 }
@@ -817,7 +818,7 @@ fn materialize_node(
         return div().into_any_element();
     };
 
-    let (mut refinement, behavior, states, motions, slot_specs) = resolve_ops(arena, node);
+    let (mut refinement, behavior, mut states, motions, slot_specs) = resolve_ops(arena, node);
     // HERDR: for hosted dots (see `Dot`).
     if !motions.is_empty() {
         MOVING.with(|m| m.set(true));
@@ -830,6 +831,20 @@ fn materialize_node(
         return dot_slot(window.current_view(), &refinement, behavior.loops[0].clone());
     }
     let motion_identity = motion_element_id(id, behavior.key.clone(), &component);
+    // GPUI resolves drag_over at paint time, too late to animate layout.
+    // Track typed drag moves for animated targets only. The drop listener
+    // still uses the actual painted hitbox, including clipping and occlusion.
+    if !motions.is_empty() && let Some(over) = states.file_drag_over.take() {
+        let inside = window.use_keyed_state((motion_identity.clone(), "file-drag"), cx,
+            |_, _| Rc::new(Cell::new(false))).read(cx).clone();
+        if !cx.has_active_drag() {
+            inside.set(false);
+        }
+        if inside.get() {
+            refinement.refine(&over);
+        }
+        states.file_drag_motion = Some(inside);
+    }
     apply_motion(motion_identity, &motions, &mut refinement, window, cx);
     let frame_text = apply_loops(&behavior, &mut refinement, window, cx);
     // HERDR: for hosted spinners (see `Spin`).
@@ -2197,6 +2212,10 @@ fn flex_element(
     let element = with_hover(element, &states);
     let element = if let Some(over) = states.file_drag_over.clone() {
         element.drag_over::<gpui::ExternalPaths>(move |_, _, _, _| over.clone())
+    } else if let Some(inside) = states.file_drag_motion.clone() {
+        element.on_drag_move::<gpui::ExternalPaths>(move |event, _, _| {
+            inside.set(event.bounds.contains(&event.event.position));
+        })
     } else {
         element
     };

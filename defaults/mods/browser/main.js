@@ -1962,15 +1962,26 @@ export default class Browser extends View {
       }));
   }
 
-  // Paint over the existing card without reflowing the editor or moving the drop target.
-  fileDropHint(k, expanded) {
-    return div().id("browser-note-drop-hint").absolute().inset(0).rounded(13).bg(k.popover)
-      .opacity(0).file_drag_over(s => s.opacity(1))
-      .child(v_flex().size_full().items_center().justify_center().gap(3).rounded(13)
-        .border_1().border_color(k.accent).bg(k.accent_text_soft)
-        .child(h_flex().items_center().gap(7).text_color(k.accent_text).text_size(13).font_semibold()
-          .child(icon(hero("arrow-down-tray"))).child("Drop to reference files"))
-        .when(expanded, el => el.child(div().text_size(11).text_color(k.text_secondary).child("Only paths are shared"))));
+  // The approach area only reveals the target. The colored card itself owns
+  // the drop, so releases in the surrounding space cannot attach anything.
+  fileDropHint(k, layout, receive) {
+    const reach = 56, ease = { duration: 150, easing: "ease-out" };
+    const width = (this.noteSize?.width / layout.scale || layout.width) + reach * 2;
+    const height = (this.noteSize?.height / layout.scale || 44) + reach * 2;
+    // Keep the card centered as it grows. Changing the measured size starts
+    // a new motion identity so editing the note never animates the hitbox.
+    return v_flex().id("browser-note-drop-hint").absolute().inset(0).items_center().justify_center()
+      .child(div().id(`browser-note-approach-${width}-${height}`).relative().flex_none().w(width).h(height)
+        .opacity(0).file_drag_over(s => s.opacity(1).w(width + 28).h(height + (layout.expanded ? 28 : 44)))
+        .transition("width", ease).transition("height", ease)
+        .child(div().id("browser-note-drop-target").absolute().inset(reach).rounded(16).shadow_lg().bg(k.popover)
+          .on_drop(receive)
+          .child(v_flex().size_full().items_center().justify_center().gap(3).rounded(16)
+            .border_1().border_color(k.accent_text).bg(k.pill)
+            .file_drag_over(s => s.bg(k.accent_text_soft).border_color(k.accent).border_2())
+            .child(h_flex().items_center().gap(7).text_color(k.accent_text).text_size(13).font_semibold()
+              .child(icon(hero("arrow-down-tray"))).child("Drop here to reference files"))
+            .child(div().text_size(11).text_color(k.text_secondary).child("Only paths are shared")))));
   }
 
   compactNote(k, draft, layout) {
@@ -2439,11 +2450,7 @@ export default class Browser extends View {
         .child(error ? this.pageError(k, error) : this.started ? BrowserSurface.new(this.tab.id).size_full() : this.emptyState(k))
         .when(resizeDevice, el => el.children(this.gripElements(k)))
         .when(Boolean(draft && (design || draft.editing)), el => el.child(pageOverlay(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock")).absolute()
-          .on_drop(({ paths }, cx) => {
-            cx.stop_propagation();
-            this.updateFiles(draft, [...draft.filePaths, ...paths], cx);
-          })
-          .flex_none().rounded(14).bg(k.popover).border_1().border_color(k.border).shadow_lg().overflow_hidden()
+          .flex_none().rounded(14).bg(k.popover).border_1().border_color(k.border).shadow_lg()
           .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width)
             .when(anchor.below, el => el.top(anchor.offset)).when(!anchor.below, el => el.bottom(anchor.offset)))
           .when(!anchor, el => el.right(8).bottom(8).w(dockWidth ?? layout.width).max_w("95%"))
@@ -2453,7 +2460,10 @@ export default class Browser extends View {
             cx.notify();
           })
           .child(this.compactNote(k, draft, layout))
-          .child(this.fileDropHint(k, layout.expanded))));
+          .child(this.fileDropHint(k, layout, ({ paths }, cx) => {
+            cx.stop_propagation();
+            this.updateFiles(draft, [...draft.filePaths, ...paths], cx);
+          }))));
       const viewport = v_flex().id("browser-viewport").relative().flex_1().min_h(0).min_w(0).overflow_hidden()
         .on_size_change(({ width, height }, cx) => {
           this.bodyWidth = width;

@@ -1688,7 +1688,7 @@ test("a primary drag can capture a region without arming the Region button", asy
 
 function dropFiles(view: any, paths: string[]) {
   render(view);
-  const drop = dropHandlers.get("browser-anchored-editor") ?? dropHandlers.get("browser-note-dock");
+  const drop = dropHandlers.get("browser-note-drop-target");
   expect(drop).toBeDefined();
   let consumed = false;
   withCallContext(cx => drop!({ paths }, cx), { ...cx, stop_propagation() { consumed = true; } });
@@ -2488,6 +2488,7 @@ test("annotation composer starts compact and immediately expands with organized 
   expect(renderedText.has("Batch")).toBe(false);
   expect(renderedLabels.get("browser-batch-edits")).toBe("Batch edits off");
   expect(renderedIds.has("browser-note-drop-hint")).toBe(true);
+  expect([...dropHandlers.keys()]).toEqual(["browser-note-drop-target"]);
   const compactWidth = parseFloat(String(renderedSizing.get("browser-anchored-editor")?.w)) / 100 * view.previewSize.width;
   expect(compactWidth).toBeCloseTo(380, 0);
   expect(renderedSizing.get("browser-anchored-editor")?.h).toBeUndefined();

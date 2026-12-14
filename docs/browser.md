@@ -88,7 +88,8 @@ preserved. Select a chip and press Backspace or Delete to remove it. Drag on the
 page to annotate a region, or choose **Capture region** in annotation settings.
 
 Drag files or images from your desktop or Kavex’s Files panel over the comment.
-Release when **Drop to reference files** appears, or move away to cancel.
+The comment grows as you approach. Release inside the purple target when
+its border brightens, or move away to cancel.
 You can reference up to 12 distinct paths per
 note. Hover over a filename to check the full path or click its **×** to remove
 it. The paths stay with the note in Batch mode and appear in **Copy draft**.
