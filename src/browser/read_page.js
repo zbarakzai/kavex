@@ -174,7 +174,11 @@ function readPage({ point, action, direction, entries, styleFields, documentEpoc
         if (parent(child) === el) el = child
       }
     } else if (action === 'current' || action === 'pick-current') el = live(picker.hovered) ?? hit()
-    else { el = hit(); picker.children = [] }
+    else {
+      el = hit()
+      picker.children = []
+      if (action === 'hover') picker.hovered = undefined
+    }
     if (!el || action !== 'evidence' && (el === document.body || el === document.documentElement)) return null
     const rect = paintable(el)
     if (!rect) return null

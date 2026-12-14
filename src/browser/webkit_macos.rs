@@ -100,6 +100,13 @@ window.addEventListener('popstate', notifyNav);
 window.addEventListener('hashchange', notifyNav);
 window.addEventListener('DOMContentLoaded', notifyNav);
 window.addEventListener('load', notifyNav);
+// Nested scrollers and momentum can keep moving after the last wheel event.
+let scrollPending = false;
+window.addEventListener('scroll', () => {
+  if (!window.kavexPicker || scrollPending) return;
+  scrollPending = true;
+  requestAnimationFrame(() => { scrollPending = false; post({ kind: 'scroll' }); });
+}, { capture: true, passive: true });
 })();"#;
 
 const DOCK_REFRESH_MIN_INTERVAL: Duration = Duration::from_millis(200);
@@ -202,9 +209,7 @@ struct WebKitTab {
     local_only: bool,
     inspecting: bool,
     space_held: bool,
-    walked: bool,
-    point: Option<(f64, f64)>,
-    press: Option<(f64, f64, Value)>,
+    pointer: super::native_common::InspectorPointer,
     document_epoch: u64,
     viewport: Viewport,
     desktop_viewport: Viewport,
@@ -662,7 +667,7 @@ fn handle_visibility(key: &str, visible: bool) {
         if !visible && tab.inspecting {
             tab.selected.clear();
             tab.pins.clear();
-            tab.point = None;
+            tab.pointer = Default::default();
             tab.session.clear_highlight();
         }
         let _ = tab.session.frames.0.force_send(FrameUpdate::Redraw);
@@ -935,6 +940,9 @@ fn handle_web_event(ev: WebViewEvent) {
                         tab.session.event("network", rec);
                         refresh_dock_html(tab, false);
                     }
+                    "scroll" if tab.inspecting && tab.visible => {
+                        fire_request(tab.session.clone(), "scrollGeometry", Value::Null);
+                    }
                     "nav" => {
                         if let Some(u) = msg["url"].as_str()
                             && !u.is_empty()
@@ -1026,9 +1034,7 @@ fn ensure_tab(session: &Arc<Session>) -> Result<Rc<RefCell<WebKitTab>>, String> 
             local_only: false,
             inspecting: false,
             space_held: false,
-            walked: false,
-            point: None,
-            press: None,
+            pointer: Default::default(),
             document_epoch: 1,
             viewport: vp,
             desktop_viewport: vp,
@@ -1097,8 +1103,10 @@ fn enqueue_request(
         let is_coalescible_move = method == "pointer" && params["kind"] == "move";
         if let Some(last) = q.back_mut()
             && last.method == method
-            && (matches!(method.as_str(), "annotations" | "resize")
-                || (is_coalescible_move && last.params["kind"] == "move"))
+            && (matches!(method.as_str(), "annotations" | "resize" | "scrollGeometry")
+                || (is_coalescible_move && last.params["kind"] == "move"
+                    && last.params["button"] == params["button"]
+                    && last.params["modifiers"] == params["modifiers"]))
             && params["localOnly"] != true
         {
             last.params = params;
@@ -1619,8 +1627,7 @@ async fn dispatch_request(
                 if !enabled {
                     t.selected.clear();
                     t.pins.clear();
-                    t.point = None;
-                    t.walked = false;
+                    t.pointer = Default::default();
                     t.session.clear_highlight();
                 }
                 emit_tab_state(&t);
@@ -1650,6 +1657,22 @@ async fn dispatch_request(
             let rect = params.get("rect").filter(|v| v.is_object()).cloned();
             let remember = params["rememberRegion"].as_bool().unwrap_or(true);
             capture_evidence(&tab, rect, remember).await
+        }
+        "scrollGeometry" => {
+            let (active, pins) = {
+                let t = tab.borrow();
+                (t.visible && t.inspecting, !t.pins.is_empty() || !t.selected.is_empty())
+            };
+            if active {
+                if pins {
+                    refresh_geometry(&tab).await;
+                }
+                if !tab.borrow().space_held {
+                    tab.borrow_mut().pointer.walked = false;
+                    refresh_hover(&tab, None).await;
+                }
+            }
+            Ok(Value::Null)
         }
         "pointer" => handle_pointer(&tab, params).await,
         "key" => handle_key(&tab, params).await,
@@ -1704,9 +1727,8 @@ async fn pick_at(
         let url = t.url.clone();
         (vp, url)
     };
-    let additive = modifiers
-        .as_array()
-        .is_some_and(|arr| arr.iter().any(|m| matches!(m.as_str(), Some("shift" | "alt"))));
+    let modifiers = super::native_common::pick_modifiers(&modifiers);
+    let additive = modifiers["shift"] == true || modifiers["alt"] == true;
     let result = json!({
         "kind": "pick",
         "element": elem,
@@ -1715,6 +1737,7 @@ async fn pick_at(
         "viewport": { "width": vp.width, "height": vp.height },
         "screenshot": screenshot,
         "additive": additive,
+        "modifiers": modifiers,
         "url": url,
     });
     tab.borrow().session.event("selection", result.clone());
@@ -1800,6 +1823,30 @@ async fn refresh_geometry(tab: &Rc<RefCell<WebKitTab>>) {
     }
 }
 
+async fn refresh_hover(tab: &Rc<RefCell<WebKitTab>>, direction: Option<&str>) {
+    let (x, y, epoch) = {
+        let t = tab.borrow();
+        let Some((x, y)) = t.pointer.point else { return };
+        (x, y, t.document_epoch)
+    };
+    let action = if direction.is_some() { "walk" } else { "hover" };
+    let target = read_page(tab, json!({ "x": x, "y": y }), json!(action), json!(direction), Value::Null).await;
+    let t = tab.borrow();
+    if epoch != t.document_epoch || !t.visible || !t.inspecting || t.space_held {
+        return;
+    }
+    let mut hover = target.unwrap_or(Value::Null);
+    if hover["element"].is_object() {
+        hover["kind"] = json!("hover");
+        hover["url"] = json!(t.url);
+        hover["viewport"] = json!({ "width": t.viewport.width, "height": t.viewport.height });
+        t.session.event("selection", hover);
+    } else {
+        // Body, whitespace and removed elements have no pickable target.
+        t.session.event("selection", json!({ "kind": "leave", "url": t.url }));
+    }
+}
+
 async fn handle_pointer(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<Value, String> {
     let kind = params["kind"].as_str().unwrap_or("");
     let x = params["x"].as_f64().unwrap_or(0.0);
@@ -1811,38 +1858,27 @@ async fn handle_pointer(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<V
         match kind {
             "leave" => {
                 let mut t = tab.borrow_mut();
-                t.point = None;
-                t.walked = false;
+                t.pointer = Default::default();
                 let url = t.url.clone();
                 t.session.event("selection", json!({ "kind": "leave", "url": url }));
                 return Ok(Value::Null);
             }
             "move" => {
                 let space = tab.borrow().space_held;
-                if !space {
-                    tab.borrow_mut().point = Some((x, y));
-                    tab.borrow_mut().walked = false;
-                    if let Ok(mut hover) =
-                        read_page(tab, json!({ "x": x, "y": y }), json!("hover"), Value::Null, Value::Null).await
-                        && hover.get("element").is_some_and(Value::is_object)
-                    {
-                        let t = tab.borrow();
-                        hover["kind"] = json!("hover");
-                        hover["url"] = json!(t.url);
-                        hover["viewport"] = json!({ "width": t.viewport.width, "height": t.viewport.height });
-                        t.session.event("selection", hover);
-                    }
+                if !space && tab.borrow_mut().pointer.moved(x, y) {
+                    refresh_hover(tab, None).await;
                 }
                 return Ok(Value::Null);
             }
             "down" if button == "left" => {
-                tab.borrow_mut().press = Some((x, y, modifiers));
+                tab.borrow_mut().pointer.down(x, y, modifiers);
                 return Ok(Value::Null);
             }
             "up" if button == "left" => {
-                let press = tab.borrow_mut().press.take();
-                let (px, py, mods) = press.unwrap_or((x, y, modifiers));
-                let walked = tab.borrow().walked;
+                let Some((px, py, mods)) = tab.borrow_mut().pointer.up(x, y) else {
+                    return Ok(Value::Null);
+                };
+                let walked = tab.borrow().pointer.walked;
                 return pick_at(tab, px, py, walked, mods).await;
             }
             "click" => {
@@ -1869,6 +1905,7 @@ async fn handle_key(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<Value
             ("down", " ") | ("down", "space") => {
                 let mut t = tab.borrow_mut();
                 t.space_held = true;
+                t.pointer = Default::default();
                 t.sync_native_gestures();
             }
             ("up", " ") | ("up", "space") => {
@@ -1888,24 +1925,15 @@ async fn handle_key(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<Value
                     emit_tab_state(&t);
                 }
             }
-            ("down" | "press", "arrowup" | "arrowdown") => {
-                let dir = if key == "arrowup" { "up" } else { "down" };
-                tab.borrow_mut().walked = true;
-                if let Ok(mut hover) =
-                    read_page(tab, Value::Null, json!("walk"), json!(dir), Value::Null).await
-                    && hover.get("element").is_some_and(Value::is_object)
-                {
-                    let t = tab.borrow();
-                    hover["kind"] = json!("hover");
-                    hover["url"] = json!(t.url);
-                    hover["viewport"] = json!({ "width": t.viewport.width, "height": t.viewport.height });
-                    t.session.event("selection", hover);
-                }
+            ("down" | "press", "arrowup" | "arrowdown" | "up" | "down") => {
+                let dir = if matches!(key.as_str(), "up" | "arrowup") { "up" } else { "down" };
+                tab.borrow_mut().pointer.walked = true;
+                refresh_hover(tab, Some(dir)).await;
             }
-            ("down" | "press", "enter") => {
-                let pt = tab.borrow().point;
+            ("down" | "press", "enter" | "return") => {
+                let pt = tab.borrow().pointer.point;
                 if let Some((x, y)) = pt {
-                    let walked = tab.borrow().walked;
+                    let walked = tab.borrow().pointer.walked;
                     let _ = pick_at(tab, x, y, walked, params["modifiers"].clone()).await;
                 }
             }

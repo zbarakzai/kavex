@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IsChild, PostMessageW, SystemParametersInfoW, SPI_GETWHEELSCROLLLINES, WM_KEYDOWN, WM_KEYUP,
+    IsChild, PostMessageW, SystemParametersInfoW, SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, WM_KEYDOWN, WM_KEYUP,
     WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
@@ -927,21 +927,17 @@ pub(super) fn send_mouse(
     })
 }
 
-pub(super) fn wheel_scroll_lines() -> f32 {
-    let mut lines: u32 = 3;
-    unsafe {
-        SystemParametersInfoW(
-            SPI_GETWHEELSCROLLLINES,
-            0,
-            &mut lines as *mut u32 as *mut _,
-            0,
-        );
-    }
-    if lines == 0 || lines == u32::MAX {
-        3.0
-    } else {
-        lines as f32
-    }
+pub(super) fn wheel_scroll_units() -> (f32, f32) {
+    // GPUI applies the user's separate horizontal and vertical preferences.
+    // Undo each once when converting back to Win32 WHEEL_DELTA units.
+    let read = |setting| {
+        let mut value = 3_u32;
+        unsafe {
+            SystemParametersInfoW(setting, 0, (&mut value as *mut u32).cast(), 0);
+        }
+        if value == 0 || value == u32::MAX { 3.0 } else { value as f32 }
+    };
+    (read(SPI_GETWHEELSCROLLCHARS), read(SPI_GETWHEELSCROLLLINES))
 }
 
 pub(super) fn focus_surface(key: &str, dock: bool) {
@@ -1757,6 +1753,23 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
     tab.borrow_mut().cdp_receivers = receivers;
 }
 
+// WebView2 owns the keyboard after a click. Match the Browser surface's
+// commands here too, leaving clipboard, AltGr and page shortcuts to Chromium.
+fn browser_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool, dock: bool) -> Option<&'static str> {
+    if alt { return None }
+    match (u8::try_from(vk).ok()?, ctrl, shift, dock) {
+        (0x7B, false, false, _) | (b'I', true, true, _) => Some("devtools"),
+        (b'D', true, true, false) => Some("design"),
+        (b'L', true, false, false) => Some("l"),
+        (b'R', true, false, false) => Some("r"),
+        (b'T', true, false, false) => Some("t"),
+        (b'W', true, false, false) => Some("w"),
+        (0xDB, true, false, false) => Some("back"),
+        (0xDD, true, false, false) => Some("forward"),
+        _ => None,
+    }
+}
+
 fn handle_accelerator(tab: &Rc<RefCell<WebViewTab>>, dock: bool, hwnd: isize, ev: AcceleratorKeyEvent) {
     let kind = ev.kind();
     let is_down = kind == KEY_EVENT_KEY_DOWN || kind == KEY_EVENT_SYSTEM_KEY_DOWN;
@@ -1770,44 +1783,18 @@ fn handle_accelerator(tab: &Rc<RefCell<WebViewTab>>, dock: bool, hwnd: isize, ev
     let shift = unsafe { GetKeyState(0x10) < 0 }; // VK_SHIFT
     let alt = unsafe { GetKeyState(0x12) < 0 }; // VK_MENU
 
-    // DevTools toggle: F12 or Ctrl+Shift+I
-    let is_devtools = (!alt && !ctrl && !shift && vk == 0x7B)
-        || (!alt && ctrl && shift && vk == b'I' as u32);
-    if is_devtools {
+    if let Some(key) = browser_shortcut(vk, ctrl, shift, alt, dock) {
         ev.set_handled(true);
-        if is_down {
-            tab.borrow().session.event("shortcut", json!({ "key": "devtools" }));
+        // Bit 30 is set on autorepeat. Holding Ctrl+W must not close the next tab.
+        if is_down && lparam & (1 << 30) == 0 {
+            if matches!(key, "l" | "design" | "t" | "w") {
+                return_focus_to_host(hwnd);
+            }
+            tab.borrow().session.event("shortcut", json!({ "key": key }));
         }
         return;
     }
-
     if !dock {
-        // Ctrl+Shift+D: Design Mode
-        if ctrl && shift && !alt && vk == b'D' as u32 {
-            ev.set_handled(true);
-            if is_down {
-                return_focus_to_host(hwnd);
-                tab.borrow().session.event("shortcut", json!({ "key": "design" }));
-            }
-            return;
-        }
-        // Ctrl+L: Focus URL bar
-        if ctrl && !shift && !alt && vk == b'L' as u32 {
-            ev.set_handled(true);
-            if is_down {
-                return_focus_to_host(hwnd);
-                tab.borrow().session.event("shortcut", json!({ "key": "l" }));
-            }
-            return;
-        }
-        // Ctrl+R: Reload
-        if ctrl && !shift && !alt && vk == b'R' as u32 {
-            ev.set_handled(true);
-            if is_down {
-                tab.borrow().session.event("shortcut", json!({ "key": "r" }));
-            }
-            return;
-        }
         // Escape in Design Mode / region selection
         if !ctrl && !shift && !alt && vk == 0x1B {
             let t = tab.borrow();
@@ -2906,6 +2893,9 @@ async fn cdp_dispatch_pointer(tab: &Rc<RefCell<WebViewTab>>, params: &Value) -> 
     }
     if kind == "leave" {
         let mut t = tab.borrow_mut();
+        t.inspector_epoch += 1;
+        t.inspect_press = None;
+        t.hover_walked = false;
         t.hover_point = None;
         if !t.hover_key.is_empty() {
             t.hover_key.clear();
@@ -3725,7 +3715,8 @@ async fn handle_request(
                         let hp = tab.borrow().hover_point;
                         let walked = tab.borrow().hover_walked;
                         if let Some((x, y, _)) = hp {
-                            return pick_element(&tab, x, y, walked, Value::Null).await;
+                            let mods = super::native_common::pick_modifiers(&params["modifiers"]);
+                            return pick_element(&tab, x, y, walked, mods).await;
                         }
                     }
                 }
@@ -3803,6 +3794,24 @@ mod tests {
         assert_eq!(normalize_url("example.com/docs").unwrap(), "https://example.com/docs");
         assert!(normalize_url("javascript:alert(1)").is_err());
         assert!(normalize_url("https://user:pass@example.com").is_err());
+    }
+
+    #[test]
+    fn browser_shortcuts_survive_a_click_inside_webview2() {
+        for (vk, expected) in [
+            (b'T', "t"), (b'W', "w"), (b'L', "l"), (b'R', "r"),
+            (0xDB, "back"), (0xDD, "forward"),
+        ] {
+            assert_eq!(browser_shortcut(vk.into(), true, false, false, false), Some(expected));
+            assert_eq!(browser_shortcut(vk.into(), true, false, false, true), None);
+            assert_eq!(browser_shortcut(vk.into(), true, false, true, false), None);
+            assert_eq!(browser_shortcut(vk.into(), false, false, false, false), None);
+        }
+        for vk in b"ACDFKVXYZ" {
+            assert_eq!(browser_shortcut((*vk).into(), true, false, false, false), None);
+        }
+        assert_eq!(browser_shortcut(0x7B, false, false, false, true), Some("devtools"));
+        assert_eq!(browser_shortcut(b'D'.into(), true, true, false, false), Some("design"));
     }
 
     #[test]

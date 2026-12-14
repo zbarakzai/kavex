@@ -11,6 +11,103 @@ use serde_json::{Value, json};
 use super::Viewport;
 
 pub(crate) const READ_PAGE_JS: &str = include_str!("read_page.js");
+
+/// WebView2 and CEF take whole wheel units. Carry the remainder separately
+/// for each surface and axis so slow or diagonal trackpad motion isn't lost.
+#[derive(Default)]
+pub(super) struct WheelRemainder(f32, f32);
+
+impl WheelRemainder {
+    pub(super) fn accumulate(&mut self, x: f32, y: f32) -> (i32, i32) {
+        let next = |value: f32, remainder: &mut f32| {
+            let total = value + *remainder;
+            let whole = total.round();
+            *remainder = total - whole;
+            whole as i32
+        };
+        (next(x, &mut self.0), next(y, &mut self.1))
+    }
+}
+
+#[test]
+fn high_resolution_scroll_preserves_two_axes_and_direction_changes() {
+    let mut wheel = WheelRemainder::default();
+    let mut sum = (0, 0);
+    for _ in 0..80 {
+        let (x, y) = wheel.accumulate(0.125, -0.25);
+        sum.0 += x;
+        sum.1 += y;
+    }
+    assert_eq!(sum, (10, -20));
+    assert_eq!(wheel.accumulate(0.2, -0.2), (0, 0));
+    assert_eq!(wheel.accumulate(-0.2, 0.2), (0, 0));
+}
+
+// The editor distinguishes adding (Option/Alt) from toggling (Shift).
+pub(super) fn pick_modifiers(names: &Value) -> Value {
+    if names.is_object() {
+        return names.clone();
+    }
+    let held = |name: &str| names.as_array().is_some_and(|keys| keys.iter().any(|key| key == name));
+    json!({
+        "shift": held("shift"), "alt": held("alt"),
+        "control": held("control"), "meta": held("meta"),
+    })
+}
+
+/// An Up/Down walk changes the target at the current pointer position.
+/// Preserve that target during a click, including small hand movement.
+#[derive(Default)]
+pub(super) struct InspectorPointer {
+    pub point: Option<(f64, f64)>,
+    pub walked: bool,
+    press: Option<(f64, f64, Value)>,
+}
+
+impl InspectorPointer {
+    pub fn moved(&mut self, x: f64, y: f64) -> bool {
+        if let Some((px, py, _)) = self.press {
+            if (x - px).hypot(y - py) <= 5.0 {
+                return false;
+            }
+            self.press = None;
+        }
+        self.point = Some((x, y));
+        self.walked = false;
+        true
+    }
+
+    pub fn down(&mut self, x: f64, y: f64, modifiers: Value) {
+        if self.point != Some((x, y)) {
+            self.walked = false;
+        }
+        self.press = Some((x, y, modifiers));
+    }
+
+    pub fn up(&mut self, x: f64, y: f64) -> Option<(f64, f64, Value)> {
+        let (px, py, modifiers) = self.press.take()?;
+        ((x - px).hypot(y - py) <= 5.0).then_some((px, py, modifiers))
+    }
+}
+
+#[test]
+fn annotation_click_requires_a_matching_press_and_preserves_the_walked_target() {
+    let mut pointer = InspectorPointer::default();
+    assert!(pointer.up(4., 4.).is_none());
+    assert!(pointer.moved(4., 4.));
+    pointer.walked = true;
+    pointer.down(4., 4., json!(["alt"]));
+    assert!(!pointer.moved(5., 5.));
+    assert!(pointer.walked);
+    let (_, _, mods) = pointer.up(5., 5.).unwrap();
+    assert_eq!(pick_modifiers(&mods)["alt"], true);
+    assert_eq!(pick_modifiers(&mods)["shift"], false);
+    assert!(pointer.up(4., 4.).is_none());
+    pointer.down(4., 4., json!([]));
+    assert!(pointer.moved(20., 4.));
+    assert!(pointer.up(4., 4.).is_none(), "dragging back to the start is not a click");
+}
+
 /// Selects all text inside the focused `<input>`, `<textarea>`, `contenteditable`
 /// region (piercing Shadow DOM and same-origin iframes), or the active document.
 pub(crate) const SELECT_ALL_JS: &str = r#"(() => {

@@ -1212,8 +1212,7 @@ struct CefTab {
     cdp_pending: HashMap<i64, CdpCallback>,
     pending_create: Vec<(u64, String, Value)>,
     pending_nav: Option<PendingNav>,
-    hover_in_flight: bool,
-    queued_hover: Option<(f64, f64)>,
+    inspector: InspectorInput,
 }
 
 impl CefTab {
@@ -1768,6 +1767,7 @@ unsafe extern "C" fn load_on_load_start(
     if !tag.dock && !frame.is_null() && unsafe { frame_is_main(frame) } {
         with_host(|host| {
             if let Some(tab) = host.tabs.get_mut(&tag.session) {
+                tab.inspector.reset();
                 tab.loading = true;
                 tab.error = None;
                 if let Some(nav) = tab.pending_nav.as_mut() {
@@ -2306,8 +2306,7 @@ fn ensure_tab_entry(
             cdp_pending: HashMap::new(),
             pending_create: Vec::new(),
             pending_nav: None,
-            hover_in_flight: false,
-            queued_hover: None,
+            inspector: Default::default(),
         },
     );
     Some((host.lib, main_geom))
@@ -2371,12 +2370,21 @@ fn windows_vk_for_key(key: &str) -> (c_int, Option<u16>) {
         "f12" => (0x7B, None),
         s if s.len() == 1 => {
             let b = s.as_bytes()[0];
-            let vk = if b.is_ascii_alphabetic() {
-                b.to_ascii_uppercase() as c_int
-            } else if b.is_ascii_digit() {
-                b as c_int
-            } else {
-                0
+            let vk = match b {
+                b'a'..=b'z' | b'0'..=b'9' => b.to_ascii_uppercase() as c_int,
+                b';' | b':' => 0xBA,
+                b'=' | b'+' => 0xBB,
+                b',' | b'<' => 0xBC,
+                b'-' | b'_' => 0xBD,
+                b'.' | b'>' => 0xBE,
+                b'/' | b'?' => 0xBF,
+                96 | b'~' => 0xC0,
+                b'[' | b'{' => 0xDB,
+                b'\\' | b'|' => 0xDC,
+                b']' | b'}' => 0xDD,
+                b'\'' | b'"' => 0xDE,
+                _ => b")!@#$%^&*(".iter().position(|key| *key == b)
+                    .map_or(0, |i| 0x30 + i as c_int),
             };
             (vk, Some(b as u16))
         }
@@ -2396,21 +2404,15 @@ fn dispatch_pointer_to_browser(browser: *mut c_void, params: &Value) {
     let x = params["x"].as_f64().unwrap_or(0.0).round() as c_int;
     let y = params["y"].as_f64().unwrap_or(0.0).round() as c_int;
     let mut mods = cef_modifiers(&params["modifiers"]);
-    let btn = match params["button"].as_str() {
-        Some("middle") => {
-            mods |= EVENTFLAG_MIDDLE_MOUSE_BUTTON;
-            MBT_MIDDLE
-        }
-        Some("right") => {
-            mods |= EVENTFLAG_RIGHT_MOUSE_BUTTON;
-            MBT_RIGHT
-        }
-        Some("left") => {
-            mods |= EVENTFLAG_LEFT_MOUSE_BUTTON;
-            MBT_LEFT
-        }
-        _ => MBT_LEFT,
+    let (btn, pressed) = match params["button"].as_str() {
+        Some("middle") => (MBT_MIDDLE, EVENTFLAG_MIDDLE_MOUSE_BUTTON),
+        Some("right") => (MBT_RIGHT, EVENTFLAG_RIGHT_MOUSE_BUTTON),
+        Some("left") => (MBT_LEFT, EVENTFLAG_LEFT_MOUSE_BUTTON),
+        _ => (MBT_LEFT, 0),
     };
+    if matches!(kind, "down" | "move") {
+        mods |= pressed;
+    }
     let ev = CefMouseEvent {
         x,
         y,
@@ -2449,6 +2451,8 @@ fn dispatch_key_to_browser(browser: *mut c_void, params: &Value) {
     let key = params["key"].as_str().unwrap_or("");
     let mods = cef_modifiers(&params["modifiers"]);
     let (vk, ch) = windows_vk_for_key(key);
+    let ch = params["text"].as_str().filter(|s| s.len() == 1)
+        .map(|s| s.as_bytes()[0] as u16).or(ch);
     let mut ev = CefKeyEvent {
         kind: if kind == "up" {
             KEYEVENT_KEYUP
@@ -2457,7 +2461,9 @@ fn dispatch_key_to_browser(browser: *mut c_void, params: &Value) {
         },
         modifiers: mods,
         windows_key_code: vk,
-        native_key_code: vk,
+        // GPUI supplies a logical key, not a hardware XKB scancode. A VK
+        // used as a Linux scancode would identify an unrelated physical key.
+        native_key_code: 0,
         character: ch.unwrap_or(0),
         unmodified_character: ch.unwrap_or(0),
         ..Default::default()
@@ -2467,9 +2473,10 @@ fn dispatch_key_to_browser(browser: *mut c_void, params: &Value) {
         if kind == "down"
             && (mods & (EVENTFLAG_CONTROL_DOWN | EVENTFLAG_ALT_DOWN | EVENTFLAG_COMMAND_DOWN)) == 0
             && let Some(c) = ch
-            && matches!(c, 0x0D | 0x20)
+            && (c == 0x0D || c >= 0x20)
         {
             ev.kind = KEYEVENT_CHAR;
+            ev.windows_key_code = c.into();
             host_send_key_event(host, &ev);
         }
         cef_release(host);
@@ -2511,141 +2518,173 @@ fn dispatch_text_to_session(session: &str, dock: bool, text: &str) {
     unsafe { cef_release(browser) };
 }
 
-fn run_hover_eval(session: String, x: f64, y: f64) {
+// CDP evaluates a hover asynchronously. Keep at most one waiting move between
+// explicit actions, and invalidate pending highlights when the pointer leaves.
+#[derive(Default)]
+struct InspectorInput {
+    pointer: super::native_common::InspectorPointer,
+    pending: VecDeque<InspectorQuery>,
+    busy: bool,
+    epoch: u64,
+}
+
+struct InspectorQuery {
+    at: (f64, f64),
+    action: &'static str,
+    direction: Option<&'static str>,
+    modifiers: Value,
+}
+
+impl InspectorInput {
+    fn reset(&mut self) {
+        self.pointer = Default::default();
+        self.pending.clear();
+        self.epoch += 1;
+    }
+
+    fn leave(&mut self) {
+        self.pointer = Default::default();
+        self.pending.retain(|q| q.action != "hover");
+        self.epoch += 1;
+    }
+
+    fn hover(&mut self, x: f64, y: f64) {
+        if !self.pointer.moved(x, y) {
+            return;
+        }
+        if self.pending.back().is_some_and(|q| q.action == "hover") {
+            self.pending.pop_back();
+        }
+        self.pending.push_back(InspectorQuery {
+            at: (x, y), action: "hover", direction: None, modifiers: Value::Null,
+        });
+    }
+
+    fn pick(&mut self, at: (f64, f64), modifiers: Value, walked: bool) {
+        self.pending.push_back(InspectorQuery {
+            at, action: if walked { "pick-current" } else { "pick" },
+            direction: None, modifiers: super::native_common::pick_modifiers(&modifiers),
+        });
+    }
+
+    fn key(&mut self, params: &Value) {
+        let Some(at) = self.pointer.point else { return };
+        if params["kind"] == "up" {
+            return;
+        }
+        let direction = match params["key"].as_str().unwrap_or("").to_ascii_lowercase().as_str() {
+            "up" | "arrowup" => "up",
+            "down" | "arrowdown" => "down",
+            "enter" | "return" => {
+                self.pick(at, params["modifiers"].clone(), self.pointer.walked);
+                return;
+            }
+            _ => return,
+        };
+        self.pointer.walked = true;
+        self.pending.push_back(InspectorQuery {
+            at, action: "walk", direction: Some(direction), modifiers: Value::Null,
+        });
+    }
+}
+
+fn run_inspector_query(session: &str) {
     let pkt = with_host(|host| {
-        let tab = host.tabs.get_mut(&session)?;
-        if !tab.inspecting || tab.main.browser.is_null() {
+        let tab = host.tabs.get_mut(session)?;
+        if !tab.inspecting || !tab.visible || tab.passing || tab.main.browser.is_null() || tab.inspector.busy {
             return None;
         }
-        if tab.hover_in_flight {
-            tab.queued_hover = Some((x, y));
-            return None;
-        }
-        tab.hover_in_flight = true;
-        let vp_w = tab.main.width;
-        let vp_h = tab.main.height;
+        let query = tab.inspector.pending.pop_front()?;
+        tab.inspector.busy = true;
+        let epoch = tab.inspector.epoch;
         let url = tab.url.clone();
-        let sess = session.clone();
-        let writer = host.writer.clone();
+        let sess = session.to_owned();
         tab.queue_read_page(
-            json!({ "x": x, "y": y }),
-            json!("hover"),
-            Value::Null,
+            json!({ "x": query.at.0, "y": query.at.1 }),
+            json!(query.action),
+            json!(query.direction),
             Value::Null,
             move |res| {
-                let next = with_host(|host| {
+                let more = with_host(|host| {
                     let tab = host.tabs.get_mut(&sess)?;
-                    tab.hover_in_flight = false;
-                    if let Ok(mut data) = res
-                        && data.is_object()
+                    tab.inspector.busy = false;
+                    let picking = matches!(query.action, "pick" | "pick-current");
+                    if tab.visible && tab.inspecting && !tab.passing && tab.url == url
+                        && (picking || tab.inspector.epoch == epoch)
                     {
-                        data["kind"] = json!("hover");
-                        data["url"] = json!(url);
-                        data["viewport"] = json!({"width": vp_w, "height": vp_h});
-                        writer.send_json(&json!({
-                            "op": "event",
-                            "session": sess,
-                            "event": "selection",
-                            "data": data,
-                        }));
+                        let mut data = res.unwrap_or(Value::Null);
+                        if data["element"].is_object() {
+                            data["kind"] = json!(if picking { "pick" } else { "hover" });
+                            data["url"] = json!(url);
+                            data["viewport"] = json!({"width": tab.main.width, "height": tab.main.height});
+                            if picking {
+                                let mods = query.modifiers;
+                                data["additive"] = json!(mods["shift"] == true || mods["alt"] == true);
+                                data["modifiers"] = mods;
+                            }
+                        } else if !picking {
+                            data = json!({"kind": "leave", "url": url});
+                        } else {
+                            data = Value::Null;
+                        }
+                        if !data.is_null() {
+                            host.writer.send_json(&json!({
+                                "op": "event", "session": sess, "event": "selection", "data": data,
+                            }));
+                        }
                     }
-                    tab.queued_hover.take()
-                })
-                .flatten();
-                if let Some((nx, ny)) = next {
-                    run_hover_eval(sess, nx, ny);
+                    Some(!tab.inspector.pending.is_empty())
+                }).flatten();
+                if more == Some(true) {
+                    run_inspector_query(&sess);
                 }
             },
         )
-    })
-    .flatten();
-    dispatch_cdp(&session, pkt);
+    }).flatten();
+    dispatch_cdp(session, pkt);
 }
 
 fn handle_host_fire(session: &str, method: &str, params: Value) {
     match method {
         "pointer" => {
-            enum PointerWork {
-                Hover(f64, f64),
-                Cdp((i64, *mut c_void, Vec<u8>)),
-                Forward(*mut c_void),
-            }
-            let work = with_host(|host| {
+            let kind = params["kind"].as_str().unwrap_or("");
+            let browser = with_host(|host| {
                 let tab = host.tabs.get_mut(session)?;
-                let kind = params["kind"].as_str().unwrap_or("");
-                if tab.inspecting && !tab.passing {
-                    if kind == "move" {
-                        let x = params["x"].as_f64()?;
-                        let y = params["y"].as_f64()?;
-                        return Some(PointerWork::Hover(x, y));
-                    }
-                    if matches!(kind, "leave" | "clear") {
-                        host.writer.send_json(&json!({
-                            "op": "event",
-                            "session": session,
-                            "event": "selection",
-                            "data": {"kind": "leave", "url": tab.url},
-                        }));
-                        return None;
-                    }
-                    if matches!(kind, "up" | "click")
-                        && params["button"].as_str().unwrap_or("left") == "left"
-                        && let (Some(x), Some(y)) = (params["x"].as_f64(), params["y"].as_f64())
-                    {
-                        let vp_w = tab.main.width;
-                        let vp_h = tab.main.height;
-                        let url = tab.url.clone();
-                        let sess = session.to_owned();
-                        let writer = host.writer.clone();
-                        let additive = params["modifiers"]
-                            .as_array()
-                            .is_some_and(|a| a.iter().any(|m| matches!(m.as_str(), Some("shift" | "alt"))));
-                        return tab
-                            .queue_read_page(
-                                json!({ "x": x, "y": y }),
-                                json!("pick"),
-                                Value::Null,
-                                Value::Null,
-                                move |res| {
-                                    if let Ok(mut v) = res
-                                        && v.is_object()
-                                    {
-                                        v["kind"] = json!("pick");
-                                        v["url"] = json!(url);
-                                        v["viewport"] = json!({"width": vp_w, "height": vp_h});
-                                        v["additive"] = json!(additive);
-                                        writer.send_json(&json!({
-                                            "op": "event",
-                                            "session": sess,
-                                            "event": "selection",
-                                            "data": v,
-                                        }));
-                                    }
-                                },
-                            )
-                            .map(PointerWork::Cdp);
-                    }
-                    if kind == "wheel" && !tab.main.browser.is_null() {
-                        unsafe { cef_add_ref(tab.main.browser) };
-                        return Some(PointerWork::Forward(tab.main.browser));
-                    }
+                if !tab.inspecting || tab.passing || kind == "wheel" {
+                    return Some(take_browser_ref(host, session, false));
+                }
+                let input = &mut tab.inspector;
+                if matches!(kind, "leave" | "clear") {
+                    input.leave();
+                    host.writer.send_json(&json!({
+                        "op": "event", "session": session, "event": "selection",
+                        "data": {"kind": "leave", "url": tab.url},
+                    }));
                     return None;
                 }
-                if !tab.main.browser.is_null() {
-                    unsafe { cef_add_ref(tab.main.browser) };
-                    return Some(PointerWork::Forward(tab.main.browser));
+                let x = params["x"].as_f64()?;
+                let y = params["y"].as_f64()?;
+                let left = params["button"].as_str().unwrap_or("left") == "left";
+                match kind {
+                    "move" => input.hover(x, y),
+                    "down" if left => input.pointer.down(x, y, params["modifiers"].clone()),
+                    "up" if left => {
+                        if let Some((px, py, mods)) = input.pointer.up(x, y) {
+                            input.pick((px, py), mods, input.pointer.walked);
+                        }
+                    }
+                    "click" if left => input.pick((x, y), params["modifiers"].clone(), false),
+                    _ => {}
                 }
                 None
-            })
-            .flatten();
-            match work {
-                Some(PointerWork::Hover(x, y)) => run_hover_eval(session.to_owned(), x, y),
-                Some(PointerWork::Cdp(pkt)) => dispatch_cdp(session, Some(pkt)),
-                Some(PointerWork::Forward(b)) => {
+            }).flatten();
+            if let Some(b) = browser {
+                if !b.is_null() {
                     dispatch_pointer_to_browser(b, &params);
                     unsafe { cef_release(b) };
                 }
-                None => {}
+            } else {
+                run_inspector_query(session);
             }
         }
         "devtoolsPointer" => {
@@ -2657,16 +2696,19 @@ fn handle_host_fire(session: &str, method: &str, params: Value) {
         }
         "key" => {
             // In Design mode "space" is the app's pass-through signal (held Ctrl), not a key.
-            let passing = with_host(|host| {
+            let inspecting = with_host(|host| {
                 let tab = host.tabs.get_mut(session)?;
-                if !tab.inspecting || !matches!(params["key"].as_str(), Some("space" | " ")) {
-                    return None;
+                if !tab.inspecting { return None }
+                if matches!(params["key"].as_str(), Some("space" | " ")) {
+                    tab.passing = params["kind"] != "up";
+                    tab.inspector.reset();
+                } else if !tab.passing {
+                    tab.inspector.key(&params);
                 }
-                tab.passing = params["kind"] != "up";
                 Some(())
-            })
-            .flatten();
-            if passing.is_some() {
+            }).flatten();
+            if inspecting.is_some() {
+                run_inspector_query(session);
                 return;
             }
             let b = with_host(|host| take_browser_ref(host, session, false)).unwrap_or(ptr::null_mut());
@@ -2863,6 +2905,7 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
                     reply_ok(&host.writer, prev.req_id, tab.state_json());
                 }
                 tab.url = url.clone();
+                tab.inspector.reset();
                 tab.loading = true;
                 tab.error = None;
                 tab.pending_nav = Some(PendingNav {
@@ -2991,6 +3034,7 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
             with_host(|host| {
                 if let Some(tab) = host.tabs.get_mut(session) {
                     let enabled = params["enabled"].as_bool().unwrap_or(!tab.inspecting);
+                    tab.inspector.reset();
                     tab.inspecting = enabled;
                     tab.passing = false;
                     emit_state(&host.writer, tab);
@@ -3384,6 +3428,10 @@ fn handle_host_command(msg: Value) {
             let visible = msg["visible"].as_bool().unwrap_or(true);
             let b = with_host(|host| {
                 let tab = host.tabs.get_mut(session)?;
+                if !visible {
+                    tab.inspector.reset();
+                    tab.passing = false;
+                }
                 tab.visible = visible;
                 Some(take_browser_ref(host, session, false))
             })
@@ -3622,6 +3670,31 @@ fn run_cef_browser_host(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inspector_keeps_walks_and_clicks_in_order_but_collapses_mouse_motion() {
+        let mut input = InspectorInput::default();
+        for x in 1..100 {
+            input.hover(x as f64, 2.);
+        }
+        assert_eq!(input.pending.len(), 1);
+        assert_eq!(input.pending[0].at, (99., 2.));
+        input.key(&json!({"kind":"down","key":"up"}));
+        input.key(&json!({"kind":"up","key":"up"}));
+        input.key(&json!({"kind":"down","key":"enter","modifiers":["shift"]}));
+        input.hover(100., 2.);
+        assert_eq!(input.pending[1].direction, Some("up"));
+        assert_eq!(input.pending[2].action, "pick-current");
+        assert_eq!(input.pending[2].modifiers["shift"], true);
+        let epoch = input.epoch;
+        input.leave();
+        assert_ne!(input.epoch, epoch);
+        assert!(input.pointer.point.is_none());
+        assert_eq!(input.pending.len(), 2);
+        input.reset();
+        input.key(&json!({"kind":"down","key":"enter"}));
+        assert!(input.pending.is_empty());
+    }
 
     #[test]
     fn ipc_framing_and_memfd_shm_round_trip() {
