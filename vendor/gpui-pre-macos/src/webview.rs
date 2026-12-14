@@ -1908,6 +1908,31 @@ impl NativeWebView {
         }
     }
 
+    /// Deliver a precise two-axis scroll directly to this view without posting
+    /// any input to the window server.
+    #[doc(hidden)]
+    pub fn send_test_scroll(&self, dx: i32, dy: i32) {
+        use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
+        let cg = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, dy, dx, 0)
+            .expect("create test scroll event");
+        unsafe {
+            let event = || -> id {
+                let raw = (&*cg as *const CGEvent).cast::<c_void>();
+                msg_send![class!(NSEvent), eventWithCGEvent: raw]
+            };
+            // Quartz and AppKit measure Y from opposite edges.
+            let origin: NSPoint = msg_send![event(), locationInWindow];
+            let frame = NSView::frame(self.clip_view);
+            let inside = NSPoint::new(65., frame.size.height - 65.);
+            let target: NSPoint = msg_send![self.clip_view, convertPoint: inside toView: nil];
+            let mut location = CGEvent::location(Some(&cg));
+            location.x += target.x - origin.x;
+            location.y -= target.y - origin.y;
+            CGEvent::set_location(Some(&cg), location);
+            let _: () = msg_send![self.host_view, scrollWheel: event()];
+        }
+    }
+
     /// Dispatches a synthetic macOS key event through `performKeyEquivalent:`
     /// (for native integration tests).
     pub fn send_test_key_equivalent(&self, key: &str, cmd: bool, shift: bool, alt: bool, ctrl: bool) -> bool {

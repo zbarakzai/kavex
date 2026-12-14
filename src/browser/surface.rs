@@ -1092,6 +1092,18 @@ impl Surface {
         }
     }
 
+    fn page_tab(&self, backwards: bool, cx: &mut Context<Self>) {
+        if !self.dock && self.session.inspecting() {
+            cx.propagate();
+            return;
+        }
+        self.key("down", &Keystroke {
+            key: "tab".into(),
+            key_char: None,
+            modifiers: Modifiers { shift: backwards, ..Default::default() },
+        });
+    }
+
     fn key(&self, kind: &str, stroke: &Keystroke) -> bool {
         if matches!(
             stroke.key.as_str(),
@@ -1518,6 +1530,10 @@ impl Render for Surface {
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
                 this.set_browsing(pass_through_held(ev.modifiers), window, cx);
             }))
+            // The shell resolves these actions before on_key_down. Keep focus
+            // traversal inside a focused web page, including HTML forms.
+            .on_action(cx.listener(|this, _: &gpui_shell::root::Tab, _, cx| this.page_tab(false, cx)))
+            .on_action(cx.listener(|this, _: &gpui_shell::root::TabPrev, _, cx| this.page_tab(true, cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let stroke = &ev.keystroke;
                 if devtools_shortcut(stroke) {

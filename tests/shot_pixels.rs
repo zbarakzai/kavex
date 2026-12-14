@@ -297,6 +297,11 @@ impl Render for BrowserScene {
                     forward_event_for_tab(9010, "leave", None, false);
                 }
             })
+            .on_scroll_wheel(|_, _, cx| {
+                if forward_event_for_tab(9010, "wheel", None, false) {
+                    cx.stop_propagation();
+                }
+            })
             .on_pinch(|_, _, cx| {
                 if forward_event_for_tab(9010, "magnify", None, false) {
                     cx.stop_propagation();
@@ -407,6 +412,21 @@ async fn check_macos_webview_gestures_and_shortcuts(
         assert_eq!(row, expected, "canvas menu at {positions:?}");
     }
     println!("macos webview canvas hover, leave and re-entry passed");
+
+    wv.send_test_scroll(-14, 9);
+    let mut scroll = String::new();
+    for _ in 0..40 {
+        cx.background_executor().timer(Duration::from_millis(25)).await;
+        scroll = eval_webview_js(&wv, "JSON.stringify(window.__wheel)").await;
+        if scroll != "[]" { break; }
+    }
+    let deltas: serde_json::Value = serde_json::from_str(&scroll).expect("parse scroll events");
+    assert!(
+        deltas[0]["ctrl"] == false && deltas[0]["dx"].as_f64().is_some_and(|x| x > 0.)
+            && deltas[0]["dy"].as_f64().is_some_and(|y| y < 0.),
+        "two-axis trackpad scroll should reach the canvas with both signs, got {scroll}"
+    );
+    println!("macos webview two-axis pixel scroll passed");
 
     // 1. Trackpad pinch-to-zoom through GPUIView -> GPUI PinchEvent -> KavexWKWebView
     //    on a canvas calling wheel.preventDefault(): must deliver ctrlKey wheel zoom

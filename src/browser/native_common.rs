@@ -44,7 +44,9 @@ impl WheelRemainder {
     pub(super) fn accumulate(&mut self, x: f32, y: f32) -> (i32, i32) {
         let next = |value: f32, remainder: &mut f32| {
             let total = value + *remainder;
-            let whole = total.round();
+            // Rounding 0.5 leaves -0.5, which rounds back to -1 on an idle
+            // axis and makes diagonal gestures oscillate after stopping.
+            let whole = total.trunc();
             *remainder = total - whole;
             whole as i32
         };
@@ -64,6 +66,9 @@ fn high_resolution_scroll_preserves_two_axes_and_direction_changes() {
     assert_eq!(sum, (10, -20));
     assert_eq!(wheel.accumulate(0.2, -0.2), (0, 0));
     assert_eq!(wheel.accumulate(-0.2, 0.2), (0, 0));
+    assert_eq!(wheel.accumulate(0.5, -0.5), (0, 0));
+    assert_eq!(wheel.accumulate(0., 0.), (0, 0));
+    assert_eq!(wheel.accumulate(0.5, -0.5), (1, -1));
 }
 
 // The editor distinguishes adding (Option/Alt) from toggling (Shift).

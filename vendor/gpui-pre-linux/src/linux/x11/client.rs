@@ -671,12 +671,15 @@ impl X11Client {
                                 windows_to_refresh.insert(expose_event.window);
                             }
                             Event::KeyRelease(_) => {
+                                // Only a following press of the same key can
+                                // make a release part of X11 auto-repeat. Fast
+                                // chord releases must deliver both key-ups.
+                                if let Some(previous) = last_key_release.take() {
+                                    events.push(previous);
+                                }
                                 if let Some(last_keymap_change_event) =
                                     last_keymap_change_event.take()
                                 {
-                                    if let Some(last_key_release) = last_key_release.take() {
-                                        events.push(last_key_release);
-                                    }
                                     events.push(last_keymap_change_event);
                                 }
 

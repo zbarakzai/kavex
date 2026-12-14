@@ -3,23 +3,15 @@
 //! and KAVEX_CEF_HELPER_BIN pointing at the freshly built Kavex executable.
 use super::*;
 use gpui::{AppContext, AsyncApp, InputEvent, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ScrollDelta, ScrollWheelEvent, WindowBounds, WindowOptions, point, px, size};
+    MouseUpEvent, PinchEvent, ScrollDelta, ScrollWheelEvent, WindowBounds, WindowOptions, point, px, size};
 use std::io::Read;
 
 const MENU: &str = r#"<!doctype html><title>loading</title>
 <body style="margin:0;height:1600px"><section id="tools"><canvas width="240" height="180"></canvas></section>
-<input id="editor"><output style="position:fixed;top:240px;left:0"></output>
+<input id="editor"><input id="next">
 <script>
 const menu = document.querySelector('canvas'), ctx = menu.getContext('2d')
 let open = false, released
-// Keep a short event history in the failure snapshot, outside the menu.
-const recent = []
-for (const name of ['pointerenter','pointermove','pointerleave','pointerup','gotpointercapture','lostpointercapture']) {
-  menu.addEventListener(name, e => {
-    recent.push(name + '(' + e.clientX + ',' + e.clientY + ')')
-    document.querySelector('output').textContent = recent.slice(-12).join(' ')
-  })
-}
 menu.onclick = () => { open = true; document.title = 'open' }
 menu.ondblclick = () => { document.title = 'double' }
 menu.onpointermove = e => {
@@ -41,7 +33,8 @@ menu.onpointerup = e => {
 }
 menu.onwheel = e => {
   e.preventDefault()
-  document.title = 'wheel ' + Math.sign(e.deltaY) + ' ' + e.ctrlKey
+  document.title = e.deltaX ? 'horizontal ' + Math.sign(e.deltaX) :
+    'wheel ' + Math.sign(e.deltaY) + ' ' + e.ctrlKey
 }
 window.onkeydown = e => {
   if (e.key === 'k' || e.key === 'Escape') {
@@ -49,7 +42,9 @@ window.onkeydown = e => {
     document.title = 'key ' + e.key + ' ' + e.code
   }
 }
-document.querySelector('input').oninput = e => { document.title = 'text ' + e.target.value }
+document.querySelector('#editor').oninput = e => { document.title = 'text ' + e.target.value }
+document.querySelector('#next').oninput = e => { document.title = 'second ' + e.target.value }
+document.addEventListener('focusin', e => { document.title = 'focused ' + e.target.id })
 window.onscroll = () => { document.title = 'scroll ' + window.scrollY }
 document.title = 'ready'
 </script>"#;
@@ -90,6 +85,11 @@ fn live_browser_canvas_input() {
     });
     let done = completed.clone();
     gpui_platform::application().run(move |cx| {
+        // Match the shell's default focus bindings in this standalone window.
+        cx.bind_keys([
+            gpui::KeyBinding::new("tab", gpui_shell::root::Tab, Some("Browser")),
+            gpui::KeyBinding::new("shift-tab", gpui_shell::root::TabPrev, Some("Browser")),
+        ]);
         let session = get(86003, "live-canvas").unwrap();
         session.shown.store(true, Relaxed);
         let window = cx.open_window(WindowOptions {
@@ -169,6 +169,12 @@ fn live_browser_canvas_input() {
                 delta: ScrollDelta::Lines(point(0., 3.)), ..Default::default()
             }.to_platform_input());
             expect_title(&session, cx, "wheel -1 true").await;
+            send(cx, ScrollWheelEvent {
+                position, delta: ScrollDelta::Pixels(point(px(-14.), px(0.))), ..Default::default()
+            }.to_platform_input());
+            expect_title(&session, cx, "horizontal 1").await;
+            send(cx, PinchEvent { position, delta: -0.25, ..Default::default() }.to_platform_input());
+            expect_title(&session, cx, "wheel 1 true").await;
             send(cx, down(position, 1));
             let outside = point(px(-20.), px(85.));
             send(cx, MouseMoveEvent {
@@ -192,6 +198,12 @@ fn live_browser_canvas_input() {
                 gpui_linux::with_xkb_keycode(45, || key(cx, "k", Some("k"), modifiers));
                 gpui_linux::with_xkb_keycode(56, || key(cx, "b", Some("B"), Modifiers::shift()));
                 expect_title(&session, cx, "text aB").await;
+                gpui_linux::with_xkb_keycode(23, || key(cx, "tab", None, modifiers));
+                expect_title(&session, cx, "focused next").await;
+                gpui_linux::with_xkb_keycode(54, || key(cx, "c", Some("c"), modifiers));
+                expect_title(&session, cx, "second c").await;
+                gpui_linux::with_xkb_keycode(23, || key(cx, "tab", None, Modifiers::shift()));
+                expect_title(&session, cx, "focused editor").await;
             }
             session.request("inspect", json!({"enabled":true})).await.expect("Design mode");
             assert!(session.inspecting());
