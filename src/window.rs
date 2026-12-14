@@ -415,6 +415,37 @@ struct SidebarResize {
     offset: f32,
 }
 
+/// Keep the main layout's live limit in one place for the splitter, slide and
+/// Browser's Expand button. Only the chosen width is saved with layout clicks.
+fn fit_browser_panel(name: &str, chrome: &mut Node, file: &Node, viewport: Pixels, zoom: f32) -> bool {
+    if name != "main" {
+        return false;
+    }
+    let Some(panel) = chrome.children().iter().find(|n| n.id == "panel") else { return false };
+    let browser = panel.find("panel-body").and_then(Node::active_child).is_some_and(|child| child.id == "browser");
+    let max = if browser {
+        // The grid spans the whole window. On small windows leave room for
+        // the sidebar, gutters and the same 24 px work area as drag_split.
+        let width = f32::from(viewport) / zoom;
+        let gap = chrome.gap.unwrap_or(0.0);
+        let padding = chrome.padding.map_or(0.0, |p| p.axes().1);
+        let sidebar = match chrome.find("sidebar").filter(|s| !s.hidden).and_then(|s| s.size) {
+            Some(Span::Px { px }) => px + gap,
+            _ => 0.0,
+        };
+        let available = width - 2.0 * padding - sidebar - gap - 24.0;
+        let min = panel.min.unwrap_or(24.0);
+        Some((width * 8.0 / 12.0).min(available).floor().max(min))
+    } else {
+        file.children().iter().find(|n| n.id == "panel").and_then(|p| p.max)
+    };
+    if panel.max == max {
+        return false;
+    }
+    chrome.find_mut("panel").unwrap().max = max;
+    true
+}
+
 /// Computes the dragged size of child `a`, honoring both siblings' min/max
 /// limits and centering the pointer on the gap between them.
 fn drag_split(
@@ -1756,6 +1787,7 @@ impl AppWindow {
     /// Creates what's visible, drops what isn't, publishes state, saves, focuses.
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let _span = crate::bench::span("ui:sync");
+        fit_browser_panel(&self.layout_name, &mut self.chrome, &self.file_chrome, window.viewport_size().width, settings::zoom());
         self.model.order_spaces();
         let (model, live) = (&self.model, &self.live);
         self.swapped.retain(|p, a| model.address_of(p).is_some() && live.contains_key(a));
@@ -5706,6 +5738,13 @@ impl Render for AppWindow {
             }
         }
         self.apply_titlebar(window);
+        // Resizing the window or changing zoom can redraw without a sync.
+        if fit_browser_panel(&self.layout_name, &mut self.chrome, &self.file_chrome, window.viewport_size().width, settings::zoom())
+            && self.drag.is_none()
+        {
+            let parts = mods::publish_layout(&self.chrome);
+            self.refresh_readers(parts, cx);
+        }
         if mods::publish_window(self.window_json(window)) {
             self.refresh_readers(mods::part::WINDOW, cx);
         }
@@ -5901,6 +5940,45 @@ mod tests {
         assert_eq!(outward.width(rail + 42.0, 480.0), 230.0);
         assert_eq!(outward.width(rail + 11.0, 480.0), rail);
         assert_eq!(outward.width(300.0, 190.0), rail);
+    }
+
+    #[test]
+    fn browser_panel_drag_reaches_eight_columns() {
+        let file = super::default_layout("main");
+        let mut main = file.clone();
+        assert!(main.select("panel-body", "browser"));
+        assert!(super::fit_browser_panel("main", &mut main, &file, px(2400.0), 1.0));
+        let panel = main.find("panel").unwrap();
+        // A 2400 px window with 272 px sidebar, 16 px padding and two 8 px gaps.
+        let total = 2096.0;
+        let drag = |width| {
+            let left = super::drag_split(total - width + 4.0, total - 680.0, 680.0, 8.0, None, None, panel.min, panel.max);
+            total - left
+        };
+        assert_eq!(drag(1900.0), 1600.0);
+        assert_eq!(drag(1437.0), 1437.0);
+        assert_eq!(drag(100.0), 330.0);
+    }
+
+    #[test]
+    fn browser_limit_tracks_window_and_zoom_only_in_the_main_browser_panel() {
+        let file = super::default_layout("main");
+        let mut main = file.clone();
+        main.select("panel-body", "browser");
+        let mut fit = |name, width, zoom| {
+            super::fit_browser_panel(name, &mut main, &file, px(width), zoom);
+            main.find("panel").unwrap().max.unwrap()
+        };
+        assert_eq!(fit("personal", 2400.0, 1.0), 1200.0);
+        assert_eq!(fit("main", 1440.0, 1.0), 960.0);
+        assert_eq!(fit("main", 3000.0, 1.25), 1600.0);
+        assert_eq!(fit("main", 900.0, 1.0), 572.0);
+        assert_eq!(fit("main", 600.0, 1.0), 330.0);
+        for child in ["files", "changes"] {
+            main.select("panel-body", child);
+            super::fit_browser_panel("main", &mut main, &file, px(1440.0), 1.0);
+            assert_eq!(main.find("panel").unwrap().max, Some(1200.0));
+        }
     }
 
     #[test]

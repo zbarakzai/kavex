@@ -1396,14 +1396,16 @@ export default class Browser extends View {
   tabStrip(k) {
     const host = props(), dock = !host?.pane && !host?.browserTab && !host?.overlay && findNode(layout(), "panel");
     const panelMax = dock?.max ?? 1200;
-    const panelWidth = dock?.size?.px ?? 680, expanded = panelWidth >= panelMax - 40;
+    const panelWidth = dock?.size?.px ?? 680, expanded = panelWidth >= panelMax;
     const narrow = this.narrowChrome, design = this.page.inspecting;
     const tabWidth = narrow ? 112 : 160;
     const expand = (cx) => {
       if (host?.pane) run("pane.zoom", { pane: host.pane });
       else if (dock) {
         if (!expanded) this.panelRestoreWidth = panelWidth;
-        run("layout.resize", { id: dock.id, px: expanded ? this.panelRestoreWidth ?? 680 : panelMax });
+        const restore = this.panelRestoreWidth ?? 680;
+        const smaller = restore < panelMax ? restore : dock.min ?? 330;
+        run("layout.resize", { id: dock.id, px: expanded ? smaller : panelMax });
       }
       cx.notify();
     };
