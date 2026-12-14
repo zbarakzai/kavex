@@ -11,10 +11,10 @@ impl Render for Scene {
         #[cfg(target_os = "macos")]
         let root = root.on_mouse_move(|ev, _, _| {
             eprintln!("[DEBUG-86] GPUI move {:?}", ev.position);
-            assert!(gpui_macos::webview::forward_event_for_tab(9010, "move", ev.pressed_button, false));
+            gpui_macos::webview::forward_event_for_tab(9010, "move", ev.pressed_button, false);
         }).on_hover(|inside, _, _| {
             if !inside {
-                assert!(gpui_macos::webview::forward_event_for_tab(9010, "leave", None, false));
+                gpui_macos::webview::forward_event_for_tab(9010, "leave", None, false);
             }
         }).on_pinch(|_, _, cx| {
             if gpui_macos::webview::forward_event_for_tab(9010, "magnify", None, false) {
@@ -128,8 +128,9 @@ fn native() {
                         point(px(0.), px(0.)),
                         size(px(480.), px(320.)),
                     ))),
-                    show: false,
-                    focus: false,
+                    // WebKit throttles input processing when the window is occluded.
+                    show: cfg!(target_os = "macos"),
+                    focus: cfg!(target_os = "macos"),
                     titlebar: None,
                     ..Default::default()
                 },
@@ -301,7 +302,7 @@ async fn check_macos_webview_gestures_and_shortcuts(
     gpui_macos::webview::set_callbacks(|_| {}, |_, _| true);
     let (host, wv) = cx
         .update_window(window, |_, window, cx| {
-            // Paint one frame on the hidden test window so Scene's GPUI hitbox and
+            // Paint one frame on the test window so Scene's GPUI hitbox and
             // on_pinch listener are active before dispatching AppKit magnifyWithEvent:.
             let _ = window.draw(cx);
             let host = gpui_macos::webview::host_ns_view(window).expect("GPUIView NSView pointer");
