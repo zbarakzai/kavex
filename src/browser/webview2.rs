@@ -2794,46 +2794,57 @@ fn cdp_modifier_mask(mods: Option<&Value>) -> i32 {
     mask
 }
 
-fn map_cdp_key(raw: &str) -> (&'static str, &'static str, i32) {
-    match raw.to_ascii_lowercase().as_str() {
-        "backspace" => ("Backspace", "Backspace", 8),
-        "tab" => ("Tab", "Tab", 9),
-        "enter" | "return" => ("Enter", "Enter", 13),
-        "escape" | "esc" => ("Escape", "Escape", 27),
-        "space" | " " => (" ", "Space", 32),
-        "pageup" => ("PageUp", "PageUp", 33),
-        "pagedown" => ("PageDown", "PageDown", 34),
-        "end" => ("End", "End", 35),
-        "home" => ("Home", "Home", 36),
-        "left" | "arrowleft" => ("ArrowLeft", "ArrowLeft", 37),
-        "up" | "arrowup" => ("ArrowUp", "ArrowUp", 38),
-        "right" | "arrowright" => ("ArrowRight", "ArrowRight", 39),
-        "down" | "arrowdown" => ("ArrowDown", "ArrowDown", 40),
-        "insert" => ("Insert", "Insert", 45),
-        "delete" | "del" => ("Delete", "Delete", 46),
-        _ => ("", "", 0),
-    }
+// The composition controller normally owns keyboard focus. When GPUI
+// forwards a shortcut instead, CDP needs both key and code for canvas apps.
+fn map_cdp_key(raw: &str) -> (String, String, i32) {
+    let (vk, _) = super::native_common::chromium_virtual_key(raw);
+    let key = match vk {
+        0x08 => "Backspace",
+        0x09 => "Tab",
+        0x0D => "Enter",
+        0x1B => "Escape",
+        0x20 => " ",
+        0x21 => "PageUp",
+        0x22 => "PageDown",
+        0x23 => "End",
+        0x24 => "Home",
+        0x25 => "ArrowLeft",
+        0x26 => "ArrowUp",
+        0x27 => "ArrowRight",
+        0x28 => "ArrowDown",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x70..=0x7B => return (raw.to_ascii_uppercase(), raw.to_ascii_uppercase(), vk),
+        _ => raw,
+    };
+    let code = match vk {
+        0 => "",
+        0x20 => "Space",
+        0x30..=0x39 => return (key.to_owned(), format!("Digit{}", vk - 0x30), vk),
+        0x41..=0x5A => return (key.to_owned(), format!("Key{}", vk as u8 as char), vk),
+        0xBA => "Semicolon",
+        0xBB => "Equal",
+        0xBC => "Comma",
+        0xBD => "Minus",
+        0xBE => "Period",
+        0xBF => "Slash",
+        0xC0 => "Backquote",
+        0xDB => "BracketLeft",
+        0xDC => "Backslash",
+        0xDD => "BracketRight",
+        0xDE => "Quote",
+        _ => key,
+    };
+    (key.to_owned(), code.to_owned(), vk)
 }
 
 async fn cdp_dispatch_key(wv: &WebView2, params: &Value) -> Result<Value, String> {
     let kind = params["kind"].as_str().unwrap_or("press");
     let raw_key = params["key"].as_str().ok_or("Missing key")?;
     let mods = cdp_modifier_mask(params.get("modifiers"));
-    let (mapped_key, mapped_code, mapped_vk) = map_cdp_key(raw_key);
-    let key_str = if !mapped_key.is_empty() {
-        mapped_key.to_owned()
-    } else {
-        raw_key.to_owned()
-    };
-    let vk = if mapped_vk != 0 {
-        mapped_vk
-    } else if raw_key.len() == 1 {
-        raw_key.as_bytes()[0].to_ascii_uppercase() as i32
-    } else {
-        0
-    };
+    let (key_str, mapped_code, vk) = map_cdp_key(raw_key);
     let text = params["text"].as_str().map(str::to_owned).or_else(|| {
-        if mapped_key == "Enter" {
+        if key_str == "Enter" {
             Some("\r".to_owned())
         } else if raw_key.len() == 1 && (mods & 6) == 0 {
             Some(raw_key.to_owned())
@@ -2847,6 +2858,9 @@ async fn cdp_dispatch_key(wv: &WebView2, params: &Value) -> Result<Value, String
         "modifiers": mods,
         "windowsVirtualKeyCode": vk,
     });
+    if params["repeat"] == true {
+        down["autoRepeat"] = json!(true);
+    }
     if !mapped_code.is_empty() {
         down["code"] = json!(mapped_code);
     }
@@ -3799,6 +3813,21 @@ mod tests {
         assert_eq!(normalize_url("example.com/docs").unwrap(), "https://example.com/docs");
         assert!(normalize_url("javascript:alert(1)").is_err());
         assert!(normalize_url("https://user:pass@example.com").is_err());
+    }
+
+    #[test]
+    fn forwarded_shortcuts_include_the_code_as_well_as_the_key() {
+        for (raw, key, code, vk) in [
+            ("k", "k", "KeyK", 0x4B),
+            ("K", "K", "KeyK", 0x4B),
+            ("?", "?", "Slash", 0xBF),
+            ("!", "!", "Digit1", 0x31),
+            ("space", " ", "Space", 0x20),
+            ("up", "ArrowUp", "ArrowUp", 0x26),
+            ("f8", "F8", "F8", 0x77),
+        ] {
+            assert_eq!(map_cdp_key(raw), (key.to_owned(), code.to_owned(), vk));
+        }
     }
 
     #[test]

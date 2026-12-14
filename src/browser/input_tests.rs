@@ -19,6 +19,7 @@ const menu = document.querySelector('canvas'), ctx = menu.getContext('2d')
 let open = false, released
 menu.onclick = () => { open = true; document.title = 'open' }
 menu.ondblclick = () => { document.title = 'double' }
+menu.oncontextmenu = e => { e.preventDefault(); document.title = 'context ' + e.button }
 menu.onpointermove = e => {
   if (!open) { document.title = 'hover'; return }
   const row = Math.floor(e.offsetY / 30)
@@ -45,7 +46,7 @@ window.onkeydown = e => {
   if (e.key === 'Shift') document.title = 'down ' + e.code + ' ' + e.shiftKey
   if (e.key === 'k' || e.key === 'Escape') {
     e.preventDefault()
-    document.title = 'key ' + e.key + ' ' + e.code + (e.repeat ? ' repeat' : '')
+    document.title = 'key ' + e.key + ' ' + e.code + (e.ctrlKey ? ' ctrl' : '') + (e.repeat ? ' repeat' : '')
   }
 }
 window.onkeyup = e => {
@@ -69,8 +70,8 @@ async fn expect_title(session: &Arc<Session>, cx: &mut AsyncApp, expected: &str)
         }
         assert!(
             start.elapsed() < Duration::from_secs(4),
-            "expected {expected}, got {page}, inputs {:?}",
-            session.inputs.lock().unwrap()
+            "expected {expected:?}, got title {:?}",
+            page["title"]
         );
         cx.background_executor().timer(Duration::from_millis(15)).await;
     }
@@ -262,11 +263,46 @@ fn live_browser_canvas_input() {
             expect_title(&session, cx, "released 0").await;
             send(cx, motion(50., 75.));
             expect_title(&session, cx, "row 2 buttons 0").await;
+            let position = point(px(50.), px(75.));
+            send(
+                cx,
+                MouseDownEvent {
+                    position,
+                    button: MouseButton::Right,
+                    modifiers,
+                    click_count: 1,
+                    first_mouse: false,
+                }
+                .to_platform_input(),
+            );
+            send(
+                cx,
+                MouseUpEvent { position, button: MouseButton::Right, modifiers, click_count: 1 }
+                    .to_platform_input(),
+            );
+            expect_title(&session, cx, "context 2").await;
+            #[cfg(windows)]
+            {
+                key(cx, "k", None, Modifiers::control());
+                expect_title(&session, cx, "key k KeyK ctrl").await;
+                key(cx, "escape", None, modifiers);
+                expect_title(&session, cx, "key Escape Escape").await;
+                let field = point(px(25.), px(193.));
+                send(cx, motion(25., 193.));
+                send(cx, down(field, 1));
+                send(cx, up(field, 1));
+                expect_title(&session, cx, "focused editor").await;
+                key(cx, "tab", None, modifiers);
+                expect_title(&session, cx, "focused next").await;
+                key(cx, "tab", None, Modifiers::shift());
+                expect_title(&session, cx, "focused editor").await;
+            }
             #[cfg(target_os = "linux")]
             {
-                let change = |modifiers| gpui::ModifiersChangedEvent {
-                    modifiers, capslock: Default::default(),
-                }.to_platform_input();
+                let change = |modifiers| {
+                    gpui::ModifiersChangedEvent { modifiers, capslock: Default::default() }
+                        .to_platform_input()
+                };
                 gpui_linux::with_xkb_keycode(62, || send(cx, change(Modifiers::shift())));
                 expect_title(&session, cx, "down ShiftRight true").await;
                 send(cx, change(Modifiers::default()));
@@ -283,6 +319,8 @@ fn live_browser_canvas_input() {
                 gpui_linux::with_xkb_keycode(45, || {
                     send(cx, KeyUpEvent { keystroke: k }.to_platform_input())
                 });
+                gpui_linux::with_xkb_keycode(45, || key(cx, "k", None, Modifiers::control()));
+                expect_title(&session, cx, "key k KeyK ctrl").await;
                 gpui_linux::with_xkb_keycode(9, || key(cx, "escape", None, modifiers));
                 expect_title(&session, cx, "key Escape Escape").await;
                 let position = point(px(25.), px(193.));

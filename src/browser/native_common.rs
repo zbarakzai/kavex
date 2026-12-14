@@ -35,6 +35,65 @@ pub(super) fn next_pin_number(pins: &[Value]) -> u64 {
     pins.iter().filter_map(|pin| pin["number"].as_u64()).max().unwrap_or(0).saturating_add(1)
 }
 
+// Chromium expects Windows virtual keys on both platforms. CEF also needs
+// the original XKB keycode to distinguish the physical key on Linux.
+pub(super) fn chromium_virtual_key(key: &str) -> (i32, Option<u16>) {
+    match key.to_ascii_lowercase().as_str() {
+        "backspace" => (0x08, None),
+        "tab" => (0x09, Some(0x09)),
+        "enter" | "return" => (0x0D, Some(0x0D)),
+        "shift" => (0x10, None),
+        "control" => (0x11, None),
+        "alt" => (0x12, None),
+        "meta" => (0x5B, None),
+        "escape" | "esc" => (0x1B, None),
+        "space" | " " => (0x20, Some(0x20)),
+        "pageup" => (0x21, None),
+        "pagedown" => (0x22, None),
+        "end" => (0x23, None),
+        "home" => (0x24, None),
+        "left" | "arrowleft" => (0x25, None),
+        "up" | "arrowup" => (0x26, None),
+        "right" | "arrowright" => (0x27, None),
+        "down" | "arrowdown" => (0x28, None),
+        "insert" => (0x2D, None),
+        "delete" => (0x2E, None),
+        "f1" => (0x70, None),
+        "f2" => (0x71, None),
+        "f3" => (0x72, None),
+        "f4" => (0x73, None),
+        "f5" => (0x74, None),
+        "f6" => (0x75, None),
+        "f7" => (0x76, None),
+        "f8" => (0x77, None),
+        "f9" => (0x78, None),
+        "f10" => (0x79, None),
+        "f11" => (0x7A, None),
+        "f12" => (0x7B, None),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            let vk = match b {
+                b'a'..=b'z' | b'0'..=b'9' => b.to_ascii_uppercase() as i32,
+                b';' | b':' => 0xBA,
+                b'=' | b'+' => 0xBB,
+                b',' | b'<' => 0xBC,
+                b'-' | b'_' => 0xBD,
+                b'.' | b'>' => 0xBE,
+                b'/' | b'?' => 0xBF,
+                96 | b'~' => 0xC0,
+                b'[' | b'{' => 0xDB,
+                b'\\' | b'|' => 0xDC,
+                b']' | b'}' => 0xDD,
+                b'\'' | b'"' => 0xDE,
+                _ => b")!@#$%^&*(".iter().position(|key| *key == b)
+                    .map_or(0, |i| 0x30 + i as i32),
+            };
+            (vk, Some(b as u16))
+        }
+        _ => (0, None),
+    }
+}
+
 /// WebView2 and CEF take whole wheel units. Carry the remainder separately
 /// for each surface and axis so slow or diagonal trackpad motion isn't lost.
 #[derive(Default)]
