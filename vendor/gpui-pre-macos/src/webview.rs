@@ -1879,6 +1879,38 @@ impl NativeWebView {
         }
     }
 
+    /// Exercise the host's event callbacks in the hidden integration-test window.
+    /// Does not post events to the system or move the user's cursor.
+    #[doc(hidden)]
+    pub fn send_test_mouse(&self, kind: &str, x: f64, y: f64) {
+        use cocoa::appkit::NSEventType;
+        unsafe {
+            let win: id = msg_send![self.webview, window];
+            let number: NSInteger = msg_send![win, windowNumber];
+            let frame = NSView::frame(self.clip_view);
+            let location = NSPoint::new(x, frame.size.height - y);
+            let location: NSPoint = msg_send![self.clip_view, convertPoint: location toView: nil];
+            let ty = match kind {
+                "down" => NSEventType::NSLeftMouseDown,
+                "up" => NSEventType::NSLeftMouseUp,
+                "drag" => NSEventType::NSLeftMouseDragged,
+                "move" => NSEventType::NSMouseMoved,
+                _ => panic!("unknown test mouse event"),
+            };
+            let event: id = msg_send![class!(NSEvent),
+                mouseEventWithType: ty location: location modifierFlags: 0usize
+                timestamp: 1.0f64 windowNumber: number context: nil
+                eventNumber: 1isize clickCount: 1isize pressure: 0.0f32];
+            assert!(!event.is_null());
+            match kind {
+                "down" => { let _: () = msg_send![self.host_view, mouseDown: event]; }
+                "up" => { let _: () = msg_send![self.host_view, mouseUp: event]; }
+                "drag" => { let _: () = msg_send![self.host_view, mouseDragged: event]; }
+                _ => { let _: () = msg_send![self.host_view, mouseMoved: event]; }
+            }
+        }
+    }
+
     /// Dispatches a synthetic macOS key event through `performKeyEquivalent:`
     /// (for native integration tests).
     pub fn send_test_key_equivalent(&self, key: &str, cmd: bool, shift: bool, alt: bool, ctrl: bool) -> bool {

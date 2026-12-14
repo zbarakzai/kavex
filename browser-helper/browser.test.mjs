@@ -69,6 +69,25 @@ async function fixture(t, observe = () => {}) {
         editor.addEventListener('keyup', () => document.title = events.join('/'));
         </script></body>`)
     }
+    if (req.url === '/canvas-menu') {
+      return res.end(`<title>Closed</title><body style="margin:0">
+        <canvas width="240" height="180"></canvas><script>
+          const canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d')
+          let open = false
+          canvas.onclick = e => { open = true; document.title = 'Open ' + e.detail }
+          canvas.onpointermove = e => {
+            if (!open) return
+            const row = Math.floor(e.offsetY / 30)
+            ctx.clearRect(0, 0, 240, 180)
+            ctx.fillRect(0, row * 30, 240, 30)
+            document.title = 'Row ' + row + ' buttons ' + e.buttons
+          }
+          canvas.onpointerleave = () => {
+            ctx.clearRect(0, 0, 240, 180)
+            document.title = 'Outside'
+          }
+        </script>`)
+    }
     if (req.url === '/pipe-input') {
       return res.end(`<title>Pipe input</title><canvas width="800" height="600"></canvas><script>
         document.addEventListener('keydown', ({ key }) => {
@@ -608,6 +627,21 @@ test('leaving, hiding, and replacing a design session retire its old geometry', 
   assert.ok(events().some(e => e.session === 'tab-b' && e.data.kind === 'hover'))
   assert.ok(events().every(e => e.session !== 'tab-a' || e.data.kind === 'clear'))
   assert.equal((await child.call('state')).inspecting, false)
+})
+
+test('canvas menu follows the pointer and clears its highlight outside the preview', async t => {
+  const url = await fixture(t)
+  const child = launch(await profile(t))
+  await child.call('navigate', { url: url + '/canvas-menu' })
+  const pointer = (kind, y) => child.call('pointer', { kind, x: 20, y })
+  const title = async () => (await child.call('snapshot')).title
+  await pointer('click', 10)
+  await Promise.all([35, 65, 95, 125].map(y => pointer('move', y)))
+  assert.equal(await title(), 'Row 4 buttons 0')
+  await pointer('leave', 0)
+  assert.equal(await title(), 'Outside')
+  await pointer('move', 125)
+  assert.equal(await title(), 'Row 4 buttons 0')
 })
 
 test('normal browser input, diagnostics, and region screenshot use the same rendered page', async t => {
