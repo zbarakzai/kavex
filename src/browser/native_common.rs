@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -11,6 +12,28 @@ use serde_json::{Value, json};
 use super::Viewport;
 
 pub(crate) const READ_PAGE_JS: &str = include_str!("read_page.js");
+
+/// Regions have no DOM node to follow. Use the scroll position at capture
+/// time, not the one at which the author finishes typing a comment.
+pub(super) fn annotation_entries(
+    pins: &[Value], selected: &[Value], origins: &HashMap<String, Value>,
+) -> Value {
+    let mut entries = json!({ "pins": pins, "selected": selected });
+    for field in ["pins", "selected"] {
+        for item in entries[field].as_array_mut().unwrap() {
+            if (item["kind"] == "region" || item["selector"] == "" && !item["selectionId"].is_string())
+                && let Some(origin) = rect_key(&item["rect"]).and_then(|key| origins.get(&key))
+            {
+                item["origin"] = origin.clone();
+            }
+        }
+    }
+    entries
+}
+
+pub(super) fn next_pin_number(pins: &[Value]) -> u64 {
+    pins.iter().filter_map(|pin| pin["number"].as_u64()).max().unwrap_or(0).saturating_add(1)
+}
 
 /// WebView2 and CEF take whole wheel units. Carry the remainder separately
 /// for each surface and axis so slow or diagonal trackpad motion isn't lost.

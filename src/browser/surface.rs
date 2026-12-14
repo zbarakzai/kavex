@@ -291,6 +291,11 @@ pub(super) struct Highlight {
 }
 
 impl Highlight {
+    #[cfg(test)]
+    pub(super) fn first_pin_y(&self) -> Option<f32> {
+        self.pins.first().map(|pin| pin.rect.y)
+    }
+
     fn has_selection(&self) -> bool {
         !self.selected.is_empty()
     }
@@ -1109,6 +1114,10 @@ impl Surface {
         let mut params = json!({"kind":kind,"key":stroke.key,"modifiers":modifiers(stroke.modifiers)});
         if printable {
             params["text"] = json!(stroke.key_char);
+        }
+        #[cfg(target_os = "linux")]
+        if super::cef_linux::is_enabled() && let Some(code) = gpui_linux::current_xkb_keycode() {
+            params["nativeKeyCode"] = json!(code);
         }
         self.session.surface_input(
             self.dock,

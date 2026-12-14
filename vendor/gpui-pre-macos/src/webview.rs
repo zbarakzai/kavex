@@ -1888,7 +1888,7 @@ impl NativeWebView {
                 "down" => NSEventType::NSLeftMouseDown,
                 "up" => NSEventType::NSLeftMouseUp,
                 "drag" => NSEventType::NSLeftMouseDragged,
-                "move" | "direct" => NSEventType::NSMouseMoved,
+                "move" => NSEventType::NSMouseMoved,
                 _ => panic!("unknown test mouse event"),
             };
             let info: id = msg_send![class!(NSProcessInfo), processInfo];
@@ -1899,10 +1899,6 @@ impl NativeWebView {
                 timestamp: timestamp windowNumber: number context: nil
                 eventNumber: 1isize clickCount: click_count pressure: 0.0f32];
             assert!(!event.is_null());
-            if kind == "direct" {
-                let _: () = msg_send![self.webview, mouseMoved: event];
-                return;
-            }
             match kind {
                 "down" => { let _: () = msg_send![self.host_view, mouseDown: event]; }
                 "up" => { let _: () = msg_send![self.host_view, mouseUp: event]; }

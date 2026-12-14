@@ -221,7 +221,7 @@ struct WebKitTab {
     last_dock_refresh: Option<Instant>,
     selected: Vec<Value>,
     pins: Vec<Value>,
-    managed_annotations: bool,
+    last_anchor: Value,
     region_evidence: HashMap<String, Value>,
     nav_waiters: Vec<async_channel::Sender<Result<(), String>>>,
 }
@@ -766,6 +766,10 @@ fn handle_web_event(ev: WebViewEvent) {
         } => {
             with_tab_by_id(tab_id, |tab| {
                 tab.document_epoch = tab.document_epoch.wrapping_add(1);
+                tab.pointer = Default::default();
+                tab.pins.clear();
+                tab.selected.clear();
+                tab.session.clear_highlight();
                 tab.pending_url = None;
                 if !url.is_empty() {
                     tab.url = url;
@@ -1046,7 +1050,7 @@ fn ensure_tab(session: &Arc<Session>) -> Result<Rc<RefCell<WebKitTab>>, String> 
             last_dock_refresh: None,
             selected: Vec::new(),
             pins: Vec::new(),
-            managed_annotations: false,
+            last_anchor: Value::Null,
             region_evidence: HashMap::new(),
             nav_waiters: Vec::new(),
         }));
@@ -1637,10 +1641,12 @@ async fn dispatch_request(
         "annotations" => {
             let pins = params["pins"].as_array().cloned().unwrap_or_default();
             let selected = params["selected"].as_array().cloned().unwrap_or_default();
-            let managed = params["managed"].as_bool().unwrap_or(false);
             {
                 let mut t = tab.borrow_mut();
-                t.managed_annotations = managed;
+                if !t.visible || !t.inspecting || params["url"] != t.url {
+                    return Ok(Value::Null);
+                }
+                t.last_anchor = Value::Null;
                 t.pins = pins.into_iter().take(MAX_ANNOTATIONS).collect();
                 t.selected = selected.into_iter().take(MAX_ANNOTATIONS).collect();
             }
@@ -1712,6 +1718,7 @@ async fn pick_at(
     modifiers: Value,
 ) -> Result<Value, String> {
     let action = if walked { "pick-current" } else { "pick" };
+    let epoch = tab.borrow().document_epoch;
     let picked = read_page(tab, json!({ "x": x, "y": y }), json!(action), Value::Null, Value::Null).await?;
     let elem = picked
         .get("element")
@@ -1722,6 +1729,9 @@ async fn pick_at(
     let screenshot = capture_evidence(tab, rect, false).await.ok();
     let (vp, url) = {
         let mut t = tab.borrow_mut();
+        if t.document_epoch != epoch {
+            return Err("The page changed during selection.".into());
+        }
         t.selected = vec![elem.clone()];
         let vp = t.viewport;
         let url = t.url.clone();
@@ -1794,32 +1804,46 @@ async fn capture_evidence(
 }
 
 async fn refresh_geometry(tab: &Rc<RefCell<WebKitTab>>) {
-    let (pins, selected, url, vp) = {
+    let (entries, url, vp, epoch, next) = {
         let t = tab.borrow();
         if !t.inspecting || !t.visible {
             return;
         }
-        (t.pins.clone(), t.selected.clone(), t.url.clone(), t.viewport)
+        let entries = super::native_common::annotation_entries(&t.pins, &t.selected, &t.region_evidence);
+        let next = super::native_common::next_pin_number(&t.pins);
+        (entries, t.url.clone(), t.viewport, t.document_epoch, next)
     };
     let refreshed = read_page(
         tab,
         Value::Null,
         json!("geometry"),
         Value::Null,
-        json!({ "pins": pins, "selected": selected }),
+        entries,
     )
     .await;
     if let Ok(val) = refreshed {
-        let t = tab.borrow();
+        let mut t = tab.borrow_mut();
+        if !t.inspecting || !t.visible || t.document_epoch != epoch || t.url != url {
+            return;
+        }
         t.session.event(
             "annotations",
             json!({
                 "url": url,
                 "pins": val["pins"],
                 "selected": val["selected"],
+                "nextNumber": next,
                 "viewport": { "width": vp.width, "height": vp.height },
             }),
         );
+        if val["anchor"].is_object() && val["anchor"] != t.last_anchor {
+            t.last_anchor = val["anchor"].clone();
+            let mut anchor = t.last_anchor.clone();
+            anchor["kind"] = json!("anchor");
+            anchor["viewport"] = json!({ "width": vp.width, "height": vp.height });
+            anchor["url"] = json!(url);
+            t.session.event("selection", anchor);
+        }
     }
 }
 

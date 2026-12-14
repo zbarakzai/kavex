@@ -233,7 +233,11 @@ function readPage({ point, action, direction, entries, styleFields, documentEpoc
         if (parent(child) === el) el = child
       }
     } else if (action === 'current' || action === 'pick-current') el = live(picker.hovered) ?? hit()
-    else { el = hit(); picker.children = [] }
+    else {
+      el = hit()
+      picker.children = []
+      if (action === 'hover') picker.hovered = undefined
+    }
     if (!el || action !== 'evidence' && (el === document.body || el === document.documentElement)) return null
     const rect = paintable(el)
     if (!rect) return null
@@ -1401,8 +1405,8 @@ export class PageContext {
       // listeners on the last row. Keep menus frozen while picking, though.
       if (this.#mousePos && (!this.#inspecting || this.#space)) {
         await this.#withRaster(() => this.#page.mouse.move(-1, -1))
+        this.#mousePos = null
       }
-      this.#mousePos = null
       return null
     }
     const size = this.#page.viewportSize()
@@ -1420,13 +1424,14 @@ export class PageContext {
       const keys = pickModifiers(modifiers)
       const additive = keys.shift || keys.alt
       const pressed = this.#press?.modifiers
-      if (this.#selected.length && !this.#managedAnnotations && !additive && !(kind === 'up' && (pressed?.shift || pressed?.alt))) {
+      if (this.#selected.length && !this.#managedAnnotations && !additive && !(pressed?.shift || pressed?.alt)) {
         this.#leave(true)
         return null
       }
       if (kind === 'move') {
+        if (this.#press && Math.hypot(x - this.#press.x, y - this.#press.y) <= 5) return null
         ++this.#inspectorEpoch
-        if (this.#press && Math.hypot(x - this.#press.x, y - this.#press.y) > 5) this.#press = undefined
+        this.#press = undefined
         this.#point = { x, y, additive }
         this.#walked = false
         await this.#hover('hover')
@@ -1434,10 +1439,11 @@ export class PageContext {
       } else if (kind === 'down') {
         if (button === 'left') this.#press = { x, y, modifiers: keys }
       } else if (button === 'left' && (kind === 'click' || kind === 'up')) {
-        const press = this.#press
+        const press = kind === 'click' ? { x, y, modifiers: keys } : this.#press
         this.#press = undefined
-        if (kind === 'click' || press && Math.hypot(x - press.x, y - press.y) <= 5) {
-          return this.pick(x, y, this.#walked && this.#point?.x === x && this.#point?.y === y, press?.modifiers ?? keys)
+        if (press && Math.hypot(x - press.x, y - press.y) <= 5) {
+          const current = this.#walked && this.#point?.x === press.x && this.#point?.y === press.y
+          return this.pick(press.x, press.y, current, press.modifiers)
         }
       }
       return null
@@ -1472,18 +1478,18 @@ export class PageContext {
       this.#mousePos = null
       return this.#touch(kind, x, y, modifiers)
     }
+    const mask = this.#modifierMask(modifiers)
     await this.#modifiers(modifiers, async () => {
       const mouse = this.#page.mouse
       if (kind === 'click') {
         await mouse.click(x, y, { button, clickCount })
-        this.#mousePos = { x, y }
+        this.#mousePos = { x, y, mask }
         return
       }
       const samePos = this.#mousePos && this.#mousePos.x === x && this.#mousePos.y === y
-      if (kind === 'move' && samePos) return
-      if (!samePos) {
+      if (!samePos || kind === 'move' && this.#mousePos.mask !== mask) {
         await mouse.move(x, y)
-        this.#mousePos = { x, y }
+        this.#mousePos = { x, y, mask }
       }
       if (kind === 'down') { await mouse.down({ button, clickCount }); this.#pageButtons.add(button) }
       if (kind === 'up') { await mouse.up({ button, clickCount }); this.#pageButtons.delete(button) }

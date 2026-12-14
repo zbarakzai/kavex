@@ -2172,7 +2172,9 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                                         state.keyboard_focused_window.as_ref().unwrap().clone();
 
                                     drop(state);
-                                    focused_window.handle_input(input.clone());
+                                    crate::with_xkb_keycode(keycode.raw(), || {
+                                        focused_window.handle_input(input.clone())
+                                    });
 
                                     // If the new scheduled time is in the past the event will repeat as soon as possible
                                     TimeoutAction::ToInstant(event_timestamp + repeat_interval)
@@ -2185,7 +2187,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                             // Commit through IME so the marked accent is replaced and cleared.
                             focused_window.handle_ime(ImeInput::InsertText(text));
                         } else {
-                            focused_window.handle_input(input);
+                            crate::with_xkb_keycode(keycode.raw(), || focused_window.handle_input(input));
                         }
                     }
                     wl_keyboard::KeyState::Released if !keysym.is_modifier_key() => {
@@ -2198,7 +2200,7 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                         }
 
                         drop(state);
-                        focused_window.handle_input(input);
+                        crate::with_xkb_keycode(keycode.raw(), || focused_window.handle_input(input));
                     }
                     _ => {}
                 }

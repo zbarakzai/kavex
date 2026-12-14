@@ -7,11 +7,19 @@ use gpui::{AppContext, AsyncApp, InputEvent, KeyDownEvent, KeyUpEvent, Keystroke
 use std::io::Read;
 
 const MENU: &str = r#"<!doctype html><title>loading</title>
-<body style="margin:0"><section id="tools"><canvas width="240" height="180"></canvas></section>
-<input id="editor">
+<body style="margin:0;height:1600px"><section id="tools"><canvas width="240" height="180"></canvas></section>
+<input id="editor"><output style="position:fixed;top:240px;left:0"></output>
 <script>
 const menu = document.querySelector('canvas'), ctx = menu.getContext('2d')
-let open = false
+let open = false, released
+// Keep a short event history in the failure snapshot, outside the menu.
+const recent = []
+for (const name of ['pointerenter','pointermove','pointerleave','pointerup','gotpointercapture','lostpointercapture']) {
+  menu.addEventListener(name, e => {
+    recent.push(name + '(' + e.clientX + ',' + e.clientY + ')')
+    document.querySelector('output').textContent = recent.slice(-12).join(' ')
+  })
+}
 menu.onclick = () => { open = true; document.title = 'open' }
 menu.ondblclick = () => { document.title = 'double' }
 menu.onpointermove = e => {
@@ -21,7 +29,16 @@ menu.onpointermove = e => {
   ctx.fillRect(0, row * 30, 240, 30)
   document.title = 'row ' + row + ' buttons ' + e.buttons
 }
-menu.onpointerleave = () => { document.title = 'outside' }
+menu.onpointerleave = () => {
+  ctx.clearRect(0, 0, 240, 180)
+  document.title = released === undefined ? 'outside' : 'released ' + released
+}
+menu.onpointerdown = e => {
+  if (open) menu.setPointerCapture(e.pointerId)
+}
+menu.onpointerup = e => {
+  if (e.clientX < 0) released = e.buttons
+}
 menu.onwheel = e => {
   e.preventDefault()
   document.title = 'wheel ' + Math.sign(e.deltaY) + ' ' + e.ctrlKey
@@ -33,6 +50,7 @@ window.onkeydown = e => {
   }
 }
 document.querySelector('input').oninput = e => { document.title = 'text ' + e.target.value }
+window.onscroll = () => { document.title = 'scroll ' + window.scrollY }
 document.title = 'ready'
 </script>"#;
 
@@ -89,11 +107,15 @@ fn live_browser_canvas_input() {
         assert!(cef_linux::is_enabled());
         cx.spawn(async move |cx| {
             // Detached task failures must also end the temporary event loop.
-            struct Quit(AsyncApp);
+            struct Quit(AsyncApp, Arc<Session>);
             impl Drop for Quit {
-                fn drop(&mut self) { self.0.update(|cx| cx.quit()); }
+                fn drop(&mut self) {
+                    release(&self.1);
+                    shutdown_sync(Duration::from_secs(3));
+                    self.0.update(|cx| cx.quit());
+                }
             }
-            let _quit = Quit(cx.clone());
+            let _quit = Quit(cx.clone(), session.clone());
             cx.update_window(window.into(), |_, window, cx| window.draw(cx).clear(cx)).unwrap();
             session.request("navigate", json!({ "url": url })).await.expect("navigation");
             expect_title(&session, cx, "ready").await;
@@ -109,6 +131,12 @@ fn live_browser_canvas_input() {
             let motion = |x, y| MouseMoveEvent {
                 position: point(px(x), px(y)), ..Default::default()
             }.to_platform_input();
+            let down = |position, click_count| MouseDownEvent {
+                position, button, modifiers, click_count, first_mouse: false
+            }.to_platform_input();
+            let up = |position, click_count| MouseUpEvent {
+                position, button, modifiers, click_count
+            }.to_platform_input();
             let key = |cx: &mut AsyncApp, key: &str, text: Option<&str>, modifiers| {
                 let keystroke = Keystroke { key: key.into(), key_char: text.map(str::to_owned), modifiers };
                 send(cx, KeyDownEvent {
@@ -118,9 +146,12 @@ fn live_browser_canvas_input() {
             };
             send(cx, motion(50., 15.));
             expect_title(&session, cx, "hover").await;
-            send(cx, MouseDownEvent { position, button, modifiers, click_count: 1, first_mouse: false }.to_platform_input());
-            send(cx, MouseUpEvent { position, button, modifiers, click_count: 1 }.to_platform_input());
+            send(cx, down(position, 1));
+            send(cx, up(position, 1));
             expect_title(&session, cx, "open").await;
+            send(cx, down(position, 2));
+            send(cx, up(position, 2));
+            expect_title(&session, cx, "double").await;
             for y in [45., 75., 105., 135., 105.] {
                 send(cx, motion(50., y));
             }
@@ -138,39 +169,81 @@ fn live_browser_canvas_input() {
                 delta: ScrollDelta::Lines(point(0., 3.)), ..Default::default()
             }.to_platform_input());
             expect_title(&session, cx, "wheel -1 true").await;
+            send(cx, down(position, 1));
+            let outside = point(px(-20.), px(85.));
+            send(cx, MouseMoveEvent {
+                position: outside, pressed_button: Some(button), ..Default::default()
+            }.to_platform_input());
+            send(cx, up(outside, 1));
+            expect_title(&session, cx, "released 0").await;
+            send(cx, motion(50., 75.));
+            expect_title(&session, cx, "row 2 buttons 0").await;
             #[cfg(target_os = "linux")]
             {
-                key(cx, "k", Some("k"), modifiers);
+                gpui_linux::with_xkb_keycode(45, || key(cx, "k", Some("k"), modifiers));
                 expect_title(&session, cx, "key k KeyK").await;
-                key(cx, "escape", None, modifiers);
+                gpui_linux::with_xkb_keycode(9, || key(cx, "escape", None, modifiers));
                 expect_title(&session, cx, "key Escape Escape").await;
                 let position = point(px(25.), px(193.));
                 send(cx, motion(25., 193.));
-                send(cx, MouseDownEvent { position, button, modifiers, click_count: 1, first_mouse: false }.to_platform_input());
-                send(cx, MouseUpEvent { position, button, modifiers, click_count: 1 }.to_platform_input());
-                key(cx, "a", Some("a"), modifiers);
-                key(cx, "k", Some("k"), modifiers);
-                key(cx, "b", Some("B"), Modifiers::shift());
+                send(cx, down(position, 1));
+                send(cx, up(position, 1));
+                gpui_linux::with_xkb_keycode(38, || key(cx, "a", Some("a"), modifiers));
+                gpui_linux::with_xkb_keycode(45, || key(cx, "k", Some("k"), modifiers));
+                gpui_linux::with_xkb_keycode(56, || key(cx, "b", Some("B"), Modifiers::shift()));
                 expect_title(&session, cx, "text aB").await;
             }
             session.request("inspect", json!({"enabled":true})).await.expect("Design mode");
             assert!(session.inspecting());
+            let clip = session.request("screenshot", json!({
+                "rect": {"x": 10, "y": 30, "width": 180, "height": 30}
+            })).await.expect("capture a single row");
+            let width = clip["width"].as_f64().unwrap();
+            let height = clip["height"].as_f64().unwrap();
+            assert!((width / height - 6.).abs() < 0.2, "unexpected row crop {clip}");
             send(cx, motion(50., 65.));
             key(cx, "up", None, modifiers);
             key(cx, "enter", None, Modifiers::shift());
             let start = Instant::now();
-            loop {
+            let pick = loop {
                 if let Ok(event) = session.events.1.try_recv() {
                     if event["event"] != "selection" || event["data"]["kind"] != "pick" { continue; }
                     assert_eq!(event["data"]["element"]["tag"], "section", "{event}");
                     assert_eq!(event["data"]["modifiers"]["shift"], true, "{event}");
-                    break;
+                    break event["data"].clone();
                 }
                 assert!(start.elapsed() < Duration::from_secs(4), "missing keyboard annotation");
                 cx.background_executor().timer(Duration::from_millis(20)).await;
+            };
+            session.request("annotations", json!({
+                "url": url,
+                "pins": [{
+                    "id": "note", "number": 1, "kind": "element",
+                    "selector": pick["element"]["selector"],
+                    "selectionId": pick["id"], "rect": pick["element"]["rect"]
+                }],
+                "selected": []
+            })).await.expect("attach note");
+            for scrolled in [false, true] {
+                if scrolled {
+                    send(cx, ScrollWheelEvent {
+                        position: point(px(350.), px(165.)),
+                        delta: ScrollDelta::Lines(point(0., -3.)), ..Default::default()
+                    }.to_platform_input());
+                }
+                let start = Instant::now();
+                loop {
+                    let page = session.request("snapshot", json!({})).await.unwrap();
+                    let offset = page["title"].as_str().and_then(|s| s.strip_prefix("scroll "))
+                        .and_then(|s| s.parse::<f32>().ok()).unwrap_or_default();
+                    let pin = session.highlight.lock().unwrap().first_pin_y();
+                    if (offset > 0.) == scrolled && pin.is_some_and(|y| (y + offset).abs() < 1.) {
+                        break;
+                    }
+                    assert!(start.elapsed() < Duration::from_secs(4), "scroll={offset} pin={pin:?}, {page}");
+                    cx.background_executor().timer(Duration::from_millis(25)).await;
+                }
             }
-            release(&session);
-            shutdown_sync(Duration::from_secs(3));
             done.store(true, Relaxed);
         }).detach();
     });

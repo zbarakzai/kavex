@@ -191,8 +191,8 @@ struct WebViewTab {
     world_ready: bool,
     inspector_epoch: u64,
     annotation_revision: u64,
-    hover_point: Option<(f64, f64, bool)>,
-    hover_walked: bool,
+    pointer: super::native_common::InspectorPointer,
+    hover_additive: bool,
     hover_key: String,
     annotation_key: String,
     anchor_key: String,
@@ -201,7 +201,6 @@ struct WebViewTab {
     pins: Vec<Value>,
     draft_number: u64,
     region_evidence: HashMap<String, Value>,
-    inspect_press: Option<(f64, f64, Value)>,
     console: VecDeque<Value>,
     network: VecDeque<Value>,
     network_by_id: HashMap<String, usize>,
@@ -511,8 +510,7 @@ fn try_coalesce_queued(
         let next_kind = params["kind"].as_str();
         if prev_kind == Some("move")
             && next_kind == Some("move")
-            && prev_params["button"].as_str().unwrap_or("left")
-                == params["button"].as_str().unwrap_or("left")
+            && prev_params["button"] == params["button"]
             && prev_params["x"].as_f64().is_some_and(f64::is_finite)
             && prev_params["y"].as_f64().is_some_and(f64::is_finite)
             && params["x"].as_f64().is_some_and(f64::is_finite)
@@ -1311,8 +1309,8 @@ async fn ensure_tab(
         world_ready: false,
         inspector_epoch: 0,
         annotation_revision: 0,
-        hover_point: None,
-        hover_walked: false,
+        pointer: Default::default(),
+        hover_additive: false,
         hover_key: String::new(),
         annotation_key: String::new(),
         anchor_key: String::new(),
@@ -1321,7 +1319,6 @@ async fn ensure_tab(
         pins: Vec::new(),
         draft_number: 1,
         region_evidence: HashMap::new(),
-        inspect_press: None,
         console: VecDeque::with_capacity(MAX_RECORDS),
         network: VecDeque::with_capacity(MAX_RECORDS),
         network_by_id: HashMap::new(),
@@ -1355,6 +1352,9 @@ async fn ensure_tab(
     // Enable Runtime & Network CDP domains for console/network logs.
     let _ = cdp_call(&webview, "Runtime.enable", &json!({})).await;
     let _ = cdp_call(&webview, "Network.enable", &json!({})).await;
+    let _ = cdp_call(&webview, "Runtime.addBinding", &json!({
+        "name": "__kavexScroll", "executionContextName": "kavex-browser-picker"
+    })).await;
 
     // Wake GPUI Surface so it punches its DirectComposition cutout now that WebView2 is ready!
     let _ = session.frames.0.try_send(FrameUpdate::Redraw);
@@ -1627,6 +1627,21 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
     let mut receivers = Vec::new();
     {
         let weak = Rc::downgrade(tab);
+        if let Ok((recv, _)) = webview.on_cdp_event("Runtime.bindingCalled", move |raw, _| {
+            let Some(tab) = weak.upgrade() else { return };
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else { return };
+            let active = {
+                let t = tab.borrow();
+                t.inspecting && t.visible && v["name"] == "__kavexScroll"
+                    && v["executionContextId"].as_i64() == t.world_context_id
+            };
+            if active { schedule_inspect_refresh(tab); }
+        }) {
+            receivers.push(recv);
+        }
+    }
+    {
+        let weak = Rc::downgrade(tab);
         if let Ok((recv, _)) = webview.on_cdp_event("Runtime.consoleAPICalled", move |raw, _| {
             let Some(tab) = weak.upgrade() else { return };
             let Ok(v) = serde_json::from_str::<Value>(&raw) else { return };
@@ -1877,7 +1892,7 @@ fn reset_document_locked(t: &mut WebViewTab) {
     t.selected.clear();
     t.pins.clear();
     t.region_evidence.clear();
-    t.inspect_press = None;
+    t.pointer = Default::default();
 }
 
 fn tab_url_locked(t: &WebViewTab) -> String {
@@ -2385,7 +2400,7 @@ async fn refresh_geometry(tab: &Rc<RefCell<WebViewTab>>, force: bool) {
             t.document_epoch,
             t.viewport,
             active,
-            json!({ "selected": t.selected, "pins": t.pins }),
+            super::native_common::annotation_entries(&t.pins, &t.selected, &t.region_evidence),
         )
     };
     let geometry = if active {
@@ -2466,7 +2481,8 @@ fn schedule_inspect_refresh(tab: Rc<RefCell<WebViewTab>>) {
 async fn hover_inspect(tab: &Rc<RefCell<WebViewTab>>, action: &str, direction: Value) {
     let (point, epoch, vp) = {
         let t = tab.borrow();
-        let Some((x, y, additive)) = t.hover_point else {
+        let additive = t.hover_additive;
+        let Some((x, y)) = t.pointer.point else {
             return;
         };
         if !t.selected.is_empty() && !t.managed_annotations && !additive {
@@ -2486,7 +2502,7 @@ async fn hover_inspect(tab: &Rc<RefCell<WebViewTab>>, action: &str, direction: V
     .unwrap_or(Value::Null);
     let (session, event) = {
         let mut t = tab.borrow_mut();
-        if t.inspector_epoch != epoch || t.hover_point.is_none() {
+        if t.inspector_epoch != epoch || t.pointer.point.is_none() {
             return;
         }
         let data = if target.is_object() {
@@ -2544,7 +2560,7 @@ async fn pick_element(
             let clear_hover = {
                 let mut t = tab.borrow_mut();
                 if t.inspector_epoch == epoch && t.inspecting && t.selected.is_empty() && !t.hover_key.is_empty() {
-                    t.hover_point = None;
+                    t.pointer = Default::default();
                     t.hover_key.clear();
                     Some(t.session.clone())
                 } else {
@@ -2611,7 +2627,7 @@ async fn pick_element(
                 t.selected = vec![item];
             }
             t.annotation_revision += 1;
-            t.hover_point = None;
+            t.pointer = Default::default();
             t.hover_key.clear();
         }
         (vp, url, t.session.clone())
@@ -2884,7 +2900,7 @@ async fn cdp_dispatch_pointer(tab: &Rc<RefCell<WebViewTab>>, params: &Value) -> 
     if kind == "clear" {
         let mut t = tab.borrow_mut();
         t.selected.clear();
-        t.hover_point = None;
+        t.pointer = Default::default();
         t.hover_key.clear();
         let session = t.session.clone();
         drop(t);
@@ -2894,9 +2910,7 @@ async fn cdp_dispatch_pointer(tab: &Rc<RefCell<WebViewTab>>, params: &Value) -> 
     if kind == "leave" {
         let mut t = tab.borrow_mut();
         t.inspector_epoch += 1;
-        t.inspect_press = None;
-        t.hover_walked = false;
-        t.hover_point = None;
+        t.pointer = Default::default();
         if !t.hover_key.is_empty() {
             t.hover_key.clear();
             let session = t.session.clone();
@@ -2921,46 +2935,32 @@ async fn cdp_dispatch_pointer(tab: &Rc<RefCell<WebViewTab>>, params: &Value) -> 
         let additive = (mods & 9) != 0;
         match kind {
             "move" => {
-                let suppressed_by_press = {
+                {
                     let mut t = tab.borrow_mut();
-                    if let Some((px, py, _)) = t.inspect_press {
-                        if (x - px).hypot(y - py) > 5.0 {
-                            t.inspect_press = None;
-                            t.inspector_epoch += 1;
-                            t.hover_point = Some((x, y, additive));
-                            t.hover_walked = false;
-                            false
-                        } else {
-                            // Keep the pending click crisp during <=5px hand jitter between down and up.
-                            true
-                        }
-                    } else {
-                        t.inspector_epoch += 1;
-                        t.hover_point = Some((x, y, additive));
-                        t.hover_walked = false;
-                        false
+                    if !t.pointer.moved(x, y) {
+                        return Ok(Value::Null);
                     }
-                };
-                if !suppressed_by_press {
-                    hover_inspect(tab, "hover", Value::Null).await;
+                    t.inspector_epoch += 1;
+                    t.hover_additive = additive;
                 }
+                hover_inspect(tab, "hover", Value::Null).await;
             }
             "down" if button == "left" => {
-                tab.borrow_mut().inspect_press = Some((x, y, pick_mods));
+                tab.borrow_mut().pointer.down(x, y, pick_mods);
             }
             "click" | "up" if button == "left" => {
-                let (press, walked, same_hover) = {
-                    let mut t = tab.borrow_mut();
-                    let press = t.inspect_press.take();
-                    let same = t.hover_point.is_some_and(|(hx, hy, _)| hx == x && hy == y);
-                    (press, t.hover_walked, same)
+                let (px, py, mods) = if kind == "click" {
+                    (x, y, pick_mods)
+                } else if let Some(press) = tab.borrow_mut().pointer.up(x, y) {
+                    press
+                } else {
+                    return Ok(Value::Null);
                 };
-                if kind == "click"
-                    || press.as_ref().is_some_and(|(px, py, _)| (x - px).hypot(y - py) <= 5.0)
-                {
-                    let m = press.map(|(_, _, m)| m).unwrap_or(pick_mods);
-                    return pick_element(tab, x, y, walked && same_hover, m).await;
-                }
+                let walked = {
+                    let t = tab.borrow();
+                    t.pointer.walked && t.pointer.point == Some((px, py))
+                };
+                return pick_element(tab, px, py, walked, mods).await;
             }
             _ => {}
         }
@@ -3323,6 +3323,14 @@ async fn handle_request(
     if method == "__refreshGeometry" {
         if let Some(tab) = HOST.with(|s| s.borrow().as_ref().and_then(|h| h.tabs.get(&session.key).cloned())) {
             refresh_geometry(&tab, false).await;
+            let hover = {
+                let mut t = tab.borrow_mut();
+                t.pointer.walked = false;
+                t.visible && t.inspecting && !t.space_held && t.pointer.point.is_some()
+            };
+            if hover {
+                hover_inspect(&tab, "hover", Value::Null).await;
+            }
         }
         return Ok(Value::Null);
     }
@@ -3494,10 +3502,8 @@ async fn handle_request(
                 let mut t = tab.borrow_mut();
                 t.inspecting = enabled;
                 t.inspector_epoch += 1;
-                t.inspect_press = None;
                 t.space_held = false;
-                t.hover_point = None;
-                t.hover_walked = false;
+                t.pointer = Default::default();
                 t.hover_key.clear();
                 if enabled {
                     return_focus_to_host(t.hwnd);
@@ -3580,14 +3586,7 @@ async fn handle_request(
                     .take(MAX_ANNOTATIONS)
                     .collect();
                 let raw_pins = params["pins"].as_array().cloned().unwrap_or_default();
-                t.draft_number = 1;
-                for pin in &raw_pins {
-                    if let Some(n) = pin["number"].as_u64()
-                        && n >= t.draft_number
-                    {
-                        t.draft_number = n.saturating_add(1);
-                    }
-                }
+                t.draft_number = super::native_common::next_pin_number(&raw_pins);
                 t.pins = raw_pins.into_iter().take(MAX_ANNOTATIONS).collect();
                 t.annotation_revision += 1;
                 t.anchor_key.clear();
@@ -3695,26 +3694,32 @@ async fn handle_request(
                 let raw = params["key"].as_str().unwrap_or("").to_ascii_lowercase();
                 let kind = params["kind"].as_str().unwrap_or("press");
                 if raw == "space" || raw == " " {
-                    tab.borrow_mut().space_held = kind != "up";
+                    let mut t = tab.borrow_mut();
+                    t.space_held = kind != "up";
+                    if t.space_held {
+                        t.inspector_epoch += 1;
+                        t.pointer = Default::default();
+                        t.hover_key.clear();
+                    }
                     return Ok(Value::Null);
                 }
                 if !tab.borrow().space_held && kind != "up" {
                     if raw == "arrowup" || raw == "up" {
                         tab.borrow_mut().inspector_epoch += 1;
-                        tab.borrow_mut().hover_walked = true;
+                        tab.borrow_mut().pointer.walked = true;
                         hover_inspect(&tab, "walk", json!("up")).await;
                         return Ok(Value::Null);
                     }
                     if raw == "arrowdown" || raw == "down" {
                         tab.borrow_mut().inspector_epoch += 1;
-                        tab.borrow_mut().hover_walked = true;
+                        tab.borrow_mut().pointer.walked = true;
                         hover_inspect(&tab, "walk", json!("down")).await;
                         return Ok(Value::Null);
                     }
                     if raw == "enter" || raw == "return" {
-                        let hp = tab.borrow().hover_point;
-                        let walked = tab.borrow().hover_walked;
-                        if let Some((x, y, _)) = hp {
+                        let hp = tab.borrow().pointer.point;
+                        let walked = tab.borrow().pointer.walked;
+                        if let Some((x, y)) = hp {
                             let mods = super::native_common::pick_modifiers(&params["modifiers"]);
                             return pick_element(&tab, x, y, walked, mods).await;
                         }
@@ -3905,6 +3910,9 @@ mod tests {
         let merged = try_coalesce_queued("pointer", &m1, "pointer", &m2).unwrap();
         assert_eq!(merged["x"], 15.0);
         assert_eq!(merged["y"], 25.0);
+        let mut drag = m1.clone();
+        drag["button"] = json!("left");
+        assert!(try_coalesce_queued("pointer", &drag, "pointer", &m2).is_none());
 
         let down = json!({"kind": "down", "x": 15.0, "y": 25.0, "button": "left"});
         let up = json!({"kind": "up", "x": 15.0, "y": 25.0, "button": "left"});

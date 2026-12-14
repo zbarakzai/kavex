@@ -405,11 +405,6 @@ async fn check_macos_webview_gestures_and_shortcuts(
             if row == expected { break; }
         }
         assert_eq!(row, expected, "canvas menu at {positions:?}");
-        if expected == "open" {
-            wv.send_test_mouse("direct", 65., 125.);
-            cx.background_executor().timer(Duration::from_millis(450)).await;
-            eprintln!("[DEBUG-86] original direct mouseMoved route: {}",eval_webview_js(&wv, "window.__row").await);
-        }
     }
     println!("macos webview canvas hover, leave and re-entry passed");
 

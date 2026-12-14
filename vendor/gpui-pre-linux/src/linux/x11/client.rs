@@ -1213,11 +1213,12 @@ impl X11Client {
                     // Commit through IME so the marked accent is replaced and cleared.
                     window.handle_ime_commit(text);
                 } else {
-                    window.handle_input(PlatformInput::KeyDown(gpui::KeyDownEvent {
+                    let input = PlatformInput::KeyDown(gpui::KeyDownEvent {
                         keystroke,
                         is_held: false,
                         prefer_character_input: false,
-                    }));
+                    });
+                    crate::with_xkb_keycode(event.detail.into(), || window.handle_input(input));
                 }
             }
             Event::KeyRelease(event) => {
@@ -1240,7 +1241,8 @@ impl X11Client {
                     keystroke
                 };
                 drop(state);
-                window.handle_input(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }));
+                let input = PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke });
+                crate::with_xkb_keycode(event.detail.into(), || window.handle_input(input));
             }
             Event::XinputButtonPress(event) => {
                 let window = self.get_window(event.event)?;

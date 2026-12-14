@@ -69,9 +69,10 @@ back when you return. On Windows, F12 or Ctrl+Shift+I also toggles DevTools.
 **Browser options**. **Refresh** updates the selected tab's diagnostic list.
 In a narrow panel, Device preview and DevTools move into Browser options.
 
-With Browser focused, use Ctrl+L to select the address and Ctrl+R to reload
-(Cmd on macOS). Escape backs out of an address edit or Design mode before
-returning focus to the agent.
+Click the page to focus it. Use Ctrl+L to select the address, Ctrl+R to
+reload, Ctrl+T to open a tab and Ctrl+W to close it. Ctrl+[ and Ctrl+]
+go back and forward. Use Cmd on macOS. Escape backs out of an address edit
+or Design mode before returning focus to the agent.
 
 ## Annotate the page
 
@@ -138,11 +139,15 @@ file references when Kavex can safely send text to their prompt. If it cannot,
 use **Copy draft** and paste into the agent yourself. Sending never switches
 recipients or opens an extra agent session.
 
-Hold **Cmd** (**Ctrl** on Windows and Linux) and click to use the live page:
-open a menu, let go, and annotate what is inside it. It works while a note is
-open too. On macOS, **Cmd+Shift+D** turns Design Mode on
-without closing a menu that is already open. Up and Down move between a
-hovered element and its parent, and Enter on the page selects the highlight.
+To annotate a menu, hold **Cmd** (**Ctrl** on Windows and Linux) while you
+open it and hover the row you want. Release the key to pick while the row
+is highlighted. If the page draws the whole menu on one canvas, drag a
+rectangle around the row. Clicking selects the canvas as a single element.
+You can do this with a note open too.
+
+On macOS, **Cmd+Shift+D** turns Design Mode on without closing a menu that
+is already open. With the page focused, **Up** moves to the parent and
+**Down** returns to the child. **Enter** selects the highlighted element.
 **Esc** closes the open menu or draft first, then exits Design Mode. Console,
 Network, reload, and restart are available from annotation settings.
 

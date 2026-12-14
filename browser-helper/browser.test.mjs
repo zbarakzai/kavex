@@ -648,6 +648,36 @@ test('canvas menu follows the pointer and clears its highlight outside the previ
   assert.equal(await title(), 'Outside')
   await pointer('move', 125)
   assert.equal(await title(), 'Row 4 buttons 0')
+  // Space is the helper's internal signal for Cmd/Ctrl pass-through.
+  await child.call('inspect', { enabled: true })
+  await pointer('leave', 0)
+  assert.equal(await title(), 'Row 4 buttons 0')
+  await child.call('key', { kind: 'down', key: 'space' })
+  await pointer('leave', 0)
+  assert.equal(await title(), 'Outside')
+})
+
+test('design clears a blank hit and keeps the walked target through a small click movement', async t => {
+  const url = await fixture(t)
+  const child = launch(await profile(t))
+  await child.call('navigate', { url: url + '/design-targets' })
+  await child.call('resize', { width: 480, height: 300 })
+  await child.call('visibility', { visible: true })
+  await child.call('inspect', { enabled: true })
+  const pointer = (kind, x, y, modifiers) => child.call('pointer', { kind, x, y, modifiers })
+  const up = () => child.call('key', { kind: 'press', key: 'up' })
+  await pointer('move', 110, 100)
+  await pointer('move', 380, 200)
+  const start = child.events.length
+  await up()
+  assert.equal(child.events.slice(start).some(e => e.data?.kind === 'hover'), false)
+  await pointer('move', 110, 100)
+  await up()
+  await pointer('down', 110, 100, ['alt'])
+  await pointer('move', 111, 101)
+  const pick = await pointer('up', 111, 101)
+  assert.equal(pick.element.selector, '#outer')
+  assert.equal(pick.modifiers.alt, true)
 })
 
 test('canvas receives double click, auto-repeat and two-axis modified wheel', async t => {

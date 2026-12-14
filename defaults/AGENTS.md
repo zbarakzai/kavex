@@ -406,6 +406,10 @@ does not extend agent access.
 **Network** snapshots and **Restart preview**, plus Device preview and DevTools in
 narrow panels. The Network snapshot shows metadata, not bodies or headers.
 
+With the page focused, Cmd/Ctrl+L selects the address, Cmd/Ctrl+R reloads,
+Cmd/Ctrl+T opens a tab and Cmd/Ctrl+W closes it. Cmd/Ctrl+[ and Cmd/Ctrl+]
+go back and forward.
+
 The **Design** button at the end of the address row (a target icon in narrow panels)
 turns on **Design mode**; once notes are queued, the counted **Send** button appears
 beside it. Design mode frames the page in the accent colour and adds a design bar
@@ -416,9 +420,11 @@ element saves the comment as a numbered pin and starts a new one there.
 Shift-click toggles an element in the open comment; Alt/Option-click adds
 without removing.
 New chips appear at the caret. Click a chip and press Backspace or Delete to
-remove it. Hold Cmd (Ctrl on Windows and Linux) and click to use the page, such
-as opening a menu; let go to annotate inside it. Escape closes the active menu or draft
-before leaving Design Mode.
+remove it. Hold Cmd (Ctrl on Windows and Linux) to open a menu and hover a
+row. Release the key to annotate it. For a menu drawn on a single canvas,
+drag around the row to capture it. With the page focused, Up moves to the
+parent, Down returns to the child and Enter picks the highlighted element.
+Escape closes the active menu or draft before leaving Design Mode.
 
 Enter or the send arrow sends the comment to the named local agent.
 Claude Code can receive notes at its prompt while background tasks are still

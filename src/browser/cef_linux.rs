@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use super::cef_ffi::*;
 use super::native_common::{
     LOCAL_ERROR, MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, SELECT_ALL_JS, STYLE_FIELDS,
-    crop_bgra_to_css_rect, next_evidence_filename, normalize_url, now_ms, origin_rect, rect_key,
+    crop_bgra_to_css_rect, next_evidence_filename, normalize_url, now_ms, rect_key,
 };
 use super::{EmulationState, FrameUpdate, Session, Viewport, find, local_address};
 
@@ -872,13 +872,6 @@ pub(crate) async fn request(
     mut params: Value,
 ) -> Result<Value, String> {
     if method == "annotations" {
-        let pins = params["pins"].clone();
-        let draft = params["draftNumber"].clone();
-        session.highlight.lock().unwrap().apply(
-            &json!({"kind": "annotations", "pins": pins, "draftNumber": draft}),
-            session.inspecting(),
-        );
-        let _ = session.frames.0.force_send(FrameUpdate::Redraw);
         // Forward to helper so geometry refreshes track pinned selectors.
         if let Ok(Some(client)) = ensure_client(false) {
             let _ = client.send_json(&json!({
@@ -1205,7 +1198,8 @@ struct CefTab {
     error: Option<String>,
     console: VecDeque<Value>,
     network: VecDeque<Value>,
-    annotations: Vec<Value>,
+    annotations: AnnotationGeometry,
+    region_evidence: HashMap<String, Value>,
     emulation: Value,
     devtools_reg: *mut c_void,
     next_cdp_id: i64,
@@ -1634,6 +1628,9 @@ unsafe extern "C" fn life_span_on_after_created(self_ptr: *mut c_void, browser: 
                 init_cdp.push(pkt);
             }
         }
+        if let Some(pkt) = tab.queue_cdp("Runtime.addBinding", json!({"name":"__kavexScroll"}), None) {
+            init_cdp.push(pkt);
+        }
         let queued = std::mem::take(&mut tab.pending_create);
         unsafe { cef_add_ref(browser) };
         Some((browser, false, visible, init_cdp, queued))
@@ -1768,6 +1765,8 @@ unsafe extern "C" fn load_on_load_start(
         with_host(|host| {
             if let Some(tab) = host.tabs.get_mut(&tag.session) {
                 tab.inspector.reset();
+                tab.annotations.clear();
+                tab.region_evidence.clear();
                 tab.loading = true;
                 tab.error = None;
                 if let Some(nav) = tab.pending_nav.as_mut() {
@@ -1993,6 +1992,9 @@ unsafe extern "C" fn devtools_on_message(
     if !message.is_null() && message_size > 0 {
         let slice = unsafe { std::slice::from_raw_parts(message as *const u8, message_size) };
         if let Ok(v) = serde_json::from_slice::<Value>(slice) {
+            if v["method"] == "Runtime.bindingCalled" && v["params"]["name"] == "__kavexScroll" {
+                refresh_after_scroll(&session);
+            }
             let cb_and_result = with_host(|host| {
                 let tab = host.tabs.get_mut(&session)?;
                 if let Some(id) = v["id"].as_i64() {
@@ -2299,7 +2301,8 @@ fn ensure_tab_entry(
             error: None,
             console: VecDeque::new(),
             network: VecDeque::new(),
-            annotations: Vec::new(),
+            annotations: AnnotationGeometry::default(),
+            region_evidence: HashMap::new(),
             emulation: Value::Null,
             devtools_reg: ptr::null_mut(),
             next_cdp_id: 1,
@@ -2461,9 +2464,10 @@ fn dispatch_key_to_browser(browser: *mut c_void, params: &Value) {
         },
         modifiers: mods,
         windows_key_code: vk,
-        // GPUI supplies a logical key, not a hardware XKB scancode. A VK
-        // used as a Linux scancode would identify an unrelated physical key.
-        native_key_code: 0,
+        // CEF derives KeyboardEvent.code from XKB. A Windows VK here
+        // turns, for example, K into F9 on Linux.
+        native_key_code: params["nativeKeyCode"].as_u64()
+            .and_then(|code| c_int::try_from(code).ok()).unwrap_or_default(),
         character: ch.unwrap_or(0),
         unmodified_character: ch.unwrap_or(0),
         ..Default::default()
@@ -2644,6 +2648,90 @@ fn run_inspector_query(session: &str) {
     dispatch_cdp(session, pkt);
 }
 
+#[derive(Default)]
+struct AnnotationGeometry {
+    entries: Value,
+    revision: u64,
+    busy: bool,
+    dirty: bool,
+    last: Value,
+}
+
+impl AnnotationGeometry {
+    fn clear(&mut self) {
+        self.revision += 1;
+        self.entries = Value::Null;
+        self.last = Value::Null;
+        self.dirty = false;
+    }
+}
+
+fn refresh_after_scroll(session: &str) {
+    let active = with_host(|host| {
+        let tab = host.tabs.get_mut(session)?;
+        if !tab.inspecting || !tab.visible { return None }
+        if !tab.passing && let Some((x, y)) = tab.inspector.pointer.point {
+            tab.inspector.hover(x, y);
+        }
+        Some(())
+    }).flatten();
+    if active.is_some() {
+        run_inspector_query(session);
+        refresh_annotations(session);
+    }
+}
+
+// At most one geometry read can be in flight. A final scroll while it runs
+// must schedule another read, even when the trackpad has already stopped.
+fn refresh_annotations(session: &str) {
+    let packet = with_host(|host| {
+        let tab = host.tabs.get_mut(session)?;
+        if !tab.inspecting || !tab.visible || tab.main.browser.is_null() || tab.annotations.entries.is_null() {
+            return None;
+        }
+        if tab.annotations.busy {
+            tab.annotations.dirty = true;
+            return None;
+        }
+        tab.annotations.busy = true;
+        let revision = tab.annotations.revision;
+        let sess = session.to_owned();
+        tab.queue_read_page(Value::Null, json!("geometry"), Value::Null, tab.annotations.entries.clone(), move |res| {
+            let again = with_host(|host| {
+                let tab = host.tabs.get_mut(&sess)?;
+                let ann = &mut tab.annotations;
+                ann.busy = false;
+                if tab.visible && tab.inspecting && revision == ann.revision
+                    && let Ok(mut geometry) = res
+                    && geometry["pins"].is_array() && geometry["selected"].is_array()
+                {
+                    geometry["viewport"] = json!({"width":tab.main.width, "height":tab.main.height});
+                    geometry["url"] = json!(tab.url);
+                    geometry["nextNumber"] = ann.entries["nextNumber"].clone();
+                    if geometry != ann.last {
+                        host.writer.send_json(&json!({
+                            "op":"event", "session":sess, "event":"annotations", "data":geometry,
+                        }));
+                        if geometry["anchor"].is_object() && geometry["anchor"] != ann.last["anchor"] {
+                            let mut anchor = geometry["anchor"].clone();
+                            anchor["kind"] = json!("anchor");
+                            anchor["viewport"] = geometry["viewport"].clone();
+                            anchor["url"] = geometry["url"].clone();
+                            host.writer.send_json(&json!({
+                                "op":"event", "session":sess, "event":"selection", "data":anchor,
+                            }));
+                        }
+                        ann.last = geometry;
+                    }
+                }
+                Some(std::mem::take(&mut ann.dirty))
+            }).flatten();
+            if again == Some(true) { refresh_annotations(&sess); }
+        })
+    }).flatten();
+    dispatch_cdp(session, packet);
+}
+
 fn handle_host_fire(session: &str, method: &str, params: Value) {
     match method {
         "pointer" => {
@@ -2770,12 +2858,24 @@ fn handle_host_fire(session: &str, method: &str, params: Value) {
         }
         "annotations" => {
             with_host(|host| {
-                if let Some(tab) = host.tabs.get_mut(session) {
-                    if let Some(pins) = params["pins"].as_array() {
-                        tab.annotations = pins.iter().take(MAX_ANNOTATIONS).cloned().collect();
-                    }
+                let Some(tab) = host.tabs.get_mut(session) else { return };
+                if params["url"] != tab.url || !tab.inspecting || !tab.visible { return }
+                let items = |field: &str| {
+                    params[field].as_array().into_iter().flatten().take(MAX_ANNOTATIONS).cloned().collect::<Vec<_>>()
+                };
+                let pins = items("pins");
+                let selected = items("selected");
+                tab.annotations.clear();
+                if pins.is_empty() && selected.is_empty() {
+                    host.writer.send_json(&json!({"op":"event", "session":session, "event":"annotations",
+                        "data":{"pins":[], "selected":[], "url":tab.url, "nextNumber":1}}));
+                    return;
                 }
+                let mut entries = super::native_common::annotation_entries(&pins, &selected, &tab.region_evidence);
+                entries["nextNumber"] = json!(super::native_common::next_pin_number(&pins));
+                tab.annotations.entries = entries;
             });
+            refresh_annotations(session);
         }
         _ => {}
     }
@@ -3036,6 +3136,7 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
                     let enabled = params["enabled"].as_bool().unwrap_or(!tab.inspecting);
                     tab.inspector.reset();
                     tab.inspecting = enabled;
+                    if !enabled { tab.annotations.clear(); }
                     tab.passing = false;
                     emit_state(&host.writer, tab);
                     if !enabled {
@@ -3123,10 +3224,36 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
             dispatch_cdp(session, pkt);
         }
         "screenshot" => {
-            // Return clip metadata; the main process crops straight from the live
-            // BGRA GPU framebuffer with 0 ms capture latency and zero white flash!
-            let clip = params.get("clip").cloned().unwrap_or(Value::Null);
-            reply_ok(&writer, req_id, json!({ "clip": clip }));
+            // Design mode sends rect. Keep accepting clip from older callers.
+            let clip = params.get("rect").or_else(|| params.get("clip")).cloned().unwrap_or(Value::Null);
+            let key = rect_key(&clip);
+            let packet = with_host(|host| {
+                let tab = host.tabs.get_mut(session)?;
+                let key = key?;
+                if !tab.inspecting || !tab.visible || params["rememberRegion"] == false || tab.main.browser.is_null() {
+                    return None;
+                }
+                let sess = session.to_owned();
+                let url = tab.url.clone();
+                let writer = writer.clone();
+                let clip = clip.clone();
+                tab.queue_read_page(Value::Null, json!("scroll"), Value::Null, Value::Null, move |res| {
+                    with_host(|host| {
+                        if let Some(tab) = host.tabs.get_mut(&sess)
+                            && tab.url == url && let Ok(origin) = res
+                            && origin["scale"].is_number()
+                        {
+                            tab.region_evidence.insert(key, origin);
+                        }
+                    });
+                    reply_ok(&writer, req_id, json!({ "clip": clip }));
+                })
+            }).flatten();
+            if packet.is_some() {
+                dispatch_cdp(session, packet);
+            } else {
+                reply_ok(&writer, req_id, json!({ "clip": clip }));
+            }
         }
         "console" => {
             with_host(|host| {
@@ -3360,7 +3487,6 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
             reply_ok(&writer, req_id, json!({ "ok": true }));
         }
         "adopt" => {
-            let _ = (origin_rect, rect_key); // Keep native_common helpers live across platforms.
             reply_ok(&writer, req_id, json!({ "ok": true }));
         }
         _ => reply_err(&writer, req_id, format!("unsupported CEF method {method:?}")),
@@ -3430,6 +3556,7 @@ fn handle_host_command(msg: Value) {
                 let tab = host.tabs.get_mut(session)?;
                 if !visible {
                     tab.inspector.reset();
+                    tab.annotations.clear();
                     tab.passing = false;
                 }
                 tab.visible = visible;
