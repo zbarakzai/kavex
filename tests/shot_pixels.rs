@@ -127,6 +127,8 @@ fn headless() {
 
 fn native() {
     gpui_platform::application().run(|cx| {
+        #[cfg(target_os = "macos")]
+        cx.activate(true);
         let window = cx
             .open_window(
                 WindowOptions {
@@ -390,6 +392,9 @@ async fn check_macos_webview_gestures_and_shortcuts(
         if row != expected { failures.push((row,expected)); }
     }
     if !failures.is_empty() {
+        wv.send_test_mouse("probe", 65., 105.);
+        cx.background_executor().timer(Duration::from_millis(250)).await;
+        eprintln!("[DEBUG-86] probe trace {}",eval_webview_js(&wv, "JSON.stringify(window.__trace)").await);
         wv.send_test_mouse("down", 65., 15.);
         wv.send_test_mouse("drag", 65., 65.);
         wv.send_test_mouse("up", 65., 65.);

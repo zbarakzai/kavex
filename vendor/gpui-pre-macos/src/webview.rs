@@ -1888,7 +1888,7 @@ impl NativeWebView {
                 "down" => NSEventType::NSLeftMouseDown,
                 "up" => NSEventType::NSLeftMouseUp,
                 "drag" => NSEventType::NSLeftMouseDragged,
-                "move" => NSEventType::NSMouseMoved,
+                "move" | "probe" => NSEventType::NSMouseMoved,
                 _ => panic!("unknown test mouse event"),
             };
             let info: id = msg_send![class!(NSProcessInfo), processInfo];
@@ -1899,16 +1899,13 @@ impl NativeWebView {
                 timestamp: timestamp windowNumber: number context: nil
                 eventNumber: 1isize clickCount: click_count pressure: 0.0f32];
             assert!(!event.is_null());
-            let areas: id = msg_send![self.webview, trackingAreas];
-            let count: NSUInteger = msg_send![areas, count];
-            let visible: NSRect = msg_send![self.webview, visibleRect];
-            eprintln!("[DEBUG-86] send {kind} location={}x{} visible={}x{} areas={count}", location.x, location.y, visible.size.width, visible.size.height);
-            for i in 0..count {
-                let area: id = msg_send![areas, objectAtIndex: i];
-                let options: NSUInteger = msg_send![area, options];
-                let owner: id = msg_send![area, owner];
-                let name: id = msg_send![owner, className];
-                eprintln!("[DEBUG-86] owner {} {options:x}", from_nsstring(name));
+            let key: BOOL = msg_send![win, isKeyWindow];
+            let accepts: BOOL = msg_send![win, acceptsMouseMovedEvents];
+            let local: NSPoint = msg_send![self.webview, convertPoint: location fromView: nil];
+            eprintln!("[DEBUG-86] {kind} key={key} accepts={accepts} local={}x{}",local.x,local.y);
+            if kind == "probe" {
+                let _: () = msg_send![self.webview, otherMouseDragged: event];
+                return;
             }
             match kind {
                 "down" => { let _: () = msg_send![self.host_view, mouseDown: event]; }
@@ -2524,15 +2521,8 @@ unsafe fn forward_tracking_event(wv: id, event: id, leaving: bool) -> bool {
             let host = *(*wv).get_ivar::<usize>(HOST_VIEW_IVAR);
             HOVER_HOST.with(|slot| {
                 let previous = slot.replace(host);
-                let win: id = msg_send![wv, window];
-                let content: id = msg_send![win, contentView];
-                let parent: id = msg_send![content, superview];
-                let pt: NSPoint = msg_send![event, locationInWindow];
-                let pt: NSPoint = msg_send![parent, convertPoint: pt fromView: nil];
-                let hit: id = msg_send![content, hitTest: pt];
-                let top: BOOL = msg_send![hit, isDescendantOf: wv];
-                let name: id = msg_send![hit, className];
-                eprintln!("[DEBUG-86] top={top} hit={}", from_nsstring(name));
+                let name: id = msg_send![owner, className];
+                eprintln!("[DEBUG-86] selected area {} options={options:x} leaving={leaving}",from_nsstring(name));
                 if leaving {
                     let _: () = msg_send![owner, mouseExited: event];
                 } else {
