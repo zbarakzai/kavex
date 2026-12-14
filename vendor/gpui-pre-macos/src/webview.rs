@@ -1888,7 +1888,7 @@ impl NativeWebView {
                 "down" => NSEventType::NSLeftMouseDown,
                 "up" => NSEventType::NSLeftMouseUp,
                 "drag" => NSEventType::NSLeftMouseDragged,
-                "move" | "probe" => NSEventType::NSMouseMoved,
+                "move" | "direct" => NSEventType::NSMouseMoved,
                 _ => panic!("unknown test mouse event"),
             };
             let info: id = msg_send![class!(NSProcessInfo), processInfo];
@@ -1899,12 +1899,8 @@ impl NativeWebView {
                 timestamp: timestamp windowNumber: number context: nil
                 eventNumber: 1isize clickCount: click_count pressure: 0.0f32];
             assert!(!event.is_null());
-            let key: BOOL = msg_send![win, isKeyWindow];
-            let accepts: BOOL = msg_send![win, acceptsMouseMovedEvents];
-            let local: NSPoint = msg_send![self.webview, convertPoint: location fromView: nil];
-            eprintln!("[DEBUG-86] {kind} key={key} accepts={accepts} local={}x{}",local.x,local.y);
-            if kind == "probe" {
-                let _: () = msg_send![self.webview, otherMouseDragged: event];
+            if kind == "direct" {
+                let _: () = msg_send![self.webview, mouseMoved: event];
                 return;
             }
             match kind {
@@ -2521,8 +2517,6 @@ unsafe fn forward_tracking_event(wv: id, event: id, leaving: bool) -> bool {
             let host = *(*wv).get_ivar::<usize>(HOST_VIEW_IVAR);
             HOVER_HOST.with(|slot| {
                 let previous = slot.replace(host);
-                let name: id = msg_send![owner, className];
-                eprintln!("[DEBUG-86] selected area {} options={options:x} leaving={leaving}",from_nsstring(name));
                 if leaving {
                     let _: () = msg_send![owner, mouseExited: event];
                 } else {

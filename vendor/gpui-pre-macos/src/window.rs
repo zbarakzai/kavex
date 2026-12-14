@@ -2609,7 +2609,6 @@ extern "C" fn dealloc_view(this: &Object, _: Sel) {
 
 extern "C" fn hit_test_view(this: &Object, _: Sel, position: NSPoint) -> id {
     if crate::webview::routing_hover_through(this) {
-        eprintln!("[DEBUG-86] hit-test override");
         return nil;
     }
     unsafe { msg_send![super(this, class!(NSView)), hitTest: position] }
