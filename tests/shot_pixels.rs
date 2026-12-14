@@ -9,7 +9,13 @@ impl Render for Scene {
             .size_full()
             .bg(rgb(0x123456));
         #[cfg(target_os = "macos")]
-        let root = root.on_mouse_move(|ev, _, _| {
+        let root = root.on_mouse_down(MouseButton::Left, |ev, _, _| {
+            let sent = gpui_macos::webview::forward_event_for_tab(9010, "down", Some(ev.button), false);
+            eprintln!("[DEBUG-86] sent down={sent}");
+        }).on_mouse_up(MouseButton::Left, |ev, _, _| {
+            let sent = gpui_macos::webview::forward_event_for_tab(9010, "up", Some(ev.button), false);
+            eprintln!("[DEBUG-86] sent up={sent}");
+        }).on_mouse_move(|ev, _, _| {
             eprintln!("[DEBUG-86] GPUI move {:?}", ev.position);
             gpui_macos::webview::forward_event_for_tab(9010, "move", ev.pressed_button, false);
         }).on_hover(|inside, _, _| {
@@ -319,11 +325,12 @@ async fn check_macos_webview_gestures_and_shortcuts(
                 window.__wheel = [];
                 window.__row = 'none';
                 window.__trace = [];
-                for (const type of ['mousemove', 'pointermove', 'mouseover', 'mouseout'])
+                for (const type of ['mousedown','mouseup','click','mousemove', 'pointermove', 'mouseover', 'mouseout', 'gesturestart', 'gesturechange', 'gestureend'])
                     window.addEventListener(type, e => window.__trace.push([type, e.clientX, e.clientY, e.target.tagName]));
                 document.addEventListener('DOMContentLoaded', () => {
                   const menu = document.querySelector('canvas');
                   const ctx = menu.getContext('2d');
+                  menu.onclick = () => { window.__row = 'open' };
                   menu.onpointermove = e => {
                     window.__row = String(Math.floor(e.offsetY / 30));
                     ctx.clearRect(0, 0, 300, 180);
@@ -360,7 +367,11 @@ async fn check_macos_webview_gestures_and_shortcuts(
     }
     assert!(loaded, "gesture test webview HTML should finish loading");
 
+    wv.send_test_mouse("down", 65., 15.);
+    wv.send_test_mouse("up", 65., 15.);
+    let mut failures = vec![];
     for (positions, expected) in [
+        (&[][..], "open"),
         (&[45.][..], "1"),
         (&[75., 105., 135., 105.][..], "3"),
         (&[-10.][..], "outside"),
@@ -376,9 +387,15 @@ async fn check_macos_webview_gestures_and_shortcuts(
             if row == expected { break; }
         }
         eprintln!("[DEBUG-86] {row} expected {expected}, {}", eval_webview_js(&wv, "JSON.stringify([innerWidth, innerHeight, document.visibilityState, window.__trace])").await);
-        assert_eq!(row, expected, "canvas highlight after pointer at {positions:?}");
+        if row != expected { failures.push((row,expected)); }
     }
-    println!("macos webview canvas hover, leave and re-entry passed");
+    if !failures.is_empty() {
+        wv.send_test_mouse("down", 65., 15.);
+        wv.send_test_mouse("drag", 65., 65.);
+        wv.send_test_mouse("up", 65., 65.);
+        cx.background_executor().timer(Duration::from_millis(200)).await;
+        eprintln!("[DEBUG-86] drag trace {}",eval_webview_js(&wv, "JSON.stringify(window.__trace)").await);
+    }
 
     // 1. Trackpad pinch-to-zoom through GPUIView -> GPUI PinchEvent -> KavexWKWebView
     //    on a canvas calling wheel.preventDefault(): must deliver ctrlKey wheel zoom
@@ -387,6 +404,7 @@ async fn check_macos_webview_gestures_and_shortcuts(
     assert!(wv.send_test_magnify(true, -0.2));
     cx.background_executor().timer(Duration::from_millis(250)).await;
     let wheel_json = eval_webview_js(&wv, "JSON.stringify(window.__wheel)").await;
+    eprintln!("[DEBUG-86] pinch trace {} mag={}",eval_webview_js(&wv, "JSON.stringify(window.__trace)").await,wv.magnification());
     let wheels: serde_json::Value = serde_json::from_str(&wheel_json).expect("parse wheel events");
     let arr = wheels.as_array().expect("wheel array");
     assert!(
@@ -478,6 +496,7 @@ async fn check_macos_webview_gestures_and_shortcuts(
     );
 
     drop(wv);
+    assert!(failures.is_empty(), "canvas menu {failures:?}");
     assert!(
         gpui_macos::webview::host_is_first_responder(host),
         "dropping test webview returns focus to GPUIView"

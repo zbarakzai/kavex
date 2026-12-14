@@ -1891,10 +1891,13 @@ impl NativeWebView {
                 "move" => NSEventType::NSMouseMoved,
                 _ => panic!("unknown test mouse event"),
             };
+            let info: id = msg_send![class!(NSProcessInfo), processInfo];
+            let timestamp: f64 = msg_send![info, systemUptime];
+            let click_count = if kind == "move" { 0isize } else { 1isize };
             let event: id = msg_send![class!(NSEvent),
                 mouseEventWithType: ty location: location modifierFlags: 0usize
-                timestamp: 1.0f64 windowNumber: number context: nil
-                eventNumber: 1isize clickCount: 1isize pressure: 0.0f32];
+                timestamp: timestamp windowNumber: number context: nil
+                eventNumber: 1isize clickCount: click_count pressure: 0.0f32];
             assert!(!event.is_null());
             let areas: id = msg_send![self.webview, trackingAreas];
             let count: NSUInteger = msg_send![areas, count];
