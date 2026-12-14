@@ -405,7 +405,10 @@ fn live_browser_canvas_input() {
                 send(cx, motion(305., 25.));
                 send(cx, down(select, 1));
                 send(cx, up(select, 1));
-                menu_pixels(&session, cx, |pixels| pixels != closed).await;
+                // The mouse can stop on Apple before the new popup exists.
+                // The first row should light up even though Orange is selected.
+                send(cx, motion(305., 60.));
+                menu_pixels(&session, cx, |pixels| pixels == opened).await;
                 // A hidden test window need not be active, so GPUI can omit
                 // its blur callback. Exercise the same OSR focus transition.
                 cef_linux::set_focus(&session, false, false);

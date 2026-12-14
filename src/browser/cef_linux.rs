@@ -1185,6 +1185,7 @@ struct OsrSurfaceState {
     geom: Arc<Mutex<(u32, u32, f32)>>,
     shm: Option<ShmMapping>,
     popup: Option<Popup>,
+    pending_hover: Option<CefMouseEvent>,
     wheel_remainder: super::native_common::WheelRemainder,
     next_slot: u8,
     browser: *mut c_void,
@@ -1295,6 +1296,7 @@ impl CefTab {
     // the page wheel event immediately. Popups and DevTools are separate
     // widgets and still need CEF's own routing.
     fn queue_page_wheel(&mut self, params: &Value) -> Option<(i64, *mut c_void, Vec<u8>)> {
+        self.main.pending_hover = None;
         if self.main.popup.is_some() {
             return None;
         }
@@ -1541,6 +1543,9 @@ fn set_popup(tag: &HandlerTag, browser: *mut c_void, popup: Option<Popup>) {
     let repaint = with_host(|host| {
         let Some(tab) = host.tabs.get_mut(&tag.session) else { return false };
         let surf = if tag.dock { &mut tab.dock } else { &mut tab.main };
+        if popup.is_none() {
+            surf.pending_hover = None;
+        }
         std::mem::replace(&mut surf.popup, popup).is_some()
     });
     // Ask CEF to restore the page underneath a closed or repositioned popup.
@@ -1596,6 +1601,7 @@ unsafe extern "C" fn render_on_paint(
         } else {
             &[]
         };
+        let mut pending_move = None;
         with_host(|host| {
             let Some(tab) = host.tabs.get_mut(&tag.session) else {
                 return;
@@ -1603,6 +1609,7 @@ unsafe extern "C" fn render_on_paint(
             let surf = if tag.dock { &mut tab.dock } else { &mut tab.main };
             if element_type == PET_POPUP {
                 let Some(popup) = &mut surf.popup else { return };
+                let hover = surf.pending_hover.take();
                 popup.width = width;
                 popup.height = height;
                 popup.pixels.clear();
@@ -1611,6 +1618,12 @@ unsafe extern "C" fn render_on_paint(
                 let (w, h) = (shm.width, shm.height);
                 let slot = surf.next_slot;
                 if let Some(rect) = popup.blit(shm.slot_mut(slot as usize), w, h, surf.scale) {
+                    pending_move = hover.filter(|ev| {
+                        let x = (ev.x as f32 * surf.scale).floor() as i32;
+                        let y = (ev.y as f32 * surf.scale).floor() as i32;
+                        (rect.x..rect.x + rect.width).contains(&x)
+                            && (rect.y..rect.y + rect.height).contains(&y)
+                    });
                     surf.next_slot = 1 - slot;
                     host.writer.send_frame_notify(surf.surface_id, w, h, slot, &[rect]);
                 }
@@ -1673,6 +1686,17 @@ unsafe extern "C" fn render_on_paint(
             }
             host.writer.send_frame_notify(surf.surface_id, w, h, slot, dirty);
         });
+        // A quick move can reach the page before Chromium creates the menu.
+        // Give the new popup that hover once, outside the host state borrow.
+        if let Some(ev) = pending_move {
+            unsafe {
+                let host = browser_get_host(browser);
+                if !host.is_null() {
+                    host_send_mouse_move_event(host, &ev, false);
+                    cef_release(host);
+                }
+            }
+        }
     }
     unsafe { cef_release(browser) };
 }
@@ -1884,6 +1908,7 @@ unsafe extern "C" fn load_on_load_start(
                 tab.inspector.reset();
                 tab.annotations.clear();
                 tab.main.popup = None;
+                tab.main.pending_hover = None;
                 tab.region_evidence.clear();
                 tab.loading = true;
                 tab.error = None;
@@ -2403,6 +2428,7 @@ fn ensure_tab_entry(
                 geom: main_geom.clone(),
                 shm: None,
                 popup: None,
+                pending_hover: None,
                 wheel_remainder: Default::default(),
                 next_slot: 0,
                 browser: ptr::null_mut(),
@@ -2415,6 +2441,7 @@ fn ensure_tab_entry(
                 geom: dock_geom,
                 shm: None,
                 popup: None,
+                pending_hover: None,
                 wheel_remainder: Default::default(),
                 next_slot: 0,
                 browser: ptr::null_mut(),
@@ -2529,6 +2556,12 @@ fn dispatch_pointer_to_browser(session: &str, dock: bool, browser: *mut c_void, 
         modifiers: mods,
     };
     let count = params["count"].as_i64().unwrap_or(1).max(1) as c_int;
+    with_host(|state| {
+        let Some(tab) = state.tabs.get_mut(session) else { return };
+        let surf = if dock { &mut tab.dock } else { &mut tab.main };
+        surf.pending_hover = (kind == "move" && pressed == 0
+            && surf.popup.as_ref().is_none_or(|p| p.pixels.is_empty())).then_some(ev);
+    });
     unsafe {
         match kind {
             "move" => host_send_mouse_move_event(host, &ev, false),
@@ -2875,7 +2908,13 @@ fn handle_host_fire(session: &str, method: &str, params: Value) {
         "focus" => {
             // OSR has no native child window to notify Chromium of a blur.
             let dock = params["dock"] == true;
-            let browser = with_host(|host| take_browser_ref(host, session, dock)).unwrap_or(ptr::null_mut());
+            let browser = with_host(|host| {
+                if params["focused"] != true && let Some(tab) = host.tabs.get_mut(session) {
+                    let surf = if dock { &mut tab.dock } else { &mut tab.main };
+                    surf.pending_hover = None;
+                }
+                take_browser_ref(host, session, dock)
+            }).unwrap_or(ptr::null_mut());
             if !browser.is_null() {
                 unsafe {
                     let host = browser_get_host(browser);
@@ -2901,6 +2940,7 @@ fn handle_host_fire(session: &str, method: &str, params: Value) {
                 if !tab.inspecting || tab.passing || kind == "wheel" {
                     return Some(take_browser_ref(host, session, false));
                 }
+                tab.main.pending_hover = None;
                 let input = &mut tab.inspector;
                 if matches!(kind, "leave" | "clear") {
                     input.leave();
@@ -2946,6 +2986,7 @@ fn handle_host_fire(session: &str, method: &str, params: Value) {
             // In Design mode "space" is the app's pass-through signal (held Ctrl), not a key.
             let inspecting = with_host(|host| {
                 let tab = host.tabs.get_mut(session)?;
+                tab.main.pending_hover = None;
                 if !tab.inspecting { return None }
                 // The page saw these modifiers go down before Design mode
                 // took the keyboard. Let PageModifiers finish the chord.
@@ -2973,7 +3014,12 @@ fn handle_host_fire(session: &str, method: &str, params: Value) {
             }
         }
         "devtoolsKey" => {
-            let b = with_host(|host| take_browser_ref(host, session, true)).unwrap_or(ptr::null_mut());
+            let b = with_host(|host| {
+                if let Some(tab) = host.tabs.get_mut(session) {
+                    tab.dock.pending_hover = None;
+                }
+                take_browser_ref(host, session, true)
+            }).unwrap_or(ptr::null_mut());
             if !b.is_null() {
                 dispatch_key_to_browser(b, &params);
                 unsafe { cef_release(b) };
