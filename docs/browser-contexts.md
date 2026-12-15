@@ -55,6 +55,13 @@ originating owner. The Tabs mod remembers Browser visibility per owner while
 Files and Changes continue to follow the space. Focused-agent layouts use the
 visible agent block; hidden/inactive blocks do not affect ownership.
 
+The CLI passes the calling terminal's `HC_TERMINAL_ID` to the window for
+`browser.open` and `kavex browser` operations. The window resolves the owner
+before queuing an open for the Browser mod. A background request loads the
+owner's selected page and records its panel preference without changing the
+visible layout. A missing terminal fails the request. A shell outside Kavex
+keeps the previous visible-only behavior.
+
 Existing `browserActivate` and surface visibility handling hide inactive pages.
 The helper cancels preview capture and streaming when hidden while preserving
 the DOM. Returning to a live owner requires no navigation or page-state query.

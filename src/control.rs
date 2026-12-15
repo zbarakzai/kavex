@@ -76,7 +76,7 @@ pub fn client(args: &[String]) -> i32 {
         println!("{}", serde_json::to_string_pretty(&crate::commands::listing()).unwrap());
         return 0;
     }
-    let cmd = match args {
+    let mut cmd = match args {
         [verb, rest @ ..] if verb == "shot" && rest.len() <= 1 => {
             let path = PathBuf::from(rest.first().map(String::as_str).unwrap_or("kavex-shot.png"));
             let path = match std::path::absolute(path) {
@@ -100,6 +100,13 @@ pub fn client(args: &[String]) -> i32 {
         },
         _ => return fail("usage: kavex ls | kavex commands | kavex status | kavex shot [file.png] | kavex do <command> [--arg value ... | json] | kavex browser <step> [json]"),
     };
+    // The window's focus is unrelated to the shell issuing the command.
+    // Keep the caller outside the public command arguments, including shorthand.
+    if cmd.get("browser").is_some() || cmd["do"].as_str().is_some_and(|s| s.split(':').next() == Some("browser.open")) {
+        if let Ok(terminal) = std::env::var("HC_TERMINAL_ID") && !terminal.is_empty() {
+            cmd["terminal"] = json!(terminal);
+        }
+    }
     let mut stream = match UnixStream::connect(socket()) {
         Ok(s) => s,
         Err(e) => return fail(&format!("no Kavex window at {}: {e}", socket().display())),

@@ -278,7 +278,7 @@ pub(crate) const SELECT_ALL_JS: &str = r#"(() => {
 pub(crate) const MAX_RECORDS: usize = 150;
 pub(crate) const MAX_ANNOTATIONS: usize = 64;
 pub(crate) const LOCAL_ERROR: &str =
-    "Browser agent actions are limited to visible loopback pages (localhost, 127.0.0.1 or [::1]).";
+    "Browser agent actions are limited to visible loopback pages and localhost previews opened by this terminal.";
 
 pub(crate) const STYLE_FIELDS: &[&str] = &[
     "display",
