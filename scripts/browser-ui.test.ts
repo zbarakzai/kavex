@@ -84,7 +84,7 @@ function element(initialId?: string) {
       if (key === "on_action") return (action: string, handler: ClickHandler) => { actionHandlers.set(action, handler); return node; };
       if (key === "key_context") return (context: string) => { noteKeyContext = context; return node; };
       if (key === "child") return (value: unknown) => { if (typeof value === "string") renderedText.add(value); return node; };
-      if (typeof key === "string" && ["absolute", "bg", "border_1", "w", "h", "max_w", "max_h", "size_full", "flex_none", "tab_index", "text_color", "overflow_y_scrollbar"].includes(key)) {
+      if (typeof key === "string" && ["absolute", "bg", "border_1", "w", "h", "top", "bottom", "max_w", "max_h", "size_full", "flex_none", "tab_index", "text_color", "overflow_y_scrollbar"].includes(key)) {
         return (value: unknown = true) => {
           if (id) renderedSizing.set(id, { ...renderedSizing.get(id), [key]: value });
           return node;
@@ -110,6 +110,8 @@ class Field {
 type Token = { id: string; text: string; label: string };
 type Span = { range: { start: number; end: number }; token: Token };
 class InlineField extends Field {
+  autoGrow?: [number, number];
+  set_auto_grow(min: number, max: number) { this.autoGrow = [min, max]; }
   focused = false;
   spans: Span[] = [];
   selection = { start: 0, end: 0 };
@@ -153,8 +155,9 @@ const colors: Record<string, string> = { background: kavex.background, foregroun
 mock.module("gpui-kit", () => ({ View: class {}, div: element, image: element, svg: (path: string) => { renderedSvg.add(path); return element(); } }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: Field, TextareaState: InlineField,
   Input: { new: () => element("web-address-field") }, Textarea: { new: element } }));
-let mockPlatform = "windows";
+let mockPlatform = "windows", appZoom = 1;
 mock.module("herdr", () => ({
+  settings: () => ({ zoom: appZoom }),
   theme: () => colors, BrowserSurface: { new: (id: string) => { surfaceIds.push(id); return element(id); } },
   browserActivate: (id: string) => `1-${id}`, browserRelease: () => {},
   browserFocus: (id: string) => { focusCount++; browserFocusIds.push(id); },
@@ -323,6 +326,7 @@ function pick(view: any) {
   queueDraft(view);
 }
 beforeEach(() => {
+  appZoom = 1;
   calls = []; commands = []; sends = []; tasks = []; bridgeError = null; sendCode = 0; stopped = false;
   submitted = [];
   groupRequests = [];
@@ -1072,7 +1076,7 @@ test("design mode replaces browsing chrome with a compact one-line editor", () =
   expect(clickHandlers.has("browser-note-cancel")).toBe(true);
   expect(renderedIds.has("browser-note-copy")).toBe(false);
   expect(renderedIds.has("browser-anchored-editor")).toBe(true);
-  expect(parseFloat(String(renderedSizing.get("browser-anchored-editor")?.h)) / 100 * 400).toBeLessThan(54);
+  expect(renderedIds.has("browser-note-compact")).toBe(true);
 });
 
 test("page picks keep the same editor, replace an empty draft, and distinguish Shift and Alt", async () => {
@@ -1620,7 +1624,7 @@ test("the editor beside an element keeps the recipient and direct send together"
   render(view);
   expect(renderedLabels.get("browser-send-note")).toBe("Send note to t2");
   expect(renderedIds.has("browser-anchored-editor")).toBe(true);
-  expect(parseFloat(String(renderedSizing.get("browser-anchored-editor")?.h)) / 100 * view.previewSize.height).toBeLessThan(78);
+  expect(renderedSizing.get("browser-anchored-editor")?.h).toBeUndefined();
   expect(renderedIds.has("browser-recipient")).toBe(false);
   expect(renderedIds.has("browser-note-add")).toBe(false);
   expect(sends).toEqual([]);
@@ -2122,20 +2126,18 @@ test("an empty comment shows one placeholder: the field's own, or the label afte
   expect(render(view).has("Describe the change")).toBe(false);
 });
 
-test("a one-line comment sits on the buttons' center line and each wrapped line adds a whole line", () => {
+test("the native textarea grows up to six rows and adjusts its limit to short previews", () => {
   const view = open();
   view.previewSize = { width: 600, height: 400 };
   view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
   draftNote(view, "");
-  const layout = () => view.composeLayout(view.draft, view.noteContext());
-  // The buttons are 28px and bottom-aligned with the field; a line is 20px.
-  const one = layout();
-  const row = Math.max(28, one.field);
-  expect(row - one.field + 20 / 2).toBe(row - 28 / 2);
-  view.noteInput.writeText("A comment long enough to wrap onto a second line of the comment field for sure.");
-  const grown = layout().field - one.field;
-  expect(grown).toBeGreaterThan(0);
-  expect(grown % 20).toBe(0);
+  expect(view.noteInput.autoGrow).toEqual([1, 6]);
+  render(view);
+  const resize = sizeHandlers.get("browser-page-frame")!;
+  resize({ width: 600, height: 160 }, cx);
+  expect(view.noteInput.autoGrow).toEqual([1, 3]);
+  resize({ width: 600, height: 400 }, cx);
+  expect(view.noteInput.autoGrow).toEqual([1, 6]);
 });
 
 test("a tab's notes show only in that tab; a closed or restarted tab's notes move to the one that takes its place", async () => {
@@ -2383,9 +2385,8 @@ test("annotation composer starts compact and immediately expands with organized 
   expect(renderedIds.has("browser-note-compact")).toBe(true);
   expect(renderedIds.has("browser-note-expanded")).toBe(false);
   const compactWidth = parseFloat(String(renderedSizing.get("browser-anchored-editor")?.w)) / 100 * view.previewSize.width;
-  const compactHeight = parseFloat(String(renderedSizing.get("browser-anchored-editor")?.h)) / 100 * view.previewSize.height;
   expect(compactWidth).toBeCloseTo(380, 0);
-  expect(compactHeight).toBeLessThan(54);
+  expect(renderedSizing.get("browser-anchored-editor")?.h).toBeUndefined();
 
   // As soon as the message grows, the composer immediately widens and moves controls to the bottom footer.
   view.noteInput.writeText("Design a beautiful logo for this app matching the guideline and design system of this app");
@@ -2395,15 +2396,61 @@ test("annotation composer starts compact and immediately expands with organized 
   expect(renderedIds.has("browser-batch-edits")).toBe(true);
   expect(renderedIds.has("browser-send-note")).toBe(true);
   const expandedWidth = parseFloat(String(renderedSizing.get("browser-anchored-editor")?.w)) / 100 * view.previewSize.width;
-  const expandedHeight = parseFloat(String(renderedSizing.get("browser-anchored-editor")?.h)) / 100 * view.previewSize.height;
   expect(expandedWidth).toBeCloseTo(420, 0);
-  expect(expandedHeight).toBeGreaterThan(compactHeight + 35);
+  expect(renderedSizing.get("browser-anchored-editor")?.h).toBeUndefined();
 
-  // Adding more lines grows the composer height smoothly so text stays visible.
-  view.noteInput.writeText("Line one\nLine two\nLine three\nLine four");
+  view.noteInput.writeText("Short again");
   render(view);
-  const tallHeight = parseFloat(String(renderedSizing.get("browser-anchored-editor")?.h)) / 100 * view.previewSize.height;
-  expect(tallHeight).toBeGreaterThan(expandedHeight);
+  expect(renderedIds.has("browser-note-compact")).toBe(true);
+});
+
+test("zoomed annotations move above the selection as native text wraps and back below after deletion", () => {
+  appZoom = 1.25;
+  const view = open();
+  view.page.inspecting = true;
+  view.previewSize = { width: 760, height: 520 };
+  view.receive({ event: "selection", data: { kind: "pick", viewport: view.previewSize,
+    element: { selector: "textarea", tag: "textarea", rect: { x: 40, y: 300, width: 160, height: 42 } },
+  } }, cx);
+  view.noteInput.writeText("W".repeat(29));
+  const editor = "browser-anchored-editor";
+  render(view);
+  const measured = (height: number) => {
+    sizeHandlers.get(editor)!({ width: 525, height }, cx);
+    render(view);
+    return renderedSizing.get(editor)!;
+  };
+  const short = measured(106);
+  expect(parseFloat(String(short.w)) / 100 * view.previewSize.width).toBeCloseTo(525);
+  expect(short.top).toBeDefined();
+  view.noteInput.writeText("W".repeat(95));
+  expect(measured(181).bottom).toBeDefined();
+  view.noteInput.writeText("W".repeat(29));
+  expect(measured(106).top).toBe(short.top);
+});
+
+test("a narrow device keeps the same wrapping width when a growing note has to dock", () => {
+  const view = open();
+  view.page.inspecting = true;
+  view.previewSize = { width: 760, height: 520 };
+  const viewport = { width: 240, height: 160 };
+  view.tab.device = { ...view.tab.device, ...viewport, scale: 1 };
+  view.tab.devicePreview = true;
+  view.receive({ event: "selection", data: { kind: "pick", viewport,
+    element: { selector: "textarea", tag: "textarea", rect: { x: 20, y: 30, width: 120, height: 28 } },
+  } }, cx);
+  render(view);
+  const editor = "browser-anchored-editor";
+  sizeHandlers.get(editor)!({ width: 226, height: 44 }, cx);
+  render(view);
+  expect(renderedIds.has("browser-note-footer")).toBe(true);
+  const width = renderedSizing.get(editor)!.w;
+  sizeHandlers.get(editor)!({ width: 226, height: 165 }, cx);
+  render(view);
+  expect(renderedSizing.get("browser-note-dock")!.w).toBe(width);
+  sizeHandlers.get("browser-note-dock")!({ width: 226, height: 85 }, cx);
+  render(view);
+  expect(renderedSizing.get(editor)!.w).toBe(width);
 });
 
 test("queue menu grows to keep multi-line send error messages readable without clipping", async () => {
@@ -2424,18 +2471,19 @@ test("queue menu grows to keep multi-line send error messages readable without c
   expect(after - before).toBeGreaterThanOrEqual(60);
 });
 
-test("inline note composer grows to fit wrapped multi-line send error messages", () => {
+test("a wrapped send error leaves the docked note free to grow with its contents", () => {
   const view = open();
   view.previewSize = { width: 700, height: 500 };
   draftNote(view, "Short note");
-  const withoutError = view.composeLayout(view.draft, view.noteContext());
+  expect(view.composeLayout(view.draft, view.noteContext()).expanded).toBe(false);
   view.noteContext().feedback = {
     error: true,
     text: "Couldn't send to Claude Code. The bound agent changed or no longer has a verified local prompt. Open that agent or copy the draft.",
   };
-  const withError = view.composeLayout(view.draft, view.noteContext());
-  expect(withError.expanded).toBe(true);
-  expect(withError.height).toBeGreaterThan(withoutError.height + 50);
+  expect(render(view).has(view.noteContext().feedback.text)).toBe(true);
+  expect(renderedIds.has("browser-note-expanded")).toBe(true);
+  expect(renderedIds.has("browser-note-dock")).toBe(true);
+  expect(renderedSizing.get("browser-note-dock")?.h).toBeUndefined();
 });
 
 test("sent notes and copied drafts include the active tab's Kavex Browser session ID", async () => {
