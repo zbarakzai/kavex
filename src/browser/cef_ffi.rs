@@ -35,6 +35,7 @@ pub const EVENTFLAG_LEFT_MOUSE_BUTTON: u32 = 1 << 4;
 pub const EVENTFLAG_MIDDLE_MOUSE_BUTTON: u32 = 1 << 5;
 pub const EVENTFLAG_RIGHT_MOUSE_BUTTON: u32 = 1 << 6;
 pub const EVENTFLAG_COMMAND_DOWN: u32 = 1 << 7;
+pub const EVENTFLAG_IS_REPEAT: u32 = 1 << 13;
 
 // POSIX / Linux FFI (declared directly so Cargo.toml / Cargo.lock stay unchanged).
 pub const RTLD_NOW: c_int = 0x0002;
@@ -403,6 +404,8 @@ pub const OFF_CLIENT_GET_REQUEST: usize = 176;
 pub const SIZE_RENDER_HANDLER: usize = 176;
 pub const OFF_RENDER_GET_VIEW_RECT: usize = 56;
 pub const OFF_RENDER_GET_SCREEN_INFO: usize = 72;
+pub const OFF_RENDER_ON_POPUP_SHOW: usize = 80;
+pub const OFF_RENDER_ON_POPUP_SIZE: usize = 88;
 pub const OFF_RENDER_ON_PAINT: usize = 96;
 
 pub const SIZE_LIFE_SPAN_HANDLER: usize = 88;

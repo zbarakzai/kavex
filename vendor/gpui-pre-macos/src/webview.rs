@@ -59,6 +59,7 @@ thread_local! {
     static HOST_MOUSE_DOWN_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static WEBVIEW_CLAIMED_MOUSE_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static CURRENT_HOST_EVENT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static HOVER_HOST: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 pub(crate) fn set_current_host_event(event: id) -> usize {
@@ -72,11 +73,9 @@ pub(crate) fn restore_current_host_event(prev: usize) {
 unsafe fn current_forward_event(kind: &str) -> id {
     use cocoa::appkit::NSEventType;
     unsafe {
-        let mut event = CURRENT_HOST_EVENT.with(|slot| slot.get() as id);
-        if event.is_null() {
-            let app = NSApplication::sharedApplication(nil);
-            event = msg_send![app, currentEvent];
-        }
+        // GPUI can replay a drag on a timer. NSApp.currentEvent may then be
+        // an unrelated click or a stale drag from another window.
+        let event = CURRENT_HOST_EVENT.with(|slot| slot.get() as id);
         if event.is_null() {
             return nil;
         }
@@ -90,15 +89,10 @@ unsafe fn current_forward_event(kind: &str) -> id {
             "swipe" => matches!(ty, NSEventType::NSEventTypeSwipe),
             "begin_gesture" => matches!(ty, NSEventType::NSEventTypeBeginGesture),
             "end_gesture" => matches!(ty, NSEventType::NSEventTypeEndGesture),
-            "down" | "up" | "move" => matches!(
-                ty,
-                NSEventType::NSLeftMouseDown
-                    | NSEventType::NSLeftMouseUp
-                    | NSEventType::NSRightMouseDown
-                    | NSEventType::NSRightMouseUp
-                    | NSEventType::NSOtherMouseDown
-                    | NSEventType::NSOtherMouseUp
-                    | NSEventType::NSMouseMoved
+            "down" => matches!(ty, NSEventType::NSLeftMouseDown | NSEventType::NSRightMouseDown | NSEventType::NSOtherMouseDown),
+            "up" => matches!(ty, NSEventType::NSLeftMouseUp | NSEventType::NSRightMouseUp | NSEventType::NSOtherMouseUp),
+            "move" => matches!(
+                ty, NSEventType::NSMouseMoved
                     | NSEventType::NSLeftMouseDragged
                     | NSEventType::NSRightMouseDragged
                     | NSEventType::NSOtherMouseDragged
@@ -1879,6 +1873,71 @@ impl NativeWebView {
         }
     }
 
+    /// Exercise the host's event callbacks in the hidden integration-test window.
+    /// Does not post events to the system or move the user's cursor.
+    #[doc(hidden)]
+    pub fn send_test_mouse(&self, kind: &str, x: f64, y: f64) {
+        use cocoa::appkit::NSEventType;
+        unsafe {
+            let win: id = msg_send![self.webview, window];
+            let number: NSInteger = msg_send![win, windowNumber];
+            let frame = NSView::frame(self.clip_view);
+            let location = NSPoint::new(x, frame.size.height - y);
+            let location: NSPoint = msg_send![self.clip_view, convertPoint: location toView: nil];
+            let ty = match kind {
+                "down" => NSEventType::NSLeftMouseDown,
+                "up" => NSEventType::NSLeftMouseUp,
+                "drag" => NSEventType::NSLeftMouseDragged,
+                "move" | "cmd-move" => NSEventType::NSMouseMoved,
+                _ => panic!("unknown test mouse event"),
+            };
+            let info: id = msg_send![class!(NSProcessInfo), processInfo];
+            let timestamp: f64 = msg_send![info, systemUptime];
+            let click_count = if matches!(ty, NSEventType::NSMouseMoved) { 0isize } else { 1isize };
+            let flags = if kind == "cmd-move" {
+                NSEventModifierFlags::NSCommandKeyMask
+            } else {
+                NSEventModifierFlags::empty()
+            };
+            let event: id = msg_send![class!(NSEvent),
+                mouseEventWithType: ty location: location modifierFlags: flags
+                timestamp: timestamp windowNumber: number context: nil
+                eventNumber: 1isize clickCount: click_count pressure: 0.0f32];
+            assert!(!event.is_null());
+            match kind {
+                "down" => { let _: () = msg_send![self.host_view, mouseDown: event]; }
+                "up" => { let _: () = msg_send![self.host_view, mouseUp: event]; }
+                "drag" => { let _: () = msg_send![self.host_view, mouseDragged: event]; }
+                _ => { let _: () = msg_send![self.host_view, mouseMoved: event]; }
+            }
+        }
+    }
+
+    /// Deliver a precise two-axis scroll directly to this view without posting
+    /// any input to the window server.
+    #[doc(hidden)]
+    pub fn send_test_scroll(&self, dx: i32, dy: i32) {
+        use objc2_core_graphics::{CGEvent, CGScrollEventUnit};
+        let cg = CGEvent::new_scroll_wheel_event2(None, CGScrollEventUnit::Pixel, 2, dy, dx, 0)
+            .expect("create test scroll event");
+        unsafe {
+            let event = || -> id {
+                let raw = (&*cg as *const CGEvent).cast::<c_void>();
+                msg_send![class!(NSEvent), eventWithCGEvent: raw]
+            };
+            // Quartz and AppKit measure Y from opposite edges.
+            let origin: NSPoint = msg_send![event(), locationInWindow];
+            let frame = NSView::frame(self.clip_view);
+            let inside = NSPoint::new(65., frame.size.height - 65.);
+            let target: NSPoint = msg_send![self.clip_view, convertPoint: inside toView: nil];
+            let mut location = CGEvent::location(Some(&cg));
+            location.x += target.x - origin.x;
+            location.y -= target.y - origin.y;
+            CGEvent::set_location(Some(&cg), location);
+            let _: () = msg_send![self.host_view, scrollWheel: event()];
+        }
+    }
+
     /// Dispatches a synthetic macOS key event through `performKeyEquivalent:`
     /// (for native integration tests).
     pub fn send_test_key_equivalent(&self, key: &str, cmd: bool, shift: bool, alt: bool, ctrl: bool) -> bool {
@@ -2133,90 +2192,7 @@ impl NativeWebView {
     }
 
     pub fn forward_current_mouse_or_scroll(&self, kind: &str, button: Option<gpui::MouseButton>) -> bool {
-        unsafe {
-            let event = current_forward_event(kind);
-            if event.is_null() {
-                return false;
-            }
-            let pt_in_win: NSPoint = msg_send![event, locationInWindow];
-            let content_view: id = msg_send![self.host_view, superview];
-            if content_view.is_null() {
-                return false;
-            }
-            let pt_in_content: NSPoint =
-                msg_send![content_view, convertPoint: pt_in_win fromView: nil];
-            let pt_in_clip: NSPoint =
-                msg_send![self.clip_view, convertPoint: pt_in_content fromView: content_view];
-            let hit: id = msg_send![self.webview, hitTest: pt_in_clip];
-            let target = if hit.is_null() { self.webview } else { hit };
-            match (kind, button) {
-                ("wheel", _) => {
-                    let _: () = msg_send![target, scrollWheel: event];
-                    true
-                }
-                ("magnify", _) => {
-                    let _: () = msg_send![self.webview, magnifyWithEvent: event];
-                    true
-                }
-                ("smart_magnify", _) => {
-                    let _: () = msg_send![self.webview, smartMagnifyWithEvent: event];
-                    true
-                }
-                ("rotate", _) => {
-                    let _: () = msg_send![self.webview, rotateWithEvent: event];
-                    true
-                }
-                ("swipe", _) => {
-                    let _: () = msg_send![self.webview, swipeWithEvent: event];
-                    true
-                }
-                ("begin_gesture", _) => {
-                    let _: () = msg_send![self.webview, beginGestureWithEvent: event];
-                    true
-                }
-                ("end_gesture", _) => {
-                    let _: () = msg_send![self.webview, endGestureWithEvent: event];
-                    true
-                }
-                ("move", Some(gpui::MouseButton::Left)) => {
-                    let _: () = msg_send![target, mouseDragged: event];
-                    true
-                }
-                ("move", Some(gpui::MouseButton::Right)) => {
-                    let _: () = msg_send![target, rightMouseDragged: event];
-                    true
-                }
-                ("move", _) => {
-                    let _: () = msg_send![target, mouseMoved: event];
-                    true
-                }
-                ("down", Some(gpui::MouseButton::Left)) => {
-                    let _: () = msg_send![target, mouseDown: event];
-                    true
-                }
-                ("up", Some(gpui::MouseButton::Left)) => {
-                    let _: () = msg_send![target, mouseUp: event];
-                    true
-                }
-                ("down", Some(gpui::MouseButton::Right)) => {
-                    let _: () = msg_send![target, rightMouseDown: event];
-                    true
-                }
-                ("up", Some(gpui::MouseButton::Right)) => {
-                    let _: () = msg_send![target, rightMouseUp: event];
-                    true
-                }
-                ("down", Some(gpui::MouseButton::Middle)) => {
-                    let _: () = msg_send![target, otherMouseDown: event];
-                    true
-                }
-                ("up", Some(gpui::MouseButton::Middle)) => {
-                    let _: () = msg_send![target, otherMouseUp: event];
-                    true
-                }
-                _ => false,
-            }
-        }
+        forward_event_for_tab(self.tab_id, kind, button, false)
     }
 
     pub fn eval_js_string(&self, script: &str, done: impl FnOnce(Result<String, String>) + 'static) {
@@ -2510,12 +2486,16 @@ unsafe fn without_command(event: id) -> id {
         let ty: NSEventType = msg_send![event, type];
         if !matches!(
             ty,
-            NSEventType::NSLeftMouseDown
+            NSEventType::NSMouseMoved
+                | NSEventType::NSLeftMouseDown
                 | NSEventType::NSLeftMouseUp
                 | NSEventType::NSLeftMouseDragged
                 | NSEventType::NSRightMouseDown
                 | NSEventType::NSRightMouseUp
                 | NSEventType::NSRightMouseDragged
+                | NSEventType::NSOtherMouseDown
+                | NSEventType::NSOtherMouseUp
+                | NSEventType::NSOtherMouseDragged
         ) {
             return event;
         }
@@ -2523,7 +2503,11 @@ unsafe fn without_command(event: id) -> id {
         let timestamp: f64 = msg_send![event, timestamp];
         let window_number: NSInteger = msg_send![event, windowNumber];
         let number: NSInteger = msg_send![event, eventNumber];
-        let clicks: NSInteger = msg_send![event, clickCount];
+        let clicks: NSInteger = if matches!(ty, NSEventType::NSMouseMoved) {
+            0
+        } else {
+            msg_send![event, clickCount]
+        };
         let pressure: f32 = msg_send![event, pressure];
         let copy: id = msg_send![class!(NSEvent),
             mouseEventWithType: ty
@@ -2539,6 +2523,47 @@ unsafe fn without_command(event: id) -> id {
     }
 }
 
+pub(crate) fn routing_hover_through(host: &Object) -> bool {
+    HOVER_HOST.with(|slot| slot.get() == host as *const Object as usize)
+}
+
+// Recent WebKit installs a separate NSTrackingArea owner for mouse movement.
+// Sending mouseMoved: to WKWebView itself misses it. The owner also checks that
+// the web view is topmost. Let that synchronous check see through GPUIView only
+// after GPUI has hit-tested the page (including popups, pins and Design mode).
+unsafe fn forward_tracking_event(wv: id, event: id, leaving: bool) -> bool {
+    use objc2_app_kit::NSTrackingAreaOptions;
+    unsafe {
+        let areas: id = msg_send![wv, trackingAreas];
+        let count: NSUInteger = msg_send![areas, count];
+        for i in 0..count {
+            let area: id = msg_send![areas, objectAtIndex: i];
+            let options: NSUInteger = msg_send![area, options];
+            if options & NSTrackingAreaOptions::MouseMoved.0 as NSUInteger == 0 {
+                continue;
+            }
+            let owner: id = msg_send![area, owner];
+            let action = if leaving { sel!(mouseExited:) } else { sel!(mouseMoved:) };
+            let responds: BOOL = msg_send![owner, respondsToSelector: action];
+            if responds != YES {
+                continue;
+            }
+            let host = *(*wv).get_ivar::<usize>(HOST_VIEW_IVAR);
+            HOVER_HOST.with(|slot| {
+                let previous = slot.replace(host);
+                if leaving {
+                    let _: () = msg_send![owner, mouseExited: event];
+                } else {
+                    let _: () = msg_send![owner, mouseMoved: event];
+                }
+                slot.set(previous);
+            });
+            return true;
+        }
+        false
+    }
+}
+
 pub fn forward_event_for_tab(
     tab_id: u64,
     kind: &str,
@@ -2550,6 +2575,24 @@ pub fn forward_event_for_tab(
     };
     unsafe {
         let wv = wv_ptr as id;
+        let hidden: BOOL = msg_send![wv, isHiddenOrHasHiddenAncestor];
+        if hidden == YES {
+            return false;
+        }
+        if kind == "leave" {
+            // Crossing into GPUI chrome or a popup need not leave the NSWindow.
+            let win: id = msg_send![wv, window];
+            if win.is_null() {
+                return false;
+            }
+            let number: NSInteger = msg_send![win, windowNumber];
+            let event: id = msg_send![class!(NSEvent),
+                enterExitEventWithType: cocoa::appkit::NSEventType::NSMouseExited
+                location: NSPoint::new(-1., -1.) modifierFlags: 0usize
+                timestamp: 0.0f64 windowNumber: number context: nil eventNumber: 0isize
+                trackingNumber: 0isize userData: ptr::null_mut::<c_void>()];
+            return !event.is_null() && forward_tracking_event(wv, event, true);
+        }
         let clip_view: id = msg_send![wv, superview];
         if clip_view.is_null() {
             return false;
@@ -2563,6 +2606,9 @@ pub fn forward_event_for_tab(
             return false;
         }
         let event = if strip_command { without_command(event) } else { event };
+        if kind == "move" && button.is_none() && forward_tracking_event(wv, event, false) {
+            return true;
+        }
         let pt_in_win: NSPoint = msg_send![event, locationInWindow];
         let pt_in_content: NSPoint =
             msg_send![content_view, convertPoint: pt_in_win fromView: nil];
@@ -2605,6 +2651,10 @@ pub fn forward_event_for_tab(
             }
             ("move", Some(gpui::MouseButton::Right)) => {
                 let _: () = msg_send![target, rightMouseDragged: event];
+                true
+            }
+            ("move", Some(gpui::MouseButton::Middle)) => {
+                let _: () = msg_send![target, otherMouseDragged: event];
                 true
             }
             ("move", _) => {

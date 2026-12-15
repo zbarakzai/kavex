@@ -405,7 +405,8 @@ impl Interactivity {
     pub fn on_pinch(&mut self, listener: impl Fn(&PinchEvent, &mut Window, &mut App) + 'static) {
         self.pinch_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
-                if phase == DispatchPhase::Bubble && hitbox.is_hovered(window) {
+                // A trackpad pinch may follow a keystroke without moving the pointer.
+                if phase == DispatchPhase::Bubble && hitbox.id.is_hovered_ignoring_last_input(window) {
                     (listener)(event, window, cx);
                 }
             }));

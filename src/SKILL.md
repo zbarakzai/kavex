@@ -192,15 +192,21 @@ inspector. On Windows, use F12 or Ctrl+Shift+I to toggle it. DevTools is a manua
 Browser control and does not extend the loopback-only agent commands.
 In narrow panels, Device preview and DevTools move into Browser options.
 
-The **Design** button at the end of the address row turns on **Design mode**:
-an accent frame round the page and a design bar. Click an element to write a comment
+With the page focused, Cmd/Ctrl+L selects the address, Cmd/Ctrl+R reloads,
+Cmd/Ctrl+T opens a tab and Cmd/Ctrl+W closes it. Cmd/Ctrl+[ and Cmd/Ctrl+]
+go back and forward. Cmd/Ctrl+Shift+D enters Design mode.
+
+The **Design** button at the end of the address row turns on **Design mode**
+with an accent frame and a design bar. Click an element to write a comment
 beside it, or drag to capture a region. Plain click replaces an empty pick; in a
 typed comment it saves the comment as a numbered pin and starts a new one on the
 clicked element. Shift-click toggles an element in the open comment and Alt/Option
 adds without removing. The chip goes at the caret. Click a
 chip and press Backspace or Delete to remove it. Hold Cmd (Ctrl on Windows and
-Linux) and click to use the page, such as opening a menu; let go to annotate
-inside it.
+Linux) to open a menu and hover a row. Release the key to annotate it.
+If the menu is drawn on a single canvas, drag around the row to capture it.
+With the page focused, Up moves to the parent, Down returns to the child
+and Enter picks the highlighted element.
 Escape closes the active menu or draft before leaving Design Mode.
 
 Enter or the send arrow sends the comment to the named local agent.

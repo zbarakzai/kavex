@@ -233,7 +233,11 @@ function readPage({ point, action, direction, entries, styleFields, documentEpoc
         if (parent(child) === el) el = child
       }
     } else if (action === 'current' || action === 'pick-current') el = live(picker.hovered) ?? hit()
-    else { el = hit(); picker.children = [] }
+    else {
+      el = hit()
+      picker.children = []
+      if (action === 'hover') picker.hovered = undefined
+    }
     if (!el || action !== 'evidence' && (el === document.body || el === document.documentElement)) return null
     const rect = paintable(el)
     if (!rect) return null
@@ -416,6 +420,7 @@ export class PageContext {
   #frameEpoch = 0
   #displayScale = 1
   #launchScale = 1
+  #viewportDpr = 1
   #desktopViewport
   #emulation = { enabled: false }
   #displayMetrics
@@ -667,7 +672,10 @@ export class PageContext {
       this.#uaProfile = uaProfile
     }
     if (!enabled && this.#displayScale === 1) {
-      if (this.#displayMetrics !== undefined) await this.#cdp.send('Emulation.clearDeviceMetricsOverride')
+      if (this.#displayMetrics !== undefined) {
+        await this.#cdp.send('Emulation.clearDeviceMetricsOverride')
+        this.#viewportDpr = this.#launchScale
+      }
       this.#displayMetrics = undefined
       return
     }
@@ -680,6 +688,7 @@ export class PageContext {
       // Chromium restores metrics on the CDP session that captures a clip.
       // Use the same device metrics so capture cannot replace the layout.
       await this.#cdp.send('Emulation.setDeviceMetricsOverride', metrics)
+      this.#viewportDpr = dpr || this.#launchScale
       this.#displayMetrics = key
     }
   }
@@ -720,7 +729,10 @@ export class PageContext {
         this.#resizing = true
         try {
           await this.#withRaster(async () => {
-            if (layoutChanged) await this.#page.setViewportSize(viewport)
+            if (layoutChanged) {
+              await this.#page.setViewportSize(viewport)
+              this.#viewportDpr = 1 // Playwright restores its context's device scale.
+            }
             // Both sessions own a CDP metrics override. Reassert ours
             // after Playwright updates the backing viewport.
             if (layoutChanged && this.#displayMetrics !== undefined) this.#displayMetrics = ''
@@ -1388,14 +1400,23 @@ export class PageContext {
     return null
   }
 
-  async pointer({ kind, x, y, button = 'left', modifiers, deltaX = 0, deltaY = 0, viewport }) {
+  async pointer({ kind, x, y, button = 'left', count, modifiers, deltaX = 0, deltaY = 0, viewport }) {
     coordinate(x, 'pointer x')
     coordinate(y, 'pointer y')
     if (!['move', 'down', 'up', 'click', 'wheel', 'leave', 'clear'].includes(kind)) throw new Error('Unknown pointer action.')
     if (!['left', 'middle', 'right'].includes(button)) throw new Error('Unknown pointer button.')
     if (kind === 'wheel') { coordinate(deltaX, 'wheel x'); coordinate(deltaY, 'wheel y') }
     if (kind === 'clear') { this.clearPick(); return null }
-    if (kind === 'leave') { this.#mousePos = null; this.#leave(true); return null }
+    if (kind === 'leave') {
+      this.#leave(true)
+      // Clearing the picker alone leaves Chromium's :hover and canvas pointer
+      // listeners on the last row. Keep menus frozen while picking, though.
+      if (this.#mousePos && (!this.#inspecting || this.#space)) {
+        await this.#withRaster(() => this.#page.mouse.move(-1, -1))
+        this.#mousePos = null
+      }
+      return null
+    }
     const size = this.#page.viewportSize()
     // Reject input through a stale raster while Chromium is resizing.
     if (viewport && (viewport.width !== size.width || viewport.height !== size.height)) {
@@ -1411,13 +1432,14 @@ export class PageContext {
       const keys = pickModifiers(modifiers)
       const additive = keys.shift || keys.alt
       const pressed = this.#press?.modifiers
-      if (this.#selected.length && !this.#managedAnnotations && !additive && !(kind === 'up' && (pressed?.shift || pressed?.alt))) {
+      if (this.#selected.length && !this.#managedAnnotations && !additive && !(pressed?.shift || pressed?.alt)) {
         this.#leave(true)
         return null
       }
       if (kind === 'move') {
+        if (this.#press && Math.hypot(x - this.#press.x, y - this.#press.y) <= 5) return null
         ++this.#inspectorEpoch
-        if (this.#press && Math.hypot(x - this.#press.x, y - this.#press.y) > 5) this.#press = undefined
+        this.#press = undefined
         this.#point = { x, y, additive }
         this.#walked = false
         await this.#hover('hover')
@@ -1425,10 +1447,11 @@ export class PageContext {
       } else if (kind === 'down') {
         if (button === 'left') this.#press = { x, y, modifiers: keys }
       } else if (button === 'left' && (kind === 'click' || kind === 'up')) {
-        const press = this.#press
+        const press = kind === 'click' ? { x, y, modifiers: keys } : this.#press
         this.#press = undefined
-        if (kind === 'click' || press && Math.hypot(x - press.x, y - press.y) <= 5) {
-          return this.pick(x, y, this.#walked && this.#point?.x === x && this.#point?.y === y, press?.modifiers ?? keys)
+        if (press && Math.hypot(x - press.x, y - press.y) <= 5) {
+          const current = this.#walked && this.#point?.x === press.x && this.#point?.y === press.y
+          return this.pick(press.x, press.y, current, press.modifiers)
         }
       }
       return null
@@ -1451,33 +1474,39 @@ export class PageContext {
           scale = visual.scale
         }
       }
-      const result = await this.#dispatchPointer(kind, x / scale, y / scale, button, modifiers, deltaX / scale, deltaY / scale)
+      const clickCount = Number.isSafeInteger(count) && count > 0 ? Math.min(count, 3) : 1
+      const result = await this.#dispatchPointer(kind, x / scale, y / scale, button, modifiers, deltaX / scale, deltaY / scale, clickCount)
       if (kind === 'wheel' && this.#inspecting) this.#triggerInspectRefresh()
       return result
     })
   }
 
-  async #dispatchPointer(kind, x, y, button, modifiers, deltaX, deltaY) {
+  async #dispatchPointer(kind, x, y, button, modifiers, deltaX, deltaY, clickCount) {
     if (this.#emulation.touch && button === 'left' && kind !== 'wheel' && !this.#pageButtons.has(button)) {
       this.#mousePos = null
       return this.#touch(kind, x, y, modifiers)
     }
+    const mask = this.#modifierMask(modifiers)
     await this.#modifiers(modifiers, async () => {
       const mouse = this.#page.mouse
       if (kind === 'click') {
-        await mouse.click(x, y, { button })
-        this.#mousePos = { x, y }
+        await mouse.click(x, y, { button, clickCount })
+        this.#mousePos = { x, y, mask }
         return
       }
       const samePos = this.#mousePos && this.#mousePos.x === x && this.#mousePos.y === y
-      if (kind === 'move' && samePos) return
-      if (!samePos) {
+      if (!samePos || kind === 'move' && this.#mousePos.mask !== mask) {
         await mouse.move(x, y)
-        this.#mousePos = { x, y }
+        this.#mousePos = { x, y, mask }
       }
-      if (kind === 'down') { await mouse.down({ button }); this.#pageButtons.add(button) }
-      if (kind === 'up') { await mouse.up({ button }); this.#pageButtons.delete(button) }
-      if (kind === 'wheel') await mouse.wheel(deltaX, deltaY)
+      if (kind === 'down') { await mouse.down({ button, clickCount }); this.#pageButtons.add(button) }
+      if (kind === 'up') { await mouse.up({ button, clickCount }); this.#pageButtons.delete(button) }
+      if (kind === 'wheel') {
+        // Chromium converts wheel distances from the host density to the
+        // current viewport density. The input is already in CSS pixels.
+        const ratio = this.#viewportDpr / this.#launchScale
+        await mouse.wheel(deltaX * ratio, deltaY * ratio)
+      }
     })
     return null
   }
@@ -1521,7 +1550,8 @@ export class PageContext {
         if (kind === 'press') {
           if (name.length > 1 && typeof text === 'string' && text && !specialKeys.has(raw)) await this.text(text)
           else await keyboard.press(name)
-        } else if (!this.#pressed.has(name)) {
+        } else {
+          // Playwright marks consecutive downs as repeat until the matching up.
           await keyboard.down(name)
           this.#pressed.add(name)
         }

@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use super::cef_ffi::*;
 use super::native_common::{
     LOCAL_ERROR, MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, SELECT_ALL_JS, STYLE_FIELDS,
-    crop_bgra_to_css_rect, next_evidence_filename, normalize_url, now_ms, origin_rect, rect_key,
+    cdp_modifier_mask, crop_bgra_to_css_rect, next_evidence_filename, normalize_url, now_ms, rect_key,
 };
 use super::{EmulationState, FrameUpdate, Session, Viewport, find, local_address};
 
@@ -760,6 +760,12 @@ pub(crate) fn sync_surface_layout(
     }
 }
 
+pub(super) fn set_focus(session: &Arc<Session>, dock: bool, focused: bool) {
+    if is_enabled() && session.shown.load(Relaxed) {
+        fire_request(session.clone(), "focus", json!({"dock": dock, "focused": focused}));
+    }
+}
+
 pub(crate) fn set_visibility(session_key: &str, visible: bool) {
     if let Ok(Some(client)) = ensure_client(false) {
         let _ = client.send_json(&json!({
@@ -872,13 +878,6 @@ pub(crate) async fn request(
     mut params: Value,
 ) -> Result<Value, String> {
     if method == "annotations" {
-        let pins = params["pins"].clone();
-        let draft = params["draftNumber"].clone();
-        session.highlight.lock().unwrap().apply(
-            &json!({"kind": "annotations", "pins": pins, "draftNumber": draft}),
-            session.inspecting(),
-        );
-        let _ = session.frames.0.force_send(FrameUpdate::Redraw);
         // Forward to helper so geometry refreshes track pinned selectors.
         if let Ok(Some(client)) = ensure_client(false) {
             let _ = client.send_json(&json!({
@@ -1185,8 +1184,43 @@ struct OsrSurfaceState {
     scale: f32,
     geom: Arc<Mutex<(u32, u32, f32)>>,
     shm: Option<ShmMapping>,
+    popup: Option<Popup>,
+    pending_hover: Option<CefMouseEvent>,
+    wheel_remainder: super::native_common::WheelRemainder,
     next_slot: u8,
     browser: *mut c_void,
+}
+
+// CEF renders native <select> menus into a separate BGRA image. Keep just that
+// image so a page paint under an open menu cannot wipe out the highlight.
+#[derive(Default)]
+struct Popup {
+    origin: (i32, i32),
+    width: i32,
+    height: i32,
+    pixels: Vec<u8>,
+}
+
+impl Popup {
+    fn blit(&self, dst: &mut [u8], w: u32, h: u32, scale: f32) -> Option<CefRect> {
+        // OnPopupSize uses view coordinates. Both OnPaint buffers use device pixels.
+        let left = (self.origin.0 as f32 * scale).round() as i32;
+        let top = (self.origin.1 as f32 * scale).round() as i32;
+        let x = left.max(0);
+        let y = top.max(0);
+        let right = left.saturating_add(self.width).min(w as i32);
+        let bottom = top.saturating_add(self.height).min(h as i32);
+        if right <= x || bottom <= y {
+            return None;
+        }
+        let bytes = (right - x) as usize * 4;
+        for row in y..bottom {
+            let src = ((row - top) as usize * self.width as usize + (x - left) as usize) * 4;
+            let out = (row as usize * w as usize + x as usize) * 4;
+            dst[out..out + bytes].copy_from_slice(&self.pixels[src..src + bytes]);
+        }
+        Some(CefRect { x, y, width: right - x, height: bottom - y })
+    }
 }
 
 struct CefTab {
@@ -1205,15 +1239,15 @@ struct CefTab {
     error: Option<String>,
     console: VecDeque<Value>,
     network: VecDeque<Value>,
-    annotations: Vec<Value>,
+    annotations: AnnotationGeometry,
+    region_evidence: HashMap<String, Value>,
     emulation: Value,
     devtools_reg: *mut c_void,
     next_cdp_id: i64,
     cdp_pending: HashMap<i64, CdpCallback>,
     pending_create: Vec<(u64, String, Value)>,
     pending_nav: Option<PendingNav>,
-    hover_in_flight: bool,
-    queued_hover: Option<(f64, f64)>,
+    inspector: InspectorInput,
 }
 
 impl CefTab {
@@ -1255,6 +1289,33 @@ impl CefTab {
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
         unsafe { cef_add_ref(self.main.browser) };
         Some((id, self.main.browser, bytes))
+    }
+
+    // CEF 156's wheel API sends an end event at the old position 500 ms
+    // later. It can close a <select> opened in the meantime. CDP completes
+    // the page wheel event immediately. Popups and DevTools are separate
+    // widgets and still need CEF's own routing.
+    fn queue_page_wheel(&mut self, params: &Value) -> Option<(i64, *mut c_void, Vec<u8>)> {
+        self.main.pending_hover = None;
+        if self.main.popup.is_some() {
+            return None;
+        }
+        // The page should receive CSS pixels even when the preview has a
+        // different device density than the host.
+        let ratio = if self.emulation["enabled"] == true
+            && let Some(dpr) = self.emulation["dpr"].as_f64().filter(|dpr| *dpr > 0.)
+        {
+            dpr / self.main.scale as f64
+        } else {
+            1.
+        };
+        self.queue_cdp("Input.dispatchMouseEvent", json!({
+            "type": "mouseWheel",
+            "x": params["x"], "y": params["y"],
+            "deltaX": params["deltaX"].as_f64().unwrap_or_default() * ratio,
+            "deltaY": params["deltaY"].as_f64().unwrap_or_default() * ratio,
+            "modifiers": cdp_modifier_mask(params.get("modifiers")),
+        }), None)
     }
 
     fn queue_eval_js(
@@ -1314,9 +1375,9 @@ impl CefTab {
 
 /// Dispatch a prepared CDP packet outside any `HOST` `RefCell` borrow so
 /// synchronous CEF callbacks can never collide with an active borrow.
-fn dispatch_cdp(session: &str, packet: Option<(i64, *mut c_void, Vec<u8>)>) {
+fn dispatch_cdp(session: &str, packet: Option<(i64, *mut c_void, Vec<u8>)>) -> bool {
     let Some((id, browser, bytes)) = packet else {
-        return;
+        return false;
     };
     let host = unsafe { browser_get_host(browser) };
     let ok = if host.is_null() {
@@ -1333,6 +1394,7 @@ fn dispatch_cdp(session: &str, packet: Option<(i64, *mut c_void, Vec<u8>)>) {
             cb(Err("failed to dispatch DevTools message".into()));
         }
     }
+    ok
 }
 
 struct HostState {
@@ -1477,6 +1539,47 @@ unsafe extern "C" fn render_get_screen_info(
     1
 }
 
+fn set_popup(tag: &HandlerTag, browser: *mut c_void, popup: Option<Popup>) {
+    let repaint = with_host(|host| {
+        let Some(tab) = host.tabs.get_mut(&tag.session) else { return false };
+        let surf = if tag.dock { &mut tab.dock } else { &mut tab.main };
+        if popup.is_none() {
+            surf.pending_hover = None;
+        }
+        std::mem::replace(&mut surf.popup, popup).is_some()
+    });
+    // Ask CEF to restore the page underneath a closed or repositioned popup.
+    if repaint == Some(true) {
+        unsafe {
+            let host = browser_get_host(browser);
+            if !host.is_null() {
+                host_invalidate(host, PET_VIEW);
+                cef_release(host);
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn render_on_popup_show(self_ptr: *mut c_void, browser: *mut c_void, show: c_int) {
+    if show == 0 {
+        let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_RENDER_HANDLER, HandlerTag>)).state };
+        set_popup(tag, browser, None);
+    }
+    unsafe { cef_release(browser) };
+}
+
+unsafe extern "C" fn render_on_popup_size(
+    self_ptr: *mut c_void,
+    browser: *mut c_void,
+    rect: *const CefRect,
+) {
+    if let Some(rect) = unsafe { rect.as_ref() } {
+        let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_RENDER_HANDLER, HandlerTag>)).state };
+        set_popup(tag, browser, Some(Popup { origin: (rect.x, rect.y), ..Default::default() }));
+    }
+    unsafe { cef_release(browser) };
+}
+
 unsafe extern "C" fn render_on_paint(
     self_ptr: *mut c_void,
     browser: *mut c_void,
@@ -1487,7 +1590,7 @@ unsafe extern "C" fn render_on_paint(
     width: c_int,
     height: c_int,
 ) {
-    if element_type == PET_VIEW && !buffer.is_null() && width > 0 && height > 0 {
+    if matches!(element_type, PET_VIEW | PET_POPUP) && !buffer.is_null() && width > 0 && height > 0 {
         let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_RENDER_HANDLER, HandlerTag>)).state };
         let w = width as u32;
         let h = height as u32;
@@ -1498,11 +1601,34 @@ unsafe extern "C" fn render_on_paint(
         } else {
             &[]
         };
+        let mut pending_move = None;
         with_host(|host| {
             let Some(tab) = host.tabs.get_mut(&tag.session) else {
                 return;
             };
             let surf = if tag.dock { &mut tab.dock } else { &mut tab.main };
+            if element_type == PET_POPUP {
+                let Some(popup) = &mut surf.popup else { return };
+                let hover = surf.pending_hover.take();
+                popup.width = width;
+                popup.height = height;
+                popup.pixels.clear();
+                popup.pixels.extend_from_slice(src);
+                let Some(shm) = &mut surf.shm else { return };
+                let (w, h) = (shm.width, shm.height);
+                let slot = surf.next_slot;
+                if let Some(rect) = popup.blit(shm.slot_mut(slot as usize), w, h, surf.scale) {
+                    pending_move = hover.filter(|ev| {
+                        let x = (ev.x as f32 * surf.scale).floor() as i32;
+                        let y = (ev.y as f32 * surf.scale).floor() as i32;
+                        (rect.x..rect.x + rect.width).contains(&x)
+                            && (rect.y..rect.y + rect.height).contains(&y)
+                    });
+                    surf.next_slot = 1 - slot;
+                    host.writer.send_frame_notify(surf.surface_id, w, h, slot, &[rect]);
+                }
+                return;
+            }
             let resized = surf
                 .shm
                 .as_ref()
@@ -1533,16 +1659,10 @@ unsafe extern "C" fn render_on_paint(
                 || dirty_slice.iter().any(|r| {
                     r.x <= 0 && r.y <= 0 && r.width as u32 >= w && r.height as u32 >= h
                 });
-            if full_copy {
+            let full = [CefRect { x: 0, y: 0, width, height }];
+            let dirty = if full_copy {
                 dst.copy_from_slice(src);
-                let full = [CefRect {
-                    x: 0,
-                    y: 0,
-                    width: width,
-                    height: height,
-                }];
-                host.writer
-                    .send_frame_notify(surf.surface_id, w, h, slot, &full);
+                &full[..]
             } else {
                 let stride = (w as usize) * 4;
                 for r in dirty_slice {
@@ -1559,10 +1679,24 @@ unsafe extern "C" fn render_on_paint(
                         dst[off..off + row_bytes].copy_from_slice(&src[off..off + row_bytes]);
                     }
                 }
-                host.writer
-                    .send_frame_notify(surf.surface_id, w, h, slot, dirty_slice);
+                dirty_slice
+            };
+            if let Some(popup) = &surf.popup {
+                popup.blit(dst, w, h, surf.scale);
             }
+            host.writer.send_frame_notify(surf.surface_id, w, h, slot, dirty);
         });
+        // A quick move can reach the page before Chromium creates the menu.
+        // Give the new popup that hover once, outside the host state borrow.
+        if let Some(ev) = pending_move {
+            unsafe {
+                let host = browser_get_host(browser);
+                if !host.is_null() {
+                    host_send_mouse_move_event(host, &ev, false);
+                    cef_release(host);
+                }
+            }
+        }
     }
     unsafe { cef_release(browser) };
 }
@@ -1634,6 +1768,9 @@ unsafe extern "C" fn life_span_on_after_created(self_ptr: *mut c_void, browser: 
             if let Some(pkt) = tab.queue_cdp(m, json!({}), None) {
                 init_cdp.push(pkt);
             }
+        }
+        if let Some(pkt) = tab.queue_cdp("Runtime.addBinding", json!({"name":"__kavexScroll"}), None) {
+            init_cdp.push(pkt);
         }
         let queued = std::mem::take(&mut tab.pending_create);
         unsafe { cef_add_ref(browser) };
@@ -1768,6 +1905,11 @@ unsafe extern "C" fn load_on_load_start(
     if !tag.dock && !frame.is_null() && unsafe { frame_is_main(frame) } {
         with_host(|host| {
             if let Some(tab) = host.tabs.get_mut(&tag.session) {
+                tab.inspector.reset();
+                tab.annotations.clear();
+                tab.main.popup = None;
+                tab.main.pending_hover = None;
+                tab.region_evidence.clear();
                 tab.loading = true;
                 tab.error = None;
                 if let Some(nav) = tab.pending_nav.as_mut() {
@@ -1993,6 +2135,9 @@ unsafe extern "C" fn devtools_on_message(
     if !message.is_null() && message_size > 0 {
         let slice = unsafe { std::slice::from_raw_parts(message as *const u8, message_size) };
         if let Ok(v) = serde_json::from_slice::<Value>(slice) {
+            if v["method"] == "Runtime.bindingCalled" && v["params"]["name"] == "__kavexScroll" {
+                refresh_after_scroll(&session);
+            }
             let cb_and_result = with_host(|host| {
                 let tab = host.tabs.get_mut(&session)?;
                 if let Some(id) = v["id"].as_i64() {
@@ -2078,6 +2223,14 @@ fn create_client(
             OFF_RENDER_GET_SCREEN_INFO,
             render_get_screen_info
                 as unsafe extern "C" fn(*mut c_void, *mut c_void, *mut CefScreenInfo) -> c_int,
+        );
+        (*render).set_fn(
+            OFF_RENDER_ON_POPUP_SHOW,
+            render_on_popup_show as unsafe extern "C" fn(*mut c_void, *mut c_void, c_int),
+        );
+        (*render).set_fn(
+            OFF_RENDER_ON_POPUP_SIZE,
+            render_on_popup_size as unsafe extern "C" fn(*mut c_void, *mut c_void, *const CefRect),
         );
         (*render).set_fn(
             OFF_RENDER_ON_PAINT,
@@ -2274,6 +2427,9 @@ fn ensure_tab_entry(
                 scale: s,
                 geom: main_geom.clone(),
                 shm: None,
+                popup: None,
+                pending_hover: None,
+                wheel_remainder: Default::default(),
                 next_slot: 0,
                 browser: ptr::null_mut(),
             },
@@ -2284,6 +2440,9 @@ fn ensure_tab_entry(
                 scale: ds,
                 geom: dock_geom,
                 shm: None,
+                popup: None,
+                pending_hover: None,
+                wheel_remainder: Default::default(),
                 next_slot: 0,
                 browser: ptr::null_mut(),
             },
@@ -2299,15 +2458,15 @@ fn ensure_tab_entry(
             error: None,
             console: VecDeque::new(),
             network: VecDeque::new(),
-            annotations: Vec::new(),
+            annotations: AnnotationGeometry::default(),
+            region_evidence: HashMap::new(),
             emulation: Value::Null,
             devtools_reg: ptr::null_mut(),
             next_cdp_id: 1,
             cdp_pending: HashMap::new(),
             pending_create: Vec::new(),
             pending_nav: None,
-            hover_in_flight: false,
-            queued_hover: None,
+            inspector: Default::default(),
         },
     );
     Some((host.lib, main_geom))
@@ -2322,6 +2481,36 @@ fn take_browser_ref(host: &HostState, session: &str, dock: bool) -> *mut c_void 
         unsafe { cef_add_ref(b) };
     }
     b
+}
+
+// XKB sends modifier changes separately from ordinary key events. Canvas tools
+// listen for these edges even when no letter follows (for example Shift-drag).
+#[derive(Default)]
+pub(super) struct PageModifiers([Option<u32>; 4]);
+
+impl PageModifiers {
+    pub(super) fn update(&mut self, session: &Session, dock: bool, state: gpui::Modifiers) {
+        let keys = [
+            ("shift", state.shift),
+            ("control", state.control),
+            ("alt", state.alt),
+            ("meta", state.platform),
+        ];
+        for (code, (key, down)) in self.0.iter_mut().zip(keys) {
+            if code.is_some() == down {
+                continue;
+            }
+            let native = if down {
+                *code.insert(gpui_linux::current_xkb_keycode().unwrap_or_default())
+            } else {
+                code.take().unwrap_or_default()
+            };
+            session.surface_input(dock, "key", json!({
+                "kind": if down { "down" } else { "up" },
+                "key": key, "nativeKeyCode": native, "modifiers": super::surface::modifiers(state),
+            }));
+        }
+    }
 }
 
 fn cef_modifiers(mods: &Value) -> u32 {
@@ -2340,51 +2529,7 @@ fn cef_modifiers(mods: &Value) -> u32 {
     flags
 }
 
-fn windows_vk_for_key(key: &str) -> (c_int, Option<u16>) {
-    match key.to_ascii_lowercase().as_str() {
-        "backspace" => (0x08, None),
-        "tab" => (0x09, Some(0x09)),
-        "enter" | "return" => (0x0D, Some(0x0D)),
-        "escape" | "esc" => (0x1B, None),
-        "space" | " " => (0x20, Some(0x20)),
-        "pageup" => (0x21, None),
-        "pagedown" => (0x22, None),
-        "end" => (0x23, None),
-        "home" => (0x24, None),
-        "left" | "arrowleft" => (0x25, None),
-        "up" | "arrowup" => (0x26, None),
-        "right" | "arrowright" => (0x27, None),
-        "down" | "arrowdown" => (0x28, None),
-        "insert" => (0x2D, None),
-        "delete" => (0x2E, None),
-        "f1" => (0x70, None),
-        "f2" => (0x71, None),
-        "f3" => (0x72, None),
-        "f4" => (0x73, None),
-        "f5" => (0x74, None),
-        "f6" => (0x75, None),
-        "f7" => (0x76, None),
-        "f8" => (0x77, None),
-        "f9" => (0x78, None),
-        "f10" => (0x79, None),
-        "f11" => (0x7A, None),
-        "f12" => (0x7B, None),
-        s if s.len() == 1 => {
-            let b = s.as_bytes()[0];
-            let vk = if b.is_ascii_alphabetic() {
-                b.to_ascii_uppercase() as c_int
-            } else if b.is_ascii_digit() {
-                b as c_int
-            } else {
-                0
-            };
-            (vk, Some(b as u16))
-        }
-        _ => (0, None),
-    }
-}
-
-fn dispatch_pointer_to_browser(browser: *mut c_void, params: &Value) {
+fn dispatch_pointer_to_browser(session: &str, dock: bool, browser: *mut c_void, params: &Value) {
     if browser.is_null() {
         return;
     }
@@ -2396,27 +2541,27 @@ fn dispatch_pointer_to_browser(browser: *mut c_void, params: &Value) {
     let x = params["x"].as_f64().unwrap_or(0.0).round() as c_int;
     let y = params["y"].as_f64().unwrap_or(0.0).round() as c_int;
     let mut mods = cef_modifiers(&params["modifiers"]);
-    let btn = match params["button"].as_str() {
-        Some("middle") => {
-            mods |= EVENTFLAG_MIDDLE_MOUSE_BUTTON;
-            MBT_MIDDLE
-        }
-        Some("right") => {
-            mods |= EVENTFLAG_RIGHT_MOUSE_BUTTON;
-            MBT_RIGHT
-        }
-        Some("left") => {
-            mods |= EVENTFLAG_LEFT_MOUSE_BUTTON;
-            MBT_LEFT
-        }
-        _ => MBT_LEFT,
+    let (btn, pressed) = match params["button"].as_str() {
+        Some("middle") => (MBT_MIDDLE, EVENTFLAG_MIDDLE_MOUSE_BUTTON),
+        Some("right") => (MBT_RIGHT, EVENTFLAG_RIGHT_MOUSE_BUTTON),
+        Some("left") => (MBT_LEFT, EVENTFLAG_LEFT_MOUSE_BUTTON),
+        _ => (MBT_LEFT, 0),
     };
+    if matches!(kind, "down" | "move") {
+        mods |= pressed;
+    }
     let ev = CefMouseEvent {
         x,
         y,
         modifiers: mods,
     };
     let count = params["count"].as_i64().unwrap_or(1).max(1) as c_int;
+    with_host(|state| {
+        let Some(tab) = state.tabs.get_mut(session) else { return };
+        let surf = if dock { &mut tab.dock } else { &mut tab.main };
+        surf.pending_hover = (kind == "move" && pressed == 0
+            && surf.popup.as_ref().is_none_or(|p| p.pixels.is_empty())).then_some(ev);
+    });
     unsafe {
         match kind {
             "move" => host_send_mouse_move_event(host, &ev, false),
@@ -2427,9 +2572,19 @@ fn dispatch_pointer_to_browser(browser: *mut c_void, params: &Value) {
             }
             "up" => host_send_mouse_click_event(host, &ev, btn, true, count),
             "wheel" => {
-                let dx = (-params["deltaX"].as_f64().unwrap_or(0.0)).round() as c_int;
-                let dy = (-params["deltaY"].as_f64().unwrap_or(0.0)).round() as c_int;
-                host_send_mouse_wheel_event(host, &ev, dx, dy);
+                // Only the native CEF API needs whole units. Keep fractional
+                // motion on each axis until it adds up to a unit.
+                let (dx, dy) = with_host(|state| {
+                    let tab = state.tabs.get_mut(session)?;
+                    let surf = if dock { &mut tab.dock } else { &mut tab.main };
+                    Some(surf.wheel_remainder.accumulate(
+                        -params["deltaX"].as_f64().unwrap_or(0.) as f32,
+                        -params["deltaY"].as_f64().unwrap_or(0.) as f32,
+                    ))
+                }).flatten().unwrap_or_default();
+                if dx != 0 || dy != 0 {
+                    host_send_mouse_wheel_event(host, &ev, dx, dy);
+                }
             }
             _ => {}
         }
@@ -2447,8 +2602,13 @@ fn dispatch_key_to_browser(browser: *mut c_void, params: &Value) {
     }
     let kind = params["kind"].as_str().unwrap_or("down");
     let key = params["key"].as_str().unwrap_or("");
-    let mods = cef_modifiers(&params["modifiers"]);
-    let (vk, ch) = windows_vk_for_key(key);
+    let mut mods = cef_modifiers(&params["modifiers"]);
+    if kind == "down" && params["repeat"] == true {
+        mods |= EVENTFLAG_IS_REPEAT;
+    }
+    let (vk, ch) = super::native_common::chromium_virtual_key(key);
+    let ch = params["text"].as_str().filter(|s| s.len() == 1)
+        .map(|s| s.as_bytes()[0] as u16).or(ch);
     let mut ev = CefKeyEvent {
         kind: if kind == "up" {
             KEYEVENT_KEYUP
@@ -2457,7 +2617,10 @@ fn dispatch_key_to_browser(browser: *mut c_void, params: &Value) {
         },
         modifiers: mods,
         windows_key_code: vk,
-        native_key_code: vk,
+        // CEF derives KeyboardEvent.code from XKB. A Windows VK here
+        // turns, for example, K into F9 on Linux.
+        native_key_code: params["nativeKeyCode"].as_u64()
+            .and_then(|code| c_int::try_from(code).ok()).unwrap_or_default(),
         character: ch.unwrap_or(0),
         unmodified_character: ch.unwrap_or(0),
         ..Default::default()
@@ -2467,9 +2630,10 @@ fn dispatch_key_to_browser(browser: *mut c_void, params: &Value) {
         if kind == "down"
             && (mods & (EVENTFLAG_CONTROL_DOWN | EVENTFLAG_ALT_DOWN | EVENTFLAG_COMMAND_DOWN)) == 0
             && let Some(c) = ch
-            && matches!(c, 0x0D | 0x20)
+            && (c == 0x0D || c >= 0x20)
         {
             ev.kind = KEYEVENT_CHAR;
+            ev.windows_key_code = c.into();
             host_send_key_event(host, &ev);
         }
         cef_release(host);
@@ -2511,162 +2675,336 @@ fn dispatch_text_to_session(session: &str, dock: bool, text: &str) {
     unsafe { cef_release(browser) };
 }
 
-fn run_hover_eval(session: String, x: f64, y: f64) {
+// CDP evaluates a hover asynchronously. Keep at most one waiting move between
+// explicit actions, and invalidate pending highlights when the pointer leaves.
+#[derive(Default)]
+struct InspectorInput {
+    pointer: super::native_common::InspectorPointer,
+    pending: VecDeque<InspectorQuery>,
+    busy: bool,
+    epoch: u64,
+    reset_epoch: u64,
+}
+
+struct InspectorQuery {
+    epoch: u64,
+    at: (f64, f64),
+    action: &'static str,
+    direction: Option<&'static str>,
+    modifiers: Value,
+}
+
+impl InspectorQuery {
+    fn is_pick(&self) -> bool {
+        matches!(self.action, "pick" | "pick-current")
+    }
+}
+
+impl InspectorInput {
+    fn reset(&mut self) {
+        self.pointer = Default::default();
+        self.pending.clear();
+        self.epoch += 1;
+        self.reset_epoch = self.epoch;
+    }
+
+    fn leave(&mut self) {
+        self.pointer = Default::default();
+        // A queued keyboard pick needs the preceding hover and parent/child
+        // walks to resolve its target. Only the pick may surface after leave.
+        let keep = self.pending.iter().rposition(InspectorQuery::is_pick).map_or(0, |i| i + 1);
+        self.pending.truncate(keep);
+        self.epoch += 1;
+    }
+
+    fn accepts(&self, query: &InspectorQuery) -> bool {
+        query.epoch == self.epoch || (query.is_pick() && query.epoch >= self.reset_epoch)
+    }
+
+    fn hover(&mut self, x: f64, y: f64) {
+        if !self.pointer.moved(x, y) {
+            return;
+        }
+        if self.pending.back().is_some_and(|q| q.action == "hover") {
+            self.pending.pop_back();
+        }
+        self.pending.push_back(InspectorQuery {
+            epoch: self.epoch,
+            at: (x, y), action: "hover", direction: None, modifiers: Value::Null,
+        });
+    }
+
+    fn pick(&mut self, at: (f64, f64), modifiers: Value, walked: bool) {
+        self.pending.push_back(InspectorQuery {
+            epoch: self.epoch,
+            at, action: if walked { "pick-current" } else { "pick" },
+            direction: None, modifiers: super::native_common::pick_modifiers(&modifiers),
+        });
+    }
+
+    fn key(&mut self, params: &Value) {
+        let Some(at) = self.pointer.point else { return };
+        if params["kind"] == "up" {
+            return;
+        }
+        let direction = match params["key"].as_str().unwrap_or("").to_ascii_lowercase().as_str() {
+            "up" | "arrowup" => "up",
+            "down" | "arrowdown" => "down",
+            "enter" | "return" => {
+                self.pick(at, params["modifiers"].clone(), self.pointer.walked);
+                return;
+            }
+            _ => return,
+        };
+        self.pointer.walked = true;
+        self.pending.push_back(InspectorQuery {
+            epoch: self.epoch,
+            at, action: "walk", direction: Some(direction), modifiers: Value::Null,
+        });
+    }
+}
+
+fn run_inspector_query(session: &str) {
     let pkt = with_host(|host| {
-        let tab = host.tabs.get_mut(&session)?;
-        if !tab.inspecting || tab.main.browser.is_null() {
+        let tab = host.tabs.get_mut(session)?;
+        if !tab.inspecting || !tab.visible || tab.passing || tab.main.browser.is_null() || tab.inspector.busy {
             return None;
         }
-        if tab.hover_in_flight {
-            tab.queued_hover = Some((x, y));
-            return None;
-        }
-        tab.hover_in_flight = true;
-        let vp_w = tab.main.width;
-        let vp_h = tab.main.height;
+        let query = tab.inspector.pending.pop_front()?;
+        tab.inspector.busy = true;
         let url = tab.url.clone();
-        let sess = session.clone();
-        let writer = host.writer.clone();
+        let sess = session.to_owned();
         tab.queue_read_page(
-            json!({ "x": x, "y": y }),
-            json!("hover"),
-            Value::Null,
+            json!({ "x": query.at.0, "y": query.at.1 }),
+            json!(query.action),
+            json!(query.direction),
             Value::Null,
             move |res| {
-                let next = with_host(|host| {
+                let more = with_host(|host| {
                     let tab = host.tabs.get_mut(&sess)?;
-                    tab.hover_in_flight = false;
-                    if let Ok(mut data) = res
-                        && data.is_object()
+                    tab.inspector.busy = false;
+                    let picking = query.is_pick();
+                    if tab.visible && tab.inspecting && !tab.passing && tab.url == url
+                        && tab.inspector.accepts(&query)
                     {
-                        data["kind"] = json!("hover");
-                        data["url"] = json!(url);
-                        data["viewport"] = json!({"width": vp_w, "height": vp_h});
-                        writer.send_json(&json!({
-                            "op": "event",
-                            "session": sess,
-                            "event": "selection",
-                            "data": data,
-                        }));
+                        let mut data = res.unwrap_or(Value::Null);
+                        if data["element"].is_object() {
+                            data["kind"] = json!(if picking { "pick" } else { "hover" });
+                            data["url"] = json!(url);
+                            data["viewport"] = json!({"width": tab.main.width, "height": tab.main.height});
+                            if picking {
+                                let mods = query.modifiers;
+                                data["additive"] = json!(mods["shift"] == true || mods["alt"] == true);
+                                data["modifiers"] = mods;
+                            }
+                        } else if !picking {
+                            data = json!({"kind": "leave", "url": url});
+                        } else {
+                            data = Value::Null;
+                        }
+                        if !data.is_null() {
+                            host.writer.send_json(&json!({
+                                "op": "event", "session": sess, "event": "selection", "data": data,
+                            }));
+                        }
                     }
-                    tab.queued_hover.take()
-                })
-                .flatten();
-                if let Some((nx, ny)) = next {
-                    run_hover_eval(sess, nx, ny);
+                    Some(!tab.inspector.pending.is_empty())
+                }).flatten();
+                if more == Some(true) {
+                    run_inspector_query(&sess);
                 }
             },
         )
-    })
-    .flatten();
-    dispatch_cdp(&session, pkt);
+    }).flatten();
+    dispatch_cdp(session, pkt);
+}
+
+#[derive(Default)]
+struct AnnotationGeometry {
+    entries: Value,
+    revision: u64,
+    busy: bool,
+    dirty: bool,
+    last: Value,
+}
+
+impl AnnotationGeometry {
+    fn clear(&mut self) {
+        self.revision += 1;
+        self.entries = Value::Null;
+        self.last = Value::Null;
+        self.dirty = false;
+    }
+}
+
+fn refresh_after_scroll(session: &str) {
+    let active = with_host(|host| {
+        let tab = host.tabs.get_mut(session)?;
+        if !tab.inspecting || !tab.visible { return None }
+        if !tab.passing && let Some((x, y)) = tab.inspector.pointer.point {
+            tab.inspector.hover(x, y);
+        }
+        Some(())
+    }).flatten();
+    if active.is_some() {
+        run_inspector_query(session);
+        refresh_annotations(session);
+    }
+}
+
+// At most one geometry read can be in flight. A final scroll while it runs
+// must schedule another read, even when the trackpad has already stopped.
+fn refresh_annotations(session: &str) {
+    let packet = with_host(|host| {
+        let tab = host.tabs.get_mut(session)?;
+        if !tab.inspecting || !tab.visible || tab.main.browser.is_null() || tab.annotations.entries.is_null() {
+            return None;
+        }
+        if tab.annotations.busy {
+            tab.annotations.dirty = true;
+            return None;
+        }
+        tab.annotations.busy = true;
+        let revision = tab.annotations.revision;
+        let sess = session.to_owned();
+        tab.queue_read_page(Value::Null, json!("geometry"), Value::Null, tab.annotations.entries.clone(), move |res| {
+            let again = with_host(|host| {
+                let tab = host.tabs.get_mut(&sess)?;
+                let ann = &mut tab.annotations;
+                ann.busy = false;
+                if tab.visible && tab.inspecting && revision == ann.revision
+                    && let Ok(mut geometry) = res
+                    && geometry["pins"].is_array() && geometry["selected"].is_array()
+                {
+                    geometry["viewport"] = json!({"width":tab.main.width, "height":tab.main.height});
+                    geometry["url"] = json!(tab.url);
+                    geometry["nextNumber"] = ann.entries["nextNumber"].clone();
+                    if geometry != ann.last {
+                        host.writer.send_json(&json!({
+                            "op":"event", "session":sess, "event":"annotations", "data":geometry,
+                        }));
+                        if geometry["anchor"].is_object() && geometry["anchor"] != ann.last["anchor"] {
+                            let mut anchor = geometry["anchor"].clone();
+                            anchor["kind"] = json!("anchor");
+                            anchor["viewport"] = geometry["viewport"].clone();
+                            anchor["url"] = geometry["url"].clone();
+                            host.writer.send_json(&json!({
+                                "op":"event", "session":sess, "event":"selection", "data":anchor,
+                            }));
+                        }
+                        ann.last = geometry;
+                    }
+                }
+                Some(std::mem::take(&mut ann.dirty))
+            }).flatten();
+            if again == Some(true) { refresh_annotations(&sess); }
+        })
+    }).flatten();
+    dispatch_cdp(session, packet);
 }
 
 fn handle_host_fire(session: &str, method: &str, params: Value) {
     match method {
-        "pointer" => {
-            enum PointerWork {
-                Hover(f64, f64),
-                Cdp((i64, *mut c_void, Vec<u8>)),
-                Forward(*mut c_void),
+        "focus" => {
+            // OSR has no native child window to notify Chromium of a blur.
+            let dock = params["dock"] == true;
+            let browser = with_host(|host| {
+                if params["focused"] != true && let Some(tab) = host.tabs.get_mut(session) {
+                    let surf = if dock { &mut tab.dock } else { &mut tab.main };
+                    surf.pending_hover = None;
+                }
+                take_browser_ref(host, session, dock)
+            }).unwrap_or(ptr::null_mut());
+            if !browser.is_null() {
+                unsafe {
+                    let host = browser_get_host(browser);
+                    if !host.is_null() {
+                        host_set_focus(host, params["focused"] == true);
+                        cef_release(host);
+                    }
+                    cef_release(browser);
+                }
             }
-            let work = with_host(|host| {
+        }
+        "pointer" => {
+            let kind = params["kind"].as_str().unwrap_or("");
+            if kind == "wheel" {
+                let packet = with_host(|host| host.tabs.get_mut(session)?.queue_page_wheel(&params))
+                    .flatten();
+                if dispatch_cdp(session, packet) {
+                    return;
+                }
+            }
+            let browser = with_host(|host| {
                 let tab = host.tabs.get_mut(session)?;
-                let kind = params["kind"].as_str().unwrap_or("");
-                if tab.inspecting && !tab.passing {
-                    if kind == "move" {
-                        let x = params["x"].as_f64()?;
-                        let y = params["y"].as_f64()?;
-                        return Some(PointerWork::Hover(x, y));
-                    }
-                    if matches!(kind, "leave" | "clear") {
-                        host.writer.send_json(&json!({
-                            "op": "event",
-                            "session": session,
-                            "event": "selection",
-                            "data": {"kind": "leave", "url": tab.url},
-                        }));
-                        return None;
-                    }
-                    if matches!(kind, "up" | "click")
-                        && params["button"].as_str().unwrap_or("left") == "left"
-                        && let (Some(x), Some(y)) = (params["x"].as_f64(), params["y"].as_f64())
-                    {
-                        let vp_w = tab.main.width;
-                        let vp_h = tab.main.height;
-                        let url = tab.url.clone();
-                        let sess = session.to_owned();
-                        let writer = host.writer.clone();
-                        let additive = params["modifiers"]
-                            .as_array()
-                            .is_some_and(|a| a.iter().any(|m| matches!(m.as_str(), Some("shift" | "alt"))));
-                        return tab
-                            .queue_read_page(
-                                json!({ "x": x, "y": y }),
-                                json!("pick"),
-                                Value::Null,
-                                Value::Null,
-                                move |res| {
-                                    if let Ok(mut v) = res
-                                        && v.is_object()
-                                    {
-                                        v["kind"] = json!("pick");
-                                        v["url"] = json!(url);
-                                        v["viewport"] = json!({"width": vp_w, "height": vp_h});
-                                        v["additive"] = json!(additive);
-                                        writer.send_json(&json!({
-                                            "op": "event",
-                                            "session": sess,
-                                            "event": "selection",
-                                            "data": v,
-                                        }));
-                                    }
-                                },
-                            )
-                            .map(PointerWork::Cdp);
-                    }
-                    if kind == "wheel" && !tab.main.browser.is_null() {
-                        unsafe { cef_add_ref(tab.main.browser) };
-                        return Some(PointerWork::Forward(tab.main.browser));
-                    }
+                if !tab.inspecting || tab.passing || kind == "wheel" {
+                    return Some(take_browser_ref(host, session, false));
+                }
+                tab.main.pending_hover = None;
+                let input = &mut tab.inspector;
+                if matches!(kind, "leave" | "clear") {
+                    input.leave();
+                    host.writer.send_json(&json!({
+                        "op": "event", "session": session, "event": "selection",
+                        "data": {"kind": "leave", "url": tab.url},
+                    }));
                     return None;
                 }
-                if !tab.main.browser.is_null() {
-                    unsafe { cef_add_ref(tab.main.browser) };
-                    return Some(PointerWork::Forward(tab.main.browser));
+                let x = params["x"].as_f64()?;
+                let y = params["y"].as_f64()?;
+                let left = params["button"].as_str().unwrap_or("left") == "left";
+                match kind {
+                    "move" => input.hover(x, y),
+                    "down" if left => input.pointer.down(x, y, params["modifiers"].clone()),
+                    "up" if left => {
+                        if let Some((px, py, mods)) = input.pointer.up(x, y) {
+                            input.pick((px, py), mods, input.pointer.walked);
+                        }
+                    }
+                    "click" if left => input.pick((x, y), params["modifiers"].clone(), false),
+                    _ => {}
                 }
                 None
-            })
-            .flatten();
-            match work {
-                Some(PointerWork::Hover(x, y)) => run_hover_eval(session.to_owned(), x, y),
-                Some(PointerWork::Cdp(pkt)) => dispatch_cdp(session, Some(pkt)),
-                Some(PointerWork::Forward(b)) => {
-                    dispatch_pointer_to_browser(b, &params);
+            }).flatten();
+            if let Some(b) = browser {
+                if !b.is_null() {
+                    dispatch_pointer_to_browser(session, false, b, &params);
                     unsafe { cef_release(b) };
                 }
-                None => {}
+            } else {
+                run_inspector_query(session);
             }
         }
         "devtoolsPointer" => {
             let b = with_host(|host| take_browser_ref(host, session, true)).unwrap_or(ptr::null_mut());
             if !b.is_null() {
-                dispatch_pointer_to_browser(b, &params);
+                dispatch_pointer_to_browser(session, true, b, &params);
                 unsafe { cef_release(b) };
             }
         }
         "key" => {
             // In Design mode "space" is the app's pass-through signal (held Ctrl), not a key.
-            let passing = with_host(|host| {
+            let inspecting = with_host(|host| {
                 let tab = host.tabs.get_mut(session)?;
-                if !tab.inspecting || !matches!(params["key"].as_str(), Some("space" | " ")) {
+                tab.main.pending_hover = None;
+                if !tab.inspecting { return None }
+                // The page saw these modifiers go down before Design mode
+                // took the keyboard. Let PageModifiers finish the chord.
+                if params["kind"] == "up"
+                    && matches!(params["key"].as_str(), Some("shift" | "control" | "alt" | "meta"))
+                {
                     return None;
                 }
-                tab.passing = params["kind"] != "up";
+                if matches!(params["key"].as_str(), Some("space" | " ")) {
+                    tab.passing = params["kind"] != "up";
+                    tab.inspector.reset();
+                } else if !tab.passing {
+                    tab.inspector.key(&params);
+                }
                 Some(())
-            })
-            .flatten();
-            if passing.is_some() {
+            }).flatten();
+            if inspecting.is_some() {
+                run_inspector_query(session);
                 return;
             }
             let b = with_host(|host| take_browser_ref(host, session, false)).unwrap_or(ptr::null_mut());
@@ -2676,7 +3014,12 @@ fn handle_host_fire(session: &str, method: &str, params: Value) {
             }
         }
         "devtoolsKey" => {
-            let b = with_host(|host| take_browser_ref(host, session, true)).unwrap_or(ptr::null_mut());
+            let b = with_host(|host| {
+                if let Some(tab) = host.tabs.get_mut(session) {
+                    tab.dock.pending_hover = None;
+                }
+                take_browser_ref(host, session, true)
+            }).unwrap_or(ptr::null_mut());
             if !b.is_null() {
                 dispatch_key_to_browser(b, &params);
                 unsafe { cef_release(b) };
@@ -2728,12 +3071,24 @@ fn handle_host_fire(session: &str, method: &str, params: Value) {
         }
         "annotations" => {
             with_host(|host| {
-                if let Some(tab) = host.tabs.get_mut(session) {
-                    if let Some(pins) = params["pins"].as_array() {
-                        tab.annotations = pins.iter().take(MAX_ANNOTATIONS).cloned().collect();
-                    }
+                let Some(tab) = host.tabs.get_mut(session) else { return };
+                if params["url"] != tab.url || !tab.inspecting || !tab.visible { return }
+                let items = |field: &str| {
+                    params[field].as_array().into_iter().flatten().take(MAX_ANNOTATIONS).cloned().collect::<Vec<_>>()
+                };
+                let pins = items("pins");
+                let selected = items("selected");
+                tab.annotations.clear();
+                if pins.is_empty() && selected.is_empty() {
+                    host.writer.send_json(&json!({"op":"event", "session":session, "event":"annotations",
+                        "data":{"pins":[], "selected":[], "url":tab.url, "nextNumber":1}}));
+                    return;
                 }
+                let mut entries = super::native_common::annotation_entries(&pins, &selected, &tab.region_evidence);
+                entries["nextNumber"] = json!(super::native_common::next_pin_number(&pins));
+                tab.annotations.entries = entries;
             });
+            refresh_annotations(session);
         }
         _ => {}
     }
@@ -2863,6 +3218,7 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
                     reply_ok(&host.writer, prev.req_id, tab.state_json());
                 }
                 tab.url = url.clone();
+                tab.inspector.reset();
                 tab.loading = true;
                 tab.error = None;
                 tab.pending_nav = Some(PendingNav {
@@ -2991,7 +3347,9 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
             with_host(|host| {
                 if let Some(tab) = host.tabs.get_mut(session) {
                     let enabled = params["enabled"].as_bool().unwrap_or(!tab.inspecting);
+                    tab.inspector.reset();
                     tab.inspecting = enabled;
+                    if !enabled { tab.annotations.clear(); }
                     tab.passing = false;
                     emit_state(&host.writer, tab);
                     if !enabled {
@@ -3079,10 +3437,36 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
             dispatch_cdp(session, pkt);
         }
         "screenshot" => {
-            // Return clip metadata; the main process crops straight from the live
-            // BGRA GPU framebuffer with 0 ms capture latency and zero white flash!
-            let clip = params.get("clip").cloned().unwrap_or(Value::Null);
-            reply_ok(&writer, req_id, json!({ "clip": clip }));
+            // Design mode sends rect. Keep accepting clip from older callers.
+            let clip = params.get("rect").or_else(|| params.get("clip")).cloned().unwrap_or(Value::Null);
+            let key = rect_key(&clip);
+            let packet = with_host(|host| {
+                let tab = host.tabs.get_mut(session)?;
+                let key = key?;
+                if !tab.inspecting || !tab.visible || params["rememberRegion"] == false || tab.main.browser.is_null() {
+                    return None;
+                }
+                let sess = session.to_owned();
+                let url = tab.url.clone();
+                let writer = writer.clone();
+                let clip = clip.clone();
+                tab.queue_read_page(Value::Null, json!("scroll"), Value::Null, Value::Null, move |res| {
+                    with_host(|host| {
+                        if let Some(tab) = host.tabs.get_mut(&sess)
+                            && tab.url == url && let Ok(origin) = res
+                            && origin["scale"].is_number()
+                        {
+                            tab.region_evidence.insert(key, origin);
+                        }
+                    });
+                    reply_ok(&writer, req_id, json!({ "clip": clip }));
+                })
+            }).flatten();
+            if packet.is_some() {
+                dispatch_cdp(session, packet);
+            } else {
+                reply_ok(&writer, req_id, json!({ "clip": clip }));
+            }
         }
         "console" => {
             with_host(|host| {
@@ -3316,7 +3700,6 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
             reply_ok(&writer, req_id, json!({ "ok": true }));
         }
         "adopt" => {
-            let _ = (origin_rect, rect_key); // Keep native_common helpers live across platforms.
             reply_ok(&writer, req_id, json!({ "ok": true }));
         }
         _ => reply_err(&writer, req_id, format!("unsupported CEF method {method:?}")),
@@ -3384,6 +3767,11 @@ fn handle_host_command(msg: Value) {
             let visible = msg["visible"].as_bool().unwrap_or(true);
             let b = with_host(|host| {
                 let tab = host.tabs.get_mut(session)?;
+                if !visible {
+                    tab.inspector.reset();
+                    tab.annotations.clear();
+                    tab.passing = false;
+                }
                 tab.visible = visible;
                 Some(take_browser_ref(host, session, false))
             })
@@ -3396,6 +3784,8 @@ fn handle_host_command(msg: Value) {
                         host_was_hidden(bh, !visible);
                         if visible {
                             host_invalidate(bh, PET_VIEW);
+                        } else {
+                            host_set_focus(bh, false);
                         }
                         cef_release(bh);
                     }
@@ -3622,6 +4012,61 @@ fn run_cef_browser_host(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_menu_pixels_are_scaled_and_clipped_to_the_view() {
+        let mut popup = Popup {
+            origin: (-1, 1),
+            width: 4,
+            height: 2,
+            pixels: (1..=8).flat_map(|i| [i; 4]).collect(),
+        };
+        let mut page = [0; 4 * 3 * 4];
+        let r = popup.blit(&mut page, 4, 3, 2.).unwrap();
+        assert_eq!((r.x, r.y, r.width, r.height), (0, 2, 2, 1));
+        assert_eq!(&page[32..40], &[3, 3, 3, 3, 4, 4, 4, 4]);
+        assert_eq!(&page[..32], &[0; 32]);
+        popup.origin = (2, -1);
+        let r = popup.blit(&mut page, 4, 3, 1.).unwrap();
+        assert_eq!((r.x, r.y, r.width, r.height), (2, 0, 2, 1));
+        assert_eq!(&page[8..16], &[5, 5, 5, 5, 6, 6, 6, 6]);
+        popup.origin = (4, 1);
+        assert!(popup.blit(&mut page, 4, 3, 1.).is_none());
+        assert!(Popup::default().blit(&mut page, 4, 3, 1.).is_none());
+    }
+
+    #[test]
+    fn inspector_keeps_walks_and_clicks_in_order_but_collapses_mouse_motion() {
+        let mut input = InspectorInput::default();
+        for x in 1..100 {
+            input.hover(x as f64, 2.);
+        }
+        assert_eq!(input.pending.len(), 1);
+        assert_eq!(input.pending[0].at, (99., 2.));
+        input.key(&json!({"kind":"down","key":"up"}));
+        input.key(&json!({"kind":"up","key":"up"}));
+        input.key(&json!({"kind":"down","key":"enter","modifiers":["shift"]}));
+        input.hover(100., 2.);
+        assert_eq!(input.pending[1].direction, Some("up"));
+        assert_eq!(input.pending[2].action, "pick-current");
+        assert_eq!(input.pending[2].modifiers["shift"], true);
+        let epoch = input.epoch;
+        input.key(&json!({"kind":"down","key":"up"}));
+        input.leave();
+        assert_ne!(input.epoch, epoch);
+        assert!(input.pointer.point.is_none());
+        assert_eq!(input.pending.len(), 3);
+        assert!(!input.accepts(&input.pending[0]));
+        assert!(!input.accepts(&input.pending[1]));
+        let pick = input.pending.pop_back().unwrap();
+        assert!(input.accepts(&pick));
+        input.hover(101., 2.);
+        assert!(input.accepts(input.pending.back().unwrap()));
+        input.reset();
+        assert!(!input.accepts(&pick), "reloading the same URL must invalidate an old pick");
+        input.key(&json!({"kind":"down","key":"enter"}));
+        assert!(input.pending.is_empty());
+    }
 
     #[test]
     fn ipc_framing_and_memfd_shm_round_trip() {

@@ -4,6 +4,8 @@
 mod local_files;
 mod native_common;
 mod surface;
+#[cfg(all(test, any(windows, target_os = "linux")))]
+mod input_tests;
 #[cfg(test)]
 mod tabs_tests;
 #[cfg(target_os = "windows")]
@@ -349,6 +351,8 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
         retired: Mutex::new(false),
         generation: AtomicU64::new(0),
         recent: AtomicU64::new(0),
+        #[cfg(test)]
+        inputs: Mutex::default(),
         viewport: Mutex::new(None),
         emulation: Mutex::new(Value::Null),
         emulation_state: Mutex::new(EmulationState::default()),
@@ -666,6 +670,8 @@ impl EmulationState {
 }
 
 struct Session {
+    #[cfg(test)]
+    inputs: Mutex<Vec<(String, Value)>>,
     key: String,
     copy: u64,
     recent: AtomicU64,
@@ -860,6 +866,8 @@ impl Session {
         if *retired || !self.shown.load(Relaxed) {
             return;
         }
+        #[cfg(test)]
+        self.inputs.lock().unwrap().push((method.to_owned(), params.clone()));
         #[cfg(target_os = "windows")]
         if webview2::is_enabled() {
             drop(retired);

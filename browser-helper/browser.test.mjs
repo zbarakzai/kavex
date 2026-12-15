@@ -69,6 +69,31 @@ async function fixture(t, observe = () => {}) {
         editor.addEventListener('keyup', () => document.title = events.join('/'));
         </script></body>`)
     }
+    if (req.url === '/canvas-menu') {
+      return res.end(`<title>Closed</title><body style="margin:0">
+        <canvas width="240" height="180"></canvas><script>
+          const canvas = document.querySelector('canvas'), ctx = canvas.getContext('2d')
+          let open = false
+          canvas.onclick = e => { open = true; document.title = 'Open ' + e.detail }
+          canvas.ondblclick = () => { document.title = 'Double' }
+          window.onkeydown = e => { document.title = e.key + (e.repeat ? ' held' : ' pressed') }
+          canvas.onwheel = e => {
+            e.preventDefault()
+            document.title = [e.deltaX, e.deltaY, e.ctrlKey].join('/')
+          }
+          canvas.onpointermove = e => {
+            if (!open) return
+            const row = Math.floor(e.offsetY / 30)
+            ctx.clearRect(0, 0, 240, 180)
+            ctx.fillRect(0, row * 30, 240, 30)
+            document.title = 'Row ' + row + ' buttons ' + e.buttons
+          }
+          canvas.onpointerleave = () => {
+            ctx.clearRect(0, 0, 240, 180)
+            document.title = 'Outside'
+          }
+        </script>`)
+    }
     if (req.url === '/pipe-input') {
       return res.end(`<title>Pipe input</title><canvas width="800" height="600"></canvas><script>
         document.addEventListener('keydown', ({ key }) => {
@@ -128,10 +153,11 @@ async function fixture(t, observe = () => {}) {
   return `http://127.0.0.1:${server.address().port}`
 }
 
-function launch(dir) {
+function launch(dir, displayScale) {
   const runtime = process.env.KAVEX_TEST_CHROMIUM
   const proc = spawn(process.execPath, [helperFile, '--profile', dir, ...(runtime ? ['--chromium', runtime] : [])], {
     stdio: ['pipe', 'pipe', 'pipe'],
+    env: displayScale ? { ...process.env, KAVEX_DISPLAY_SCALE: String(displayScale) } : process.env,
     windowsHide: true,
   })
   const requests = new Map()
@@ -608,6 +634,104 @@ test('leaving, hiding, and replacing a design session retire its old geometry', 
   assert.ok(events().some(e => e.session === 'tab-b' && e.data.kind === 'hover'))
   assert.ok(events().every(e => e.session !== 'tab-a' || e.data.kind === 'clear'))
   assert.equal((await child.call('state')).inspecting, false)
+})
+
+test('canvas menu follows the pointer and clears its highlight outside the preview', async t => {
+  const url = await fixture(t)
+  const child = launch(await profile(t))
+  await child.call('navigate', { url: url + '/canvas-menu' })
+  const pointer = (kind, y) => child.call('pointer', { kind, x: 20, y })
+  const title = async () => (await child.call('snapshot')).title
+  await pointer('click', 10)
+  await Promise.all([35, 65, 95, 125].map(y => pointer('move', y)))
+  assert.equal(await title(), 'Row 4 buttons 0')
+  await pointer('leave', 0)
+  assert.equal(await title(), 'Outside')
+  await pointer('move', 125)
+  assert.equal(await title(), 'Row 4 buttons 0')
+  // Space is the helper's internal signal for Cmd/Ctrl pass-through.
+  await child.call('inspect', { enabled: true })
+  await pointer('leave', 0)
+  assert.equal(await title(), 'Row 4 buttons 0')
+  await child.call('key', { kind: 'down', key: 'space' })
+  await pointer('leave', 0)
+  assert.equal(await title(), 'Outside')
+})
+
+test('design clears a blank hit and keeps the walked target through a small click movement', async t => {
+  const url = await fixture(t)
+  const child = launch(await profile(t))
+  await child.call('navigate', { url: url + '/design-targets' })
+  await child.call('resize', { width: 480, height: 300 })
+  await child.call('visibility', { visible: true })
+  await child.call('inspect', { enabled: true })
+  const pointer = (kind, x, y, modifiers) => child.call('pointer', { kind, x, y, modifiers })
+  const up = () => child.call('key', { kind: 'press', key: 'up' })
+  await pointer('move', 110, 100)
+  await pointer('move', 380, 200)
+  const start = child.events.length
+  await up()
+  assert.equal(child.events.slice(start).some(e => e.data?.kind === 'hover'), false)
+  await pointer('move', 110, 100)
+  await up()
+  await pointer('down', 110, 100, ['alt'])
+  await pointer('move', 111, 101)
+  const pick = await pointer('up', 111, 101)
+  assert.equal(pick.element.selector, '#outer')
+  assert.equal(pick.modifiers.alt, true)
+})
+
+async function checkCanvasWheel(child, deltaX, deltaY, ctrl = false) {
+  const before = (await child.call('snapshot')).title
+  await child.call('pointer', {
+    kind: 'wheel', x: 20, y: 10, deltaX, deltaY, modifiers: ctrl ? ['control'] : [],
+  })
+  const received = await waitFor(async () => {
+    const { title } = await child.call('snapshot')
+    return title !== before && title.includes('/') && title
+  })
+  const [dx, dy, held] = received.split('/')
+  // Chromium stores scaled deltas as single-precision numbers.
+  assert.ok(Math.abs(Number(dx) - deltaX) < 0.00001, `wheel x expected ${deltaX}, got ${received}`)
+  assert.ok(Math.abs(Number(dy) - deltaY) < 0.00001, `wheel y expected ${deltaY}, got ${received}`)
+  assert.equal(held, String(ctrl))
+}
+
+test('canvas receives double click, auto-repeat and two-axis modified wheel', async t => {
+  const url = await fixture(t)
+  const child = launch(await profile(t))
+  await child.call('navigate', { url: url + '/canvas-menu' })
+  const title = async () => (await child.call('snapshot')).title
+  for (const count of [1, 2]) {
+    for (const kind of ['down', 'up']) await child.call('pointer', { kind, x: 20, y: 10, count })
+  }
+  assert.equal(await title(), 'Double')
+  for (const kind of ['down', 'down', 'up']) await child.call('key', { kind, key: 'ArrowDown' })
+  assert.equal(await title(), 'ArrowDown held')
+  await checkCanvasWheel(child, 12, -7, true)
+})
+
+test('fractional diagonal wheel motion reaches the canvas in CSS pixels at every preview density', async t => {
+  const url = await fixture(t)
+  for (const hostScale of [1, 1.5, 2]) {
+    const child = launch(await profile(t), hostScale)
+    await child.call('navigate', { url: url + '/canvas-menu' })
+    let deltaX = 0
+    const check = async () => {
+      // Distinct values prevent the previous event from satisfying this check.
+      deltaX += 0.125
+      await checkCanvasWheel(child, deltaX, -0.75)
+    }
+    await check()
+    for (const dpr of [1, 1.5, 2, 0]) {
+      await child.call('emulation', { enabled: true, width: 480, height: 320, dpr })
+      await check()
+    }
+    await child.call('emulation', { enabled: false })
+    await check()
+    await child.call('resize', { width: 500, height: 340, scale: 1 })
+    await check()
+  }
 })
 
 test('normal browser input, diagnostics, and region screenshot use the same rendered page', async t => {

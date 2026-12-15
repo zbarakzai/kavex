@@ -4,17 +4,9 @@ use gpui::{prelude::*, *};
 struct Scene;
 impl Render for Scene {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let root = div()
-            .id("shot-scene")
+        div()
             .size_full()
-            .bg(rgb(0x123456));
-        #[cfg(target_os = "macos")]
-        let root = root.on_pinch(|_, _, cx| {
-            if gpui_macos::webview::forward_event_for_tab(9010, "magnify", None, false) {
-                cx.stop_propagation();
-            }
-        });
-        root
+            .bg(rgb(0x123456))
             .child(
                 div()
                     .absolute()
@@ -114,15 +106,18 @@ fn headless() {
 
 fn native() {
     gpui_platform::application().run(|cx| {
+        #[cfg(target_os = "macos")]
+        cx.activate(true);
         let window = cx
             .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                         point(px(0.), px(0.)),
-                        size(px(259.), px(107.)),
+                        size(px(480.), px(320.)),
                     ))),
-                    show: false,
-                    focus: false,
+                    // WebKit throttles input processing when the window is occluded.
+                    show: cfg!(target_os = "macos"),
+                    focus: cfg!(target_os = "macos"),
                     titlebar: None,
                     ..Default::default()
                 },
@@ -136,6 +131,8 @@ fn native() {
                 check_macos_webview_focus_guards(window);
             })
             .unwrap();
+            #[cfg(target_os = "macos")]
+            check_macos_webview_gestures_and_shortcuts(window.into(), cx).await;
             cx.update(|cx| cx.quit());
         })
         .detach();
@@ -270,6 +267,51 @@ fn check_macos_webview_focus_guards(window: &mut Window) {
 }
 
 #[cfg(target_os = "macos")]
+struct BrowserScene(std::rc::Weak<gpui_macos::webview::NativeWebView>);
+
+#[cfg(target_os = "macos")]
+impl Render for BrowserScene {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        use gpui_macos::webview::forward_event_for_tab;
+        let view = self.0.clone();
+        div()
+            .id("canvas-guest")
+            .size_full()
+            .on_mouse_down(MouseButton::Left, move |ev, _, _| {
+                // Just like Surface::focus, claim the click while GPUIView is
+                // dispatching it so keyboard focus stays with the web view.
+                if let Some(wv) = view.upgrade() {
+                    assert!(wv.focus());
+                    forward_event_for_tab(9010, "down", Some(ev.button), false);
+                }
+            })
+            .on_mouse_up(MouseButton::Left, |ev, _, _| {
+                forward_event_for_tab(9010, "up", Some(ev.button), false);
+            })
+            .on_mouse_move(|ev, _, _| {
+                // Model holding Cmd to interact through Design mode.
+                forward_event_for_tab(9010, "move", ev.pressed_button, ev.modifiers.platform);
+            })
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
+            .on_hover(|inside, _, _| {
+                if !inside {
+                    forward_event_for_tab(9010, "leave", None, false);
+                }
+            })
+            .on_scroll_wheel(|_, _, cx| {
+                if forward_event_for_tab(9010, "wheel", None, false) {
+                    cx.stop_propagation();
+                }
+            })
+            .on_pinch(|_, _, cx| {
+                if forward_event_for_tab(9010, "magnify", None, false) {
+                    cx.stop_propagation();
+                }
+            })
+    }
+}
+
+#[cfg(target_os = "macos")]
 async fn eval_webview_js(wv: &gpui_macos::webview::NativeWebView, script: &str) -> String {
     let (tx, rx) = async_channel::bounded(1);
     wv.eval_js_string(script, move |res| {
@@ -292,11 +334,12 @@ async fn check_macos_webview_gestures_and_shortcuts(
     gpui_macos::webview::set_callbacks(|_| {}, |_, _| true);
     let (host, wv) = cx
         .update_window(window, |_, window, cx| {
-            // Paint one frame on the hidden test window so Scene's GPUI hitbox and
-            // on_pinch listener are active before dispatching AppKit magnifyWithEvent:.
-            let _ = window.draw(cx);
             let host = gpui_macos::webview::host_ns_view(window).expect("GPUIView NSView pointer");
-            let wv = NativeWebView::new(9010, host, "", true).expect("create gesture test webview");
+            let wv = std::rc::Rc::new(
+                NativeWebView::new(9010, host, "", true).expect("create gesture test webview"),
+            );
+            window.replace_root(cx, |_, _| BrowserScene(std::rc::Rc::downgrade(&wv)));
+            window.draw(cx).clear(cx);
             let rect = (0.0, 0.0, 480.0, 320.0);
             wv.set_layout(rect, rect, true);
             assert!(
@@ -307,6 +350,19 @@ async fn check_macos_webview_gestures_and_shortcuts(
             wv.load_html(
                 r#"<!doctype html><html><body style="margin:0;width:2000px;height:2000px"><script>
                 window.__wheel = [];
+                window.__row = 'none';
+                document.addEventListener('DOMContentLoaded', () => {
+                  const menu = document.querySelector('canvas');
+                  const ctx = menu.getContext('2d');
+                  menu.onclick = () => { window.__row = 'open' };
+                  menu.onpointermove = e => {
+                    window.__row = String(Math.floor(e.offsetY / 30));
+                    window.__meta = e.metaKey;
+                    ctx.clearRect(0, 0, 300, 180);
+                    ctx.fillRect(0, Number(window.__row) * 30, 300, 30);
+                  };
+                  menu.onpointerleave = () => { window.__row = 'outside' };
+                });
                 window.__keys = [];
                 window.__preventWheel = true;
                 window.__preventKeys = true;
@@ -318,7 +374,7 @@ async fn check_macos_webview_gestures_and_shortcuts(
                   window.__keys.push({ key: e.key, meta: e.metaKey, shift: e.shiftKey });
                   if (window.__preventKeys) e.preventDefault();
                 });
-                </script>Canvas</body></html>"#,
+                </script><canvas width="300" height="180"></canvas></body></html>"#,
             );
             (host, wv)
         })
@@ -328,13 +384,60 @@ async fn check_macos_webview_gestures_and_shortcuts(
     let mut loaded = false;
     for _ in 0..40 {
         cx.background_executor().timer(Duration::from_millis(50)).await;
-        let ready = eval_webview_js(&wv, "Array.isArray(window.__wheel) ? 'yes' : 'no'").await;
+        let ready = eval_webview_js(&wv, "document.querySelector('canvas')?.onpointermove ? 'yes' : 'no'").await;
         if ready == "yes" {
             loaded = true;
             break;
         }
     }
     assert!(loaded, "gesture test webview HTML should finish loading");
+
+    wv.send_test_mouse("down", 65., 15.);
+    wv.send_test_mouse("up", 65., 15.);
+    assert!(wv.owns_focus(), "click inside the canvas keeps keyboard focus");
+    for (positions, expected) in [
+        (&[][..], "open"),
+        (&[45.][..], "1"),
+        (&[75., 105., 135., 75., 155.][..], "5"),
+        (&[-10.][..], "outside"),
+        (&[105.][..], "3"),
+    ] {
+        for &y in positions {
+            wv.send_test_mouse("move", 65., y);
+        }
+        let mut row = String::new();
+        for _ in 0..40 {
+            cx.background_executor().timer(Duration::from_millis(25)).await;
+            row = eval_webview_js(&wv, "window.__row").await;
+            if row == expected { break; }
+        }
+        assert_eq!(row, expected, "canvas menu at {positions:?}");
+    }
+    println!("macos webview canvas hover, leave and re-entry passed");
+
+    wv.send_test_mouse("cmd-move", 65., 135.);
+    let mut hovered = String::new();
+    for _ in 0..40 {
+        cx.background_executor().timer(Duration::from_millis(25)).await;
+        hovered = eval_webview_js(&wv, "window.__row + ':' + window.__meta").await;
+        if hovered == "4:false" { break; }
+    }
+    assert_eq!(hovered, "4:false", "Design mode should reserve Cmd while hovering the page");
+
+    wv.send_test_scroll(-14, 9);
+    let mut scroll = String::new();
+    for _ in 0..40 {
+        cx.background_executor().timer(Duration::from_millis(25)).await;
+        scroll = eval_webview_js(&wv, "JSON.stringify(window.__wheel)").await;
+        if scroll != "[]" { break; }
+    }
+    let deltas: serde_json::Value = serde_json::from_str(&scroll).expect("parse scroll events");
+    assert!(
+        deltas[0]["ctrl"] == false && deltas[0]["dx"].as_f64().is_some_and(|x| x > 0.)
+            && deltas[0]["dy"].as_f64().is_some_and(|y| y < 0.),
+        "two-axis trackpad scroll should reach the canvas with both signs, got {scroll}"
+    );
+    println!("macos webview two-axis pixel scroll passed");
 
     // 1. Trackpad pinch-to-zoom through GPUIView -> GPUI PinchEvent -> KavexWKWebView
     //    on a canvas calling wheel.preventDefault(): must deliver ctrlKey wheel zoom
@@ -465,7 +568,8 @@ fn macos_webview_focus_guards() {
                 check_macos_webview_focus_guards(window);
             })
             .expect("window update");
-            check_macos_webview_gestures_and_shortcuts(window.into(), cx).await;
+            // The native test above runs the gesture suite in an active window.
+            // WebKit does not process mouse movement for an inactive application.
             cx.update(|cx| cx.quit());
         })
         .detach();

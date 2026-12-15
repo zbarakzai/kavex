@@ -85,6 +85,10 @@ pub(super) struct Surface {
     pin_press: PinPress,
     over_pin: bool,
     in_page: bool,
+    // Only a down delivered to the page may capture a drag or its release.
+    page_buttons: Vec<MouseButton>,
+    #[cfg(target_os = "linux")]
+    page_keys: super::cef_linux::PageModifiers,
     browsing: bool,
     was_inspecting: bool,
     #[cfg(target_os = "windows")]
@@ -93,10 +97,12 @@ pub(super) struct Surface {
     native_host_view: usize,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     had_native_focus: bool,
-    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     blur_hooked: bool,
     #[cfg(target_os = "windows")]
-    wheel_lines: f32,
+    wheel_units: (f32, f32),
+    #[cfg(windows)]
+    wheel_remainder: super::native_common::WheelRemainder,
 }
 
 /// The overlay's colours, read from the theme's inspect tokens on every render so light and dark
@@ -287,6 +293,11 @@ pub(super) struct Highlight {
 }
 
 impl Highlight {
+    #[cfg(test)]
+    pub(super) fn first_pin_y(&self) -> Option<f32> {
+        self.pins.first().map(|pin| pin.rect.y)
+    }
+
     fn has_selection(&self) -> bool {
         !self.selected.is_empty()
     }
@@ -473,6 +484,9 @@ impl Surface {
             pin_press: PinPress::default(),
             over_pin: false,
             in_page: false,
+            page_buttons: Vec::new(),
+            #[cfg(target_os = "linux")]
+            page_keys: Default::default(),
             browsing: false,
             was_inspecting: false,
             #[cfg(target_os = "windows")]
@@ -481,14 +495,20 @@ impl Surface {
             native_host_view: 0,
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             had_native_focus: false,
-            #[cfg(any(target_os = "windows", target_os = "macos"))]
+            #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
             blur_hooked: false,
             #[cfg(target_os = "windows")]
-            wheel_lines: super::webview2::wheel_scroll_lines(),
+            wheel_units: super::webview2::wheel_scroll_units(),
+            #[cfg(windows)]
+            wheel_remainder: Default::default(),
         }
     }
 
     pub(super) fn release_frame(&mut self, window: &mut Window) {
+        #[cfg(target_os = "linux")]
+        self.page_keys.update(&self.session, self.dock, Modifiers::default());
+        self.cancel_page_drag();
+        self.leave_page();
         #[cfg(target_os = "windows")]
         if self.had_native_focus {
             self.had_native_focus = false;
@@ -545,8 +565,38 @@ impl Surface {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn ensure_blur_hook(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blur_hooked {
+            return;
+        }
+        self.blur_hooked = true;
+        cx.on_focus(&self.focus, window, |this, _, _| {
+            super::cef_linux::set_focus(&this.session, this.dock, true);
+        }).detach();
+        cx.on_blur(&self.focus, window, |this, _, _| {
+            this.page_keys.update(&this.session, this.dock, Modifiers::default());
+            if std::mem::take(&mut this.browsing) {
+                this.session.input("key", json!({"kind":"up","key":"space"}));
+            }
+            // Keep the page's open menu while a Design note has the keyboard.
+            if this.dock || !this.session.inspecting() {
+                super::cef_linux::set_focus(&this.session, this.dock, false);
+            }
+        }).detach();
+        cx.observe_window_activation(window, |this, window, _| {
+            if this.focus.is_focused(window) {
+                let active = window.is_window_active();
+                if !active {
+                    this.page_keys.update(&this.session, this.dock, Modifiers::default());
+                }
+                super::cef_linux::set_focus(&this.session, this.dock, active);
+            }
+        }).detach();
+    }
+
     pub(super) fn focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        #[cfg(any(target_os = "windows", target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         self.ensure_blur_hook(window, cx);
         self.focus.focus(window, cx);
         #[cfg(any(target_os = "windows", target_os = "macos"))]
@@ -709,7 +759,7 @@ impl Surface {
     }
 
     #[cfg(target_os = "windows")]
-    fn native_mouse_vk(button: Option<MouseButton>, state: Modifiers) -> u32 {
+    fn native_mouse_vk(&self, state: Modifiers) -> u32 {
         use super::webview2_com::*;
         let mut vk = VK_NONE;
         if state.shift {
@@ -718,11 +768,13 @@ impl Surface {
         if state.control {
             vk |= VK_CONTROL;
         }
-        match button {
-            Some(MouseButton::Left) => vk |= VK_LEFT_BUTTON,
-            Some(MouseButton::Right) => vk |= VK_RIGHT_BUTTON,
-            Some(MouseButton::Middle) => vk |= VK_MIDDLE_BUTTON,
-            _ => {}
+        for button in &self.page_buttons {
+            match button {
+                MouseButton::Left => vk |= VK_LEFT_BUTTON,
+                MouseButton::Right => vk |= VK_RIGHT_BUTTON,
+                MouseButton::Middle => vk |= VK_MIDDLE_BUTTON,
+                _ => {}
+            }
         }
         vk
     }
@@ -744,17 +796,18 @@ impl Surface {
         if !clip.contains(&position) {
             return false;
         }
-        let vk = Self::native_mouse_vk(None, state);
+        let vk = self.native_mouse_vk(state);
         let (dx, dy) = match delta {
-            ScrollDelta::Lines(p) => (
-                (-p.x / self.wheel_lines * 120.0).round() as i32,
-                (p.y / self.wheel_lines * 120.0).round() as i32,
+            ScrollDelta::Lines(p) => self.wheel_remainder.accumulate(
+                -p.x / self.wheel_units.0 * 120.0, p.y / self.wheel_units.1 * 120.0,
             ),
-            ScrollDelta::Pixels(p) => (
-                (-f32::from(p.x) * 1.2).round() as i32,
-                (f32::from(p.y) * 1.2).round() as i32,
+            ScrollDelta::Pixels(p) => self.wheel_remainder.accumulate(
+                -f32::from(p.x) * 1.2, f32::from(p.y) * 1.2,
             ),
         };
+        if dx == 0 && dy == 0 {
+            return true;
+        }
         let mut sent = false;
         if dy != 0 {
             sent |= super::webview2::send_mouse(
@@ -796,19 +849,43 @@ impl Surface {
             return;
         };
         let passing = !self.dock && self.browsing;
-        let mut state = state;
-        if passing {
-            state.platform &= !cfg!(target_os = "macos");
-            state.control &= cfg!(target_os = "macos");
+        let state = page_modifiers(state, passing);
+        let captured = button.is_some_and(|b| self.page_buttons.contains(&b));
+        let page_input = self.dock || !self.session.inspecting() || passing;
+        if kind == "up" && page_input && !captured {
+            return;
         }
         if clip.contains(&position) {
             self.in_page = true;
-        } else {
+        } else if !captured {
             self.leave_page();
-            if kind != "up" || !self.dock && self.session.inspecting() && !self.browsing {
-                return;
-            }
+            return;
         }
+        if kind == "down" && page_input && !captured
+            && let Some(b @ (MouseButton::Left | MouseButton::Middle | MouseButton::Right)) = button
+        {
+            self.page_buttons.push(b);
+        }
+        if kind == "up" {
+            self.page_buttons.retain(|b| Some(*b) != button);
+        }
+        self.send_pointer(kind, position, button, state, click_count, wheel, bounds, viewport);
+        if kind == "up" && !clip.contains(&position) {
+            self.leave_page();
+        }
+    }
+
+    fn send_pointer(
+        &mut self,
+        kind: &str,
+        position: Point<Pixels>,
+        button: Option<MouseButton>,
+        state: Modifiers,
+        click_count: usize,
+        wheel: (f32, f32),
+        bounds: Bounds<Pixels>,
+        viewport: Viewport,
+    ) {
         #[cfg(target_os = "windows")]
         if super::webview2::is_enabled()
             && (self.dock || !self.session.inspecting() || self.browsing)
@@ -832,10 +909,7 @@ impl Surface {
                 _ => None,
             };
             if let Some(ev_kind) = ev_kind {
-                let vk = Self::native_mouse_vk(
-                    if kind == "up" { None } else { button },
-                    state,
-                );
+                let vk = self.native_mouse_vk(state);
                 if super::webview2::send_mouse(
                     &self.session.key,
                     self.dock,
@@ -858,7 +932,7 @@ impl Surface {
                 self.dock,
                 kind,
                 button,
-                passing,
+                self.browsing,
             )
         {
             return;
@@ -894,8 +968,9 @@ impl Surface {
         if kind == "wheel" {
             let scale_x = f32::from(bounds.size.width) / viewport.width as f32;
             let scale_y = f32::from(bounds.size.height) / viewport.height as f32;
-            params["deltaX"] = json!(wheel.0 / scale_x);
-            params["deltaY"] = json!(wheel.1 / scale_y);
+            let delta = (wheel.0 / scale_x, wheel.1 / scale_y);
+            params["deltaX"] = json!(delta.0);
+            params["deltaY"] = json!(delta.1);
         }
         self.session.surface_input(self.dock, "pointer", params);
     }
@@ -906,7 +981,9 @@ impl Surface {
             && !self.dock
             && self.session.inspecting()
             && !self.session.region.load(Relaxed);
-        if held == self.browsing {
+        if held == self.browsing || !self.page_buttons.is_empty()
+            || self.inspect_press.is_some() || self.pin_press.0.is_some() || self.drag.is_some()
+        {
             return;
         }
         if held {
@@ -923,14 +1000,41 @@ impl Surface {
         cx.notify();
     }
 
+    fn cancel_page_drag(&mut self) {
+        if self.page_buttons.is_empty() {
+            return;
+        }
+        // A native context menu may consume the button-up. Release capture
+        // outside the document so a later move cannot click the old target.
+        let buttons = std::mem::take(&mut self.page_buttons);
+        if let Some((bounds, _, viewport)) = self.target.get() {
+            for button in buttons {
+                self.send_pointer(
+                    "up", bounds.origin - point(px(2.), px(2.)), Some(button),
+                    Modifiers::default(), 1, (0., 0.), bounds, viewport,
+                );
+            }
+        }
+    }
+
     fn leave_page(&mut self) {
         self.last_move = None;
-        if std::mem::take(&mut self.in_page) {
+        if self.page_buttons.is_empty() && std::mem::take(&mut self.in_page) {
             if !self.dock {
                 self.session.highlight.lock().unwrap().hover = None;
             }
+            #[cfg(target_os = "macos")]
+            if super::webkit_macos::is_enabled()
+                && (self.dock || !self.session.inspecting() || self.browsing)
+                && super::webkit_macos::forward_pointer_or_wheel(
+                    &self.session.key, self.dock, "leave", None, false,
+                )
+            {
+                return;
+            }
             #[cfg(target_os = "windows")]
             if super::webview2::is_enabled()
+                && (self.dock || !self.session.inspecting() || self.browsing)
                 && let Some((bounds, _, viewport)) = self.target.get()
             {
                 let _ = super::webview2::send_mouse(
@@ -1018,28 +1122,58 @@ impl Surface {
         }
     }
 
-    fn key(&self, kind: &str, stroke: &Keystroke) -> bool {
+    fn page_tab(&self, backwards: bool, cx: &mut Context<Self>) {
+        if !self.dock && self.session.inspecting() {
+            cx.propagate();
+            return;
+        }
+        self.key("down", &Keystroke {
+            key: "tab".into(),
+            modifiers: Modifiers { shift: backwards, ..Default::default() },
+            ..Default::default()
+        }, false);
+    }
+
+    fn key(&self, kind: &str, stroke: &Keystroke, repeat: bool) -> bool {
         if matches!(
             stroke.key.as_str(),
             "shift" | "control" | "alt" | "cmd" | "super" | "fn"
         ) {
             return false;
         }
-        // Printable text and IME commits go through the native text handler.
-        // Keys without text (and modified shortcuts) go to the browser directly.
-        if stroke.key_char.is_some() && !stroke.modifiers.control && !stroke.modifiers.platform {
+        // X11 and Wayland commit text only if keydown propagates. Send ordinary
+        // printable keys to the browser once, so canvas tools see keydown/up
+        // and can prevent insertion. Keep IME and composed text on the text path.
+        let printable = cfg!(target_os = "linux")
+            && self.marked.is_empty()
+            && stroke.key_char.as_deref().is_some_and(|text| {
+                text.len() == 1 && text.is_ascii()
+                    && (stroke.key.eq_ignore_ascii_case(text) || stroke.key == "space" && text == " ")
+            });
+        if stroke.key_char.is_some() && !stroke.modifiers.control && !stroke.modifiers.platform && !printable {
             return false;
+        }
+        let mut params = json!({"kind":kind,"key":stroke.key,"modifiers":modifiers(stroke.modifiers)});
+        if repeat {
+            params["repeat"] = json!(true);
+        }
+        if printable {
+            params["text"] = json!(stroke.key_char);
+        }
+        #[cfg(target_os = "linux")]
+        if super::cef_linux::is_enabled() && let Some(code) = gpui_linux::current_xkb_keycode() {
+            params["nativeKeyCode"] = json!(code);
         }
         self.session.surface_input(
             self.dock,
             "key",
-            json!({"kind":kind,"key":stroke.key,"modifiers":modifiers(stroke.modifiers)}),
+            params,
         );
         true
     }
 }
 
-fn modifiers(state: Modifiers) -> Vec<&'static str> {
+pub(super) fn modifiers(state: Modifiers) -> Vec<&'static str> {
     [
         (state.control, "control"),
         (state.alt, "alt"),
@@ -1158,7 +1292,6 @@ impl Render for Surface {
         }
         let device_zoom = emulation.scale;
         let rulers = emulation.rulers;
-        let touch = emulation.touch;
         let frame = self.frame.as_ref().filter(|frame| match device_size {
             Some(size) => frame.emulated && frame.css_size == size,
             None => !frame.emulated,
@@ -1170,13 +1303,20 @@ impl Render for Surface {
         let entity = cx.entity();
         let selecting_region = !dock && self.session.region.load(Relaxed);
         let inspecting = !dock && self.session.inspecting();
+        #[cfg(target_os = "linux")]
+        if inspecting || selecting_region {
+            self.page_keys.update(&session, dock, Modifiers::default());
+        }
         let browsing = self.browsing;
         #[cfg(target_os = "windows")]
         let native_mode = super::webview2::is_enabled();
         #[cfg(target_os = "macos")]
         let native_mode = super::webkit_macos::is_enabled();
         #[cfg(target_os = "linux")]
-        let native_mode = super::cef_linux::is_enabled();
+        let native_mode = {
+            self.ensure_blur_hook(window, cx);
+            super::cef_linux::is_enabled()
+        };
         #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
         let native_mode = false;
         #[cfg(target_os = "macos")]
@@ -1232,7 +1372,7 @@ impl Render for Surface {
             );
         }
         self.was_inspecting = inspecting;
-        if self.browsing && (!inspecting || !window.is_window_active()) {
+        if self.browsing && (!inspecting || !window.is_window_active() && self.page_buttons.is_empty()) {
             self.browsing = false;
             if inspecting {
                 self.session
@@ -1349,6 +1489,7 @@ impl Render for Surface {
                     (0., 0.),
                 );
             }))
+            .hover_listener_mode(HoverListenerMode::InputModalityIndependent)
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if !hovered {
                     this.over_pin = false;
@@ -1364,14 +1505,16 @@ impl Render for Surface {
                     cx.stop_propagation();
                     return;
                 }
+                if !this.target.get().is_some_and(|(_, clip, _)| clip.contains(&ev.position)) {
+                    return;
+                }
                 #[cfg(target_os = "windows")]
-                if this.send_native_wheel(ev.position, ev.modifiers, ev.delta) {
+                if this.send_native_wheel(ev.position, page_modifiers(ev.modifiers, this.browsing), ev.delta) {
                     cx.stop_propagation();
                     return;
                 }
                 #[cfg(target_os = "macos")]
                 if super::webkit_macos::is_enabled()
-                    && (this.dock || !this.session.inspecting() || this.browsing)
                     && super::webkit_macos::forward_pointer_or_wheel(
                         &this.session.key,
                         this.dock,
@@ -1391,6 +1534,9 @@ impl Render for Surface {
                 cx.stop_propagation();
             }))
             .on_pinch(cx.listener(|this, ev: &PinchEvent, _, cx| {
+                if !this.target.get().is_some_and(|(_, clip, _)| clip.contains(&ev.position)) {
+                    return;
+                }
                 if !this.dock && (this.session.region.load(Relaxed) || this.drag.is_some()) {
                     cx.stop_propagation();
                     return;
@@ -1410,18 +1556,28 @@ impl Render for Surface {
                     return;
                 }
                 if this.dock || !this.session.inspecting() || this.browsing {
-                    let mut mods = ev.modifiers;
+                    let mut mods = page_modifiers(ev.modifiers, this.browsing);
                     mods.control = true;
                     let dy = -ev.delta * 100.;
-                    if dy.abs() > f32::EPSILON {
-                        this.pointer("wheel", ev.position, None, mods, 0, (0., dy));
+                    if dy.is_finite() && dy.abs() > f32::EPSILON
+                        && let Some((bounds, _, viewport)) = this.target.get()
+                    {
+                        this.send_pointer("wheel", ev.position, None, mods, 0, (0., dy), bounds, viewport);
                     }
                 }
                 cx.stop_propagation();
             }))
             .on_modifiers_changed(cx.listener(|this, ev: &ModifiersChangedEvent, window, cx| {
+                #[cfg(target_os = "linux")]
+                if this.dock || !this.session.inspecting() && !this.session.region.load(Relaxed) {
+                    this.page_keys.update(&this.session, this.dock, ev.modifiers);
+                }
                 this.set_browsing(pass_through_held(ev.modifiers), window, cx);
             }))
+            // The shell resolves these actions before on_key_down. Keep focus
+            // traversal inside a focused web page, including HTML forms.
+            .on_action(cx.listener(|this, _: &gpui_shell::root::Tab, _, cx| this.page_tab(false, cx)))
+            .on_action(cx.listener(|this, _: &gpui_shell::root::TabPrev, _, cx| this.page_tab(true, cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let stroke = &ev.keystroke;
                 if devtools_shortcut(stroke) {
@@ -1431,18 +1587,22 @@ impl Render for Surface {
                     cx.stop_propagation();
                 } else if this.dock {
                     if let Some(action) = clipboard_action(stroke) {
-                        if this.handle_clipboard(action, cx) || this.key("down", stroke) {
+                        if this.handle_clipboard(action, cx) || this.key("down", stroke, ev.is_held) {
                             cx.stop_propagation();
                         }
-                    } else if this.key("down", stroke) {
+                    } else if this.key("down", stroke, ev.is_held) {
                         cx.stop_propagation();
                     }
                 } else if stroke.key == "escape" {
+                    if !this.session.inspecting() && !this.session.region.load(Relaxed) && this.drag.is_none() {
+                        // Dismiss page popovers before the existing chrome focus fallback.
+                        this.key("down", stroke, ev.is_held);
+                    }
                     let implicit_drag = this.drag.is_some() && !this.session.region.load(Relaxed);
                     this.session.region.store(false, Relaxed);
                     this.drag = None;
                     this.inspect_press = None;
-                    if !implicit_drag {
+                    if !implicit_drag && !ev.is_held {
                         this.session.event("escape", json!({}));
                     }
                     cx.notify();
@@ -1452,7 +1612,9 @@ impl Render for Surface {
                     && stroke.modifiers.shift
                     && stroke.key.eq_ignore_ascii_case("d")
                 {
-                    this.session.event("shortcut", json!({"key":"design"}));
+                    if !ev.is_held {
+                        this.session.event("shortcut", json!({"key":"design"}));
+                    }
                     cx.stop_propagation();
                 } else if (stroke.modifiers.platform || stroke.modifiers.control)
                     && !stroke.modifiers.alt
@@ -1464,7 +1626,9 @@ impl Render for Surface {
                         "]" => "forward",
                         other => other,
                     };
-                    this.session.event("shortcut", json!({"key": key}));
+                    if !ev.is_held {
+                        this.session.event("shortcut", json!({"key": key}));
+                    }
                     cx.stop_propagation();
                 } else if this.session.inspecting() {
                     // Space would reach the native layers as pass-through, which only Cmd/Ctrl starts.
@@ -1476,10 +1640,10 @@ impl Render for Surface {
                     }
                     cx.stop_propagation();
                 } else if let Some(action) = clipboard_action(stroke) {
-                    if this.handle_clipboard(action, cx) || this.key("down", stroke) {
+                    if this.handle_clipboard(action, cx) || this.key("down", stroke, ev.is_held) {
                         cx.stop_propagation();
                     }
-                } else if this.key("down", stroke) {
+                } else if this.key("down", stroke, ev.is_held) {
                     cx.stop_propagation();
                 }
             }))
@@ -1490,7 +1654,7 @@ impl Render for Surface {
                     return;
                 }
                 if this.dock {
-                    if clipboard_action(stroke).is_some() || this.key("up", stroke) {
+                    if clipboard_action(stroke).is_some() || this.key("up", stroke, false) {
                         cx.stop_propagation();
                     }
                     return;
@@ -1499,7 +1663,7 @@ impl Render for Surface {
                     cx.stop_propagation();
                     return;
                 }
-                if stroke.key == "escape"
+                if stroke.key == "escape" && this.session.inspecting()
                     || (stroke.modifiers.platform || stroke.modifiers.control)
                         && !stroke.modifiers.alt
                         && stroke.modifiers.shift
@@ -1509,7 +1673,7 @@ impl Render for Surface {
                         && !stroke.modifiers.shift
                         && matches!(stroke.key.as_str(), "l" | "r" | "t" | "w" | "[" | "]")
                     || clipboard_action(stroke).is_some()
-                    || this.key("up", stroke)
+                    || this.key("up", stroke, false)
                 {
                     cx.stop_propagation();
                 }
@@ -1527,26 +1691,33 @@ impl Render for Surface {
                 view.style().mouse_cursor = Some(super::native_common::cursor_style_from_code(code));
             }
         }
-        view = view.on_mouse_up_out(
-            MouseButton::Left,
-            cx.listener(move |this, ev: &MouseUpEvent, _, cx| {
-                this.ruler_move(ev.position);
-                if !this.dock && this.session.ruler_guides.lock().unwrap().end().is_some() {
-                    cx.notify();
-                    return;
-                }
-                let _ = this.pin_press.end(None);
-                if this.drag.is_some() {
-                    this.region_pointer("up", ev.position, true, cx);
-                } else if touch || this.dock {
-                    this.pointer("up", ev.position, Some(ev.button), ev.modifiers, ev.click_count, (0., 0.));
-                }
-            }),
-        );
         for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+            view = view.on_mouse_up_out(
+                button,
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    if ev.button == MouseButton::Left {
+                        this.ruler_move(ev.position);
+                        if !this.dock && this.session.ruler_guides.lock().unwrap().end().is_some() {
+                            cx.notify();
+                            return;
+                        }
+                        let _ = this.pin_press.end(None);
+                        if this.drag.is_some() {
+                            this.region_pointer("up", ev.position, true, cx);
+                            return;
+                        }
+                        this.inspect_press = None;
+                    }
+                    if this.page_buttons.contains(&ev.button) {
+                        this.pointer("up", ev.position, Some(ev.button), ev.modifiers, ev.click_count, (0., 0.));
+                        this.leave_page();
+                        this.set_browsing(pass_through_held(ev.modifiers), window, cx);
+                    }
+                }),
+            );
             view = view.on_mouse_up(
                 button,
-                cx.listener(|this, ev: &MouseUpEvent, _, cx| {
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
                     if ev.button == MouseButton::Left {
                         this.ruler_move(ev.position);
                         let guide = if this.dock { None } else { this.session.ruler_guides.lock().unwrap().end() };
@@ -1585,6 +1756,7 @@ impl Render for Surface {
                         ev.click_count,
                         (0., 0.),
                     );
+                    this.set_browsing(pass_through_held(ev.modifiers), window, cx);
                 }),
             );
         }
@@ -1662,6 +1834,24 @@ impl Render for Surface {
                     if clip.is_empty() {
                         return;
                     }
+                    // Div's normal move listener stops at its hitbox. Keep
+                    // browser drags alive across the panel and window edges.
+                    let drag_owner = entity.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, _, cx| {
+                        if phase.capture() && !drag_owner.read(cx).page_buttons.is_empty() {
+                            drag_owner.update(cx, |this, cx| {
+                                if let Some(button) = ev.pressed_button {
+                                    if !this.page_buttons.contains(&button) {
+                                        return;
+                                    }
+                                    this.pointer("move", ev.position, Some(button), ev.modifiers, 0, (0., 0.));
+                                    cx.stop_propagation();
+                                } else {
+                                    this.cancel_page_drag();
+                                }
+                            });
+                        }
+                    });
                     if device_size.is_some() {
                         // The emulated device sits in a 1 px frame on the stage.
                         let ring = Bounds::new(
@@ -2095,6 +2285,17 @@ fn weighted_label_line(text: String, font_size: Pixels, color: Hsla, weight: Fon
         .shape_line(text.into(), font_size, &[run], None)
 }
 
+fn page_modifiers(mut state: Modifiers, passing: bool) -> Modifiers {
+    if passing {
+        if cfg!(target_os = "macos") {
+            state.platform = false;
+        } else {
+            state.control = false;
+        }
+    }
+    state
+}
+
 fn pass_through_held(modifiers: Modifiers) -> bool {
     if cfg!(target_os = "macos") {
         modifiers.platform
@@ -2269,6 +2470,115 @@ impl EntityInputHandler for Surface {
 
 #[cfg(test)]
 mod tests {
+    #[gpui::test]
+    fn canvas_drag_and_release_outside_the_preview(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton};
+        let session = super::super::get(86001, "drag").unwrap();
+        session.shown.store(true, super::Relaxed);
+        let (_, cx) = cx.add_window_view(|_, cx| super::Surface::new(session.clone(), false, cx));
+        let inside = point(px(40.), px(60.));
+        let outside = point(px(-25.), px(75.));
+        let mods = Modifiers::default();
+        for button in [MouseButton::Left, MouseButton::Middle, MouseButton::Right] {
+            cx.simulate_mouse_move(inside, None, mods);
+            session.inputs.lock().unwrap().clear();
+            cx.simulate_mouse_down(inside, button, mods);
+            cx.simulate_mouse_move(outside, button, mods);
+            cx.simulate_mouse_up(outside, button, mods);
+            cx.simulate_mouse_move(inside, None, mods);
+            let events = std::mem::take(&mut *session.inputs.lock().unwrap());
+            let actions: Vec<_> = events.iter()
+                .filter(|(method, _)| method == "pointer")
+                .map(|(_, p)| p["kind"].as_str().unwrap()).collect();
+            assert_eq!(actions, ["down", "move", "up", "leave", "move"], "{button:?} {events:?}");
+            assert!(events[1].1["x"].as_f64().unwrap() < 0.);
+            cx.simulate_mouse_up(outside, button, mods);
+            assert!(session.inputs.lock().unwrap().is_empty(), "unrelated release");
+        }
+        super::super::release(&session);
+    }
+
+    #[gpui::test]
+    fn a_lost_context_menu_release_does_not_capture_the_next_hover(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton};
+        let session = super::super::get(86004, "lost-up").unwrap();
+        session.shown.store(true, super::Relaxed);
+        let (_, cx) = cx.add_window_view(|_, cx| super::Surface::new(session.clone(), false, cx));
+        let inside = point(px(40.), px(60.));
+        cx.simulate_mouse_down(inside, MouseButton::Right, Modifiers::default());
+        cx.simulate_mouse_move(inside, None, Modifiers::default());
+        cx.simulate_mouse_move(point(px(-1.), px(50.)), None, Modifiers::default());
+        let events = std::mem::take(&mut *session.inputs.lock().unwrap());
+        let actions: Vec<_> = events.iter().filter(|(m, _)| m == "pointer")
+            .map(|(_, e)| e["kind"].as_str().unwrap()).collect();
+        assert_eq!(actions, ["down", "up", "move", "leave"], "{events:?}");
+        assert!(events[1].1["x"].as_f64().unwrap() < 0.);
+        super::super::release(&session);
+    }
+
+    #[gpui::test]
+    fn page_drag_keeps_its_owner_when_the_design_modifier_is_released(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton};
+        let session = super::super::get(86005, "pass-through").unwrap();
+        session.shown.store(true, super::Relaxed);
+        *session.state.lock().unwrap() = json!({"inspecting":true});
+        let (_, cx) = cx.add_window_view(|_, cx| super::Surface::new(session.clone(), false, cx));
+        let start = point(px(45.), px(45.));
+        let end = point(px(90.), px(90.));
+        let mut held = Modifiers::shift();
+        held.platform = cfg!(target_os = "macos");
+        held.control = !held.platform;
+        cx.simulate_mouse_down(start, MouseButton::Left, held);
+        cx.simulate_modifiers_change(Modifiers::default());
+        cx.simulate_mouse_move(end, Some(MouseButton::Left), Modifiers::default());
+        cx.simulate_mouse_up(end, MouseButton::Left, Modifiers::default());
+        let events = std::mem::take(&mut *session.inputs.lock().unwrap());
+        let down = events.iter().position(|(m, p)| m == "pointer" && p["kind"] == "down").unwrap();
+        let up = events.iter().position(|(m, p)| m == "pointer" && p["kind"] == "up").unwrap();
+        let release = events.iter().position(|(m, p)| m == "key" && p["key"] == "space" && p["kind"] == "up").unwrap();
+        assert_eq!(events[down].1["modifiers"], json!(["shift"]));
+        assert!(down < up && up < release, "{events:?}");
+        assert!(session.events.1.try_recv().is_err());
+        super::super::release(&session);
+    }
+
+    #[gpui::test]
+    fn design_region_drag_finishes_at_the_preview_edge(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, MouseButton};
+        let session = super::super::get(86006, "region").unwrap();
+        session.shown.store(true, super::Relaxed);
+        *session.state.lock().unwrap() = json!({"inspecting":true});
+        let (_, cx) = cx.add_window_view(|_, cx| super::Surface::new(session.clone(), false, cx));
+        let mods = Modifiers::default();
+        cx.simulate_mouse_down(point(px(75.), px(40.)), MouseButton::Left, mods);
+        cx.simulate_mouse_move(point(px(40.), px(80.)), Some(MouseButton::Left), mods);
+        cx.simulate_mouse_up(point(px(-5.), px(100.)), MouseButton::Left, mods);
+        let event = session.events.1.try_recv().expect("region event");
+        assert_eq!(event["event"], "region", "{event}");
+        assert_eq!(event["data"]["implicit"], true);
+        assert_eq!(event["data"]["rect"]["x"], 0.);
+        assert!(session.inputs.lock().unwrap().iter().all(|(_, p)| p["kind"] != "up"));
+        super::super::release(&session);
+    }
+
+    #[gpui::test]
+    fn typing_over_a_canvas_does_not_end_hover_or_swallow_a_pinch(cx: &mut gpui::TestAppContext) {
+        use gpui::{Modifiers, PinchEvent};
+        let session = super::super::get(86002, "hover").unwrap();
+        session.shown.store(true, super::Relaxed);
+        let (_, cx) = cx.add_window_view(|_, cx| super::Surface::new(session.clone(), false, cx));
+        let position = point(px(40.), px(60.));
+        cx.simulate_mouse_move(position, None, Modifiers::default());
+        cx.simulate_click(position, Modifiers::default());
+        session.inputs.lock().unwrap().clear();
+        cx.simulate_keystrokes("right");
+        cx.simulate_event(PinchEvent { position, delta: 0.25, ..Default::default() });
+        let events = std::mem::take(&mut *session.inputs.lock().unwrap());
+        assert!(!events.iter().any(|(_, p)| p["kind"] == "leave"), "{events:?}");
+        assert!(events.iter().any(|(_, p)| p["kind"] == "wheel" && p["modifiers"] == json!(["control"])), "{events:?}");
+        super::super::release(&session);
+    }
+
     use super::{
         Badge, Highlight, Rect, RulerGuides, Viewport, contained, devtools_shortcut, drag_started,
         emulated_frame, label_bounds, left_ruler_label, project, region_rect, ruler_point,
