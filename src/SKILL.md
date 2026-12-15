@@ -241,6 +241,8 @@ and then `kavex browser state`, `kavex browser snapshot`, `kavex browser screens
 to target a specific preview). Design Mode annotations include the Kavex Browser session ID for
 localhost previews; inspect them with `kavex browser ... --session <id>` rather than external
 Chrome or browser MCP extensions unless asked.
+Each “Local file path” in an annotation is a reference supplied by the user.
+Kavex sends the path as text without reading or uploading the referenced file.
 You can still inspect a preview you opened while the person works elsewhere.
 Other terminals' previews, unselected Browser tabs and explicitly closed panels
 are unavailable even with a session ID. A shell outside Kavex can only use

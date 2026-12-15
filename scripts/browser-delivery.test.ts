@@ -170,6 +170,22 @@ test("uses the exact loaded Codex identity and one ordered attachment-capable di
   expect(payload.text).not.toContain(pin.screenshot);
 });
 
+test("local file references stay in their own note's text, including images and unusual filenames", async () => {
+  const { submit, target, calls } = setup();
+  const png = "/Users/Zoë/Design  drafts/hero.png", css = "\\\\server\\project\\base.css";
+  const odd = "/tmp/line\n`break`.md";
+  await submit(target, [{ ...notes[0], filePaths: [png, png, odd] }, { ...notes[1], filePaths: [css] }]);
+  const { images, text } = JSON.parse(calls.find(([action]) => action === "node")![2]);
+  expect(images).toEqual([group.path, notes[1].screenshot]);
+  expect(text.split(png)).toHaveLength(2);
+  expect(text.indexOf(png)).toBeLessThan(text.indexOf(notes[1].note));
+  expect(text.indexOf(css)).toBeGreaterThan(text.indexOf(notes[1].note));
+  expect(text).not.toContain(odd);
+  const paths = text.split("\n").filter((line: string) => line.startsWith("Local file path: "));
+  expect(paths).toHaveLength(3);
+  expect(JSON.parse(paths[1].slice("Local file path: ".length))).toBe(odd);
+});
+
 test("recognizes the real Windows HC shape for a shell-launched npm Codex", async () => {
   const { submit, target, live, calls } = setup();
   const script = "C:\\nvm\\node_modules\\@openai\\codex\\bin\\codex.js";

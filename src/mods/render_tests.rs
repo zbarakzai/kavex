@@ -1028,7 +1028,7 @@ fn settings_keep_notes_in_the_whats_new_window(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn browser_annotation_wraps_above_footer(cx: &mut TestAppContext) {
-    use gpui::{ParentElement as _, Styled as _, px};
+    use gpui::{ExternalPaths, FileDropEvent, InputEvent, ParentElement as _, Styled as _, px};
     struct Preview(gpui::AnyView);
     impl gpui::Render for Preview {
         fn render(&mut self, _: &mut gpui::Window, _: &mut gpui::Context<Self>) -> impl gpui::IntoElement {
@@ -1069,14 +1069,19 @@ fn browser_annotation_wraps_above_footer(cx: &mut TestAppContext) {
         }
         context.update(|window, _| {
             let scale = window.scale_factor();
-            // The 240px page leaves 7px on either side of the card. The field
-            // and divider are inset 13px and 11px respectively.
+            // A 240px page leaves 7px on each side. The 226px card has a 1px
+            // border, 12px padding and a 24px close button with an 8px gap.
             let quads = window.painted_quads();
             let bounds = |width: f32| quads.iter().find(|q| (q.bounds.size.width.0 / scale - width).abs() < 1.).unwrap().bounds;
-            let (card, field, divider) = (bounds(226.), bounds(200.), bounds(204.));
-            assert!(divider.origin.y.0 - field.bottom().0 >= 18. * scale, "no room for the draft notice");
-            assert!(card.bottom().0 - divider.origin.y.0 >= 40. * scale, "footer clipped");
-            (card.size.height.0 / scale, field.size.height.0 / scale)
+            let (card, field) = (bounds(226.), bounds(168.));
+            // The reference tray shares the divider's horizontal margins.
+            let divider = quads.iter().find(|q| {
+                (q.bounds.size.width.0 / scale - 200.).abs() < 1.
+                    && (q.bounds.size.height.0 / scale - 1.).abs() < 0.5
+            }).expect("missing footer divider").bounds;
+            assert!(divider.origin.y.0 - field.bottom().0 >= 18. * scale, "no room for the draft notice: {field:?}, {divider:?}");
+            assert!(card.bottom().0 - divider.origin.y.0 >= 56. * scale, "footer clipped");
+            (card.size.height.0 / scale, field.size.height.0 / scale, field.center().map(|v| px(v.0 / scale)))
         })
     };
     let short = measure(context);
@@ -1088,6 +1093,79 @@ fn browser_annotation_wraps_above_footer(cx: &mut TestAppContext) {
     assert_eq!(wrapped.0 - short.0, wrapped.1 - short.1);
     context.simulate_keystrokes(&vec!["backspace"; 29].join(" "));
     assert_eq!(measure(context), short);
+
+    // A file coming from outside the window can follow keyboard input directly.
+    // The target grows independently of the measured editor. A near miss
+    // reveals it, but only the colored card can receive a drop.
+    let target = |window: &gpui::Window| {
+        let scale = window.scale_factor();
+        window.painted_quads().iter().find(|q| {
+            (q.bounds.size.width.0 / scale - 254.).abs() < 1.
+                && (q.bounds.size.height.0 / scale - (short.0 + 28.)).abs() < 1.
+                && q.border_color.a > 0.9 && q.border_widths.top.0 > 0.
+        }).map(|q| (q.bounds.map(|v| px(v.0 / scale)), q.border_widths.top.0 / scale))
+    };
+    let paths = ExternalPaths(["/tmp/a design.png", "/tmp/reference.css"].into_iter().map(Into::into).collect());
+    let position = short.2;
+    context.update(|window, cx| {
+        cx.set_reduce_motion(false);
+        assert!(target(window).is_none());
+        window.dispatch_event(FileDropEvent::Entered { position, paths: paths.clone() }.to_platform_input(), cx);
+        window.draw(cx).clear(cx);
+        assert!(target(window).is_none(), "target jumped straight to full size");
+    });
+    context.executor().advance_clock(std::time::Duration::from_millis(50));
+    context.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let scale = window.scale_factor();
+        assert!(window.painted_quads().iter().any(|q| {
+            (228.0..253.0).contains(&(q.bounds.size.width.0 / scale))
+                && q.border_widths.top.0 >= 2. * scale && q.border_color.a > 0.9
+        }), "missing intermediate frame");
+    });
+    context.executor().advance_clock(std::time::Duration::from_millis(120));
+    let bounds = context.update(|window, cx| {
+        window.draw(cx).clear(cx);
+        let (bounds, border) = target(window).expect("missing expanded target");
+        assert_eq!(border, 2.);
+        window.dispatch_event(FileDropEvent::Pending { position: gpui::point(px(5.), px(5.)) }.to_platform_input(), cx);
+        window.draw(cx).clear(cx);
+        assert!(target(window).is_none(), "target stuck after leaving the editor");
+        cx.set_reduce_motion(true);
+        window.dispatch_event(FileDropEvent::Pending { position }.to_platform_input(), cx);
+        window.draw(cx).clear(cx);
+        assert!(target(window).is_some());
+        window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+        window.draw(cx).clear(cx);
+        assert!(target(window).is_none(), "target stuck after cancelling the drag");
+        bounds
+    });
+    let center = bounds.center();
+    for position in [
+        gpui::point(bounds.left() - px(2.), center.y),
+        gpui::point(bounds.right() + px(2.), center.y),
+        gpui::point(center.x, bounds.top() - px(2.)),
+        gpui::point(center.x, bounds.bottom() + px(2.)),
+    ] {
+        context.update(|window, cx| {
+            window.dispatch_event(FileDropEvent::Entered { position, paths: paths.clone() }.to_platform_input(), cx);
+            window.draw(cx).clear(cx);
+            assert_eq!(target(window).expect("missing approach cue").1, 1.);
+            window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+        });
+        assert_eq!(measure(context), short, "near miss changed the draft");
+    }
+    context.update(|window, cx| {
+        let position = gpui::point(center.x, bounds.bottom() - px(6.));
+        window.dispatch_event(FileDropEvent::Entered { position, paths }.to_platform_input(), cx);
+        window.draw(cx).clear(cx);
+        assert_eq!(target(window).expect("new area must accept files").1, 2.);
+        window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+    });
+    context.run_until_parked();
+    let dropped = measure(context);
+    assert!(dropped.0 >= short.0 + 48., "missing reference rows: {short:?} -> {dropped:?}");
+    assert_eq!(dropped.1, short.1, "paths should not be typed into the message");
 }
 
 #[gpui::test]

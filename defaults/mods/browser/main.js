@@ -2,7 +2,7 @@ import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
 import * as herdr from "herdr";
 import { BrowserSurface, browserActivate, browserRelease, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, terminals, panes, focused, spaces, window, layout, props, shared, run, theme, notify } from "herdr";
-import { addressFor, cleanText, eligibleRecipients, errorHint, evidenceRect, filingScreenshot, makePin, makeRegionPin, MAX_PINS, noteMessage, withFilingScreenshot } from "./state.js";
+import { addressFor, cleanText, eligibleRecipients, errorHint, evidenceRect, filingScreenshot, localPaths, makePin, makeRegionPin, MAX_PINS, noteMessage, withFilingScreenshot } from "./state.js";
 import { describeRuntimeError } from "./runtime-setup.js";
 import { noteAnchor } from "./note-anchor.js";
 import { insertChip, readComment, removeChip, seedComment } from "./note-runs.js";
@@ -39,8 +39,11 @@ const charWidth = (ch) => {
 };
 // Compact inline composer starts at 380 px (44 px tall) and immediately expands to a 420 px
 // full-width writing canvas with a bottom action bar once text grows or breaks onto a new line.
-const NOTE_WIDTH = 380, NOTE_EXPANDED_WIDTH = 420, NOTE_CONTROLS = 136, NOTE_ROWS = 6;
-const NOTE_LINE = 20, NOTE_BUTTON = 28, NOTE_FOOTER = 40;
+const NOTE_WIDTH = 380, NOTE_EXPANDED_WIDTH = 420, NOTE_CONTROLS = 92, NOTE_ROWS = 6;
+const NOTE_LINE = 20, NOTE_BUTTON = 30, NOTE_PAD = 12, NOTE_FOOTER = 32 + 2 * NOTE_PAD;
+const FILE_ROW = 36, MAX_FILES = 12;
+const draftContent = draft => ({ ...draft.input.content(), filePaths: draft.filePaths });
+const pathCount = paths => paths.length === 1 ? "1 path" : `${paths.length} paths`;
 const NOTE_CONTEXT = "KavexBrowserNote";
 const SEND_NOTE = "kavex-browser-send-note";
 const CANCEL_NOTE = "kavex-browser-cancel-note";
@@ -944,10 +947,25 @@ export default class Browser extends View {
 
   fitNoteRows(draft) {
     const height = (this.previewSize?.height ?? Infinity) / herdr.settings().zoom;
-    const rows = Math.max(2, Math.min(NOTE_ROWS, Math.floor((height - 96) / NOTE_LINE)));
+    // Keep a third line in short text-only previews. References also
+    // need room for file errors and spacing above the footer.
+    const reserved = NOTE_FOOTER + 2 * NOTE_PAD + (draft.filePaths.length ? 36 : 16);
+    const room = height - reserved;
+    draft.fileRows = Math.min(draft.filePaths.length, 3, Math.max(1, Math.floor((room - 2 * NOTE_LINE) / FILE_ROW)));
+    const rows = Math.max(2, Math.min(NOTE_ROWS, Math.floor((room - draft.fileRows * FILE_ROW) / NOTE_LINE)));
     if (rows === draft.maxRows) return;
     draft.maxRows = rows;
     draft.input.set_auto_grow(1, rows);
+  }
+
+  updateFiles(draft, paths, cx) {
+    if (this.draft !== draft || !this.ownsSelection(this.tab) || draft.space !== space()) return;
+    const files = localPaths(paths);
+    draft.fileError = files.length > MAX_FILES ? `Drop fewer files. Each note can reference up to ${MAX_FILES} paths.` : "";
+    if (!draft.fileError) draft.filePaths = files;
+    this.fitNoteRows(draft);
+    draft.input.focus();
+    cx.notify();
   }
 
   editNote(pin, id, editing) {
@@ -958,7 +976,7 @@ export default class Browser extends View {
     context.feedback = null;
     const input = TextareaState.new({ placeholder: "Describe the change" });
     const evidence = new Map(evidenceFor(pin).map(item => [item.id, item]));
-    const draft = context.draft = { pin, space: id, editing, input, evidence, tokenKey: "",
+    const draft = context.draft = { pin, space: id, editing, input, evidence, tokenKey: "", filePaths: localPaths(pin.filePaths),
       get elements() {
         const elements = [], seen = new Set();
         for (const { token } of input.tokens()) {
@@ -1005,7 +1023,7 @@ export default class Browser extends View {
           this.savePin(cx, cx => this.openPin(id, cx));
           return;
         }
-      } else if (readComment(previous.input.content(), previous.evidence).note) return;
+      } else if (previous.filePaths.length || readComment(previous.input.content(), previous.evidence).note) return;
       previous.input.release?.();
     }
     this.openPin(id, cx);
@@ -1047,13 +1065,14 @@ export default class Browser extends View {
     saveValue(QUEUE, JSON.stringify(Object.fromEntries(this.queue)));
   }
 
-  draftPin(content = this.noteInput.content()) {
+  draftPin(content = draftContent(this.draft)) {
     const { pin, evidence } = this.draft;
     const { runs, elements, note } = readComment(content, evidence);
     const normalized = elements.map(({ elements: _elements, delivery: _delivery, number: _number, note: _note,
-      commentRich: _commentRich, ...element }) => element);
-    if (pin.kind !== "element") return { ...pin, note };
-    return { ...pin, ...normalized[0], id: pin.id, note, commentRich: runs, elements: normalized };
+      commentRich: _commentRich, filePaths: _filePaths, ...element }) => element);
+    const filed = { ...pin, note, filePaths: content.filePaths };
+    if (pin.kind !== "element") return filed;
+    return { ...filed, ...normalized[0], id: pin.id, commentRich: runs, elements: normalized };
   }
 
   prepareFiling(tab, id, draft, note) {
@@ -1108,7 +1127,7 @@ export default class Browser extends View {
     const tab = this.tab, draft = this.draft, context = this.noteContext();
     const { pin, space: id, editing } = draft, pins = this.storedPins(id);
     if (editing ? !pins.includes(pin) : pins.length >= MAX_PINS) return;
-    const content = draft.input.content(), note = this.draftPin(content), snapshot = JSON.stringify(content);
+    const content = draftContent(draft), note = this.draftPin(content), snapshot = JSON.stringify(content);
     if (pin.kind === "element" && !note.elements.length) return;
     if (!editing) {
       const target = this.recipient();
@@ -1125,7 +1144,7 @@ export default class Browser extends View {
       this.writePins(id, editing ? saved.map(item => item === pin ? filed : item) : [...saved, filed]);
       this.saveTabs();
       if (context.draft !== draft) return;
-      if (!tab.closed && JSON.stringify(draft.input.content()) !== snapshot) {
+      if (!tab.closed && JSON.stringify(draftContent(draft)) !== snapshot) {
         draft.pin = filed;
         draft.editing = true;
         context.feedback = { text: "Note queued. Your newer edit is still a draft." };
@@ -1175,6 +1194,7 @@ export default class Browser extends View {
 
   submitNote(cx, tab, id, target, draft) {
     if (!this.ownsSelection(tab) || id !== space() || draft !== this.draft || !readComment(draft.input.content(), draft.evidence).note) return;
+    draft.fileError = "";
     if (this.batchEdits) this.savePin(cx);
     else this.sendDraft(cx, tab, id, target, draft);
   }
@@ -1262,7 +1282,7 @@ export default class Browser extends View {
 
   sendDraft(cx, tab, id, target, draft) {
     if (!this.ownsSelection(tab) || space() !== id || this.draft !== draft || this.noteContext(tab, id).picker) return;
-    const content = draft.input.content(), note = this.draftPin(content);
+    const content = draftContent(draft), note = this.draftPin(content);
     if (!note.note || (note.kind === "element" && !note.elements.length)) return;
     this.send(cx, tab, id, target, [note], draft.editing ? [draft.pin] : [], { draft, snapshot: JSON.stringify(content) });
   }
@@ -1322,7 +1342,7 @@ export default class Browser extends View {
         }
         let newerEdit = false;
         if (compose && context.draft === compose.draft) {
-          newerEdit = JSON.stringify(compose.draft.input.content()) !== compose.snapshot;
+          newerEdit = JSON.stringify(draftContent(compose.draft)) !== compose.snapshot;
           if (!newerEdit && this.ownsSelection(tab) && space() === id && this.designAnchor?.pin === compose.draft.pin.id) {
             this.clearDesignPick(cx);
           }
@@ -1941,35 +1961,80 @@ export default class Browser extends View {
   }
 
   // Batch, pressed or not: on, Enter adds the note to the batch that the bar's Send sends.
-  batchToggle(k, draft) {
+  batchToggle(k, draft, compact = false) {
     const on = this.batchEdits;
     return activateButton(h_flex().id("browser-batch-edits").role("button").accessibility_label(on ? "Batch edits on" : "Batch edits off")
-      .h(26).pl(8).pr(10).gap(5).flex_none().items_center().rounded(13).text_size(12)
-      .bg(on ? k.accent_text_soft : k.pill).text_color(on ? k.accent_text : k.muted)
-      .when(on, el => el.font_semibold())
-      .cursor_pointer().hover(style => style.text_color(on ? k.accent_text : k.foreground))
-      .child(icon(kx(on ? "check" : "layers"))).child("Batch"), cx => {
+      .tooltip(on ? "Batch on · Switch to direct sending" : "Batch notes · Queue changes to send together")
+      .h(compact ? 26 : 30).gap(6).flex_none().items_center().justify_center().rounded(15).text_size(12)
+      .when(compact, el => el.w(26)).when(!compact, el => el.pl(9).pr(11))
+      .bg(on ? k.accent_text_soft : k.clear).text_color(on ? k.accent_text : k.text_secondary)
+      .cursor_pointer().hover(style => style.bg(on ? soft(k.accent, "3d") : k.pill).text_color(k.foreground))
+      .child(icon(kx("layers"))).when(!compact, el => el.child("Batch")), cx => {
       this.toggleBatch(cx);
       if (draft && draft === this.draft) draft.input.focus();
     }, k);
   }
 
-  // The annotation composer: starts as a single crisp inline row and morphs immediately into a
-  // full-width multi-line writing canvas with a dedicated bottom action bar as the message grows.
+  fileReferences(k, draft) {
+    const files = draft.filePaths.map(path => {
+      const parts = path.split(path.startsWith("/") ? "/" : /[\\/]/).filter(Boolean);
+      return { path, name: parts.pop() || path, folder: parts.pop() };
+    });
+    const rule = soft(k.foreground, "24");
+    // Keep both edges outside the scrollable rows so the last row stays whole.
+    return scrollRows("browser-note-files", files.length, FILE_ROW, draft.fileRows * FILE_ROW + 2, 0, 2)
+      .mx(NOTE_PAD).rounded(10).border_1().border_color(rule).bg(k.pill)
+      .children(files.map(({ path, name, folder }, index) => {
+        const duplicate = folder && files.some(file => file.name === name && file.path !== path);
+        return h_flex().h(FILE_ROW).flex_none().min_w(0).gap(8).pl(10).pr(6).items_center()
+          .when(index > 0, row => row.border_t_1().border_color(rule))
+          .child(h_flex().flex_1().min_w(0).gap(8).items_center().tooltip(path)
+            .child(svg(kx("file")).size(15).flex_none().text_color(k.text_secondary))
+            .child(div().min_w(0).truncate().text_size(12).text_color(k.foreground).child(name))
+            .when(Boolean(duplicate), el => el.child(div().max_w("35%").truncate().text_size(11).text_color(k.text_secondary).child(folder))))
+          .child(iconControl(k, "browser-note-remove-file-" + index, "Remove reference to " + path, hero("x-mark"),
+            cx => this.updateFiles(draft, draft.filePaths.filter(item => item !== path), cx), { size: 24, color: k.muted }));
+      }));
+  }
+
+  // The approach area only reveals the target. The colored card itself owns
+  // the drop, so releases in the surrounding space cannot attach anything.
+  fileDropHint(k, layout, receive) {
+    const reach = 56, ease = { duration: 150, easing: "ease-out" };
+    const width = (this.noteSize?.width / layout.scale || layout.width) + reach * 2;
+    const height = (this.noteSize?.height / layout.scale || 50) + reach * 2;
+    // Keep the card centered as it grows. Changing the measured size starts
+    // a new motion identity so editing the note never animates the hitbox.
+    return v_flex().id("browser-note-drop-hint").absolute().inset(0).items_center().justify_center()
+      .child(div().id(`browser-note-approach-${width}-${height}`).relative().flex_none().w(width).h(height)
+        .opacity(0).file_drag_over(s => s.opacity(1).w(width + 28).h(height + (layout.expanded ? 28 : 44)))
+        .transition("width", ease).transition("height", ease)
+        .child(div().id("browser-note-drop-target").absolute().inset(reach).rounded(16).shadow_lg().bg(k.popover)
+          .on_drop(receive)
+          .child(v_flex().size_full().items_center().justify_center().gap(3).rounded(16)
+            .border_1().border_color(k.accent_text).bg(k.pill)
+            .file_drag_over(s => s.bg(k.accent_text_soft).border_color(k.accent).border_2())
+            .child(h_flex().items_center().gap(7).text_color(k.accent_text).text_size(13).font_semibold()
+              .child(icon(hero("arrow-down-tray"))).child("Drop here to reference files"))
+            .child(div().text_size(11).text_color(k.text_secondary).child("Only paths are shared")))));
+  }
+
   compactNote(k, draft, layout) {
     const tab = this.tab, id = this.currentSpace(), context = this.noteContext(tab, id);
     const { target, ready, expanded } = layout;
     const busy = noteBusy(context);
     const label = this.batchEdits ? (draft.editing ? "Save note" : "Add to stack")
       : target ? "Send note to " + agentName(target) : "Send note";
-    const actionWord = busy ? (context.filing ? "Saving…" : "Sending…")
-      : this.batchEdits ? (draft.editing ? "Save" : "Add") : "Send";
+    const actionWord = this.batchEdits ? (draft.editing ? "Save" : "Add") : "Send";
+    const shortcut = label + " · Enter to submit · Shift+Enter for a new line";
     const apply = cx => {
       if (ready) this.submitNote(cx, tab, id, target, draft);
     };
     const chip = text => h_flex().h(18).px(7).items_center().rounded(7).bg(k.accent_text_soft).text_color(k.accent_text)
       .font_family(MONO).text_size(11).child(div().min_w(0).truncate().child(text));
-    const editor = v_flex().relative().flex_1().min_w(0).pb(4).key_context(NOTE_CONTEXT)
+    // Center the first line beside the 24px close button. Its height must
+    // match that row so every additional line adds the full line height.
+    const editor = v_flex().relative().flex_1().min_w(0).pb(expanded ? 2 : 5).key_context(NOTE_CONTEXT)
       .on_action(SEND_NOTE, (_e, cx) => { cx.stop_propagation(); apply(cx); })
       .on_action(CANCEL_NOTE, (_e, cx) => this.key({ key: "escape" }, cx))
       .child(Textarea.new(draft.input).accessibility_label("Describe the change").w_full().flex_none().px(2)
@@ -1981,46 +2046,50 @@ export default class Browser extends View {
         .truncate().text_size(13).line_height(`${NOTE_LINE}px`).text_color(k.muted).child("Describe the change")));
     const actionId = this.batchEdits ? "browser-note-add" : "browser-send-note";
     const cancel = iconControl(k, "browser-note-cancel", cancelLabel(draft), hero("x-mark"),
-      cx => this.cancelNote(cx, draft), { size: 24 });
-    const actionGlyph = busy ? spinner(k, expanded ? 12 : 14, ready ? k.solid_foreground : k.text_secondary)
+      cx => this.cancelNote(cx, draft), { size: 24, color: k.muted });
+    const actionBg = ready ? k.accent_text : k.accent_text_soft;
+    const actionFg = ready ? k.popover : k.accent_text;
+    const actionGlyph = busy ? spinner(k, 14, actionFg)
       : icon(this.batchEdits ? hero(draft.editing ? "document-check" : "plus") : kx("arrowup"));
 
     if (!expanded) {
-      return h_flex().id("browser-note-compact").w_full().flex_none().pl(11).pr(7).py(7).gap(8).items_end()
+      return h_flex().id("browser-note-compact").w_full().flex_none().pl(12).pr(9).py(9).gap(8).items_end()
         .when(draft.pin.kind === "region", row => row.child(chip("Region").flex_none().self_start()
           .mt((NOTE_BUTTON - 18) / 2)))
         .child(editor)
-        .child(h_flex().h(NOTE_BUTTON).flex_none().gap(4).items_center()
+        .child(h_flex().h(NOTE_BUTTON).flex_none().gap(6).items_center()
           .child(cancel)
-          .child(this.batchToggle(k, draft))
-          .child(h_flex().id(actionId).role("button").accessibility_label(label).tooltip(label)
+          .child(this.batchToggle(k, draft, true))
+          .child(h_flex().id(actionId).role("button").accessibility_label(label).tooltip(shortcut)
             .size(NOTE_BUTTON).flex_none().items_center().justify_center().rounded_full()
-            .bg(ready ? k.solid : k.pill).text_color(ready ? k.solid_foreground : k.text_faint)
+            .bg(actionBg).text_color(actionFg)
             .when(ready, el => activateButton(el.cursor_pointer().hover(style => style.opacity(0.88)), apply, k))
             .child(actionGlyph)));
     }
 
+    const files = draft.filePaths.length > 0, feedback = Boolean(layout.status || layout.notice);
+    const roomy = files && (this.previewSize?.height ?? Infinity) / layout.scale >= 260;
     return v_flex().id("browser-note-expanded").w_full().flex_none()
-      .child(h_flex().w_full().flex_none().min_w(0).px(12).pt(11).pb(8).gap(6).items_start()
-        .when(draft.pin.kind === "region", row => row.child(chip("Region").flex_none().mt(1)))
-        .child(editor))
-      .when(Boolean(layout.status || layout.notice), col => col
-        .child(v_flex().w_full().flex_none().px(12).pb(7).gap(3)
+      .child(h_flex().w_full().flex_none().min_w(0).p(NOTE_PAD).gap(8).items_start()
+        .when(draft.pin.kind === "region", row => row.child(chip("Region").flex_none().mt(3)))
+        .child(editor.mt(2).when(roomy, el => el.min_h(2 * NOTE_LINE)))
+        .child(cancel))
+      .when(files, col => col.child(this.fileReferences(k, draft)))
+      .when(feedback, col => col
+        .child(v_flex().w_full().flex_none().px(NOTE_PAD).pt(files ? NOTE_PAD : 0).pb(NOTE_PAD).gap(3)
           .when(Boolean(layout.status), el => el.child(div().h(18).flex_none().truncate().text_size(12).text_color(k.muted).child(layout.status)))
           .when(Boolean(layout.notice), el => el.child(div().min_h(18).max_h(72).overflow_hidden().flex_none().text_size(12).line_height("18px")
             .text_color(layout.notice.error ? k.failed_text : k.muted).tooltip(layout.notice.text).child(layout.notice.text)))))
-      .child(div().h(1).mx(10).flex_none().bg(k.border))
-      .child(h_flex().id("browser-note-footer").w_full().h(NOTE_FOOTER - 1).flex_none().px(10).pb(2).gap(8).items_center()
-        .child(this.batchToggle(k, draft))
-        .child(div().flex_1().min_w(0))
-        .child(cancel)
-        .child(div().flex_none().font_family(MONO).text_size(10.5).text_color(k.text_faint).child("⇧↵"))
-        .child(h_flex().id(actionId).role("button").accessibility_label(label).tooltip(label)
-          .h(26).pl(9).pr(11).gap(5).flex_none().items_center().justify_center().rounded(13).text_size(12)
-          .bg(ready ? k.solid : k.pill).text_color(ready ? k.solid_foreground : k.text_faint)
-          .when(ready, el => activateButton(el.font_semibold().cursor_pointer().hover(style => style.opacity(0.88)), apply, k))
-          .child(actionGlyph)
-          .child(actionWord)));
+      .when(!files || feedback, col => col.child(div().h(1).mx(NOTE_PAD).flex_none().bg(k.border)))
+      .child(h_flex().id("browser-note-footer").w_full().h(NOTE_FOOTER).flex_none().px(NOTE_PAD).gap(6).items_center()
+        .child(this.batchToggle(k, draft, layout.narrow))
+        .child(div().flex_1().min_w(0).when(draft.filePaths.length > draft.fileRows, el => el.truncate().text_size(11).text_color(k.muted)
+          .tooltip("Only the file paths are shared").child(pathCount(draft.filePaths))))
+        .child(h_flex().id(actionId).role("button").accessibility_label(label).tooltip(shortcut)
+          .h(32).px(14).gap(6).flex_none().items_center().justify_center().rounded(16).text_size(12).font_semibold()
+          .bg(actionBg).text_color(actionFg)
+          .when(ready, el => activateButton(el.cursor_pointer().hover(style => style.opacity(0.88)), apply, k))
+          .child(actionGlyph).child(actionWord)));
   }
 
   composeLayout(draft, context) {
@@ -2035,23 +2104,24 @@ export default class Browser extends View {
     const status = !hasText && !busy ? "" : context.filing ? "Saving…" : context.sending ? "Sending…"
       : !hasEvidence ? "Select an element" : this.batchEdits && full ? "Queue full"
       : !this.batchEdits && !canSend ? (target ? "Assign this note before sending" : "No local recipient") : "";
-    const notice = context.feedback?.error || context.feedback?.text?.includes("newer edit") ? context.feedback : null;
+    const notice = draft.fileError ? { error: true, text: draft.fileError }
+      : context.feedback?.error || context.feedback?.text?.includes("newer edit") ? context.feedback : null;
     // This estimate only chooses between inline controls and the footer. GPUI
     // lays out the actual rows, including inline tokens, at the rendered width.
     const scale = herdr.settings().zoom;
     const compactWidth = Math.min(NOTE_WIDTH, (this.noteSize?.width ?? Infinity) / scale);
-    const inlineWidth = compactWidth - 2 - 18 - 8 - NOTE_CONTROLS - 4;
+    const inlineWidth = compactWidth - 2 - 21 - 8 - NOTE_CONTROLS - 4;
     let used = draft.pin.kind === "region" ? chipWidth("Region") + 6 : 0;
     for (const { token } of content.tokens) used += chipWidth(token.label) + 4;
     for (const ch of content.text) {
       if (used > inlineWidth - 12) break;
       if (ch !== "\uFFFC") used += ch === "\t" ? 18 : charWidth(ch);
     }
-    const expanded = content.text.includes("\n") || content.tokens.length >= 2
+    const expanded = compactWidth < 300 || draft.filePaths.length > 0 || content.text.includes("\n") || content.tokens.length >= 2
       || Boolean(status || notice) || used > inlineWidth - 12;
     const placeholderLeft = hasText || content.tokens.length !== 1 ? 0
       : chipWidth(content.tokens[0].token.label) + 9;
-    return { target, ready, status, notice, expanded, placeholderLeft, scale,
+    return { target, ready, status, notice, expanded, placeholderLeft, scale, narrow: compactWidth < 260,
       width: expanded ? NOTE_EXPANDED_WIDTH : NOTE_WIDTH };
   }
 
@@ -2184,6 +2254,8 @@ export default class Browser extends View {
               .cursor_pointer().on_click((_event, cx) => { if (current()) this.selectPin(chosen === pin.id ? null : pin.id, cx); }).child(pin.note || pinLabel(pin)))
             .when(!this.pinMatches(pin, tab, target), (row) => row.child(div().max_w(110).flex_none().truncate().text_size(12).text_color(k.muted)
               .child(pin.delivery?.target ? `For ${agentName(pin.delivery.target)}` : "Unassigned")))
+            .when(Array.isArray(pin.filePaths) && pin.filePaths.length > 0, row => row.child(div().flex_none().text_size(11).text_color(k.text_secondary)
+              .tooltip(pin.filePaths.join("\n")).child(pathCount(pin.filePaths))))
             .when(Boolean(filingScreenshot(pin)), (row) => row.child(div().flex_none().px(7).py(1).rounded(8).bg(k.pill)
               .text_size(11).text_color(k.muted).child("PNG")))
             .child(iconControl(k, "browser-edit-" + pin.id, "Edit note " + (i + 1), hero("pencil-square"),
@@ -2404,7 +2476,7 @@ export default class Browser extends View {
       const picked = this.designAnchor, layout = this.composeLayout(draft, context);
       // The page and size observers use window pixels. Script lengths scale
       // with app zoom, while percentages returned by noteAnchor do not.
-      this._lastAnchorHeight = layout ? this.noteSize?.height ?? 44 * layout.scale : 0;
+      this._lastAnchorHeight = layout ? this.noteSize?.height ?? 50 * layout.scale : 0;
       this._lastAnchorWidth = layout ? layout.width * layout.scale : NOTE_WIDTH;
       const vp = picked?.geometry?.viewport, device = this.tab.device;
       const zoom = responsive ? this.deviceZoom : undefined;
@@ -2426,7 +2498,7 @@ export default class Browser extends View {
         .child(error ? this.pageError(k, error) : this.started ? BrowserSurface.new(this.tab.id).size_full() : this.emptyState(k))
         .when(resizeDevice, el => el.children(this.gripElements(k)))
         .when(Boolean(draft && (design || draft.editing)), el => el.child(pageOverlay(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock")).absolute()
-          .flex_none().rounded(14).bg(k.popover).border_1().border_color(k.border).shadow_lg().overflow_hidden()
+          .flex_none()
           .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width)
             .when(anchor.below, el => el.top(anchor.offset)).when(!anchor.below, el => el.bottom(anchor.offset)))
           .when(!anchor, el => el.right(8).bottom(8).w(dockWidth ?? layout.width).max_w("95%"))
@@ -2435,7 +2507,14 @@ export default class Browser extends View {
             this.noteSize = size;
             cx.notify();
           })
-          .child(this.compactNote(k, draft, layout))));
+          // GPUI paints borders after children. Keep the editor's border
+          // below the drop target by putting them in sibling layers.
+          .child(div().w_full().flex_none().rounded(14).bg(k.popover).border_1().border_color(k.border)
+            .shadow_lg().overflow_hidden().child(this.compactNote(k, draft, layout)))
+          .child(this.fileDropHint(k, layout, ({ paths }, cx) => {
+            cx.stop_propagation();
+            this.updateFiles(draft, [...draft.filePaths, ...paths], cx);
+          }))));
       const viewport = v_flex().id("browser-viewport").relative().flex_1().min_h(0).min_w(0).overflow_hidden()
         .on_size_change(({ width, height }, cx) => {
           this.bodyWidth = width;

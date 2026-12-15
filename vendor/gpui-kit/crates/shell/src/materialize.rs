@@ -295,6 +295,8 @@ fn takes_typed_children(component: &Component) -> bool {
 #[derive(Default)]
 struct StateStyles {
     hover: Option<StyleRefinement>,
+    file_drag_over: Option<StyleRefinement>,
+    file_drag_motion: Option<Rc<Cell<bool>>>,
     active: Option<StyleRefinement>,
     focus: Option<StyleRefinement>,
 }
@@ -816,7 +818,7 @@ fn materialize_node(
         return div().into_any_element();
     };
 
-    let (mut refinement, behavior, states, motions, slot_specs) = resolve_ops(arena, node);
+    let (mut refinement, behavior, mut states, motions, slot_specs) = resolve_ops(arena, node);
     // HERDR: for hosted dots (see `Dot`).
     if !motions.is_empty() {
         MOVING.with(|m| m.set(true));
@@ -829,6 +831,20 @@ fn materialize_node(
         return dot_slot(window.current_view(), &refinement, behavior.loops[0].clone());
     }
     let motion_identity = motion_element_id(id, behavior.key.clone(), &component);
+    // GPUI resolves drag_over at paint time, too late to animate layout.
+    // Track typed drag moves for animated targets only. The drop listener
+    // still uses the actual painted hitbox, including clipping and occlusion.
+    if !motions.is_empty() && let Some(over) = states.file_drag_over.take() {
+        let inside = window.use_keyed_state((motion_identity.clone(), "file-drag"), cx,
+            |_, _| Rc::new(Cell::new(false))).read(cx).clone();
+        if !cx.has_active_drag() {
+            inside.set(false);
+        }
+        if inside.get() {
+            refinement.refine(&over);
+        }
+        states.file_drag_motion = Some(inside);
+    }
     apply_motion(motion_identity, &motions, &mut refinement, window, cx);
     let frame_text = apply_loops(&behavior, &mut refinement, window, cx);
     // HERDR: for hosted spinners (see `Spin`).
@@ -2194,6 +2210,15 @@ fn flex_element(
     cx: &mut App,
 ) -> AnyElement {
     let element = with_hover(element, &states);
+    let element = if let Some(over) = states.file_drag_over.clone() {
+        element.drag_over::<gpui::ExternalPaths>(move |_, _, _, _| over.clone())
+    } else if let Some(inside) = states.file_drag_motion.clone() {
+        element.on_drag_move::<gpui::ExternalPaths>(move |event, _, _| {
+            inside.set(event.bounds.contains(&event.event.position));
+        })
+    } else {
+        element
+    };
     if plain_div(&behavior, &states) {
         return finish(element, refinement, children);
     }
@@ -2719,6 +2744,7 @@ pub(in crate::materialize) fn resolve_ops(
                 let resolved = resolve_state(arena, *node);
                 match *name {
                     "hover" => states.hover = Some(resolved),
+                    "file_drag_over" => states.file_drag_over = Some(resolved),
                     "active" => states.active = Some(resolved),
                     "focus" => states.focus = Some(resolved),
                     // Not a runtime state at all: the one style from which
@@ -2969,7 +2995,7 @@ struct Fade {
 impl Fade {
     fn enter(refinement: &StyleRefinement, states: &StateStyles) -> Self {
         let changes = |s: &Option<StyleRefinement>| s.as_ref().is_some_and(|s| s.opacity.is_some() || s.visibility.is_some());
-        let dynamic = changes(&states.hover) || changes(&states.active) || changes(&states.focus);
+        let dynamic = changes(&states.hover) || changes(&states.file_drag_over) || changes(&states.active) || changes(&states.focus);
         if dynamic {
             FADE_DYNAMIC.with(|d| d.set(d.get() + 1));
         }
@@ -3030,6 +3056,7 @@ fn is_dot(
         && slot_specs.is_empty()
         && motions.is_empty()
         && states.hover.is_none()
+        && states.file_drag_over.is_none()
         && behavior.frames.is_none()
         && behavior.spin.is_none()
         && matches!(behavior.loops.as_slice(), [l] if l.property == MotionProperty::Opacity)

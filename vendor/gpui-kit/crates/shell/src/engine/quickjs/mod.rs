@@ -5233,6 +5233,7 @@ impl ShellRuntime {
     fn begin_state(&self, ctx: &Ctx<'_>, id: SpecId, name: &str) -> JsResult<SpecId> {
         let interned = match name {
             "hover" => "hover",
+            "file_drag_over" => "file_drag_over",
             "active" => "active",
             "focus" => "focus",
             // Not a runtime state, but the same mechanism: a detached node
@@ -5248,7 +5249,7 @@ impl ShellRuntime {
                 return Err(Exception::throw_type(
                     ctx,
                     &format!(
-                        "unknown state style `{other}`; expected hover, active, focus, \
+                        "unknown state style `{other}`; expected hover, file_drag_over, active, focus, \
                          range_style, cell_style, cell_active_style or caret_style"
                     ),
                 ));
@@ -5897,6 +5898,7 @@ globalThis.__gpui = (() => {
     };
 
   methods.hover = state("hover");
+  methods.file_drag_over = state("file_drag_over");
   methods.active = state("active");
   methods.focus = state("focus");
   // Not a state: the filled part of a slider, declared the same way because

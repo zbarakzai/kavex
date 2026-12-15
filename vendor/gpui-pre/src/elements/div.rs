@@ -2907,7 +2907,9 @@ impl Interactivity {
                 move |_: &MouseUpEvent, phase, window, cx| {
                     if let Some(drag) = &cx.active_drag
                         && phase == DispatchPhase::Bubble
-                        && hitbox.is_hovered(window)
+                        // An OS file drop can follow typing without a mouse move in
+                        // this window. Keyboard hover suppression is only visual.
+                        && hitbox.id.is_hovered_ignoring_last_input(window)
                     {
                         let drag_state_type = drag.value.as_ref().type_id();
                         for (drop_state_type, listener) in &drop_listeners {
@@ -3495,7 +3497,9 @@ impl Interactivity {
                     }
 
                     for (state_type, build_drag_over_style) in &self.drag_over_styles {
-                        if *state_type == drag.value.as_ref().type_id() && hitbox.is_hovered(window)
+                        // Match the drop listener even if the last input was a keystroke.
+                        if *state_type == drag.value.as_ref().type_id()
+                            && hitbox.id.is_hovered_ignoring_last_input(window)
                         {
                             style.refine(&build_drag_over_style(drag.value.as_ref(), window, cx));
                         }
