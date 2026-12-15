@@ -27,7 +27,7 @@ let state: Record<string, unknown>, storage: Map<string, string>, bridgeError: E
 let sendWait: Promise<void> | null;
 let opening: {url: string; serial: number; localStartup?: boolean} | undefined, activeSpace: string, panelProps: Record<string, unknown>;
 let focusCount: number, timers: (() => void)[];
-let hostPanel: { id: string; size: { px: number } };
+let hostPanel: { id: string; size: { px: number }; max?: number; min?: number };
 let regionMode: boolean[], copies: string[], execCalls: { cmd: string; args: string[] }[];
 type ClickHandler = (event: unknown, context: typeof cx) => void;
 type SizeHandler = (size: { width: number; height: number }, context: typeof cx) => void;
@@ -545,6 +545,25 @@ test("normal browsing can reopen and save a queued note without sending it", () 
   queueDraft(view);
   expect(view.pins()).toEqual([expect.objectContaining({ id, note: "Revised from the browsing queue." })]);
   expect(sends).toEqual([]);
+});
+
+test("Browser can expand the last few pixels and restore the exact dragged width", () => {
+  const view = open();
+  hostPanel.max = 1600;
+  hostPanel.size.px = 1584;
+  click(view, "browser-expand");
+  expect(commands.at(-1)).toEqual({ name: "layout.resize", args: { id: "panel", px: 1600 } });
+  hostPanel.size.px = 1600;
+  click(view, "browser-expand");
+  expect(commands.at(-1)).toEqual({ name: "layout.resize", args: { id: "panel", px: 1584 } });
+});
+
+test("restore still narrows the Browser when the window limit falls below its default width", () => {
+  const view = open();
+  hostPanel.min = 330;
+  hostPanel.max = 620;
+  click(view, "browser-expand");
+  expect(commands.at(-1)).toEqual({ name: "layout.resize", args: { id: "panel", px: 330 } });
 });
 
 test("expand restores the panel width and narrow chrome keeps preview, DevTools, and console actions in overflow", async () => {

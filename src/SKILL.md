@@ -176,9 +176,11 @@ agent/terminal. Switching back restores its live pages without reloading; an
 unopened context keeps Browser hidden. A page's popups stay with its owner.
 Contexts share Kavex's browser profile and cookies.
 
-The docked Browser can expand and restore its width, or hide without closing
-its pages. Edit the address and press Enter. **Browser options** contains
-**Console** and **Network** snapshots and **Restart preview**.
+In the main layout, drag the Browser's left edge freely up to two-thirds of
+the Kavex window. Expand uses the same limit and Restore returns to the previous
+width. The sidebar temporarily narrows on small windows. Hiding the panel
+keeps its pages open. Edit the address and press Enter.
+**Browser options** contains **Console** and **Network** snapshots and **Restart preview**.
 **Device preview** adds device presets, rotation, and Fit or fixed zoom.
 Choose **Responsive** to edit dimensions or drag a preview edge or corner.
 **X-ray** outlines elements and **Rulers** show CSS pixels. In wide panels,

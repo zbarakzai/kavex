@@ -878,7 +878,7 @@ fn diff_layout_parts(a: &Value, b: &Value) -> u16 {
             let mut bits = 0u16;
             let classify = |k: &str| match (id, k) {
                 (Some("panel"), "hidden") | (Some("panel-body"), "active") => Some(part::LAYOUT_PANEL),
-                (Some("panel"), "size") => Some(part::LAYOUT_PANEL_SIZE),
+                (Some("panel"), "size" | "max") => Some(part::LAYOUT_PANEL_SIZE),
                 _ => None,
             };
             for (k, va) in ma {
@@ -1604,6 +1604,9 @@ mod tests {
 
         let mut resized_panel = switched.clone();
         resized_panel.find_mut("panel").unwrap().size = Some(crate::layout::Size::Px { px: 1200.0 });
+        assert_eq!(publish_layout(&resized_panel), part::LAYOUT_PANEL_SIZE);
+
+        resized_panel.find_mut("panel").unwrap().max = Some(1600.0);
         assert_eq!(publish_layout(&resized_panel), part::LAYOUT_PANEL_SIZE);
 
         let mut resized_sidebar = resized_panel.clone();
