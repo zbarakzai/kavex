@@ -16,8 +16,15 @@ From a shell, `browser.open` takes an explicit localhost HTTP(S) URL.
 To preview a local HTML file, Cmd/Ctrl+click its terminal link or choose
 **Open in Browser** in Files. Kavex serves it over loopback from the nearest
 folder with an `index.html`, so nested pages can load assets elsewhere in the
-site. If no folder in the path has an `index.html`, Kavex serves only the
-page's own folder.
+site. Without an index, Kavex serves the page's folder and checks the first
+1 MiB of HTML for relative links to shared assets. For example,
+`lessons/one.html` can load `../assets/course.css` and `../assets/quiz.js`.
+Kavex also serves web assets such as fonts and module imports in those
+linked directories. Other files in the parent folder stay private.
+
+For sites that choose asset paths at runtime or use paths starting with
+`/`, put an `index.html` at the intended site root or open the site's
+development server in Browser.
 
 ## Browse and recover
 

@@ -4294,6 +4294,7 @@ dependencies = [
  "gpui-pre-platform",
  "gpui-pre-windows",
  "gpui-shell",
+ "html5ever",
  "image",
  "libc",
  "notify",
