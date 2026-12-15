@@ -213,11 +213,13 @@ With the page focused, Up moves to the parent, Down returns to the child
 and Enter picks the highlighted element.
 Escape closes the active menu or draft before leaving Design Mode.
 
-Enter or the send arrow sends the comment to the named local agent.
+Drop files onto a comment to reference up to 12 local paths.
+Enter or **Send** sends the comment to the named local agent.
 Claude Code can receive notes at its prompt while background tasks are still
 running; agents actively working or waiting for confirmation cannot.
-Shift+Enter adds a line. Press **Batch** in the comment to have Enter or **+** save a
-numbered pin instead. Click a pin to reopen it, or use the counted **Send**
+Shift+Enter adds a line. Use the layers icon to turn on **Batch**. Enter or
+**+** (**Add** in the expanded editor) saves a numbered pin. Click a pin
+to reopen it, or use the counted **Send**
 button and its dropdown in browsing or Design Mode to inspect, assign, or send
 queued notes. Use **Esc**, the editor's **×**, or the **Send** dropdown to cancel
 a comment. The dropdown works even with an empty queue or Design mode off if
