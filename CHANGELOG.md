@@ -1,5 +1,21 @@
 # Kavex changelog
 
+## [0.9.9] - 2026-12-15
+
+### New
+
+- Drop files from your desktop or the Files panel onto a Browser annotation to share up to 12 paths with your agent. Kavex sends the paths and leaves the files on disk. (#88)
+- Drag the docked Browser up to two-thirds of the window width. Expand uses the same limit, and Restore returns to your previous width. (#85)
+
+### Fixed
+
+- Agent previews open in the terminal's own space and tab without taking focus or replacing the page you're using. (#89)
+- Local HTML previews can load shared stylesheets, scripts and images through relative links even when the site has no index.html. (#84)
+- Browser menus respond to quick pointer movements, and Linux dropdowns stay visible after scrolling. (#86)
+- Canvas apps receive drags, trackpad gestures and keyboard shortcuts while the page has focus. (#86)
+- In Design Mode, pins and region screenshots follow the page as you scroll inside it. (#86)
+- Long comments wrap above the annotation buttons, even in narrow or zoomed previews. (#87)
+
 ## [0.9.8] - 2026-12-13
 
 ### New
