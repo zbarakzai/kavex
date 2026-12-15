@@ -3,6 +3,7 @@
 
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -11,6 +12,207 @@ use serde_json::{Value, json};
 use super::Viewport;
 
 pub(crate) const READ_PAGE_JS: &str = include_str!("read_page.js");
+
+/// Regions have no DOM node to follow. Use the scroll position at capture
+/// time, not the one at which the author finishes typing a comment.
+pub(super) fn annotation_entries(
+    pins: &[Value], selected: &[Value], origins: &HashMap<String, Value>,
+) -> Value {
+    let mut entries = json!({ "pins": pins, "selected": selected });
+    for field in ["pins", "selected"] {
+        for item in entries[field].as_array_mut().unwrap() {
+            if (item["kind"] == "region" || item["selector"] == "" && !item["selectionId"].is_string())
+                && let Some(origin) = rect_key(&item["rect"]).and_then(|key| origins.get(&key))
+            {
+                item["origin"] = origin.clone();
+            }
+        }
+    }
+    entries
+}
+
+pub(super) fn next_pin_number(pins: &[Value]) -> u64 {
+    pins.iter().filter_map(|pin| pin["number"].as_u64()).max().unwrap_or(0).saturating_add(1)
+}
+
+// Both Chromium guests use the DevTools input protocol. These bits differ
+// from CEF's event flags and Win32's virtual key flags.
+pub(super) fn cdp_modifier_mask(mods: Option<&Value>) -> i32 {
+    let mut mask = 0;
+    if let Some(arr) = mods.and_then(Value::as_array) {
+        for m in arr.iter().filter_map(Value::as_str) {
+            match m.to_ascii_lowercase().as_str() {
+                "alt" => mask |= 1,
+                "control" | "ctrl" => mask |= 2,
+                "meta" => mask |= 4,
+                "shift" => mask |= 8,
+                _ => {}
+            }
+        }
+    }
+    mask
+}
+
+// Chromium expects Windows virtual keys on both platforms. CEF also needs
+// the original XKB keycode to distinguish the physical key on Linux.
+pub(super) fn chromium_virtual_key(key: &str) -> (i32, Option<u16>) {
+    match key.to_ascii_lowercase().as_str() {
+        "backspace" => (0x08, None),
+        "tab" => (0x09, Some(0x09)),
+        "enter" | "return" => (0x0D, Some(0x0D)),
+        "shift" => (0x10, None),
+        "control" => (0x11, None),
+        "alt" => (0x12, None),
+        "meta" => (0x5B, None),
+        "escape" | "esc" => (0x1B, None),
+        "space" | " " => (0x20, Some(0x20)),
+        "pageup" => (0x21, None),
+        "pagedown" => (0x22, None),
+        "end" => (0x23, None),
+        "home" => (0x24, None),
+        "left" | "arrowleft" => (0x25, None),
+        "up" | "arrowup" => (0x26, None),
+        "right" | "arrowright" => (0x27, None),
+        "down" | "arrowdown" => (0x28, None),
+        "insert" => (0x2D, None),
+        "delete" => (0x2E, None),
+        "f1" => (0x70, None),
+        "f2" => (0x71, None),
+        "f3" => (0x72, None),
+        "f4" => (0x73, None),
+        "f5" => (0x74, None),
+        "f6" => (0x75, None),
+        "f7" => (0x76, None),
+        "f8" => (0x77, None),
+        "f9" => (0x78, None),
+        "f10" => (0x79, None),
+        "f11" => (0x7A, None),
+        "f12" => (0x7B, None),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            let vk = match b {
+                b'a'..=b'z' | b'0'..=b'9' => b.to_ascii_uppercase() as i32,
+                b';' | b':' => 0xBA,
+                b'=' | b'+' => 0xBB,
+                b',' | b'<' => 0xBC,
+                b'-' | b'_' => 0xBD,
+                b'.' | b'>' => 0xBE,
+                b'/' | b'?' => 0xBF,
+                96 | b'~' => 0xC0,
+                b'[' | b'{' => 0xDB,
+                b'\\' | b'|' => 0xDC,
+                b']' | b'}' => 0xDD,
+                b'\'' | b'"' => 0xDE,
+                _ => b")!@#$%^&*(".iter().position(|key| *key == b)
+                    .map_or(0, |i| 0x30 + i as i32),
+            };
+            (vk, Some(b as u16))
+        }
+        _ => (0, None),
+    }
+}
+
+/// WebView2 and CEF take whole wheel units. Carry the remainder separately
+/// for each surface and axis so slow or diagonal trackpad motion isn't lost.
+#[derive(Default)]
+pub(super) struct WheelRemainder(f32, f32);
+
+impl WheelRemainder {
+    pub(super) fn accumulate(&mut self, x: f32, y: f32) -> (i32, i32) {
+        let next = |value: f32, remainder: &mut f32| {
+            let total = value + *remainder;
+            // Rounding 0.5 leaves -0.5, which rounds back to -1 on an idle
+            // axis and makes diagonal gestures oscillate after stopping.
+            let whole = total.trunc();
+            *remainder = total - whole;
+            whole as i32
+        };
+        (next(x, &mut self.0), next(y, &mut self.1))
+    }
+}
+
+#[test]
+fn high_resolution_scroll_preserves_two_axes_and_direction_changes() {
+    let mut wheel = WheelRemainder::default();
+    let mut sum = (0, 0);
+    for _ in 0..80 {
+        let (x, y) = wheel.accumulate(0.125, -0.25);
+        sum.0 += x;
+        sum.1 += y;
+    }
+    assert_eq!(sum, (10, -20));
+    assert_eq!(wheel.accumulate(0.2, -0.2), (0, 0));
+    assert_eq!(wheel.accumulate(-0.2, 0.2), (0, 0));
+    assert_eq!(wheel.accumulate(0.5, -0.5), (0, 0));
+    assert_eq!(wheel.accumulate(0., 0.), (0, 0));
+    assert_eq!(wheel.accumulate(0.5, -0.5), (1, -1));
+}
+
+// The editor distinguishes adding (Option/Alt) from toggling (Shift).
+pub(super) fn pick_modifiers(names: &Value) -> Value {
+    if names.is_object() {
+        return names.clone();
+    }
+    let held = |name: &str| names.as_array().is_some_and(|keys| keys.iter().any(|key| key == name));
+    json!({
+        "shift": held("shift"), "alt": held("alt"),
+        "control": held("control"), "meta": held("meta"),
+    })
+}
+
+/// An Up/Down walk changes the target at the current pointer position.
+/// Preserve that target during a click, including small hand movement.
+#[derive(Default)]
+pub(super) struct InspectorPointer {
+    pub point: Option<(f64, f64)>,
+    pub walked: bool,
+    press: Option<(f64, f64, Value)>,
+}
+
+impl InspectorPointer {
+    pub fn moved(&mut self, x: f64, y: f64) -> bool {
+        if let Some((px, py, _)) = self.press {
+            if (x - px).hypot(y - py) <= 5.0 {
+                return false;
+            }
+            self.press = None;
+        }
+        self.point = Some((x, y));
+        self.walked = false;
+        true
+    }
+
+    pub fn down(&mut self, x: f64, y: f64, modifiers: Value) {
+        if self.point != Some((x, y)) {
+            self.walked = false;
+        }
+        self.press = Some((x, y, modifiers));
+    }
+
+    pub fn up(&mut self, x: f64, y: f64) -> Option<(f64, f64, Value)> {
+        let (px, py, modifiers) = self.press.take()?;
+        ((x - px).hypot(y - py) <= 5.0).then_some((px, py, modifiers))
+    }
+}
+
+#[test]
+fn annotation_click_requires_a_matching_press_and_preserves_the_walked_target() {
+    let mut pointer = InspectorPointer::default();
+    assert!(pointer.up(4., 4.).is_none());
+    assert!(pointer.moved(4., 4.));
+    pointer.walked = true;
+    pointer.down(4., 4., json!(["alt"]));
+    assert!(!pointer.moved(5., 5.));
+    assert!(pointer.walked);
+    let (_, _, mods) = pointer.up(5., 5.).unwrap();
+    assert_eq!(pick_modifiers(&mods)["alt"], true);
+    assert_eq!(pick_modifiers(&mods)["shift"], false);
+    assert!(pointer.up(4., 4.).is_none());
+    pointer.down(4., 4., json!([]));
+    assert!(pointer.moved(20., 4.));
+    assert!(pointer.up(4., 4.).is_none(), "dragging back to the start is not a click");
+}
+
 /// Selects all text inside the focused `<input>`, `<textarea>`, `contenteditable`
 /// region (piercing Shadow DOM and same-origin iframes), or the active document.
 pub(crate) const SELECT_ALL_JS: &str = r#"(() => {
@@ -76,7 +278,7 @@ pub(crate) const SELECT_ALL_JS: &str = r#"(() => {
 pub(crate) const MAX_RECORDS: usize = 150;
 pub(crate) const MAX_ANNOTATIONS: usize = 64;
 pub(crate) const LOCAL_ERROR: &str =
-    "Browser agent actions are limited to visible loopback pages (localhost, 127.0.0.1 or [::1]).";
+    "Browser agent actions are limited to visible loopback pages and localhost previews opened by this terminal.";
 
 pub(crate) const STYLE_FIELDS: &[&str] = &[
     "display",

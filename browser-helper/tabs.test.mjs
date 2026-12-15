@@ -8,6 +8,33 @@ import { test } from 'node:test'
 import { setTimeout as delay } from 'node:timers/promises'
 import { BrowserController } from './controller.mjs'
 
+test('a terminal can use its own offscreen loopback preview without streaming it', async t => {
+  const profile = await mkdtemp(join(tmpdir(), 'kavex-browser-owner-'))
+  const server = createServer((req, res) => res.end('<title>Worker</title><p>Local preview</p>'))
+  const frames = []
+  const browser = new BrowserController({ profile, emit(id, event) { if (event === 'frame') frames.push(id) } })
+  t.after(async () => {
+    try { await browser.dispose() } finally {
+      server.closeAllConnections()
+      await new Promise(resolve => server.close(resolve))
+      await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 250 })
+    }
+  })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  const url = `http://127.0.0.1:${server.address().port}/`
+  const call = (method, params) => browser.request('worker', method, params)
+  const owner = { localOnly: true, _ownerOpen: true }
+  await assert.rejects(call('navigate', { url, localStartup: true }), /visible loopback/)
+  assert.equal((await call('navigate', { url, localStartup: true, _ownerOpen: true })).title, 'Worker')
+  await assert.rejects(call('state', { localOnly: true }), /visible loopback/)
+  assert.match((await call('snapshot', owner)).text, /Local preview/)
+  await assert.rejects(call('navigate', { ...owner, url: 'https://example.com' }), /visible loopback/)
+  assert.equal((await call('state', owner)).url, url)
+  assert.deepEqual(frames, [])
+  await call('close', owner)
+})
+
 test('a target-blank link keeps the opener and adopts the live Chromium page without a second load', async t => {
   const profile = await mkdtemp(join(tmpdir(), 'kavex-browser-tabs-'))
   let visits = 0

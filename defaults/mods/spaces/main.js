@@ -21,7 +21,10 @@ function find(node, id) {
 }
 
 // The sidebar's rail goes by its width, not a flag: dragging its edge narrows it too.
-const narrow = () => (find(layout(), "sidebar")?.size?.px ?? Infinity) < 160;
+const narrow = () => {
+  const sidebar = find(layout(), "sidebar");
+  return Math.min(sidebar?.size?.px ?? Infinity, sidebar?.max ?? Infinity) < 160;
+};
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 // `ps`: panes(), read once by the caller (each read copies every pane).

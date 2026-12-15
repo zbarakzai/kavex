@@ -73,9 +73,9 @@ async function smoke(kavex, hc) {
     RUST_BACKTRACE: '1',
   }
 
-  const run = async (bin, args, timeout = 10_000) => {
+  const run = async (bin, args, timeout = 10_000, caller = env) => {
     try {
-      const { stdout } = await exec(bin, args, { cwd: root, env, timeout })
+      const { stdout } = await exec(bin, args, { cwd: root, env: caller, timeout })
       return stdout.trim()
     } catch (error) {
       const detail = [error.stdout, error.stderr].filter(Boolean).join('\n').trim() || error.message
@@ -83,6 +83,10 @@ async function smoke(kavex, hc) {
     }
   }
   const json = async (...args) => JSON.parse(await run(kavex, args))
+  const from = async (terminal, ...args) => {
+    assert(terminal, 'missing caller terminal')
+    return JSON.parse(await run(kavex, args, 30_000, { ...env, HC_TERMINAL_ID: terminal }))
+  }
   let app
   let exited
   let appDone
@@ -243,11 +247,30 @@ async function smoke(kavex, hc) {
     const secondPreview = await activeSession()
     assert.notEqual(secondPreview, preview)
     assert.notEqual((await json('browser', 'snapshot', JSON.stringify({ session: secondPreview }))).text, firstDocument)
-    await json('do', 'space.new', JSON.stringify({ name: 'Other space', folder: root }))
-    await emptyOwner()
-    await json('do', 'browser.open', '--url', url)
-    const thirdPreview = await activeSession()
+    const worker = await json('do', 'space.new', JSON.stringify({ name: 'Other space', folder: root, background: true }))
+    const foreground = (await json('browser', 'snapshot')).text
+    const asWorker = (...args) => from(worker.terminal, ...args)
+    assert.deepEqual(await asWorker('browser', 'list'), [])
+    await asWorker('do', 'browser.open', '--url', url)
+    const thirdPreview = await until('the agent can inspect its own page offscreen', async () => {
+      const rows = await asWorker('browser', 'list')
+      assert.equal(rows.length, 1)
+      assert.equal(rows[0].state.title, title)
+      assert.equal(rows[0].state.loading, false)
+      return rows[0].session
+    })
     assert(![preview, secondPreview].includes(thirdPreview))
+    const workerDocument = (await asWorker('browser', 'snapshot')).text
+    assert.match(workerDocument, /Instance [a-f0-9-]+/)
+    assert.notEqual(workerDocument, foreground)
+    await assert.rejects(asWorker('browser', 'state', '--session', secondPreview), /no active Browser preview/)
+    await assert.rejects(from(other.terminal, 'browser', 'state', '--session', thirdPreview), /no active Browser preview/)
+    assert.equal((await json('status')).space, firstOwner.space)
+    assert.equal(await activeSession(), secondPreview)
+    assert.equal((await json('browser', 'snapshot')).text, foreground)
+    await json('do', 'space.select', JSON.stringify({ id: worker.space }))
+    await activeSession(thirdPreview)
+    assert.equal((await json('browser', 'snapshot')).text, workerDocument)
     const loads = hits
     await json('do', 'space.select', JSON.stringify({ id: firstOwner.space }))
     for (let i = 0; i < 3; i++) {
@@ -258,6 +281,10 @@ async function smoke(kavex, hc) {
       await activeSession(secondPreview)
     }
     assert.equal(hits, loads, 'switching owners reloaded a live document')
+    await asWorker('browser', 'close')
+    assert.deepEqual(await asWorker('browser', 'list'), [])
+    assert.equal(await activeSession(), secondPreview)
+    assert.equal((await json('browser', 'snapshot')).text, foreground)
     await json('do', 'layout.hide', JSON.stringify({ id: 'panel' }))
     await emptyOwner()
     await json('do', 'tab.select', JSON.stringify({ id: firstOwner.tab }))

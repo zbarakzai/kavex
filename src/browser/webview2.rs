@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetFocus, GetKeyState, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    IsChild, PostMessageW, SystemParametersInfoW, SPI_GETWHEELSCROLLLINES, WM_KEYDOWN, WM_KEYUP,
+    IsChild, PostMessageW, SystemParametersInfoW, SPI_GETWHEELSCROLLCHARS, SPI_GETWHEELSCROLLLINES, WM_KEYDOWN, WM_KEYUP,
     WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
@@ -25,7 +25,7 @@ use super::native_common::{
     CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_EW, CURSOR_HAND, CURSOR_IBEAM, CURSOR_MOVE,
     CURSOR_NESW, CURSOR_NOT_ALLOWED, CURSOR_NS, CURSOR_NWSE, CURSOR_WAIT, LOCAL_ERROR,
     MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, SELECT_ALL_JS, STYLE_FIELDS, crop_and_save_png,
-    normalize_url, now_ms, origin_rect, rect_key,
+    cdp_modifier_mask, normalize_url, now_ms, origin_rect, rect_key,
 };
 pub(crate) use super::native_common::CapturedSurface;
 use super::webview2_com::{
@@ -191,8 +191,8 @@ struct WebViewTab {
     world_ready: bool,
     inspector_epoch: u64,
     annotation_revision: u64,
-    hover_point: Option<(f64, f64, bool)>,
-    hover_walked: bool,
+    pointer: super::native_common::InspectorPointer,
+    hover_additive: bool,
     hover_key: String,
     annotation_key: String,
     anchor_key: String,
@@ -201,7 +201,6 @@ struct WebViewTab {
     pins: Vec<Value>,
     draft_number: u64,
     region_evidence: HashMap<String, Value>,
-    inspect_press: Option<(f64, f64, Value)>,
     console: VecDeque<Value>,
     network: VecDeque<Value>,
     network_by_id: HashMap<String, usize>,
@@ -511,8 +510,7 @@ fn try_coalesce_queued(
         let next_kind = params["kind"].as_str();
         if prev_kind == Some("move")
             && next_kind == Some("move")
-            && prev_params["button"].as_str().unwrap_or("left")
-                == params["button"].as_str().unwrap_or("left")
+            && prev_params["button"] == params["button"]
             && prev_params["x"].as_f64().is_some_and(f64::is_finite)
             && prev_params["y"].as_f64().is_some_and(f64::is_finite)
             && params["x"].as_f64().is_some_and(f64::is_finite)
@@ -927,21 +925,17 @@ pub(super) fn send_mouse(
     })
 }
 
-pub(super) fn wheel_scroll_lines() -> f32 {
-    let mut lines: u32 = 3;
-    unsafe {
-        SystemParametersInfoW(
-            SPI_GETWHEELSCROLLLINES,
-            0,
-            &mut lines as *mut u32 as *mut _,
-            0,
-        );
-    }
-    if lines == 0 || lines == u32::MAX {
-        3.0
-    } else {
-        lines as f32
-    }
+pub(super) fn wheel_scroll_units() -> (f32, f32) {
+    // GPUI applies the user's separate horizontal and vertical preferences.
+    // Undo each once when converting back to Win32 WHEEL_DELTA units.
+    let read = |setting| {
+        let mut value = 3_u32;
+        unsafe {
+            SystemParametersInfoW(setting, 0, (&mut value as *mut u32).cast(), 0);
+        }
+        if value == 0 || value == u32::MAX { 3.0 } else { value as f32 }
+    };
+    (read(SPI_GETWHEELSCROLLCHARS), read(SPI_GETWHEELSCROLLLINES))
 }
 
 pub(super) fn focus_surface(key: &str, dock: bool) {
@@ -1037,7 +1031,9 @@ fn close_session_ui(key: &str) {
         });
         if let Some(tab) = host.tabs.remove(key) {
             let mut t = tab.borrow_mut();
-            return_focus_to_host(t.hwnd);
+            if t.visible || t.dock.as_ref().is_some_and(|dock| dock.visible) {
+                return_focus_to_host(t.hwnd);
+            }
             if let Some(d) = t.dock.take() {
                 let _ = d.controller.close();
             }
@@ -1289,6 +1285,17 @@ async fn ensure_tab(
             scale: init_scale,
         });
 
+    // A terminal can open its page before this tab has ever been painted.
+    // Give scripts and screenshots a real viewport without attaching a visual.
+    if pending_layout.is_none() {
+        let _ = controller.set_bounds(WinRect {
+            left: 0,
+            top: 0,
+            right: (init_vp.width as f32 * init_scale) as i32,
+            bottom: (init_vp.height as f32 * init_scale) as i32,
+        });
+    }
+
     let tab = Rc::new(RefCell::new(WebViewTab {
         session: session.clone(),
         key: session.key.clone(),
@@ -1315,8 +1322,8 @@ async fn ensure_tab(
         world_ready: false,
         inspector_epoch: 0,
         annotation_revision: 0,
-        hover_point: None,
-        hover_walked: false,
+        pointer: Default::default(),
+        hover_additive: false,
         hover_key: String::new(),
         annotation_key: String::new(),
         anchor_key: String::new(),
@@ -1325,7 +1332,6 @@ async fn ensure_tab(
         pins: Vec::new(),
         draft_number: 1,
         region_evidence: HashMap::new(),
-        inspect_press: None,
         console: VecDeque::with_capacity(MAX_RECORDS),
         network: VecDeque::with_capacity(MAX_RECORDS),
         network_by_id: HashMap::new(),
@@ -1359,6 +1365,9 @@ async fn ensure_tab(
     // Enable Runtime & Network CDP domains for console/network logs.
     let _ = cdp_call(&webview, "Runtime.enable", &json!({})).await;
     let _ = cdp_call(&webview, "Network.enable", &json!({})).await;
+    let _ = cdp_call(&webview, "Runtime.addBinding", &json!({
+        "name": "__kavexScroll", "executionContextName": "kavex-browser-picker"
+    })).await;
 
     // Wake GPUI Surface so it punches its DirectComposition cutout now that WebView2 is ready!
     let _ = session.frames.0.try_send(FrameUpdate::Redraw);
@@ -1631,6 +1640,21 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
     let mut receivers = Vec::new();
     {
         let weak = Rc::downgrade(tab);
+        if let Ok((recv, _)) = webview.on_cdp_event("Runtime.bindingCalled", move |raw, _| {
+            let Some(tab) = weak.upgrade() else { return };
+            let Ok(v) = serde_json::from_str::<Value>(&raw) else { return };
+            let active = {
+                let t = tab.borrow();
+                t.inspecting && t.visible && v["name"] == "__kavexScroll"
+                    && v["executionContextId"].as_i64() == t.world_context_id
+            };
+            if active { schedule_inspect_refresh(tab); }
+        }) {
+            receivers.push(recv);
+        }
+    }
+    {
+        let weak = Rc::downgrade(tab);
         if let Ok((recv, _)) = webview.on_cdp_event("Runtime.consoleAPICalled", move |raw, _| {
             let Some(tab) = weak.upgrade() else { return };
             let Ok(v) = serde_json::from_str::<Value>(&raw) else { return };
@@ -1757,6 +1781,23 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
     tab.borrow_mut().cdp_receivers = receivers;
 }
 
+// WebView2 owns the keyboard after a click. Match the Browser surface's
+// commands here too, leaving clipboard, AltGr and page shortcuts to Chromium.
+fn browser_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool, dock: bool) -> Option<&'static str> {
+    if alt { return None }
+    match (u8::try_from(vk).ok()?, ctrl, shift, dock) {
+        (0x7B, false, false, _) | (b'I', true, true, _) => Some("devtools"),
+        (b'D', true, true, false) => Some("design"),
+        (b'L', true, false, false) => Some("l"),
+        (b'R', true, false, false) => Some("r"),
+        (b'T', true, false, false) => Some("t"),
+        (b'W', true, false, false) => Some("w"),
+        (0xDB, true, false, false) => Some("back"),
+        (0xDD, true, false, false) => Some("forward"),
+        _ => None,
+    }
+}
+
 fn handle_accelerator(tab: &Rc<RefCell<WebViewTab>>, dock: bool, hwnd: isize, ev: AcceleratorKeyEvent) {
     let kind = ev.kind();
     let is_down = kind == KEY_EVENT_KEY_DOWN || kind == KEY_EVENT_SYSTEM_KEY_DOWN;
@@ -1770,44 +1811,18 @@ fn handle_accelerator(tab: &Rc<RefCell<WebViewTab>>, dock: bool, hwnd: isize, ev
     let shift = unsafe { GetKeyState(0x10) < 0 }; // VK_SHIFT
     let alt = unsafe { GetKeyState(0x12) < 0 }; // VK_MENU
 
-    // DevTools toggle: F12 or Ctrl+Shift+I
-    let is_devtools = (!alt && !ctrl && !shift && vk == 0x7B)
-        || (!alt && ctrl && shift && vk == b'I' as u32);
-    if is_devtools {
+    if let Some(key) = browser_shortcut(vk, ctrl, shift, alt, dock) {
         ev.set_handled(true);
-        if is_down {
-            tab.borrow().session.event("shortcut", json!({ "key": "devtools" }));
+        // Bit 30 is set on autorepeat. Holding Ctrl+W must not close the next tab.
+        if is_down && lparam & (1 << 30) == 0 {
+            if matches!(key, "l" | "design" | "t" | "w") {
+                return_focus_to_host(hwnd);
+            }
+            tab.borrow().session.event("shortcut", json!({ "key": key }));
         }
         return;
     }
-
     if !dock {
-        // Ctrl+Shift+D: Design Mode
-        if ctrl && shift && !alt && vk == b'D' as u32 {
-            ev.set_handled(true);
-            if is_down {
-                return_focus_to_host(hwnd);
-                tab.borrow().session.event("shortcut", json!({ "key": "design" }));
-            }
-            return;
-        }
-        // Ctrl+L: Focus URL bar
-        if ctrl && !shift && !alt && vk == b'L' as u32 {
-            ev.set_handled(true);
-            if is_down {
-                return_focus_to_host(hwnd);
-                tab.borrow().session.event("shortcut", json!({ "key": "l" }));
-            }
-            return;
-        }
-        // Ctrl+R: Reload
-        if ctrl && !shift && !alt && vk == b'R' as u32 {
-            ev.set_handled(true);
-            if is_down {
-                tab.borrow().session.event("shortcut", json!({ "key": "r" }));
-            }
-            return;
-        }
         // Escape in Design Mode / region selection
         if !ctrl && !shift && !alt && vk == 0x1B {
             let t = tab.borrow();
@@ -1890,7 +1905,7 @@ fn reset_document_locked(t: &mut WebViewTab) {
     t.selected.clear();
     t.pins.clear();
     t.region_evidence.clear();
-    t.inspect_press = None;
+    t.pointer = Default::default();
 }
 
 fn tab_url_locked(t: &WebViewTab) -> String {
@@ -2398,7 +2413,7 @@ async fn refresh_geometry(tab: &Rc<RefCell<WebViewTab>>, force: bool) {
             t.document_epoch,
             t.viewport,
             active,
-            json!({ "selected": t.selected, "pins": t.pins }),
+            super::native_common::annotation_entries(&t.pins, &t.selected, &t.region_evidence),
         )
     };
     let geometry = if active {
@@ -2479,7 +2494,8 @@ fn schedule_inspect_refresh(tab: Rc<RefCell<WebViewTab>>) {
 async fn hover_inspect(tab: &Rc<RefCell<WebViewTab>>, action: &str, direction: Value) {
     let (point, epoch, vp) = {
         let t = tab.borrow();
-        let Some((x, y, additive)) = t.hover_point else {
+        let additive = t.hover_additive;
+        let Some((x, y)) = t.pointer.point else {
             return;
         };
         if !t.selected.is_empty() && !t.managed_annotations && !additive {
@@ -2499,7 +2515,7 @@ async fn hover_inspect(tab: &Rc<RefCell<WebViewTab>>, action: &str, direction: V
     .unwrap_or(Value::Null);
     let (session, event) = {
         let mut t = tab.borrow_mut();
-        if t.inspector_epoch != epoch || t.hover_point.is_none() {
+        if t.inspector_epoch != epoch || t.pointer.point.is_none() {
             return;
         }
         let data = if target.is_object() {
@@ -2557,7 +2573,7 @@ async fn pick_element(
             let clear_hover = {
                 let mut t = tab.borrow_mut();
                 if t.inspector_epoch == epoch && t.inspecting && t.selected.is_empty() && !t.hover_key.is_empty() {
-                    t.hover_point = None;
+                    t.pointer = Default::default();
                     t.hover_key.clear();
                     Some(t.session.clone())
                 } else {
@@ -2624,7 +2640,7 @@ async fn pick_element(
                 t.selected = vec![item];
             }
             t.annotation_revision += 1;
-            t.hover_point = None;
+            t.pointer = Default::default();
             t.hover_key.clear();
         }
         (vp, url, t.session.clone())
@@ -2775,62 +2791,57 @@ async fn cdp_clipboard(wv: &WebView2, action: &str, text: &str) -> Result<Value,
     Ok(json!({ "text": copied }))
 }
 
-fn cdp_modifier_mask(mods: Option<&Value>) -> i32 {
-    let mut mask = 0;
-    if let Some(arr) = mods.and_then(Value::as_array) {
-        for m in arr.iter().filter_map(Value::as_str) {
-            match m.to_ascii_lowercase().as_str() {
-                "alt" => mask |= 1,
-                "control" | "ctrl" => mask |= 2,
-                "meta" => mask |= 4,
-                "shift" => mask |= 8,
-                _ => {}
-            }
-        }
-    }
-    mask
-}
-
-fn map_cdp_key(raw: &str) -> (&'static str, &'static str, i32) {
-    match raw.to_ascii_lowercase().as_str() {
-        "backspace" => ("Backspace", "Backspace", 8),
-        "tab" => ("Tab", "Tab", 9),
-        "enter" | "return" => ("Enter", "Enter", 13),
-        "escape" | "esc" => ("Escape", "Escape", 27),
-        "space" | " " => (" ", "Space", 32),
-        "pageup" => ("PageUp", "PageUp", 33),
-        "pagedown" => ("PageDown", "PageDown", 34),
-        "end" => ("End", "End", 35),
-        "home" => ("Home", "Home", 36),
-        "left" | "arrowleft" => ("ArrowLeft", "ArrowLeft", 37),
-        "up" | "arrowup" => ("ArrowUp", "ArrowUp", 38),
-        "right" | "arrowright" => ("ArrowRight", "ArrowRight", 39),
-        "down" | "arrowdown" => ("ArrowDown", "ArrowDown", 40),
-        "insert" => ("Insert", "Insert", 45),
-        "delete" | "del" => ("Delete", "Delete", 46),
-        _ => ("", "", 0),
-    }
+// The composition controller normally owns keyboard focus. When GPUI
+// forwards a shortcut instead, CDP needs both key and code for canvas apps.
+fn map_cdp_key(raw: &str) -> (String, String, i32) {
+    let (vk, _) = super::native_common::chromium_virtual_key(raw);
+    let key = match vk {
+        0x08 => "Backspace",
+        0x09 => "Tab",
+        0x0D => "Enter",
+        0x1B => "Escape",
+        0x20 => " ",
+        0x21 => "PageUp",
+        0x22 => "PageDown",
+        0x23 => "End",
+        0x24 => "Home",
+        0x25 => "ArrowLeft",
+        0x26 => "ArrowUp",
+        0x27 => "ArrowRight",
+        0x28 => "ArrowDown",
+        0x2D => "Insert",
+        0x2E => "Delete",
+        0x70..=0x7B => return (raw.to_ascii_uppercase(), raw.to_ascii_uppercase(), vk),
+        _ => raw,
+    };
+    let code = match vk {
+        0 => "",
+        0x20 => "Space",
+        0x30..=0x39 => return (key.to_owned(), format!("Digit{}", vk - 0x30), vk),
+        0x41..=0x5A => return (key.to_owned(), format!("Key{}", vk as u8 as char), vk),
+        0xBA => "Semicolon",
+        0xBB => "Equal",
+        0xBC => "Comma",
+        0xBD => "Minus",
+        0xBE => "Period",
+        0xBF => "Slash",
+        0xC0 => "Backquote",
+        0xDB => "BracketLeft",
+        0xDC => "Backslash",
+        0xDD => "BracketRight",
+        0xDE => "Quote",
+        _ => key,
+    };
+    (key.to_owned(), code.to_owned(), vk)
 }
 
 async fn cdp_dispatch_key(wv: &WebView2, params: &Value) -> Result<Value, String> {
     let kind = params["kind"].as_str().unwrap_or("press");
     let raw_key = params["key"].as_str().ok_or("Missing key")?;
     let mods = cdp_modifier_mask(params.get("modifiers"));
-    let (mapped_key, mapped_code, mapped_vk) = map_cdp_key(raw_key);
-    let key_str = if !mapped_key.is_empty() {
-        mapped_key.to_owned()
-    } else {
-        raw_key.to_owned()
-    };
-    let vk = if mapped_vk != 0 {
-        mapped_vk
-    } else if raw_key.len() == 1 {
-        raw_key.as_bytes()[0].to_ascii_uppercase() as i32
-    } else {
-        0
-    };
+    let (key_str, mapped_code, vk) = map_cdp_key(raw_key);
     let text = params["text"].as_str().map(str::to_owned).or_else(|| {
-        if mapped_key == "Enter" {
+        if key_str == "Enter" {
             Some("\r".to_owned())
         } else if raw_key.len() == 1 && (mods & 6) == 0 {
             Some(raw_key.to_owned())
@@ -2844,6 +2855,9 @@ async fn cdp_dispatch_key(wv: &WebView2, params: &Value) -> Result<Value, String
         "modifiers": mods,
         "windowsVirtualKeyCode": vk,
     });
+    if params["repeat"] == true {
+        down["autoRepeat"] = json!(true);
+    }
     if !mapped_code.is_empty() {
         down["code"] = json!(mapped_code);
     }
@@ -2897,7 +2911,7 @@ async fn cdp_dispatch_pointer(tab: &Rc<RefCell<WebViewTab>>, params: &Value) -> 
     if kind == "clear" {
         let mut t = tab.borrow_mut();
         t.selected.clear();
-        t.hover_point = None;
+        t.pointer = Default::default();
         t.hover_key.clear();
         let session = t.session.clone();
         drop(t);
@@ -2906,7 +2920,8 @@ async fn cdp_dispatch_pointer(tab: &Rc<RefCell<WebViewTab>>, params: &Value) -> 
     }
     if kind == "leave" {
         let mut t = tab.borrow_mut();
-        t.hover_point = None;
+        t.inspector_epoch += 1;
+        t.pointer = Default::default();
         if !t.hover_key.is_empty() {
             t.hover_key.clear();
             let session = t.session.clone();
@@ -2931,46 +2946,32 @@ async fn cdp_dispatch_pointer(tab: &Rc<RefCell<WebViewTab>>, params: &Value) -> 
         let additive = (mods & 9) != 0;
         match kind {
             "move" => {
-                let suppressed_by_press = {
+                {
                     let mut t = tab.borrow_mut();
-                    if let Some((px, py, _)) = t.inspect_press {
-                        if (x - px).hypot(y - py) > 5.0 {
-                            t.inspect_press = None;
-                            t.inspector_epoch += 1;
-                            t.hover_point = Some((x, y, additive));
-                            t.hover_walked = false;
-                            false
-                        } else {
-                            // Keep the pending click crisp during <=5px hand jitter between down and up.
-                            true
-                        }
-                    } else {
-                        t.inspector_epoch += 1;
-                        t.hover_point = Some((x, y, additive));
-                        t.hover_walked = false;
-                        false
+                    if !t.pointer.moved(x, y) {
+                        return Ok(Value::Null);
                     }
-                };
-                if !suppressed_by_press {
-                    hover_inspect(tab, "hover", Value::Null).await;
+                    t.inspector_epoch += 1;
+                    t.hover_additive = additive;
                 }
+                hover_inspect(tab, "hover", Value::Null).await;
             }
             "down" if button == "left" => {
-                tab.borrow_mut().inspect_press = Some((x, y, pick_mods));
+                tab.borrow_mut().pointer.down(x, y, pick_mods);
             }
             "click" | "up" if button == "left" => {
-                let (press, walked, same_hover) = {
-                    let mut t = tab.borrow_mut();
-                    let press = t.inspect_press.take();
-                    let same = t.hover_point.is_some_and(|(hx, hy, _)| hx == x && hy == y);
-                    (press, t.hover_walked, same)
+                let (px, py, mods) = if kind == "click" {
+                    (x, y, pick_mods)
+                } else if let Some(press) = tab.borrow_mut().pointer.up(x, y) {
+                    press
+                } else {
+                    return Ok(Value::Null);
                 };
-                if kind == "click"
-                    || press.as_ref().is_some_and(|(px, py, _)| (x - px).hypot(y - py) <= 5.0)
-                {
-                    let m = press.map(|(_, _, m)| m).unwrap_or(pick_mods);
-                    return pick_element(tab, x, y, walked && same_hover, m).await;
-                }
+                let walked = {
+                    let t = tab.borrow();
+                    t.pointer.walked && t.pointer.point == Some((px, py))
+                };
+                return pick_element(tab, px, py, walked, mods).await;
             }
             _ => {}
         }
@@ -3333,6 +3334,14 @@ async fn handle_request(
     if method == "__refreshGeometry" {
         if let Some(tab) = HOST.with(|s| s.borrow().as_ref().and_then(|h| h.tabs.get(&session.key).cloned())) {
             refresh_geometry(&tab, false).await;
+            let hover = {
+                let mut t = tab.borrow_mut();
+                t.pointer.walked = false;
+                t.visible && t.inspecting && !t.space_held && t.pointer.point.is_some()
+            };
+            if hover {
+                hover_inspect(&tab, "hover", Value::Null).await;
+            }
         }
         return Ok(Value::Null);
     }
@@ -3388,7 +3397,8 @@ async fn handle_request(
             return Err(LOCAL_ERROR.into());
         };
         let tb = t.borrow();
-        if !tb.visible || !local_address(&tab_url_locked(&tb)) {
+        let owned = params["_ownerOpen"] == true && session.agent_open.load(Relaxed);
+        if (!tb.visible && !owned) || !local_address(&tab_url_locked(&tb)) {
             return Err(LOCAL_ERROR.into());
         }
     }
@@ -3504,14 +3514,12 @@ async fn handle_request(
                 let mut t = tab.borrow_mut();
                 t.inspecting = enabled;
                 t.inspector_epoch += 1;
-                t.inspect_press = None;
                 t.space_held = false;
-                t.hover_point = None;
-                t.hover_walked = false;
+                t.pointer = Default::default();
                 t.hover_key.clear();
-                if enabled {
+                if enabled && t.visible {
                     return_focus_to_host(t.hwnd);
-                } else {
+                } else if !enabled {
                     t.selected.clear();
                     t.pins.clear();
                     t.annotation_key.clear();
@@ -3590,14 +3598,7 @@ async fn handle_request(
                     .take(MAX_ANNOTATIONS)
                     .collect();
                 let raw_pins = params["pins"].as_array().cloned().unwrap_or_default();
-                t.draft_number = 1;
-                for pin in &raw_pins {
-                    if let Some(n) = pin["number"].as_u64()
-                        && n >= t.draft_number
-                    {
-                        t.draft_number = n.saturating_add(1);
-                    }
-                }
+                t.draft_number = super::native_common::next_pin_number(&raw_pins);
                 t.pins = raw_pins.into_iter().take(MAX_ANNOTATIONS).collect();
                 t.annotation_revision += 1;
                 t.anchor_key.clear();
@@ -3705,27 +3706,34 @@ async fn handle_request(
                 let raw = params["key"].as_str().unwrap_or("").to_ascii_lowercase();
                 let kind = params["kind"].as_str().unwrap_or("press");
                 if raw == "space" || raw == " " {
-                    tab.borrow_mut().space_held = kind != "up";
+                    let mut t = tab.borrow_mut();
+                    t.space_held = kind != "up";
+                    if t.space_held {
+                        t.inspector_epoch += 1;
+                        t.pointer = Default::default();
+                        t.hover_key.clear();
+                    }
                     return Ok(Value::Null);
                 }
                 if !tab.borrow().space_held && kind != "up" {
                     if raw == "arrowup" || raw == "up" {
                         tab.borrow_mut().inspector_epoch += 1;
-                        tab.borrow_mut().hover_walked = true;
+                        tab.borrow_mut().pointer.walked = true;
                         hover_inspect(&tab, "walk", json!("up")).await;
                         return Ok(Value::Null);
                     }
                     if raw == "arrowdown" || raw == "down" {
                         tab.borrow_mut().inspector_epoch += 1;
-                        tab.borrow_mut().hover_walked = true;
+                        tab.borrow_mut().pointer.walked = true;
                         hover_inspect(&tab, "walk", json!("down")).await;
                         return Ok(Value::Null);
                     }
                     if raw == "enter" || raw == "return" {
-                        let hp = tab.borrow().hover_point;
-                        let walked = tab.borrow().hover_walked;
-                        if let Some((x, y, _)) = hp {
-                            return pick_element(&tab, x, y, walked, Value::Null).await;
+                        let hp = tab.borrow().pointer.point;
+                        let walked = tab.borrow().pointer.walked;
+                        if let Some((x, y)) = hp {
+                            let mods = super::native_common::pick_modifiers(&params["modifiers"]);
+                            return pick_element(&tab, x, y, walked, mods).await;
                         }
                     }
                 }
@@ -3803,6 +3811,39 @@ mod tests {
         assert_eq!(normalize_url("example.com/docs").unwrap(), "https://example.com/docs");
         assert!(normalize_url("javascript:alert(1)").is_err());
         assert!(normalize_url("https://user:pass@example.com").is_err());
+    }
+
+    #[test]
+    fn forwarded_shortcuts_include_the_code_as_well_as_the_key() {
+        for (raw, key, code, vk) in [
+            ("k", "k", "KeyK", 0x4B),
+            ("K", "K", "KeyK", 0x4B),
+            ("?", "?", "Slash", 0xBF),
+            ("!", "!", "Digit1", 0x31),
+            ("space", " ", "Space", 0x20),
+            ("up", "ArrowUp", "ArrowUp", 0x26),
+            ("f8", "F8", "F8", 0x77),
+        ] {
+            assert_eq!(map_cdp_key(raw), (key.to_owned(), code.to_owned(), vk));
+        }
+    }
+
+    #[test]
+    fn browser_shortcuts_survive_a_click_inside_webview2() {
+        for (vk, expected) in [
+            (b'T', "t"), (b'W', "w"), (b'L', "l"), (b'R', "r"),
+            (0xDB, "back"), (0xDD, "forward"),
+        ] {
+            assert_eq!(browser_shortcut(vk.into(), true, false, false, false), Some(expected));
+            assert_eq!(browser_shortcut(vk.into(), true, false, false, true), None);
+            assert_eq!(browser_shortcut(vk.into(), true, false, true, false), None);
+            assert_eq!(browser_shortcut(vk.into(), false, false, false, false), None);
+        }
+        for vk in b"ACDFKVXYZ" {
+            assert_eq!(browser_shortcut((*vk).into(), true, false, false, false), None);
+        }
+        assert_eq!(browser_shortcut(0x7B, false, false, false, true), Some("devtools"));
+        assert_eq!(browser_shortcut(b'D'.into(), true, true, false, false), Some("design"));
     }
 
     #[test]
@@ -3896,6 +3937,9 @@ mod tests {
         let merged = try_coalesce_queued("pointer", &m1, "pointer", &m2).unwrap();
         assert_eq!(merged["x"], 15.0);
         assert_eq!(merged["y"], 25.0);
+        let mut drag = m1.clone();
+        drag["button"] = json!("left");
+        assert!(try_coalesce_queued("pointer", &drag, "pointer", &m2).is_none());
 
         let down = json!({"kind": "down", "x": 15.0, "y": 25.0, "button": "left"});
         let up = json!({"kind": "up", "x": 15.0, "y": 25.0, "button": "left"});

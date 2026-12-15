@@ -72,15 +72,18 @@ capturing are discarded after close/resize. Late input cannot reopen a
 closed page.
 
 A request sent by Kavex on behalf of a local agent includes `localOnly: true`.
-It requires an existing visible loopback tab. Subsequent main-document
+It requires an existing loopback tab that is visible or was opened by the
+calling Kavex terminal. Subsequent main-document
 navigation is restricted to loopback during agent control. Redirects and
 history steps to another host are blocked. Returned history, console, and
 network entries are likewise scoped to loopback. A manual browser navigation restores ordinary
 HTTP(S) browsing.
 
 A shell-originated Browser open uses `navigate` with `localStartup: true`.
-It requires a visible tab and a loopback destination, but not a previously
-local page. The redirect guard is installed before navigating. Resize and
+It requires a loopback destination. The redirect guard is installed before
+navigating. For an open from a Kavex terminal and matching follow-up commands,
+the app sets `_ownerOpen: true` so the page can run offscreen. This private
+flag never enables frame streaming. External shells require a visible tab. Resize and
 visibility can configure an unopened tab without restoring its last address.
 
 ## Private DevTools dock

@@ -162,6 +162,24 @@ test("Browser visibility belongs to each selected agent and switching back resto
   expect(state.ran).not.toContainEqual(["layout.show", { id: "panel" }]);
 });
 
+test("a background Browser open leaves Files alone and shows Browser only for its terminal", () => {
+  const view = new Tabs(); view.init({}, cx);
+  show({ panel: true, active: "files" });
+  view.render(cx);
+  state.ran = [];
+  view.command('browser.open:["s","worker"]', cx);
+  view.render(cx);
+  expect(state.ran).toEqual([]);
+  state.focus = "worker";
+  view.render(cx);
+  expect(state.ran.splice(0)).toContainEqual(["layout.select", { stack: "panel-body", child: "browser" }]);
+  show({ panel: true, active: "browser" });
+  view.render(cx);
+  state.focus = "t";
+  view.render(cx);
+  expect(state.ran).toContainEqual(["layout.select", { stack: "panel-body", child: "files" }]);
+});
+
 const STATES = { "nothing on the right": {}, "the side panel open": { panel: true }, "the Tabs column open": { column: true }, "both, mid-switch": { panel: true, column: true } };
 
 test("the tab bar draws them at its right end in every layout state, and nothing else does", () => {

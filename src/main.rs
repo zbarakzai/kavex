@@ -50,7 +50,7 @@ Usage:
   kavex                        open the window
   kavex ls                     spaces, their tabs and terminals, in the open window
   kavex do <command> [args]    run a command: --name api --argv '[\"pi\"]', or one JSON object
-  kavex browser <step> [args]  drive a visible local Browser preview, with JSON results
+  kavex browser <step> [args]  drive your terminal's local Browser preview, with JSON results
   kavex commands               every command, its arguments, what it does
   kavex status                 what the window shows, and any errors
   kavex shot [file.png]        save the last window frame (default: kavex-shot.png)
