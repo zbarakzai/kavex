@@ -2255,7 +2255,8 @@ impl NativeWebView {
 
     /// Answers the page's open dialog; false when it shows none.
     pub fn answer_dialog(&self, accept: bool, text: Option<&str>) -> bool {
-        let pending = DIALOGS.with_borrow_mut(|dialogs| dialogs.remove(&self.tab_id));
+        // At exit thread-locals drop newest first, so DIALOGS may be gone before the web views.
+        let pending = DIALOGS.try_with(|dialogs| dialogs.borrow_mut().remove(&self.tab_id)).ok().flatten();
         pending.map(|pending| pending.answer(accept, text)).is_some()
     }
 
