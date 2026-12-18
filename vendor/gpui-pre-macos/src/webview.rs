@@ -1826,6 +1826,25 @@ impl NativeWebView {
         }
     }
 
+    /// WebKit answers `prefers-color-scheme` from the view's effective
+    /// appearance; `None` inherits the window's, which follows the system.
+    pub fn set_dark_appearance(&self, dark: Option<bool>) {
+        unsafe {
+            let appearance: id = match dark {
+                Some(dark) => {
+                    let name = if dark {
+                        crate::window_appearance::NSAppearanceNameDarkAqua
+                    } else {
+                        crate::window_appearance::NSAppearanceNameAqua
+                    };
+                    msg_send![class!(NSAppearance), appearanceNamed: name]
+                }
+                None => nil,
+            };
+            let _: () = msg_send![self.webview, setAppearance: appearance];
+        }
+    }
+
     pub fn set_page_zoom(&self, zoom: f64) {
         unsafe {
             let responds: BOOL = msg_send![self.webview, respondsToSelector: sel!(setPageZoom:)];

@@ -132,7 +132,7 @@ loopback. Use the divider to resize it. With the divider focused, use Left/Right
 Home/End. Switching Browser tabs hides the current inspector and brings it
 back when you return. On Windows, F12 or Ctrl+Shift+I also toggles DevTools.
 **Reopen closed tab**, **Console** and **Network** snapshots, **Restart preview**,
-**Find on page**, page **Zoom**, **Hard reload**, **Clear cookies and site data**, **Clear cache**
+**Find on page**, page **Zoom**, **Appearance**, **Hard reload**, **Clear cookies and site data**, **Clear cache**
 and **Let agents use this browser** remain in **Browser options**. **Refresh** updates the selected tab's diagnostic list.
 In a narrow panel, Device preview and DevTools move into Browser options.
 
@@ -148,6 +148,15 @@ is remembered per host (and port) across restarts. A percentage beside the
 address shows when it isn't 100%; click it to reset. Device preview always
 lays the page out at 100% so its CSS sizes stay exact; its Fit or fixed
 percentage only scales the picture. The host's zoom comes back when you leave.
+
+**Appearance** in **Browser options** sets the page's `prefers-color-scheme`
+to **System**, **Light** or **Dark**, without changing Kavex's own theme. Like
+zoom, it's remembered per host (and port) and applies to every tab on that
+host. While a page isn't following the system, a **Light** or **Dark** badge
+sits beside the address; click it to follow the system again. On macOS the
+page sees the web view's light or dark appearance. On Windows, Linux and with
+the `helper` backend, Kavex emulates the media feature for that page only, so
+the setting never changes the rest of the browser profile.
 
 Ctrl+F opens **Find on page** at the top right of the page. Enter and
 Shift+Enter go to the next and previous match, and the bar counts them.
@@ -311,7 +320,20 @@ kavex browser scroll --dy 600                 # --ref e4 scrolls that element
 kavex browser drag --ref e1 --to e2
 kavex browser evaluate --expression "document.title"
 kavex browser wait --selector .toast          # --ref, --text, --url, --load true
+kavex browser resize 390 844                  # or mobile, tablet, desktop, a preset, reset
+kavex browser appearance dark                 # or light, system
 ```
+
+`resize` turns on **Device preview** at that size, as the person would with
+**Responsive** (a touch phone profile), or picks a preset: `mobile` (iPhone 17),
+`tablet` (iPad Air 11"), `laptop`, `desktop` or any toolbar preset's id, such as
+`iphone-16e`, `pixel-10` or `ipad-mini`, always upright. `resize reset` returns
+to the panel's own size. `appearance` sets the page's color scheme for its host,
+as **Appearance** does. Both change the same settings the person's controls
+show, so the Browser always shows what an agent chose, and the person can
+change it back. They answer with the page's `viewport` (`width`, `height` in
+CSS pixels and the preset in `device`, null outside Device preview) and its
+`colorScheme`, which `state` reports too.
 
 Each action returns the page's address, title and any console errors it
 caused, and `blocked` when Kavex kept the page from leaving localhost or from
@@ -333,7 +355,8 @@ Actions are DOM events sent by a script, the same on every browser engine.
 CSS `:hover` styles don't change, links that open a new window stay closed,
 and pages that require trusted input may ignore them. They reach the
 top-level page, not the inside of iframes or shadow roots. Kavex refuses
-actions while you are in Design Mode, and agents can't turn it on or off.
+actions, `resize` and `appearance` while you are in Design Mode, and agents
+can't turn it on or off.
 After an agent acts, the page can only navigate to localhost until you enter
 an address yourself.
 

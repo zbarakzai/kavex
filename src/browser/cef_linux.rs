@@ -3790,6 +3790,22 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
                 dispatch_cdp(session, pkt);
             }
         }
+        "appearance" => {
+            let scheme = match params["scheme"].as_str() {
+                Some(scheme @ ("light" | "dark")) => scheme,
+                _ => "",
+            };
+            let pkt = with_host(|host| {
+                host.tabs.get_mut(session)?.queue_cdp(
+                    "Emulation.setEmulatedMedia",
+                    json!({ "features": [{ "name": "prefers-color-scheme", "value": scheme }] }),
+                    None,
+                )
+            })
+            .flatten();
+            dispatch_cdp(session, pkt);
+            reply_ok(&writer, req_id, json!({ "scheme": if scheme.is_empty() { "system" } else { scheme } }));
+        }
         "clipboard" | "devtoolsClipboard" => {
             let action = params["action"].as_str().unwrap_or("copy").to_owned();
             let dock = method == "devtoolsClipboard";

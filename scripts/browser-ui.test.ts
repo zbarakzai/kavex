@@ -2,7 +2,7 @@ import { beforeEach, expect, mock, test } from "bun:test";
 import { noteMessage, screenshotPaths } from "../defaults/mods/browser/state.js";
 import { describeRuntimeError } from "../defaults/mods/browser/runtime-setup.js";
 import { deviceGrips } from "../defaults/mods/browser/device.js";
-import { readZooms, setZoom, stepZoom } from "../defaults/mods/browser/zoom.js";
+import { readSchemes, readZooms, setScheme, setZoom, stepZoom } from "../defaults/mods/browser/zoom.js";
 
 test("responsive grips use the clipped native projection for the matching viewport", () => {
   const stage = { width: 600, height: 400 }, device = { width: 412, height: 915 };
@@ -679,7 +679,7 @@ test("responsive toolbar applies CSS dimensions and toggles native display overl
   click(view, "browser-device");
   await tasks.at(-1);
   const last = () => calls.filter(call => call.method === "emulation").at(-1)?.params;
-  expect(last()).toEqual({ enabled: true, width: 412, height: 915, scale: "fit", dpr: 2, touch: true, mobile: true, uaProfile: "android-mobile", xray: false, rulers: false });
+  expect(last()).toEqual({ enabled: true, preset: "responsive", width: 412, height: 915, scale: "fit", dpr: 2, touch: true, mobile: true, uaProfile: "android-mobile", xray: false, rulers: false });
   render(view);
   expect(renderedIds.has("browser-device-toolbar")).toBe(true);
   expect(renderedText.has("DPR 2 · Touch")).toBe(true);
@@ -2332,6 +2332,55 @@ test("zoom steps like a browser, keeps to 25-500% and forgets 100% and broken sa
   expect(Object.keys(zooms)).toHaveLength(200);
   expect(zooms).not.toHaveProperty("site0.test");
   expect(setZoom(zooms, "site204.test", 1)).not.toHaveProperty("site204.test");
+  expect(readSchemes(JSON.stringify({ "a.test": "dark", "b.test": "system", "c.test": "sepia", "d.test": "light" }))).toEqual({ "a.test": "dark", "d.test": "light" });
+  expect(setScheme(setScheme({}, "a.test", "dark"), "a.test", "system")).toEqual({});
+});
+
+test("appearance is kept per host and shown beside the address, and agents resize and set it through the same controls", async () => {
+  const view = liveBrowser();
+  openMenu(view, "browser");
+  click(view, "browser-appearance-dark");
+  await Promise.all(tasks);
+  expect(calls.at(-1)).toEqual({ method: "appearance", params: { scheme: "dark" } });
+  expect(JSON.parse(storage.get("browser.appearance")!)).toEqual({ "localhost:5173": "dark" });
+  render(view);
+  expect(renderedSizing.get("browser-appearance-dark")?.bg).toBeDefined();
+  expect(renderedSizing.get("browser-appearance-system")?.bg).toBeUndefined();
+  expect(renderedLabels.get("browser-appearance-badge")).toBe("Page appearance Dark, follow the system");
+  calls.length = 0;
+  const restarted = open();
+  restarted.addressInput.set_value("localhost:5173");
+  submitAddress(restarted);
+  await Promise.all(tasks);
+  // Set before the page draws, and again once it has loaded, for engines that forget it on restart.
+  expect(calls.slice(0, 2).map(call => call.method)).toEqual(["navigate", "appearance"]);
+  expect(calls.filter(call => call.method === "appearance").map(call => call.params)).toEqual([{ scheme: "dark" }, { scheme: "dark" }]);
+  click(view, "browser-appearance-badge");
+  await Promise.all(tasks);
+  expect(storage.get("browser.appearance")).toBe("{}");
+  expect(calls.at(-1)).toEqual({ method: "appearance", params: { scheme: "system" } });
+
+  const ask = async (id: number, method: string, args: object) => {
+    view.receive({ event: "agent", data: { id, method, args } }, cx);
+    await Promise.all(tasks);
+    return calls.filter(call => call.method === "agentReply").at(-1)?.params;
+  };
+  const emulation = () => calls.filter(call => call.method === "emulation").at(-1)?.params;
+  expect(await ask(7, "resize", { preset: "mobile" })).toEqual({ id: 7 });
+  expect(view.tab.devicePreview).toBe(true);
+  expect(emulation()).toMatchObject({ enabled: true, preset: "iphone-17", width: 402, height: 874, uaProfile: "iphone-17" });
+  expect(await ask(8, "resize", { width: 800, height: 600 })).toEqual({ id: 8 });
+  expect(emulation()).toMatchObject({ preset: "responsive", width: 800, height: 600, uaProfile: "android-mobile" });
+  expect(view.deviceInputs.width.value()).toBe("800");
+  expect((await ask(9, "resize", { preset: "watch" }))?.error).toContain("Unknown size");
+  expect(await ask(10, "resize", { preset: "reset" })).toEqual({ id: 10 });
+  expect(view.tab.devicePreview).toBe(false);
+  expect(emulation()).toEqual({ enabled: false });
+  expect(await ask(11, "appearance", { scheme: "light" })).toEqual({ id: 11 });
+  expect((await ask(12, "appearance", { scheme: "sepia" }))?.error).toBe("Use light, dark or system.");
+  expect(JSON.parse(storage.get("browser.appearance")!)).toEqual({ "localhost:5173": "light" });
+  render(view);
+  expect(renderedLabels.get("browser-appearance-badge")).toBe("Page appearance Light, follow the system");
 });
 
 test("page zoom is kept per host across restarts, sits out Device preview, and hard reload skips the cache", async () => {

@@ -423,6 +423,7 @@ export class PageContext {
   #viewportDpr = 1
   #desktopViewport
   #emulation = { enabled: false }
+  #colorScheme = null
   #displayMetrics
   #touchOverride = false
   #uaProfile = 'none'
@@ -532,7 +533,13 @@ export class PageContext {
   get inspecting() { return this.#inspecting }
   get displayScale() { return this.#displayScale }
   displayOptions() {
-    return { viewport: this.#desktopViewport, scale: this.#displayScale, emulation: this.#emulation }
+    return { viewport: this.#desktopViewport, scale: this.#displayScale, emulation: this.#emulation, colorScheme: this.#colorScheme }
+  }
+
+  // null leaves prefers-color-scheme to the system.
+  async colorScheme(scheme) {
+    this.#colorScheme = scheme
+    await this.#page.emulateMedia({ colorScheme: scheme })
   }
   console() { return [...this.#console] }
   network() { return [...this.#network] }

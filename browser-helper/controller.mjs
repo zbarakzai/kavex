@@ -16,10 +16,10 @@ const knownMethods = new Set([
   ...devToolsMethods,
   'state', 'navigate', 'back', 'forward', 'reload', 'stop', 'restart', 'close', 'history', 'adopt',
   'resize', 'visibility', 'pointer', 'key', 'text', 'clipboard', 'inspect', 'pick', 'screenshot', 'snapshot', 'console', 'network', 'annotations',
-  'emulation', 'script', 'clearData', 'dialog',
+  'emulation', 'appearance', 'script', 'clearData', 'dialog',
 ])
 const localMethods = new Set([...knownMethods].filter(method =>
-  !devToolsMethods.has(method) && !['resize', 'visibility', 'adopt', 'annotations', 'emulation', 'clipboard', 'clearData'].includes(method)))
+  !devToolsMethods.has(method) && !['resize', 'visibility', 'adopt', 'annotations', 'emulation', 'appearance', 'clipboard', 'clearData'].includes(method)))
 const manualNetworkActions = new Set(['navigate', 'back', 'forward', 'reload', 'restart', 'pointer', 'key', 'clipboard'])
 const previewInput = new Set(['pointer', 'key', 'text', 'clipboard'])
 const dockInput = new Set(['devtoolsPointer', 'devtoolsKey', 'devtoolsText', 'devtoolsClipboard'])
@@ -273,6 +273,7 @@ export class BrowserController {
     this.#entries.set(id, tab)
     if (options.viewport) await view.resize(options.viewport.width, options.viewport.height, options.scale)
     if (options.emulation) await view.emulate(options.emulation)
+    if (options.colorScheme) await view.colorScheme(options.colorScheme)
     view.visibility(this.#visible.has(id))
     if (options.localOnly) await this.#restrict(tab, true)
     const mainNavigation = request => {
@@ -619,6 +620,12 @@ export class BrowserController {
       else this.#remember(id, { ...settings, emulation })
       this.#emit(id, 'emulation-state', emulation)
       return emulation
+    }
+    if (method === 'appearance') {
+      const colorScheme = ['light', 'dark'].includes(params.scheme) ? params.scheme : null
+      if (existing && !existing.page.isClosed()) await existing.view.colorScheme(colorScheme)
+      else this.#remember(id, { ...settings, colorScheme })
+      return { scheme: colorScheme ?? 'system' }
     }
     if (settings?.closed && !['state', 'navigate', 'restart'].includes(method)) {
       throw new Error('This browser tab has closed. Open it again to continue.')

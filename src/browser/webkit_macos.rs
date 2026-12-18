@@ -1876,6 +1876,15 @@ async fn dispatch_request(
             Ok(json!({ "factor": factor }))
         }
         "find" => read_page(&tab, Value::Null, json!("find"), Value::Null, params).await,
+        "appearance" => {
+            let scheme = params["scheme"].as_str().unwrap_or("system");
+            tab.borrow().webview.set_dark_appearance(match scheme {
+                "dark" => Some(true),
+                "light" => Some(false),
+                _ => None,
+            });
+            Ok(json!({ "scheme": scheme }))
+        }
         "devtoolsOpen" => {
             open_dock(&tab)?;
             Ok(json!({ "open": true }))

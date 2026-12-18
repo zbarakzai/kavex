@@ -146,6 +146,7 @@ fn from_here(command: &str, mut args: Value) -> Value {
 
 /// `dialog accept [text]` and `dialog dismiss` read as words; flags may follow.
 fn browser_args(method: &str, rest: &[String]) -> Result<Value, String> {
+    let rest = &named_words(method, rest);
     let words = if method == "dialog" { rest.iter().take(2).take_while(|word| !word.starts_with("--")).count() } else { 0 };
     let flags = &rest[words..];
     let mut args = keep_page_text(parse_args(flags)?, flags);
@@ -172,6 +173,19 @@ fn keep_page_text(mut args: Value, rest: &[String]) -> Value {
         }
     }
     args
+}
+
+/// `resize 390 844`, `resize mobile` and `appearance dark` name their setting without a flag.
+fn named_words(method: &str, rest: &[String]) -> Vec<String> {
+    let words = rest.iter().take_while(|word| !word.starts_with("--") && !word.trim_start().starts_with('{')).count();
+    let keys: &[&str] = match (method, words) {
+        ("resize", 2) => &["width", "height"],
+        ("resize", 1) => &["preset"],
+        ("appearance", 1) => &["scheme"],
+        _ => &[],
+    };
+    let named = keys.iter().zip(rest).flat_map(|(key, word)| [format!("--{key}"), word.clone()]);
+    named.chain(rest[keys.len()..].iter().cloned()).collect()
 }
 
 /// `--name api --argv '["pi"]'` (values that parse as JSON are JSON), or one JSON object.
@@ -256,6 +270,12 @@ mod tests {
         assert_eq!(words(&["dismiss"]).unwrap(), json!({ "action": "dismiss" }));
         assert_eq!(words(&["accept", "42"]).unwrap(), json!({ "action": "accept", "text": "42" }));
         assert_eq!(words(&["accept", "--session", "1-preview"]).unwrap(), json!({ "action": "accept", "session": "1-preview" }));
+        let named = |method: &str, rest: &[&str]| parse_args(&named_words(method, &rest.iter().map(|w| w.to_string()).collect::<Vec<_>>())).unwrap();
+        assert_eq!(named("resize", &["390", "844", "--session", "1-tab"]), json!({ "width": 390, "height": 844, "session": "1-tab" }));
+        assert_eq!(named("resize", &["mobile"]), json!({ "preset": "mobile" }));
+        assert_eq!(named("appearance", &["dark"]), json!({ "scheme": "dark" }));
+        assert_eq!(named("resize", &["{\"preset\":\"reset\"}"]), json!({ "preset": "reset" }));
+        assert!(parse_args(&named_words("click", &["e1".to_owned()])).is_err());
     }
 
     #[test]

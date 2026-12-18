@@ -54,6 +54,7 @@ page. The Kavex Browser mod uses a new ID when a person opens a new tab.
 | `snapshot` | none | `{url,title,text,elements}`, bounded top-level document context. |
 | `console`, `network` | none | Bounded array of records for this page. |
 | `script` | `{expression, timeout?}` | The expression's value from the page's own world; V8 stops it after `timeout` ms. Kavex sends it only for agent actions, outside the tab's queue. |
+| `appearance` | `{scheme:"light"\|"dark"\|"system"}` | `{scheme}`. Emulates `prefers-color-scheme` for this page; `system` clears it. Kept across restart. Browser UI only. |
 | `clearData` | `{data:"site"\|"cache"}` | `{ok:true,openPagesOnly?}`. Clears the whole profile's cookies or HTTP cache. Site storage is cleared per origin, so only for open pages. Browser UI only. |
 | `dialog` | `{accept, text?}` | `{ok:true}`. Answers the page's open dialog (`text` for a prompt), outside the tab's queue; fails when none is open. |
 
