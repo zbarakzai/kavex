@@ -7,8 +7,9 @@ Kavex layout, click the globe in the tab bar. Enter a URL and press **Enter**.
 kavex do browser.open --url http://localhost:5173
 ```
 
-Start the server separately. The preview runs on the computer showing Kavex,
-even if a space's shells run on another machine. Browser accepts HTTP and HTTPS
+Start the server separately. The preview runs on the computer showing Kavex.
+In a space on another machine, `localhost` means that machine (see
+"Servers on another machine" below). Browser accepts HTTP and HTTPS
 addresses. It has a separate profile from the browser you normally use.
 In layouts without the panel, the command opens Browser as a Kavex tab instead.
 From a shell, `browser.open` takes an explicit localhost HTTP(S) URL.
@@ -72,7 +73,8 @@ Kavex checks only while the list is on screen: every 3 seconds while Kavex is
 the focused window, every 15 seconds while it isn't, and again as soon as it's
 focused. It uses `lsof` on macOS, `ss` (or `lsof`) on Linux, and `netstat` and
 `tasklist` on Windows, where "owned by you" means processes in Kavex's Windows session.
-Servers on other machines are not listed.
+A space on another machine lists that machine's servers instead, once
+herdr-core can forward them (see below).
 
 Closing a Browser tab closes its page. If it was selected, the next tab to the
 right is selected, or the one to the left if there is no right neighbor. Closing
@@ -153,6 +155,42 @@ Escape closes it and clears the highlights. Find isn't available in Design
 mode. On macOS a page that handles Cmd+F, Cmd+= or Cmd+- itself keeps them.
 The legacy browser helper has neither find nor page zoom, so they're hidden
 there.
+
+## Servers on another machine
+
+A space on another machine (`hc machine`) runs its terminals there, so the
+servers they start run there too. Browser runs on this computer, so in such a
+space a `localhost`, `127.0.0.1` or `[::1]` address means that machine. Kavex
+asks herdr-core to forward the port to this computer (`hc forward`) and loads
+the page through the forward. This applies to addresses you type, servers you
+pick and `browser.open` from a terminal there.
+
+The address bar shows the machine beside the page's address on that machine,
+such as **devbox** `http://localhost:3000/`. A tab without a page title reads
+`devbox · localhost:3000/`. Kavex remembers the original address, so a restart
+forwards it again. The forward uses the same port here when it's free, so
+cookies and sign-in redirects keep working; otherwise it uses another free
+port. HTTP, HTTPS and WebSocket hot reload pass through. Tabs share one forward
+per machine and port. It closes when the last tab that used it closes, when its
+space closes, or when Browser unloads. If the page doesn't load, check that the
+server is running on that machine and click **Try again**.
+
+A blank tab in such a space lists that machine's development servers. Kavex
+runs `ss` (or `lsof`) there. It doesn't show which Kavex terminal started each,
+and leaves out ports from 32768 up.
+
+herdr-core 0.1.23 can't forward yet. Until it can, the address loads on this
+computer as before. If that fails, Browser says the page runs on the other
+machine and shows the command that forwards the port yourself, such as
+`ssh -L 3000:localhost:3000 me@devbox`. Run it in a terminal on this computer,
+leave it open, and click **Try again**. Kavex asks herdr-core whether it can
+forward once per Browser and again on **Try again**, so forwarding starts
+without other changes once herdr-core has it. Until then, a blank tab lists
+this computer's servers.
+
+For agents, `kavex browser list`, `state` and every action report a forwarded
+page's address on its machine, plus `machine`. `navigate --url` and
+`wait --url` take that address.
 
 ## Annotate the page
 

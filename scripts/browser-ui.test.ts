@@ -30,9 +30,10 @@ let findReply: (params: any) => unknown;
 let opening: {url: string; serial: number; localStartup?: boolean} | undefined, activeSpace: string, panelProps: Record<string, unknown>;
 let focusCount: number, timers: ((() => void) & { ms?: number })[];
 let hostPanel: { id: string; size: { px: number }; max?: number; min?: number; hidden?: boolean; children?: { id: string; active: string }[] };
-type SpaceMock = { active: boolean; id: string; name?: string; tabs?: { id: string; name: string; named: boolean }[] };
+type SpaceMock = { active: boolean; id: string; name?: string; machine?: string; tabs?: { id: string; name: string; named: boolean }[] };
 let spaceList: SpaceMock[] | null, execReply: ((cmd: string, args: string[]) => { code: number; stdout: string; stderr: string } | undefined) | null;
-let regionMode: boolean[], copies: string[], execCalls: { cmd: string; args: string[] }[];
+let regionMode: boolean[], copies: string[], execCalls: { cmd: string; args: string[]; on?: string }[];
+let hcCalls: string[][], hcReply: (args: string[]) => { code: number; stdout: string; stderr: string } | undefined;
 type ClickHandler = (event: unknown, context: typeof cx) => void;
 type SizeHandler = (size: { width: number; height: number }, context: typeof cx) => void;
 let clickHandlers: Map<string, ClickHandler>;
@@ -203,9 +204,13 @@ mock.module("herdr", () => ({
   openOverlay: (overlay: { props: unknown }) => { overlays.push(overlay); },
   nextCommand: () => new Promise<string>(resolve => { nextCommands.push(resolve); }),
   run: (name: string, args: unknown) => { commands.push({ name, args }); },
-  exec: async (cmd: string, args: string[] = []) => {
-    execCalls.push({ cmd, args });
+  exec: async (cmd: string, args: string[] = [], options?: { on?: string }) => {
+    execCalls.push({ cmd, args, ...(options?.on ? { on: options.on } : {}) });
     return execReply?.(cmd, args) ?? { code: 0, stdout: "", stderr: "" };
+  },
+  hc: async (args: string[]) => {
+    hcCalls.push(args);
+    return hcReply(args) ?? { code: 0, stdout: "{}", stderr: "" };
   },
   notify: (toast: unknown) => { toasts.push(toast); },
 }));
@@ -353,6 +358,7 @@ beforeEach(() => {
   focusCount = 0; timers = []; windowActive = true;
   hostPanel = { id: "panel", size: { px: 680 } };
   regionMode = []; copies = []; execCalls = []; spaceList = null; execReply = null;
+  hcCalls = []; hcReply = () => ({ code: 2, stdout: "", stderr: "unrecognized subcommand 'forward'" });
   clickHandlers = new Map();
   sizeHandlers = new Map();
   dropHandlers = new Map();
@@ -1470,6 +1476,78 @@ test("a blank tab and the focused address list running servers, nearest first, a
   } finally {
     mockPlatform = "windows";
   }
+});
+
+test("a space on another machine lists its servers and loads localhost through a shared forward, or explains the tunnel without one", async () => {
+  const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+  const opened: string[] = [];
+  activeSpace = "devbox/s1";
+  spaceList = [{ active: true, id: "devbox/s1", name: "api", machine: "devbox", tabs: [] }];
+  hostPanel.children = [{ id: "panel-body", active: "browser" }];
+  hcReply = args => args[1] === "ls" ? { code: 0, stdout: '{"forwards":[]}', stderr: "" }
+    : args[1] === "open" ? (opened.push(args[5]), { code: 0, stdout: JSON.stringify({ id: "f" + opened.length, local: "127.0.0.1:53211" }), stderr: "" })
+    : undefined;
+  execReply = cmd => cmd === "ss" ? { code: 0, stdout: 'LISTEN 0 511 *:5173 *:* users:(("node",pid=4242,fd=23))\n', stderr: "" } : undefined;
+  const view = open();
+  timers.shift()!();
+  render(view);
+  timers.shift()!();
+  await tasks.at(-1);
+  expect(execCalls[0]).toEqual({ cmd: "ss", args: ["-ltnp"], on: "devbox" });
+  expect(render(view).has("Choose a server running on devbox, or enter an address above.")).toBe(true);
+  expect(renderedLabels.get("browser-server-start-5173")).toBe("Open localhost:5173, node");
+
+  state = { ...state, url: "http://localhost:53211/app?x=1", title: "" };
+  withCallContext(cx => view.go(cx, "localhost:5173/app?x=1"));
+  await tasks.at(-1);
+  await tasks.at(-1);
+  expect(hcCalls).toEqual([["forward", "ls", "--json"], ["forward", "open", "--on", "devbox", "--port", "5173", "--json"]]);
+  expect(calls.at(-1)).toEqual({ method: "navigate", params: { url: "http://localhost:53211/app?x=1",
+    forwards: [{ machine: "devbox", port: 53211, remote: "localhost:5173" }] } });
+  expect(view.tab.lastAddress).toBe("http://localhost:5173/app?x=1");
+  expect(view.addressInput.value()).toBe("http://localhost:5173/app?x=1");
+  render(view);
+  expect(renderedLabels.get("browser-machine")).toBe("Runs on devbox");
+  expect(renderedLabels.get("browser-tab-preview")).toBe("devbox · localhost:5173/app?x=1");
+  view.receive({ event: "state", data: { ...state, error: "Could not connect to the server." } }, cx);
+  expect(render(view).has("Check that the server is running on devbox, then try again.")).toBe(true);
+
+  const first = view.tab, second = withCallContext(cx => view.addTab(cx));
+  withCallContext(cx => view.go(cx, "http://localhost:5173/"));
+  await tasks.at(-1);
+  await tasks.at(-1);
+  expect(opened).toEqual(["5173"]);
+  withCallContext(cx => view.closeTab(first, cx));
+  withCallContext(cx => view.closeTab(second, cx));
+  await flush();
+  expect(hcCalls.filter(args => args[1] === "close")).toEqual([["forward", "close", "f1", "--json"]]);
+
+  hcCalls = [];
+  hcReply = args => args[0] === "machine" ? { code: 0, stdout: JSON.stringify({ machines: [{ name: "devbox", target: "me@devbox.example", via: false }] }), stderr: "" }
+    : { code: 2, stdout: "", stderr: "unrecognized subcommand 'forward'" };
+  state = { ...state, url: "http://localhost:3000/" };
+  const plain = open();
+  withCallContext(cx => plain.go(cx, "localhost:3000/"));
+  await tasks.at(-1);
+  await tasks.at(-1);
+  await flush();
+  expect(calls.at(-1)).toEqual({ method: "navigate", params: { url: "http://localhost:3000/" } });
+  plain.receive({ event: "state", data: { ...state, url: "http://localhost:3000/", error: "Could not connect to the server." } }, cx);
+  render(plain);
+  expect(renderedText.has("This page runs on devbox")).toBe(true);
+  expect(renderedText.has("ssh -L 3000:localhost:3000 me@devbox.example")).toBe(true);
+  expect(renderedIds.has("browser-machine")).toBe(false);
+
+  hcReply = args => args[1] === "ls" ? { code: 0, stdout: '{"forwards":[]}', stderr: "" }
+    : { code: 0, stdout: JSON.stringify({ id: "f9", local: "127.0.0.1:3000" }), stderr: "" };
+  click(plain, "browser-retry");
+  await tasks.at(-1);
+  await tasks.at(-1);
+  expect(calls.at(-1)).toEqual({ method: "navigate", params: { url: "http://localhost:3000/",
+    forwards: [{ machine: "devbox", port: 3000, remote: "localhost:3000" }] } });
+  plain.close();
+  await flush();
+  expect(hcCalls.at(-1)).toEqual(["forward", "close", "f9", "--json"]);
 });
 
 test("a blank panel does not start Chromium; navigation buttons use the retained session", async () => {

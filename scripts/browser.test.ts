@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { addressFor, eligibleRecipients, errorHint, makePin, noteMessage } from "../defaults/mods/browser/state.js";
 import { noteAnchor } from "../defaults/mods/browser/note-anchor.js";
 import { findServers, fromLsof, fromSs, nameContainers, webServers } from "../defaults/mods/browser/servers.js";
+import { Forwards, loopbackTarget, machineOf } from "../defaults/mods/browser/remote.js";
 
 test("the page note avoids the label and stays inside the fitted viewport", () => {
   const surface = { width: 800, height: 600 }, viewport = { width: 800, height: 400 };
@@ -281,4 +282,42 @@ test("container ports show as their containers, skip databases, and ask the runt
   expect(calls).toHaveLength(2);
   expect(await nameContainers(servers.filter(server => server.port !== 9009), exec)).toEqual(named.filter(server => server.port !== 9009));
   expect(calls.map(call => call[0])).toEqual(["docker", "podman", "docker"]);
+});
+
+test("forwards are shared per machine and port, close with their last tab, and map addresses back", async () => {
+  const calls: string[][] = [], flush = () => new Promise(resolve => setTimeout(resolve, 0));
+  let opened = 0, offline = false;
+  const forwards = new Forwards(async (args: string[]) => {
+    calls.push(args);
+    if (args[1] !== "open") return { code: 0, stdout: "{}", stderr: "" };
+    return offline ? { code: 1, stdout: '{"error":{"kind":"unreachable","message":"devbox is offline"}}', stderr: "" }
+      : { code: 0, stdout: JSON.stringify({ id: `f${++opened}`, local: `127.0.0.1:${53000 + opened}` }), stderr: "" };
+  });
+  const a = {}, b = {}, app = loopbackTarget("http://localhost:3000/app")!, ipv6 = loopbackTarget("https://[::1]/")!;
+  expect(ipv6).toEqual({ host: "::1", port: 443, authority: "[::1]" });
+  expect(loopbackTarget("http://10.0.0.2:3000/")).toBeNull();
+  const [one, two] = await Promise.all([forwards.acquire(a, "devbox", app), forwards.acquire(b, "devbox", app)]);
+  expect(one).toBe(two);
+  await forwards.acquire(a, "devbox", ipv6);
+  expect(calls).toEqual([["forward", "ls", "--json"], ["forward", "open", "--on", "devbox", "--port", "3000", "--json"],
+    ["forward", "open", "--on", "devbox", "--port", "443", "--host", "::1", "--json"]]);
+  expect(forwards.remote(a, "http://localhost:53001/app#top")).toEqual({ url: "http://localhost:3000/app#top", machine: "devbox" });
+  expect(forwards.remote(b, "https://localhost:53002/")).toBeNull();
+  expect(forwards.forwardsFor(b)).toEqual([{ machine: "devbox", port: 53001, remote: "localhost:3000" }]);
+  expect(forwards.tunnel("devbox", ipv6)).toBe("ssh -L 443:[::1]:443 devbox");
+
+  forwards.release(a);
+  await flush();
+  expect(calls.at(-1)).toEqual(["forward", "close", "f2", "--json"]);
+  offline = true;
+  await expect(forwards.acquire(a, "devbox", loopbackTarget("http://localhost:8080/")!)).rejects.toThrow("devbox is offline");
+  expect(forwards.size).toBe(1);
+  forwards.closeAll();
+  await flush();
+  expect(calls.at(-1)).toEqual(["forward", "close", "f1", "--json"]);
+  expect(forwards.size).toBe(0);
+
+  expect(machineOf("devbox/s4", [])).toBe("devbox");
+  expect(machineOf("s1", [{ id: "s1", machine: null }])).toBeNull();
+  expect(machineOf("s1", [])).toBeNull();
 });

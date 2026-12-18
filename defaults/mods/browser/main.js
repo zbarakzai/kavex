@@ -11,6 +11,7 @@ import { submitBrowserNotes } from "./delivery.js";
 import { clampDimension, cssDimension, DEVICE_DPRS, DEVICE_SCALES, DEVICES, deviceGrips, dockWidth, dprLabel, fitDevice, initialDevice, percent } from "./device.js";
 import { kx, look, popoverOn, menuSeparator, MONO, soft, spinner } from "./look.js";
 import { findServers } from "./servers.js";
+import { Forwards, loopbackTarget, machineOf } from "./remote.js";
 import { readZooms, setZoom, stepZoom, ZOOM_LEVELS, zoomHost, zoomPercent } from "./zoom.js";
 import { keepSpaces, liveRecord, pushClosed, putOwner, readRestore, restoreEntry } from "./tabs.js";
 
@@ -277,6 +278,7 @@ export default class Browser extends View {
     this.addressInput.on("blur", (_e, cx) => { this.addressFocused = false; this.serverPick = this.serverMenuClosed = null; cx.notify(); });
     this.zooms = readZooms(savedValue(ZOOM));
     this.unsupported = new Set();
+    this.forwards = new Forwards(herdr.hc);
     this.find = null;
     this.findSeq = 0;
     this.findInput = InputState.new({ placeholder: "Find on page" });
@@ -535,8 +537,9 @@ export default class Browser extends View {
     }
     this.adoptNotes();
     browserRelease(tab.id);
+    this.forwards.release(tab);
     this.saveTabs();
-    if (closingLast) this.close(cx);
+    if (closingLast) this.closePanel(cx);
     else cx.notify();
   }
 
@@ -646,7 +649,39 @@ export default class Browser extends View {
     const params = { url };
     if (open?.localStartup) params.localStartup = true;
     if (open?.byTerminal) params.owner = open.owner;
-    this.command("navigate", cx, params, tab);
+    const machine = this.machineFor(tab), target = machine && loopbackTarget(url);
+    if (target) return this.forwardTo(tab, machine, target, params, cx);
+    this.command("navigate", cx, this.withForwards(params, tab), tab);
+  }
+
+  machineFor(tab) {
+    return machineOf(tab.ownerSpace, spaces());
+  }
+
+  withForwards(params, tab) {
+    const forwards = this.forwards.forwardsFor(tab);
+    return forwards.length ? { ...params, forwards } : params;
+  }
+
+  // In a space on another machine, localhost is that machine: load it through a forward, or
+  // without `hc forward` here as before (a failure then says where it runs).
+  forwardTo(tab, machine, target, params, cx) {
+    const id = ++tab.commandId;
+    tab.started = true;
+    tab.page = { ...tab.page, error: null, loading: true };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let entry;
+      try { entry = await this.forwards.acquire(tab, machine, target); }
+      catch (error) {
+        if (tab.closed || id !== tab.commandId) return;
+        tab.page = { ...tab.page, error: `Couldn't forward ${target.authority} from ${machine}: ${prettyError(error)}`, loading: false };
+        return cx.notify();
+      }
+      if (tab.closed || id !== tab.commandId) return;
+      const url = entry ? params.url.replace(target.authority, `localhost:${entry.port}`) : params.url;
+      this.command("navigate", cx, this.withForwards({ ...params, url }, tab), tab);
+    });
   }
 
   applyPage(details, tab = this.tab) {
@@ -661,10 +696,11 @@ export default class Browser extends View {
     // Some engines reset zoom when a page loads; zoomed pages get theirs again.
     if (tab.page.loading && !details.loading && (tab.zoom ?? 1) !== 1) tab.zoom = undefined;
     tab.page = { ...EMPTY, ...details };
+    const shown = this.forwards.remote(tab, details.url)?.url ?? details.url;
     if (/^https?:\/\//i.test(details.url)) {
-      tab.lastAddress = details.url;
+      tab.lastAddress = shown;
     }
-    if (!tab.editingAddress) this.displayAddress(details.url === "about:blank" ? "" : details.url, tab);
+    if (!tab.editingAddress) this.displayAddress(details.url === "about:blank" ? "" : shown, tab);
     if (this.designAnchor?.tab === tab && (!details.inspecting || details.loading || details.error || details.url !== this.designAnchor.url)) this.designAnchor = null;
     this.saveTabs(tab.owner);
   }
@@ -827,7 +863,11 @@ export default class Browser extends View {
   retry(cx) {
     if (this.editingAddress) this.go(cx, this.addressInput.value(), false);
     else if (!this.page.url || this.page.url === "about:blank") this.go(cx, this.lastAddress, false);
-    else this.command("reload", cx);
+    else if (this.page.error && this.machineFor(this.tab) && loopbackTarget(this.lastAddress)) {
+      this.forwards.recheck();
+      this.forwards.release(this.tab);
+      this.navigateTab(this.tab, this.lastAddress, cx);
+    } else this.command("reload", cx);
   }
 
   hardReload(cx) {
@@ -929,7 +969,12 @@ export default class Browser extends View {
     });
   }
 
-  close(cx) {
+  // The host's last call for this copy (`close` is that hook's name): give the forwards back.
+  close() {
+    this.forwards.closeAll();
+  }
+
+  closePanel(cx) {
     this.cancelRegion();
     this.deviceDrag = null;
     this.closeDevtools(this.tab, cx);
@@ -940,6 +985,15 @@ export default class Browser extends View {
     else if (p?.browserTab) run("tab.close");
     else run("layout.hide", { id: "panel" });
     cx.notify();
+  }
+
+  // A closed space's tabs give their forwards back, once its machine's layout has loaded to tell.
+  releaseClosedSpaces() {
+    const live = new Set(spaces().map(item => item.id));
+    const ready = new Set((herdr.machines?.() ?? []).filter(item => item.layout === "ready").map(item => item.name));
+    for (const context of this.contexts.values()) {
+      if (!live.has(context.space) && ready.has(machineOf(context.space, []))) for (const tab of context.tabs) this.forwards.release(tab);
+    }
   }
 
   setDesignAnchor(draft, geometry) {
@@ -1651,8 +1705,10 @@ export default class Browser extends View {
       .child(h_flex().id("browser-tab-scroll").w(this.tabs.length * (tabWidth + 2) - 2).min_w(0).h_full().gap(2)
         .items_center().overflow_x_scroll()
         .children(this.tabs.map((tab) => {
-          const loading = Boolean(tab.page.loading);
-          const title = cleanText(tab.page.title, 120) || tab.lastAddress || (loading ? "Loading…" : "New tab");
+          const loading = Boolean(tab.page.loading), remote = this.forwards.remote(tab, tab.page.url);
+          const named = cleanText(tab.page.title, 120);
+          const title = (remote && named ? `${named} · ${remote.machine}` : named)
+            || (remote ? `${remote.machine} · ${remote.url.replace(/^https?:\/\//i, "")}` : tab.lastAddress) || (loading ? "Loading…" : "New tab");
           const selected = tab === this.tab;
           return h_flex().id("browser-tab-frame-" + tab.id).w(tabWidth).h(28).flex_none().pr(3).items_center().rounded(9)
             .when(selected, el => el.bg(k.pill)).when(!selected, el => el.hover(style => style.bg(k.card)))
@@ -1686,7 +1742,7 @@ export default class Browser extends View {
         .child(div().w(1).h(18).mx(4).flex_none().bg(k.border)))
       .when(Boolean(dock || host?.pane), row => row.child(iconControl(k, "browser-expand", expanded ? "Restore browser panel width"
         : host?.pane ? "Toggle browser pane zoom" : "Expand browser panel", expanded ? BROWSER_ICONS + "restore.svg" : kx("zoom"), expand)))
-      .child(iconControl(k, "browser-close", "Close Browser", kx("panelr"), cx => this.close(cx)));
+      .child(iconControl(k, "browser-close", "Close Browser", kx("panelr"), cx => this.closePanel(cx)));
   }
 
   toggleDevice(cx) {
@@ -1917,7 +1973,7 @@ export default class Browser extends View {
     const designDisabled = !page.url || page.url === "about:blank" || page.loading || Boolean(page.error);
     const send = page.inspecting ? null : this.sendSplit(k, false);
     const serverKey = key => (_e, cx) => { cx.stop_propagation(); this.serverKey(key, cx); };
-    const zoom = this.zoomFor(this.tab);
+    const zoom = this.zoomFor(this.tab), remote = this.forwards.remote(this.tab, page.url);
     return h_flex().id("browser-toolbar").flex_none().min_w(0).px(10).pb(8).items_start()
       .child(h_flex().h(30).gap(2).flex_none().items_center()
         .child(iconControl(k, "browser-back", "Back", hero("chevron-left"), cx => this.command("back", cx), { disabled: !page.canBack }))
@@ -1930,6 +1986,9 @@ export default class Browser extends View {
           .key_context(ADDRESS_CONTEXT).on_action(SERVER_KEYS.up, serverKey("up")).on_action(SERVER_KEYS.down, serverKey("down"))
           .on_action(SERVER_KEYS.enter, serverKey("enter")).on_action(SERVER_KEYS.escape, serverKey("escape"))
           .border_color(error ? k.failed : this.addressFocused ? k.accent : k.border)
+          .when(Boolean(remote), el => el.child(h_flex().id("browser-machine").accessibility_label(`Runs on ${remote.machine}`)
+            .tooltip(`Runs on ${remote.machine}, forwarded to this computer`).h(22).max_w(120).mr(6).px(7).flex_none().items_center()
+            .rounded(7).bg(k.pill).text_size(11.5).text_color(k.text_secondary).child(div().min_w(0).truncate().child(remote.machine))))
           // The address reads quieter until it's being edited.
           .child(Input.new(this.addressInput).accessibility_label("Web address").w_full().h(28).min_w(0)
             .font_family(MONO).text_size(12).text_color(this.addressFocused ? k.foreground : k.text_secondary))
@@ -2694,10 +2753,11 @@ export default class Browser extends View {
   // Couldn't open the page: why, the error itself, and Try again. A missing native runtime or
   // helper failure gets a guided setup card in Kavex's design tokens.
   pageError(k, error) {
-    const setup = describeRuntimeError(error, window()?.platform ?? "windows");
+    const setup = describeRuntimeError(error, window()?.platform ?? "windows") ?? this.remoteSetup(error);
     if (setup) return this.runtimeSetupCard(k, setup);
     const retry = h_flex().child(textButton(k, "browser-retry", "Try again", cx => this.retry(cx), { kind: "primary", large: true }));
-    const hint = errorHint(error);
+    const remote = this.forwards.remote(this.tab, this.page.url);
+    const hint = remote ? `Check that the server is running on ${remote.machine}, then try again.` : errorHint(error);
     return v_flex().gap(8).pt(26).px(22).pb(30)
       .child(div().text_size(15).font_semibold().child("Couldn't open this page"))
       .when(Boolean(hint), el => el.child(div().text_color(k.text_secondary).child(hint)))
@@ -2705,12 +2765,23 @@ export default class Browser extends View {
       .child(retry);
   }
 
+  // Without `hc forward`, a localhost page of a space on another machine loads here and fails.
+  remoteSetup(error) {
+    const machine = this.machineFor(this.tab);
+    const target = machine && this.forwards.supported === false && loopbackTarget(this.page.url || this.lastAddress);
+    if (!target) return null;
+    return { badge: machine, title: `This page runs on ${machine}`,
+      summary: `Browser shows pages on this computer, and this herdr-core can't forward ${target.authority} from ${machine} yet.`,
+      steps: ["Run this in a terminal on this computer and leave it open.", "Click Try again."],
+      command: this.forwards.tunnel(machine, target), commandLabel: `Forward port ${target.port} from ${machine}`, detail: error };
+  }
+
   emptyState(k, servers) {
     const room = () => (this.previewSize?.height ?? 400) / (herdr.settings().zoom || 1) - 120;
     return v_flex().gap(6).pt(26).px(22).pb(40)
       .child(div().text_size(15).font_semibold().child("Open a development preview"))
       .child(div().text_color(k.text_secondary).child(servers.length
-        ? "Choose a server running on this computer, or enter an address above."
+        ? `Choose a server running on ${this.serversOn ?? "this computer"}, or enter an address above.`
         : "Start your server, then enter its address above."))
       .when(servers.length > 0, el => el.child(scrollRows("browser-servers", servers.length, SERVER_ROW,
         Math.max(3 * SERVER_ROW, room())).mt(8).children(servers.map(server => this.serverRow(k, server, false)))));
@@ -2736,10 +2807,17 @@ export default class Browser extends View {
     if (run !== this.serverPoll) return;
     if (!this.wantsServers()) { this.serverPoll = null; return; }
     cx.spawn(async cx => {
-      let found = null;
-      try { found = await findServers(window()?.platform, herdr.exec, herdr.systemSnapshot, terminals()); } catch {}
-      if (found && JSON.stringify(found) !== JSON.stringify(this.servers)) {
+      let found = null, on = null;
+      try {
+        // A space on another machine lists that machine's servers, which open through a forward.
+        const machine = this.machineFor(this.tab);
+        on = machine && await this.forwards.check() ? machine : null;
+        found = on ? await findServers("linux", (cmd, args) => herdr.exec(cmd, args, { on }), null, [])
+          : await findServers(window()?.platform, herdr.exec, herdr.systemSnapshot, terminals());
+      } catch {}
+      if (found && (JSON.stringify(found) !== JSON.stringify(this.servers) || on !== this.serversOn)) {
         this.servers = found;
+        this.serversOn = on;
         cx.notify();
       }
       run.active = window()?.active !== false;
@@ -2749,7 +2827,8 @@ export default class Browser extends View {
 
   // This Browser's terminal first, then its space, other Kavex terminals, then the rest.
   serverRows() {
-    if (!this.servers?.length) return [];
+    const machine = this.forwards.supported && this.machineFor(this.tab);
+    if (!this.servers?.length || (machine || null) !== (this.serversOn ?? null)) return [];
     let owner = [];
     try { owner = JSON.parse(this.owner); } catch {}
     const tabs = new Map(spaces().flatMap(item => (item.tabs ?? []).map(tab => [tab.id, { space: item, tab }])));
@@ -2819,7 +2898,7 @@ export default class Browser extends View {
     const width = Math.max(1, Math.min(420, (this.bodyWidth ?? this.chromeWidth ?? 512) - left - 8));
     return pageOverlay(v_flex().id("browser-server-menu")).absolute().top(4).left(left).w(width).p(6)
       .rounded(14).bg(popoverOn(k, k.well)).shadow_md().accessibility_label("Running servers")
-      .child(div().h(22).px(10).flex_none().text_size(12).text_color(k.muted).child("Running on this computer"))
+      .child(div().h(22).px(10).flex_none().text_size(12).text_color(k.muted).child(`Running on ${this.serversOn ?? "this computer"}`))
       .child(scrollRows("browser-server-menu-list", servers.length, SERVER_ROW, 6 * SERVER_ROW)
         .children(servers.map(server => this.serverRow(k, server, true))));
   }
@@ -2852,6 +2931,7 @@ export default class Browser extends View {
         if (this.ownsSelection(tab) && !tab.started) this.restoreAddress(cx);
       });
     }
+    if (this.forwards.size) this.releaseClosedSpaces();
     if (this.wantsServers() && (!this.serverPoll || (window()?.active !== false && !this.serverPoll.active))) {
       const run = this.serverPoll = { active: true };
       cx.timer.after(0, cx => this.pollServers(cx, run));

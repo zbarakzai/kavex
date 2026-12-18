@@ -247,6 +247,10 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
                 .map(crate::mods::from_host)
                 .unwrap_or(Value::Null);
             if method == "navigate" {
+                let forwards = params.as_object_mut().and_then(|p| p.remove("forwards"));
+                *session.forwards.lock().unwrap() = forwards
+                    .and_then(|forwards| serde_json::from_value(forwards).ok())
+                    .unwrap_or_default();
                 // A background tab isn't activated for display, so the Browser
                 // mod returns the owner captured when its open was dispatched.
                 let owner = params.as_object_mut().and_then(|p| p.remove("owner"));
@@ -406,6 +410,7 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
             frames: async_channel::bounded(1),
         },
         state: Mutex::new(Value::Null),
+        forwards: Mutex::default(),
         highlight: Mutex::new(surface::Highlight::default()),
         region: AtomicBool::new(false),
         #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -599,7 +604,7 @@ pub async fn agent(
                 .filter_map(|s| {
                     let state = s.state.lock().unwrap().clone();
                     local_address(state["url"].as_str()?)
-                        .then(|| json!({"session":s.key,"state":state}))
+                        .then(|| json!({"session":s.key,"state":s.remote_view(state)}))
                 })
                 .collect(),
         ));
@@ -612,16 +617,44 @@ pub async fn agent(
     }
     let mut params = params.as_object().cloned().unwrap_or_default();
     params.remove("session");
+    if let Some(url) = params.get("url").and_then(Value::as_str) {
+        let url = session.local_url(url);
+        params.insert("url".into(), json!(url));
+    }
     params.insert("localOnly".into(), Value::Bool(true));
     // Never trust a caller-provided override of backend visibility checks.
     params.insert(
         "_ownerOpen".into(),
         json!(owner.is_some() && session.agent_open.load(Relaxed)),
     );
-    if actions::handles(method) {
-        return actions::run(session, method, params, timer).await;
+    let reply = if actions::handles(method) {
+        actions::run(session, method, params, timer).await
+    } else {
+        session.request(method, Value::Object(params)).await
+    };
+    reply.map(|value| session.remote_view(value))
+}
+
+/// A port of another machine that herdr-core forwards to `localhost:port`
+/// here, as the Browser mod opened it for a space on that machine.
+#[derive(Deserialize)]
+struct Forward {
+    machine: String,
+    port: u16,
+    remote: String,
+}
+
+/// A forwarded page's address on its machine (`remote` replaces the local
+/// host and port), and that machine.
+fn forwarded(url: &str, forwards: &[Forward]) -> Option<(String, String)> {
+    if !local_address(url) {
+        return None;
     }
-    session.request(method, Value::Object(params)).await
+    let (scheme, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let port: u16 = rest[..end].rsplit_once(':')?.1.parse().ok()?;
+    let forward = forwards.iter().find(|f| f.port == port)?;
+    Some((format!("{scheme}://{}{}", forward.remote, &rest[end..]), forward.machine.clone()))
 }
 
 fn agent_target<'a>(
@@ -767,6 +800,8 @@ struct Session {
         async_channel::Receiver<FrameUpdate>,
     ),
     state: Mutex<Value>,
+    // Agents see and give the other machine's address of a forwarded page.
+    forwards: Mutex<Vec<Forward>>,
     dock: Dock,
     highlight: Mutex<surface::Highlight>,
     region: AtomicBool,
@@ -810,6 +845,27 @@ impl Session {
 
     fn touched(&self) {
         self.recent.store(RECENCY.fetch_add(1, Relaxed), Relaxed);
+    }
+
+    fn remote_view(&self, mut value: Value) -> Value {
+        let forwards = self.forwards.lock().unwrap();
+        if let Some((url, machine)) = value["url"].as_str().and_then(|url| forwarded(url, &forwards)) {
+            value["url"] = json!(url);
+            value["machine"] = json!(machine);
+        }
+        value
+    }
+
+    /// `navigate --url` and `wait --url` name the other machine's address.
+    fn local_url(&self, url: &str) -> String {
+        for f in self.forwards.lock().unwrap().iter() {
+            if let Some(at) = url.find(&f.remote)
+                && !url[at + f.remote.len()..].starts_with(|c: char| c == ':' || c.is_ascii_digit())
+            {
+                return format!("{}localhost:{}{}", &url[..at], f.port, &url[at + f.remote.len()..]);
+            }
+        }
+        url.to_owned()
     }
 
     async fn request(self: &Arc<Self>, method: &str, mut params: Value) -> Reply {
@@ -2426,6 +2482,22 @@ mod tests {
         let first = session.events.1.try_recv().unwrap();
         assert_eq!(first["event"].as_str(), Some("state"));
         assert!(session.events.1.try_recv().is_err());
+        release(&session);
+    }
+
+    #[test]
+    fn agents_see_and_give_the_other_machines_address_of_a_forwarded_preview() {
+        let session = get(78100, "forwarded").unwrap();
+        *session.forwards.lock().unwrap() = vec![Forward { machine: "devbox".into(), port: 53211, remote: "localhost:3000".into() }];
+        assert_eq!(
+            session.remote_view(json!({"url":"http://localhost:53211/a?b#c","title":"App"})),
+            json!({"url":"http://localhost:3000/a?b#c","title":"App","machine":"devbox"})
+        );
+        assert_eq!(session.remote_view(json!({"url":"http://localhost:5173/"})), json!({"url":"http://localhost:5173/"}));
+        assert_eq!(session.remote_view(json!("text")), json!("text"));
+        assert_eq!(session.local_url("http://localhost:3000/next"), "http://localhost:53211/next");
+        assert_eq!(session.local_url("localhost:30001/x"), "localhost:30001/x");
+        assert_eq!(session.local_url("/done"), "/done");
         release(&session);
     }
 }
