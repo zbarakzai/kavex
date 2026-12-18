@@ -698,6 +698,27 @@ fn handle_helper_json(
                 session.event(name, data);
             }
         }
+        Some("download") => {
+            let key = msg["key"].as_str().unwrap_or_default();
+            let total = msg["total"].as_u64();
+            match msg["phase"].as_str() {
+                Some("start") => {
+                    let session = msg["session"].as_str().and_then(find);
+                    let path = PathBuf::from(msg["path"].as_str().unwrap_or_default());
+                    let url = msg["url"].as_str().unwrap_or_default();
+                    super::downloads::begin(session.as_deref(), key.to_owned(), path, url, total);
+                }
+                Some("progress") => {
+                    super::downloads::progress(key, msg["received"].as_u64().unwrap_or(0), total);
+                }
+                Some("done") => super::downloads::finish(key, Ok(())),
+                Some("failed") => {
+                    let error = msg["error"].as_str().unwrap_or("Download failed").to_owned();
+                    super::downloads::finish(key, Err(error));
+                }
+                _ => {}
+            }
+        }
         Some("cursor") => {
             if let Some(key) = msg["session"].as_str()
                 && let Some(code) = msg["code"].as_u64()
@@ -1453,6 +1474,7 @@ struct ClientData {
     load: *mut c_void,
     display: *mut c_void,
     request: *mut c_void,
+    download: *mut c_void,
 }
 
 impl Drop for ClientData {
@@ -1463,6 +1485,7 @@ impl Drop for ClientData {
             cef_release(self.load);
             cef_release(self.display);
             cef_release(self.request);
+            cef_release(self.download);
         }
     }
 }
@@ -1498,6 +1521,13 @@ unsafe extern "C" fn client_get_display(self_ptr: *mut c_void) -> *mut c_void {
 unsafe extern "C" fn client_get_request(self_ptr: *mut c_void) -> *mut c_void {
     let obj = self_ptr as *mut CefObj<SIZE_CLIENT, ClientData>;
     let h = unsafe { (*obj).state.request };
+    unsafe { cef_add_ref(h) };
+    h
+}
+
+unsafe extern "C" fn client_get_download(self_ptr: *mut c_void) -> *mut c_void {
+    let obj = self_ptr as *mut CefObj<SIZE_CLIENT, ClientData>;
+    let h = unsafe { (*obj).state.download };
     unsafe { cef_add_ref(h) };
     h
 }
@@ -2148,6 +2178,98 @@ unsafe extern "C" fn request_on_before_browse(
     block
 }
 
+/// CEF's download ids are its own process's, so the key names the host too.
+fn download_key(item: *mut c_void) -> String {
+    format!("cef:{}:{}", std::process::id(), unsafe { download_id(item) })
+}
+
+/// Saves a preview's download in the Downloads folder; returning 0 lets the
+/// Alloy runtime cancel it (DevTools' own saves).
+unsafe extern "C" fn download_on_before(
+    self_ptr: *mut c_void,
+    browser: *mut c_void,
+    item: *mut c_void,
+    suggested: *const CefString,
+    callback: *mut c_void,
+) -> c_int {
+    let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_DOWNLOAD_HANDLER, HandlerTag>)).state };
+    let chosen = (!tag.dock && !item.is_null() && !callback.is_null())
+        .then(|| {
+            with_host(|host| {
+                let name = host.lib.from_cef_string(suggested);
+                let path = super::downloads::target(&name)?.to_string_lossy().into_owned();
+                let url = host.lib.take_userfree_string(unsafe { download_url(item) });
+                let total = u64::try_from(unsafe { download_total_bytes(item) }).ok().filter(|&n| n > 0);
+                host.writer.send_json(&json!({
+                    "op": "download", "session": tag.session, "key": download_key(item),
+                    "phase": "start", "path": path, "url": url, "total": total,
+                }));
+                Some((host.lib, path))
+            })
+            .flatten()
+        })
+        .flatten();
+    // Continue can report the download's first update at once, which borrows the host again.
+    let handled = chosen.is_some();
+    if let Some((lib, path)) = chosen {
+        let mut cef_path = lib.to_cef_string(&path);
+        unsafe { before_download_continue(callback, &cef_path) };
+        lib.clear_cef_string(&mut cef_path);
+    }
+    unsafe {
+        cef_release(callback);
+        cef_release(item);
+        cef_release(browser);
+    }
+    handled as c_int
+}
+
+unsafe extern "C" fn download_on_updated(
+    self_ptr: *mut c_void,
+    browser: *mut c_void,
+    item: *mut c_void,
+    callback: *mut c_void,
+) {
+    let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_DOWNLOAD_HANDLER, HandlerTag>)).state };
+    if !tag.dock && !item.is_null() {
+        with_host(|host| {
+            let (phase, error) = if unsafe { download_is_complete(item) } {
+                ("done", None)
+            } else if unsafe { download_is_canceled(item) } {
+                ("failed", Some("Canceled"))
+            } else if unsafe { download_is_interrupted(item) } {
+                // Chromium's download interrupt reasons.
+                let error = match unsafe { download_interrupt_reason(item) } {
+                    3 => "Not enough disk space",
+                    20..=24 => "Network error",
+                    40 | 41 => "Canceled",
+                    _ => "Download failed",
+                };
+                ("failed", Some(error))
+            } else {
+                ("progress", None)
+            };
+            if phase != "progress" {
+                let path = host.lib.take_userfree_string(unsafe { download_full_path(item) });
+                if !path.is_empty() {
+                    super::downloads::release(std::path::Path::new(&path));
+                }
+            }
+            let received = u64::try_from(unsafe { download_received_bytes(item) }).unwrap_or(0);
+            let total = u64::try_from(unsafe { download_total_bytes(item) }).ok().filter(|&n| n > 0);
+            host.writer.send_json(&json!({
+                "op": "download", "session": tag.session, "key": download_key(item),
+                "phase": phase, "error": error, "received": received, "total": total,
+            }));
+        });
+    }
+    unsafe {
+        cef_release(callback);
+        cef_release(item);
+        cef_release(browser);
+    }
+}
+
 unsafe extern "C" fn devtools_on_message(
     self_ptr: *mut c_void,
     browser: *mut c_void,
@@ -2370,6 +2492,26 @@ fn create_client(
         );
     }
 
+    let download = CefObj::<SIZE_DOWNLOAD_HANDLER, HandlerTag>::alloc(tag.clone());
+    unsafe {
+        (*download).set_fn(
+            OFF_DOWNLOAD_ON_BEFORE,
+            download_on_before
+                as unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *mut c_void,
+                    *const CefString,
+                    *mut c_void,
+                ) -> c_int,
+        );
+        (*download).set_fn(
+            OFF_DOWNLOAD_ON_UPDATED,
+            download_on_updated
+                as unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void),
+        );
+    }
+
     let request = CefObj::<SIZE_REQUEST_HANDLER, HandlerTag>::alloc(tag);
     unsafe {
         (*request).set_fn(
@@ -2392,6 +2534,7 @@ fn create_client(
         load: load as *mut c_void,
         display: display as *mut c_void,
         request: request as *mut c_void,
+        download: download as *mut c_void,
     });
     unsafe {
         (*client).set_fn(
@@ -2413,6 +2556,10 @@ fn create_client(
         (*client).set_fn(
             OFF_CLIENT_GET_REQUEST,
             client_get_request as unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        );
+        (*client).set_fn(
+            OFF_CLIENT_GET_DOWNLOAD,
+            client_get_download as unsafe extern "C" fn(*mut c_void) -> *mut c_void,
         );
     }
     client

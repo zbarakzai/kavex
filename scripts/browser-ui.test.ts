@@ -162,7 +162,7 @@ const colors: Record<string, string> = { background: kavex.background, foregroun
 mock.module("gpui-kit", () => ({ View: class {}, div: element, image: element, svg: (path: string) => { renderedSvg.add(path); return element(); } }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: Field, TextareaState: InlineField,
   Input: { new: () => element("web-address-field") }, Textarea: { new: element } }));
-let mockPlatform = "windows", appZoom = 1, windowActive = true;
+let mockPlatform = "windows", appZoom = 1, windowActive = true, downloadList: unknown[] = [];
 mock.module("herdr", () => ({
   settings: () => ({ zoom: appZoom }),
   theme: () => colors, BrowserSurface: { new: (id: string) => { surfaceIds.push(id); return element(id); } },
@@ -186,6 +186,7 @@ mock.module("herdr", () => ({
     if (bridgeError) throw bridgeError;
     if (method === "emulation") return setEmulation(params);
     if (method === "find") return findReply(params);
+    if (method === "downloads") return downloadList;
     if (method === "screenshot") return {path: "C:/scratch/region.png"};
     return method === "console" || method === "network" ? [] : state;
   },
@@ -535,6 +536,48 @@ test("Browser options clears data only through its confirm dialog, then reloads 
   const scheduled = timers.length;
   render(view);
   expect(timers).toHaveLength(scheduled);
+});
+
+test("a download shows its progress on a card, then Show and Open, and Browser options lists this session's", async () => {
+  const view = open();
+  timers.shift()!();
+  view.tab.started = true;
+  view.receive({ event: "state", data: state }, cx);
+  const report = { id: 7, name: "report.csv", path: "C:/Users/me/Downloads/report.csv", size: 1500, total: 3000,
+    state: "downloading", url: "http://localhost:3000/report.csv" };
+  view.receive({ event: "download", data: report }, cx);
+  render(view);
+  expect(renderedIds.has("browser-download-card")).toBe(true);
+  expect(renderedText.has("1.5 KB of 3.0 KB")).toBe(true);
+  expect(renderedIds.has("browser-download-open")).toBe(false);
+  view.receive({ event: "download", data: { ...report, id: 8, name: "other.zip", size: 10 } }, cx);
+  render(view);
+  expect(renderedText.has("report.csv")).toBe(true);
+  view.receive({ event: "download", data: { ...report, size: 3000, state: "done" } }, cx);
+  calls = [];
+  click(view, "browser-download-reveal");
+  click(view, "browser-download-open");
+  expect(renderedText.has("Show in Explorer")).toBe(true);
+  expect(calls).toEqual([{ method: "download", params: { id: 7, action: "reveal" } },
+    { method: "download", params: { id: 7, action: "open" } }]);
+  expect(timers.at(-1)!.ms).toBe(8000);
+  timers.at(-1)!();
+  render(view);
+  expect(renderedIds.has("browser-download-card")).toBe(false);
+
+  downloadList = [{ ...report, size: 3000, state: "done" },
+    { id: 6, name: "old.zip", path: "C:/Users/me/Downloads/old.zip", size: 0, state: "failed", error: "Network error" }];
+  openMenu(view, "browser");
+  click(view, "browser-downloads");
+  expect(view.noteContext().menu).toBe("downloads");
+  await tasks.at(-1);
+  render(view);
+  expect(["3.0 KB · Done", "Network error"].every(text => renderedText.has(text))).toBe(true);
+  expect(renderedIds.has("browser-download-reveal-6")).toBe(false);
+  calls = [];
+  click(view, "browser-download-reveal-7");
+  expect(calls).toEqual([{ method: "download", params: { id: 7, action: "reveal" } }]);
+  downloadList = [];
 });
 
 test("keyboard opens Browser options and toggles Device preview at both widths", () => {

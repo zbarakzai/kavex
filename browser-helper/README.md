@@ -54,6 +54,7 @@ page. The Kavex Browser mod uses a new ID when a person opens a new tab.
 | `snapshot` | none | `{url,title,text,elements}`, bounded top-level document context. |
 | `console`, `network` | none | Bounded array of records for this page. |
 | `script` | `{expression, timeout?}` | The expression's value from the page's own world; V8 stops it after `timeout` ms. Kavex sends it only for agent actions, outside the tab's queue. |
+| `saveDownload` | `{key,path}` | Null. Saves the `download` event's file at `path`, which Kavex picks; no `path` cancels it. Browser UI only. |
 | `clearData` | `{data:"site"\|"cache"}` | `{ok:true,openPagesOnly?}`. Clears the whole profile's cookies or HTTP cache. Site storage is cleared per origin, so only for open pages. Browser UI only. |
 
 Pointer kinds are `move`, `down`, `up`, `click`, and `wheel`. Buttons are
@@ -63,7 +64,9 @@ desktop. Input is directed only to the requested tab.
 
 Events are `state`, `frame` (`{png,width,height}`), `selection`
 (`{kind:"hover"|"pick"|"clear",element?,screenshot?}`), `console`, and
-`network`, and `popup` (`{token,activate}`). A visible page can emit a `popup`
+`network`, `popup` (`{token,activate}`) and `download`
+(`{phase:"start",key,url,name}`, then `{phase:"done"|"failed",key,error?}`;
+there is no progress). A visible page can emit a `popup`
 after a person's input. The mod claims the new page with `adopt` in a fresh
 session. If unclaimed, the helper closes it after five seconds or when its
 opener closes. Selection elements include a descriptive selector, tag, text,
@@ -118,8 +121,8 @@ commands cannot open or drive the dock and keep their loopback-only scope.
   `node node_modules/playwright-core/cli.js install-deps --dry-run chromium`.
   See [Playwright supported systems](https://playwright.dev/docs/intro#system-requirements).
 
-- Chromium's sandbox is enabled. Device permissions, downloads and external
-  protocols are not bridged through this helper.
+- Chromium's sandbox is enabled. Device permissions and external protocols
+  are not bridged through this helper.
 - The Design Mode picker and the `snapshot` method cover the top-level document
   using fixed code in a Chromium isolated world. They do not run caller-supplied
   JavaScript or inject an API into the website. A nested frame is represented

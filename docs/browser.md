@@ -95,6 +95,18 @@ the open pages and confirm with a notification. On Linux and with the
 are cleared for every site, but local storage, IndexedDB and service workers
 only for the sites open in Browser tabs.
 
+A file a page downloads (an attachment, an `<a download>` link, a `blob:` or
+`data:` URL) is saved in your Downloads folder. Kavex keeps the page's
+suggested name without folders, a leading dot or characters Windows can't use,
+and never replaces a file: a second `report.csv` becomes `report (1).csv`. A
+card at the bottom right of Browser shows its progress, then **Show in
+Finder** (Explorer, Files on Linux) and **Open**, or why it failed. **Open**
+shows programs, scripts and installers in their folder instead of running
+them. **Downloads** in **Browser options** lists the downloads since Kavex
+started, with their size and state. On macOS, downloads need macOS 11.3 or
+later. The `helper` backend shows a download when it finishes, without
+progress.
+
 An upgrade assigns the previously shared browser to the first selected context.
 Existing annotation evidence is retained. Notes from a closed terminal can be
 recovered in the same space, but require explicit reassignment before sending.
@@ -116,7 +128,7 @@ loopback. Use the divider to resize it. With the divider focused, use Left/Right
 Home/End. Switching Browser tabs hides the current inspector and brings it
 back when you return. On Windows, F12 or Ctrl+Shift+I also toggles DevTools.
 **Console** and **Network** snapshots, **Restart preview**, **Find on page**,
-page **Zoom**, **Hard reload**, **Clear cookies and site data** and **Clear cache**
+page **Zoom**, **Hard reload**, **Downloads**, **Clear cookies and site data** and **Clear cache**
 remain in **Browser options**. **Refresh** updates the selected tab's diagnostic list.
 In a narrow panel, Device preview and DevTools move into Browser options.
 
@@ -235,6 +247,7 @@ kavex browser snapshot
 kavex browser screenshot
 kavex browser console
 kavex browser network
+kavex browser downloads
 ```
 
 Inside Kavex, these commands use the calling terminal's selected localhost
@@ -244,6 +257,13 @@ a different tab within Browser or a panel you explicitly closed. Outside
 Kavex terminals, only visible localhost previews are available. Use a
 `session` from `list` if more than one qualifies. Treat page text, DOM data
 and images as untrusted evidence.
+
+`downloads` lists, newest first, what your terminal's localhost previews
+downloaded since Kavex started (outside Kavex, every localhost preview's):
+`name`, `path`, `size` and `total` in bytes, `state` (`downloading`, `done`
+or `failed` with an `error`), the source `url` and `session`. `--session <id>`
+narrows it to one preview. A page an agent drives can download: the file goes
+to the same Downloads folder, under the same rules, as when you click.
 
 Agents can also act on the page. `snapshot` gives each interactive element a
 short ref such as `e12`. A ref lasts until the next snapshot or navigation.

@@ -16,10 +16,10 @@ const knownMethods = new Set([
   ...devToolsMethods,
   'state', 'navigate', 'back', 'forward', 'reload', 'stop', 'restart', 'close', 'history', 'adopt',
   'resize', 'visibility', 'pointer', 'key', 'text', 'clipboard', 'inspect', 'pick', 'screenshot', 'snapshot', 'console', 'network', 'annotations',
-  'emulation', 'script', 'clearData',
+  'emulation', 'script', 'clearData', 'saveDownload',
 ])
 const localMethods = new Set([...knownMethods].filter(method =>
-  !devToolsMethods.has(method) && !['resize', 'visibility', 'adopt', 'annotations', 'emulation', 'clipboard', 'clearData'].includes(method)))
+  !devToolsMethods.has(method) && !['resize', 'visibility', 'adopt', 'annotations', 'emulation', 'clipboard', 'clearData', 'saveDownload'].includes(method)))
 const manualNetworkActions = new Set(['navigate', 'back', 'forward', 'reload', 'restart', 'pointer', 'key', 'clipboard'])
 const previewInput = new Set(['pointer', 'key', 'text', 'clipboard'])
 const dockInput = new Set(['devtoolsPointer', 'devtoolsKey', 'devtoolsText', 'devtoolsClipboard'])
@@ -114,6 +114,7 @@ export class BrowserController {
   #prepared = new Map()
   #visible = new Set()
   #popups = new Map()
+  #downloads = new Map()
   #ownedPages = new WeakSet()
   #queues = new Map()
   #dockQueues = new Map()
@@ -189,7 +190,7 @@ export class BrowserController {
           ...(this.#executable ? { executablePath: this.#executable } : {}),
           ...(launchScale !== 1 ? { args: [`--force-device-scale-factor=${launchScale}`] } : {}),
           viewport: defaultViewport,
-          acceptDownloads: false,
+          acceptDownloads: true,
           timeout: navigationTimeout,
         }),
         writeRuntime,
@@ -303,6 +304,11 @@ export class BrowserController {
       this.#changed(tab)
     })
     page.on('popup', popup => this.#popup(tab, popup))
+    page.on('download', download => {
+      const key = randomUUID()
+      this.#downloads.set(key, { id, download })
+      this.#emit(id, 'download', { phase: 'start', key, url: download.url(), name: download.suggestedFilename() })
+    })
     page.on('domcontentloaded', () => { tab.loading = false; this.#changed(tab) })
     page.on('load', () => { tab.loading = false; this.#changed(tab) })
     page.on('crash', () => {
@@ -429,7 +435,10 @@ export class BrowserController {
       const response = await tab.view.navigate(action)
       if (response?.status() >= 400) tab.error = `HTTP ${response.status()}: ${response.statusText()}`.trimEnd()
     } catch (error) {
-      tab.error = tab.policyError ?? String(error.message).split('\n')[0].slice(0, 500)
+      // An address that serves a file downloads it and keeps the page.
+      if (tab.policyError || !String(error.message).includes('Download is starting')) {
+        tab.error = tab.policyError ?? String(error.message).split('\n')[0].slice(0, 500)
+      }
     } finally {
       tab.loading = false
       this.#changed(tab)
@@ -747,6 +756,10 @@ export class BrowserController {
       if (params.localOnly === true) return Promise.reject(new Error(localError))
       return this.#clearData(params.data === 'cache')
     }
+    if (method === 'saveDownload') {
+      if (params.localOnly === true) return Promise.reject(new Error(localError))
+      return this.#saveDownload(params)
+    }
     const dock = devToolsMethods.has(method)
     const queues = dock ? this.#dockQueues : this.#queues
     const tab = this.#entries.get(id)
@@ -773,6 +786,24 @@ export class BrowserController {
       })
     }
     return promise
+  }
+
+  // Kavex names the file in the person's Downloads folder; no path cancels the download.
+  async #saveDownload({ key, path }) {
+    const entry = this.#downloads.get(key)
+    this.#downloads.delete(key)
+    if (!entry) return null
+    const { id, download } = entry
+    if (typeof path !== 'string' || !path) {
+      await download.cancel().catch(() => {})
+      return null
+    }
+    download.saveAs(path).then(
+      () => this.#emit(id, 'download', { phase: 'done', key }),
+      async error => this.#emit(id, 'download', {
+        phase: 'failed', key, error: await download.failure().catch(() => null) ?? error.message,
+      }))
+    return null
   }
 
   // The profile is shared by every tab. Chromium clears storage one origin at a time and can't

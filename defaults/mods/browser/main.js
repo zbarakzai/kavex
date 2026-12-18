@@ -88,6 +88,13 @@ const ownerKey = id => JSON.stringify([id, selectedTerminal()]);
 const agentName = (agent) => cleanText(agent?.tab_name || agent?.program?.name || agent?.address, 44) || "agent";
 const targetFor = (agent) => ({ address: agent.address, program: { name: agentName(agent) }, tab_name: agent.tab_name });
 const pinLabel = (pin) => pin.kind === "region" ? "Screenshot region" : pin.selector || pin.tag;
+const fileSize = (bytes) => !Number.isFinite(bytes) ? "" : bytes < 1000 ? `${bytes} B`
+  : bytes < 1e6 ? `${(bytes / 1e3).toFixed(bytes < 1e4 ? 1 : 0)} KB`
+  : bytes < 1e9 ? `${(bytes / 1e6).toFixed(bytes < 1e7 ? 1 : 0)} MB` : `${(bytes / 1e9).toFixed(1)} GB`;
+const folderName = () => ({ macos: "Finder", windows: "Explorer" })[window()?.platform] ?? "Files";
+const downloadStatus = (d) => d.state === "failed" ? d.error || "Download failed"
+  : d.state === "done" ? fileSize(d.size)
+  : d.total ? `${fileSize(d.size)} of ${fileSize(d.total)}` : d.size ? fileSize(d.size) : "Downloading…";
 const prettyError = (error) => cleanText(error?.message ?? String(error), 400) || "The browser didn't respond.";
 const savedValue = (key) => {
   try { return localStorage.getItem(key) ?? ""; } catch { return ""; }
@@ -150,6 +157,7 @@ const RECIPIENT_ROW = 32, RECIPIENT_GAP = 2, RECIPIENT_PADDING = 4, RECIPIENT_MA
 const PIN_ROW = 34, PIN_MAX = 140, LOG_ROW = 22, LOG_MAX = 132, DRAFT_LINE = 18, DRAFT_MAX = 108;
 // Menus: 6 px padding, 30 px rows 2 px apart, an 11 px separator.
 const MENU_ROW = 30, MENU_GAP = 2, MENU_SEPARATOR = 11, FEEDBACK = 20;
+const DOWNLOAD_ROW = 44, DOWNLOAD_SHOWN = { done: 8000, failed: 12000 };
 const SERVER_ROW = 34, SERVER_POLL = 3000, SERVER_SLOW = 15000;
 
 const icon = path => svg(path).size(16).flex_none();
@@ -646,6 +654,7 @@ export default class Browser extends View {
       }
       return this.command("adopt", cx, { token: event.data.token }, popup);
     }
+    if (event?.event === "download") return this.downloaded(event.data, cx);
     if (event?.event === "devtools") {
       if (event.data?.open === false && tab.devtoolsSurface && tab.devtoolsPending !== "close") {
         tab.devtoolsSurface = null;
@@ -1831,6 +1840,82 @@ export default class Browser extends View {
     });
   }
 
+  // Any tab's download shows on the card until it's done, unless another is still going. A finished
+  // card hides by itself.
+  downloaded(download, cx) {
+    if (!Number.isFinite(download?.id)) return;
+    const card = this.downloadCard;
+    if (!card || card.id === download.id || card.state !== "downloading" || download.state !== "downloading") {
+      this.downloadCard = download;
+      if (download.state !== "downloading") cx.timer.after(DOWNLOAD_SHOWN[download.state] ?? 8000, (cx) => {
+        if (this.downloadCard === download) { this.downloadCard = null; cx.notify(); }
+      });
+    }
+    if (this.downloadList) {
+      const at = this.downloadList.findIndex(d => d.id === download.id);
+      if (at >= 0) this.downloadList[at] = download;
+      else this.downloadList.unshift(download);
+    }
+    cx.notify();
+  }
+
+  showDownloads(cx) {
+    const tab = this.tab;
+    this.downloadList = null;
+    this.annotationMenu("downloads", cx);
+    cx.spawn(async (cx) => {
+      try {
+        const list = await browserRequest(tab.id, "downloads");
+        this.downloadList = Array.isArray(list) ? list : [];
+      } catch {
+        this.downloadList = [];
+      }
+      cx.notify();
+    });
+  }
+
+  downloadAction(download, action, cx) {
+    const tab = this.tab;
+    cx.spawn(async () => {
+      try {
+        await browserRequest(tab.id, "download", { id: download.id, action });
+      } catch (error) {
+        notify({ title: "Couldn't open the download", body: prettyError(error), level: "error" });
+      }
+    });
+  }
+
+  downloadRow(k, d) {
+    const failed = d.state === "failed";
+    return h_flex().id(`browser-download-${d.id}`).min_h(DOWNLOAD_ROW).pl(9).pr(2).gap(10).flex_none().items_center().rounded(9)
+      .child(icon(hero("arrow-down-tray")).text_color(failed ? k.failed_text : k.muted))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().min_w(0).truncate().tooltip(d.path).child(d.name))
+        .child(div().min_w(0).truncate().text_size(12).text_color(failed ? k.failed_text : k.text_secondary)
+          .child(d.state === "done" ? `${downloadStatus(d)} · Done` : downloadStatus(d))))
+      .when(!failed, el => el.child(iconControl(k, `browser-download-reveal-${d.id}`, "Show in " + folderName(),
+        hero("folder-open"), cx => this.downloadAction(d, "reveal", cx), { size: 26 })));
+  }
+
+  // The latest download over the page, at the bottom right: progress, then Show and Open, or why it failed.
+  downloadCardView(k) {
+    const d = this.downloadCard, done = d.state === "done", failed = d.state === "failed";
+    return pageOverlay(v_flex().id("browser-download-card")).absolute().bottom(8).right(8).w(300).max_w("95%")
+      .p(10).gap(8).rounded(14).bg(k.popover).shadow_md()
+      .child(h_flex().gap(10).items_center()
+        .child(done || failed ? icon(kx(done ? "check" : "warn")).text_color(done ? k.done : k.failed_text) : spinner(k, 16, k.text_secondary))
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().min_w(0).truncate().tooltip(d.path).child(d.name))
+          .child(div().min_w(0).truncate().text_size(12).text_color(failed ? k.failed_text : k.text_secondary).child(downloadStatus(d))))
+        .child(iconControl(k, "browser-download-dismiss", "Dismiss", hero("x-mark"), cx => {
+          this.downloadCard = null;
+          cx.notify();
+        }, { size: 24 })))
+      .when(done, el => el.child(h_flex().gap(6).justify_end()
+        .child(textButton(k, "browser-download-reveal", "Show in " + folderName(), cx => this.downloadAction(d, "reveal", cx)))
+        .child(textButton(k, "browser-download-open", "Open", cx => this.downloadAction(d, "open", cx), { kind: "primary" }))));
+  }
+
   // Only the dialog knows the token, so no other command (`kavex do browser.clear` included) can
   // clear; any command, its cancel included, disarms it.
   askClear(data, cx) {
@@ -2350,9 +2435,17 @@ export default class Browser extends View {
       row("browser-console", "Console", cx => this.toggleConsole(cx), { disabled: !this.started });
       row("browser-network", "Network", cx => { this.dismissChromeMenu(cx); this.diagnose("network", cx); }, { disabled: !this.started });
       row("browser-restart", "Restart preview", cx => { this.dismissChromeMenu(cx); this.command("restart", cx); }, { disabled: !this.started });
+      row("browser-downloads", "Downloads", cx => this.showDownloads(cx), { path: hero("arrow-down-tray") });
       parts.push([menuSeparator(k), MENU_SEPARATOR]);
       row("browser-clear-site-data", "Clear cookies and site data", cx => this.askClear("site", cx), { disabled: !this.started });
       row("browser-clear-cache", "Clear cache", cx => this.askClear("cache", cx), { disabled: !this.started });
+    }
+    if (mode === "downloads") {
+      const list = this.downloadList;
+      if (!list?.length) {
+        parts.push([div().h(MENU_ROW).px(9).flex_none().text_color(k.muted).child(list ? "No downloads yet" : "Loading…"), MENU_ROW]);
+      }
+      for (const d of list ?? []) parts.push([this.downloadRow(k, d), DOWNLOAD_ROW]);
     }
     if (mode === "settings") {
       row("browser-annotation-open-queue", "Show pending annotations", cx => this.annotationMenu("queue", cx));
@@ -2915,6 +3008,7 @@ export default class Browser extends View {
             this.tab.devtoolsError = this.tab.deviceError = null;
             cx.notify();
           }, { size: 24, color: k.failed_text }))))
+        .when(Boolean(this.downloadCard) && !(!context.menu && !draft && notice), el => el.child(this.downloadCardView(k)))
         .when(!context.menu && !draft && Boolean(notice), el =>
           el.child(pageOverlay(div().id("browser-note-notice")).absolute().bottom(8).right(8).max_w("95%").px(4).py(8)
             .rounded(14).bg(k.popover).shadow_md()

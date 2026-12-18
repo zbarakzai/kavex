@@ -2,6 +2,7 @@
 //! navigation chrome, notes and agent handoff stay in the Browser mod.
 
 mod actions;
+mod downloads;
 mod local_files;
 mod native_common;
 mod surface;
@@ -237,7 +238,7 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
             let id = args.string(0)?.to_owned();
             let session = get(copy, &id).map_err(HostError::new)?;
             let method = args.string(1)?.to_owned();
-            if !matches!(method.as_str(), "adopt" | "annotations" | "emulation" | "zoom" | "find" | "clearData")
+            if !matches!(method.as_str(), "adopt" | "annotations" | "emulation" | "zoom" | "find" | "clearData" | "downloads" | "download")
                 && !DEVTOOLS_MOD_METHODS.contains(&method.as_str())
             {
                 validate_method(&method).map_err(HostError::new)?;
@@ -260,6 +261,9 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
                 }
             }
             Ok(async move {
+                if let Some(reply) = downloads::request(&method, &params) {
+                    return reply.map(|value| crate::mods::to_host(&value)).map_err(HostError::new);
+                }
                 let value = session.request(&method, params).await.map_err(HostError::new)?;
                 if method == "devtoolsOpen" {
                     let surface_id = format!("{id}{DEVTOOLS_SUFFIX}");
@@ -603,6 +607,9 @@ pub async fn agent(
                 })
                 .collect(),
         ));
+    }
+    if method == "downloads" {
+        return Ok(downloads::for_agent(owner, params["session"].as_str()));
     }
     validate_agent_method(method)?;
     let session = agent_target(&sessions, params["session"].as_str(), owner)
@@ -1814,6 +1821,9 @@ impl Service {
         let Some(key) = message["session"].as_str() else {
             return;
         };
+        if message["event"] == "download" {
+            return self.download(key, &message["data"]);
+        }
         let Some(session) = find(key).filter(|s| s.generation.load(Relaxed) == self.generation)
         else {
             return;
@@ -1834,6 +1844,24 @@ impl Service {
             }
         } else if !event.is_empty() {
             session.event(event, data);
+        }
+    }
+
+    /// The helper saves a download where Kavex says, which outlives its tab.
+    fn download(&self, key: &str, data: &Value) {
+        let native = format!("helper:{}:{}", self.generation, data["key"].as_str().unwrap_or_default());
+        match data["phase"].as_str() {
+            Some("start") => {
+                let path = downloads::target(data["name"].as_str().unwrap_or_default());
+                if let Some(path) = &path {
+                    let url = data["url"].as_str().unwrap_or_default();
+                    downloads::begin(find(key).as_deref(), native, path.clone(), url, None);
+                }
+                let _ = self.send(key, "saveDownload", json!({"key": data["key"], "path": path.as_deref().map(Path::to_string_lossy)}), None);
+            }
+            Some("done") => downloads::finish(&native, Ok(())),
+            Some("failed") => downloads::finish(&native, Err(data["error"].as_str().unwrap_or("Download failed").to_owned())),
+            _ => {}
         }
     }
 
