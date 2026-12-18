@@ -1315,7 +1315,7 @@ has 120 programs (agents, editors, runtimes, tools, databases, infra);
   `workspace-status` mod, for layouts cloned before the status bar went.
 - The defaults are mods too, read them as examples: `spaces`, `agents`,
   `tabs` (the tab bar), `tab-menu`, `file-menu`, `tab-drag`, `menu`, `prompt`, `confirm` (a dialog with props `{ title, detail, command: { name, args },
-  yes?, danger? }`: Enter runs the command; `yes` names the button, `danger` makes it red), `help`, `toast`, `usage`, `system-monitor`, `customize`,
+  cancel?, yes?, danger? }`: Enter runs the command, `cancel` runs when it closes any other way; `yes` names the button, `danger` makes it red), `help`, `toast`, `usage`, `system-monitor`, `customize`,
   `start` (the main layout's screen with no space open: the ram draws itself once, then a light runs its outlines, with a wake of code behind the pointer),
   Terminals' `picker`, `peek`, and `pane` (an
   example pane header, not used by the default layouts), and `worktree`

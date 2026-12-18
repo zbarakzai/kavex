@@ -1467,6 +1467,50 @@ pub fn clear_website_data(non_persistent: bool, cache: bool, done: impl FnOnce()
     }
 }
 
+/// HERDR: A non-persistent store keeps service workers whatever `removeDataOfTypes:` is
+/// asked, so the open pages unregister theirs. `done` runs once every page answered
+/// (a page stuck in a script never does). Main thread only.
+pub fn unregister_service_workers(done: impl FnOnce() + 'static) {
+    const UNREGISTER: &str = "const workers = navigator.serviceWorker;\
+        if (workers) for (const r of await workers.getRegistrations()) await r.unregister();";
+    // callAsyncJavaScript and content worlds came in macOS 11.
+    let Some(world_class) = Class::get("WKContentWorld") else { return done() };
+    let views: Vec<usize> = webview_map().lock().values().copied().collect();
+    let left = std::cell::Cell::new(views.len() + 1);
+    let done = std::cell::RefCell::new(Some(done));
+    let answered = std::rc::Rc::new(move || {
+        left.set(left.get() - 1);
+        if left.get() == 0 && let Some(done) = done.borrow_mut().take() {
+            done();
+        }
+    });
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let body = nsstring(UNREGISTER);
+        let arguments: id = msg_send![class!(NSDictionary), dictionary];
+        let world: id = msg_send![world_class, defaultClientWorld];
+        for view in views {
+            let once = std::cell::Cell::new(Some(answered.clone()));
+            let block = RcBlock::new(move |_: *mut AnyObject, _: *mut AnyObject| {
+                if let Some(answered) = once.take() {
+                    answered();
+                }
+            });
+            let _: () = msg_send![
+                view as id,
+                callAsyncJavaScript: body
+                arguments: arguments
+                inFrame: nil
+                inContentWorld: world
+                completionHandler: RcBlock::as_ptr(&block) as *const c_void
+            ];
+        }
+        let _: () = msg_send![body, release];
+        pool.drain();
+    }
+    answered();
+}
+
 unsafe fn configure_webview_config(config: id, non_persistent: bool) {
     unsafe {
         let process_pool = shared_process_pool();

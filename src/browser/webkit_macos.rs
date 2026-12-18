@@ -1565,9 +1565,22 @@ async fn dispatch_request(
     }
 
     if method == "clearData" {
-        let (tx, rx) = async_channel::bounded(1);
+        let cache = params["data"] == "cache";
         let non_persistent = std::env::var_os("HERDR_APP_HOME").is_some();
-        webview::clear_website_data(non_persistent, params["data"] == "cache", move || {
+        if non_persistent && !cache {
+            let (tx, rx) = async_channel::bounded(1);
+            let answered = tx.clone();
+            webview::unregister_service_workers(move || {
+                let _ = answered.try_send(());
+            });
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_secs(2));
+                let _ = tx.try_send(());
+            });
+            let _ = rx.recv().await;
+        }
+        let (tx, rx) = async_channel::bounded(1);
+        webview::clear_website_data(non_persistent, cache, move || {
             let _ = tx.try_send(());
         });
         rx.recv().await.map_err(|_| "WebKit didn't finish clearing data".to_owned())?;

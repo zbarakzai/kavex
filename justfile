@@ -57,6 +57,7 @@ test:
     bun test scripts/pointer-moves.test.ts
     bun test scripts/window-buttons.test.ts
     bun test scripts/tab-menu.test.ts
+    bun test scripts/confirm.test.ts
     bun test scripts/new-menu.test.ts
     bun test scripts/browser.test.ts scripts/browser-ui.test.ts
     bun test scripts/browser-delivery.test.ts

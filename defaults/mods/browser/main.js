@@ -1,5 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
+import { randomUUID } from "crypto";
 import * as herdr from "herdr";
 import { BrowserSurface, browserActivate, browserRelease, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, terminals, panes, focused, spaces, window, layout, props, shared, setShared, run, theme, notify, openOverlay, nextCommand } from "herdr";
 import { addressFor, cleanText, eligibleRecipients, errorHint, evidenceRect, filingScreenshot, localPaths, makePin, makeRegionPin, MAX_PINS, noteMessage, withFilingScreenshot } from "./state.js";
@@ -413,7 +414,7 @@ export default class Browser extends View {
       for (;;) {
         const command = await nextCommand(), pending = this.pendingClear;
         this.pendingClear = null;
-        if (command === "clear" && pending) this.clearData(pending, cx);
+        if (pending && command === "clear-" + pending.token) this.clearData(pending, cx);
       }
     });
     const id = space(), selected = this.selectedOwner(id);
@@ -1830,16 +1831,18 @@ export default class Browser extends View {
     });
   }
 
-  // The confirm dialog runs `browser.clear`, which nextCommand delivers here.
+  // Only the dialog knows the token, so no other command (`kavex do browser.clear` included) can
+  // clear; any command, its cancel included, disarms it.
   askClear(data, cx) {
     this.dismissChromeMenu(cx);
-    this.pendingClear = { data, tab: this.tab };
+    const token = randomUUID();
+    this.pendingClear = { data, tab: this.tab, token };
     const site = data === "site";
     openOverlay({ mod: "confirm", kind: "dialog", width: 400, height: 200, props: {
       title: site ? "Clear cookies and site data?" : "Clear cache?",
       detail: (site ? "Signs you out of sites in Kavex's Browser and removes their local storage, IndexedDB and service workers."
         : "Removes cached images and files from Kavex's Browser.") + " Your usual browser isn't affected. Open pages reload.",
-      yes: "Clear", danger: true, command: { name: "browser.clear" } } });
+      yes: "Clear", danger: true, command: { name: "browser.clear-" + token }, cancel: { name: "browser.clear-cancel" } } });
   }
 
   clearData({ data, tab }, cx) {
