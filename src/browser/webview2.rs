@@ -25,7 +25,7 @@ use super::native_common::{
     CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_EW, CURSOR_HAND, CURSOR_IBEAM, CURSOR_MOVE,
     CURSOR_NESW, CURSOR_NOT_ALLOWED, CURSOR_NS, CURSOR_NWSE, CURSOR_WAIT, LOCAL_ERROR,
     MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, SELECT_ALL_JS, STYLE_FIELDS, crop_and_save_png,
-    cdp_modifier_mask, normalize_url, now_ms, origin_rect, rect_key,
+    cdp_modifier_mask, normalize_url, now_ms, origin_rect, rect_key, scheme_media,
 };
 pub(crate) use super::native_common::CapturedSurface;
 use super::webview2_com::{
@@ -34,6 +34,7 @@ use super::webview2_com::{
     MOVE_FOCUS_PROGRAMMATIC, NewWindowRequestedEvent, WebView2, WebView2CompositionController,
     WebView2Environment, WinPoint, WinRect, web_error_message,
 };
+use super::actions::unless_dialog;
 use super::{FrameUpdate, Session, Viewport, local_address};
 
 const NAV_TIMEOUT: Duration = Duration::from_secs(12);
@@ -184,6 +185,7 @@ struct WebViewTab {
     nav_waiters: Vec<async_channel::Sender<()>>,
     viewport: Viewport,
     emulation: EmulationConfig,
+    scheme: &'static str,
     inspecting: bool,
     space_held: bool,
     selection_namespace: String,
@@ -208,6 +210,8 @@ struct WebViewTab {
     popup_gesture: Option<(Instant, bool)>,
     touching: bool,
     dock: Option<DockInstance>,
+    // The page's open alert, confirm, prompt or beforeunload, held until answered.
+    dialog: Option<(webview2_com::ScriptDialogEvent, webview2_com::Deferral)>,
 }
 
 struct QueuedRequest {
@@ -555,7 +559,8 @@ fn enqueue_request(
     cx: &mut App,
 ) {
     // Stop and close bypass the per-tab queue so they can interrupt a long navigation immediately.
-    if matches!(method.as_str(), "stop" | "close") {
+    // A page script can run until its timeout, so it never holds the queue either.
+    if matches!(method.as_str(), "stop" | "close" | "script" | "dialog") {
         cx.spawn(async move |_| {
             let res = handle_request(session, &method, params).await;
             let _ = reply.try_send(res);
@@ -623,7 +628,13 @@ fn enqueue_request(
                 let Some(item) = next else {
                     break;
                 };
-                let res = handle_request(item.session, &item.method, item.params).await;
+                let request = handle_request(item.session.clone(), &item.method, item.params);
+                // A page showing a dialog answers none of these, and must not hold the requests behind them.
+                let needs_page = matches!(
+                    item.method.as_str(),
+                    "screenshot" | "snapshot" | "pick" | "annotations" | "pointer" | "key" | "text" | "clipboard" | "__refreshGeometry"
+                );
+                let res = if needs_page { unless_dialog(&item.session, request).await } else { request.await };
                 let _ = item.reply.try_send(res);
             }
         })
@@ -1037,6 +1048,9 @@ fn close_session_ui(key: &str) {
             if let Some(d) = t.dock.take() {
                 let _ = d.controller.close();
             }
+            if let Some((_, deferral)) = t.dialog.take() {
+                deferral.complete();
+            }
             let _ = t.controller.close();
             drop(t);
             host.recount_visible();
@@ -1269,7 +1283,8 @@ async fn ensure_tab(
     });
     if let Ok(settings) = webview.settings() {
         settings.set_is_status_bar_enabled(false);
-        settings.set_are_default_script_dialogs_enabled(true);
+        // Page dialogs go to the Browser's own UI and agents, never a native modal.
+        settings.set_are_default_script_dialogs_enabled(false);
         settings.set_are_default_context_menus_enabled(true);
         settings.set_are_devtools_enabled(true);
         settings.set_is_zoom_control_enabled(true);
@@ -1315,6 +1330,7 @@ async fn ensure_tab(
         nav_waiters: Vec::new(),
         viewport: init_vp,
         emulation: EmulationConfig::default(),
+        scheme: "system",
         inspecting: false,
         space_held: false,
         selection_namespace: format!("wv{}", NEXT_UUID.fetch_add(1, Relaxed)),
@@ -1339,6 +1355,7 @@ async fn ensure_tab(
         popup_gesture: None,
         touching: false,
         dock: None,
+        dialog: None,
     }));
 
     wire_tab_events(&tab);
@@ -1432,6 +1449,8 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
                 publish_state(&tab);
                 return;
             }
+            // Before the page commits, however the navigation started; redirects come here too.
+            use_scheme(&mut t, &uri);
             reset_document_locked(&mut t);
             t.loading = true;
             t.requested = Some(uri);
@@ -1480,6 +1499,8 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
                     t.error = None;
                 }
                 let url = tab_url_locked(&t);
+                // A cancelled load or a download leaves the old page its own scheme.
+                use_scheme(&mut t, &url);
                 let had_error = t.error.is_some();
                 if had_error && t.visible {
                     t.visible = false;
@@ -1569,6 +1590,10 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
                 t.visible = false;
                 let _ = t.controller.set_is_visible(false);
                 let _ = t.surface.set_visible(false);
+                if let Some((_, deferral)) = t.dialog.take() {
+                    deferral.complete();
+                    t.session.event("dialog", Value::Null);
+                }
             }
             HOST.with(|s| {
                 if let Some(h) = s.borrow().as_ref() {
@@ -1576,6 +1601,29 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
                 }
             });
             publish_state(&tab);
+        });
+    }
+
+    // Page dialogs wait on a deferral until the person or an agent answers.
+    {
+        let weak = Rc::downgrade(tab);
+        let _ = webview.add_script_dialog_opening(move |ev| {
+            let Some(tab) = weak.upgrade() else { return };
+            let mut t = tab.borrow_mut();
+            // Returning without a deferral or Accept dismisses: a second dialog while one waits.
+            if t.dialog.is_some() {
+                return;
+            }
+            let Some(deferral) = ev.deferral() else { return };
+            let kind = ev.kind();
+            let dialog = json!({
+                "kind": kind, "message": ev.message(), "url": tab_url_locked(&t),
+                "defaultText": (kind == "prompt").then(|| ev.default_text()),
+            });
+            t.dialog = Some((ev, deferral));
+            let session = t.session.clone();
+            drop(t);
+            session.event("dialog", dialog);
         });
     }
 
@@ -1636,7 +1684,43 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
         });
     }
 
-    // 9. CDP Console & Network event receivers
+    // 9. DownloadStarting -> the person's Downloads folder, without Edge's download flyout
+    {
+        let session = session.clone();
+        let _ = webview.add_download_starting(move |ev| {
+            ev.set_handled(true);
+            let Some(operation) = ev.operation() else { return };
+            let suggested = ev.result_file_path();
+            let name = suggested.rsplit(['\\', '/']).next().unwrap_or_default();
+            let url = operation.uri();
+            let Some(path) = super::downloads::target(name, &url) else {
+                ev.set_cancel(true);
+                return;
+            };
+            if ev.set_result_file_path(&path.to_string_lossy()).is_err() {
+                super::downloads::release(&path);
+                ev.set_cancel(true);
+                return;
+            }
+            let native = format!("wv2:{}", NEXT_UUID.fetch_add(1, Relaxed));
+            let total = u64::try_from(operation.total_bytes()).ok();
+            super::downloads::begin(Some(&session), native.clone(), path, &url, total);
+            let progress = native.clone();
+            let _ = operation.on_bytes_received(move |op| {
+                let received = u64::try_from(op.bytes_received()).unwrap_or(0);
+                super::downloads::progress(&progress, received, u64::try_from(op.total_bytes()).ok());
+            });
+            let _ = operation.on_state_changed(move |op| match op.state() {
+                webview2_com::DOWNLOAD_STATE_COMPLETED => super::downloads::finish(&native, Ok(())),
+                webview2_com::DOWNLOAD_STATE_INTERRUPTED => {
+                    super::downloads::finish(&native, Err(interrupted(op.interrupt_reason()).into()));
+                }
+                _ => {}
+            });
+        });
+    }
+
+    // 10. CDP Console & Network event receivers
     let mut receivers = Vec::new();
     {
         let weak = Rc::downgrade(tab);
@@ -1783,6 +1867,16 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
 
 // WebView2 owns the keyboard after a click. Match the Browser surface's
 // commands here too, leaving clipboard, AltGr and page shortcuts to Chromium.
+/// COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, in the person's words.
+fn interrupted(reason: i32) -> &'static str {
+    match reason {
+        3 => "Not enough disk space",
+        12..=16 => "Network error",
+        26 | 27 => "Canceled",
+        _ => "Download failed",
+    }
+}
+
 fn browser_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool, dock: bool) -> Option<&'static str> {
     if alt { return None }
     match (u8::try_from(vk).ok()?, ctrl, shift, dock) {
@@ -1790,6 +1884,11 @@ fn browser_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool, dock: bool) -> 
         (b'D', true, true, false) => Some("design"),
         (b'L', true, false, false) => Some("l"),
         (b'R', true, false, false) => Some("r"),
+        (b'R', true, true, false) => Some("hard-reload"),
+        (b'F', true, false, false) => Some("find"),
+        (0xBB | 0x6B, true, _, false) => Some("zoom-in"),
+        (0xBD | 0x6D, true, false, false) => Some("zoom-out"),
+        (0x30 | 0x60, true, false, false) => Some("zoom-reset"),
         (b'T', true, false, false) => Some("t"),
         (b'W', true, false, false) => Some("w"),
         (0xDB, true, false, false) => Some("back"),
@@ -1813,9 +1912,9 @@ fn handle_accelerator(tab: &Rc<RefCell<WebViewTab>>, dock: bool, hwnd: isize, ev
 
     if let Some(key) = browser_shortcut(vk, ctrl, shift, alt, dock) {
         ev.set_handled(true);
-        // Bit 30 is set on autorepeat. Holding Ctrl+W must not close the next tab.
-        if is_down && lparam & (1 << 30) == 0 {
-            if matches!(key, "l" | "design" | "t" | "w") {
+        // Bit 30 is set on autorepeat. Holding Ctrl+W must not close the next tab; held zoom keys repeat.
+        if is_down && (lparam & (1 << 30) == 0 || key.starts_with("zoom")) {
+            if matches!(key, "l" | "design" | "t" | "w" | "find") {
                 return_focus_to_host(hwnd);
             }
             tab.borrow().session.event("shortcut", json!({ "key": key }));
@@ -1956,6 +2055,18 @@ fn publish_state(tab: &Rc<RefCell<WebViewTab>>) -> Value {
 // CDP & Page Helpers
 // ---------------------------------------------------------------------------
 
+/// Sets the color scheme chosen for the host of `url`. A chosen scheme is sent for every load,
+/// as a new page process can start without it.
+/// ICoreWebView2Profile::PreferredColorScheme would change every tab in the shared profile;
+/// the media override is this tab's alone.
+fn use_scheme(tab: &mut WebViewTab, url: &str) {
+    let scheme = tab.session.scheme_for(url);
+    if scheme != "system" || tab.scheme != scheme {
+        tab.scheme = scheme;
+        let _ = tab.webview.call_cdp("Emulation.setEmulatedMedia", &scheme_media(scheme).to_string(), |_| {});
+    }
+}
+
 async fn cdp_call(wv: &WebView2, method: &str, params: &Value) -> Result<Value, String> {
     let (tx, rx) = async_channel::bounded(1);
     let params_str = serde_json::to_string(params).unwrap_or_else(|_| "{}".to_owned());
@@ -1973,10 +2084,11 @@ async fn cdp_call(wv: &WebView2, method: &str, params: &Value) -> Result<Value, 
     }
 }
 
-async fn wait_nav_or_timeout(rx: async_channel::Receiver<()>, timeout: Duration) {
+/// Also returns when the page opens a dialog, which holds the load.
+async fn wait_nav_or_timeout(session: &Session, rx: async_channel::Receiver<()>, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
-        if rx.try_recv().is_ok() {
+        if rx.try_recv().is_ok() || session.dialog.lock().unwrap().is_object() {
             return;
         }
         let now = Instant::now();
@@ -1998,7 +2110,7 @@ async fn smol_sleep(dur: Duration) {
 }
 
 async fn navigate_tab(tab: &Rc<RefCell<WebViewTab>>, url: &str) -> Result<Value, String> {
-    let (wv, rx, same_doc_hash) = {
+    let (wv, session, rx, same_doc_hash) = {
         let mut t = tab.borrow_mut();
         let cur = tab_url_locked(&t);
         let base_cur = cur.split('#').next().unwrap_or("");
@@ -2013,7 +2125,7 @@ async fn navigate_tab(tab: &Rc<RefCell<WebViewTab>>, url: &str) -> Result<Value,
         t.requested = Some(url.to_owned());
         let (tx, rx) = async_channel::bounded(1);
         t.nav_waiters.push(tx);
-        (t.webview.clone(), rx, same_doc_hash)
+        (t.webview.clone(), t.session.clone(), rx, same_doc_hash)
     };
     publish_state(tab);
     if let Err(err) = wv.navigate(url) {
@@ -2029,7 +2141,7 @@ async fn navigate_tab(tab: &Rc<RefCell<WebViewTab>>, url: &str) -> Result<Value,
     } else {
         NAV_TIMEOUT
     };
-    wait_nav_or_timeout(rx, timeout).await;
+    wait_nav_or_timeout(&session, rx, timeout).await;
     {
         let mut t = tab.borrow_mut();
         t.loading = false;
@@ -3346,6 +3458,20 @@ async fn handle_request(
         return Ok(Value::Null);
     }
 
+    if method == "dialog" {
+        let tab = HOST.with(|s| s.borrow().as_ref().and_then(|h| h.tabs.get(&session.key).cloned()));
+        let (ev, deferral) = tab.and_then(|tab| tab.borrow_mut().dialog.take()).ok_or("The page isn't showing a dialog.")?;
+        if params["accept"] == true {
+            if let Some(text) = params["text"].as_str() {
+                ev.set_result_text(text);
+            }
+            ev.accept();
+        }
+        deferral.complete();
+        session.event("dialog", Value::Null);
+        return Ok(json!({ "ok": true }));
+    }
+
     let local_only = params["localOnly"] == true;
     let local_startup = params["localStartup"] == true;
 
@@ -3434,7 +3560,7 @@ async fn handle_request(
                 (t.webview.clone(), rx)
             };
             let _ = wv.go_back();
-            wait_nav_or_timeout(rx, NAV_TIMEOUT).await;
+            wait_nav_or_timeout(&session, rx, NAV_TIMEOUT).await;
             tab.borrow_mut().loading = false;
             Ok(publish_state(&tab))
         }
@@ -3449,7 +3575,7 @@ async fn handle_request(
                 (t.webview.clone(), rx)
             };
             let _ = wv.go_forward();
-            wait_nav_or_timeout(rx, NAV_TIMEOUT).await;
+            wait_nav_or_timeout(&session, rx, NAV_TIMEOUT).await;
             tab.borrow_mut().loading = false;
             Ok(publish_state(&tab))
         }
@@ -3463,10 +3589,25 @@ async fn handle_request(
                 (t.webview.clone(), rx)
             };
             publish_state(&tab);
-            let _ = wv.reload();
-            wait_nav_or_timeout(rx, NAV_TIMEOUT).await;
+            if params["ignoreCache"] == true {
+                let _ = cdp_call(&wv, "Page.reload", &json!({ "ignoreCache": true })).await;
+            } else {
+                let _ = wv.reload();
+            }
+            wait_nav_or_timeout(&session, rx, NAV_TIMEOUT).await;
             tab.borrow_mut().loading = false;
             Ok(publish_state(&tab))
+        }
+        "clearData" => {
+            // COREWEBVIEW2_BROWSING_DATA_KINDS: DISK_CACHE, or ALL_SITE | SERVICE_WORKERS.
+            let kinds = if params["data"] == "cache" { 0x100 } else { 0x80 | 0x8000 };
+            let (tx, rx) = async_channel::bounded(1);
+            let wv = tab.borrow().webview.clone();
+            wv.clear_browsing_data(kinds, move |done| {
+                let _ = tx.try_send(done);
+            })?;
+            rx.recv().await.map_err(|_| "WebView2 didn't finish clearing data".to_owned())??;
+            Ok(json!({ "ok": true }))
         }
         "stop" => {
             let wv = tab.borrow().webview.clone();
@@ -3508,6 +3649,39 @@ async fn handle_request(
             Ok(Value::Array(items))
         }
         "snapshot" => read_page(&tab, Value::Null, Value::Null, Value::Null, Value::Null, None).await,
+        "script" => {
+            if local_only && params["restrict"] == true {
+                tab.borrow_mut().local_only = true;
+            }
+            let wv = tab.borrow().webview.clone();
+            // `timeout` makes V8 stop a script that never returns.
+            let resp = cdp_call(
+                &wv,
+                "Runtime.evaluate",
+                &json!({ "expression": params["expression"], "returnByValue": true, "timeout": params["timeout"] }),
+            )
+            .await?;
+            if let Some(details) = resp.get("exceptionDetails") {
+                let message = details["exception"]["description"].as_str().or_else(|| details["text"].as_str());
+                return Err(message.unwrap_or("The page script failed.").to_owned());
+            }
+            Ok(resp["result"]["value"].clone())
+        }
+        "find" => read_page(&tab, Value::Null, json!("find"), Value::Null, params, None).await,
+        "zoom" => {
+            let factor = params["factor"].as_f64().filter(|f| f.is_finite()).ok_or("zoom needs a factor")?.clamp(0.25, 5.0);
+            tab.borrow().controller.set_zoom_factor(factor)?;
+            Ok(json!({ "factor": factor }))
+        }
+        "appearance" => {
+            let (wv, scheme) = {
+                let mut t = tab.borrow_mut();
+                t.scheme = session.scheme_for(&tab_url_locked(&t));
+                (t.webview.clone(), t.scheme)
+            };
+            cdp_call(&wv, "Emulation.setEmulatedMedia", &scheme_media(scheme)).await?;
+            Ok(json!({ "scheme": scheme }))
+        }
         "inspect" => {
             let enabled = params["enabled"].as_bool().unwrap_or(false);
             {
@@ -3831,19 +4005,26 @@ mod tests {
     #[test]
     fn browser_shortcuts_survive_a_click_inside_webview2() {
         for (vk, expected) in [
-            (b'T', "t"), (b'W', "w"), (b'L', "l"), (b'R', "r"),
-            (0xDB, "back"), (0xDD, "forward"),
+            (b'T', "t"), (b'W', "w"), (b'L', "l"), (b'R', "r"), (b'F', "find"),
+            (0xDB, "back"), (0xDD, "forward"), (0xBB, "zoom-in"), (0x6B, "zoom-in"),
+            (0xBD, "zoom-out"), (0x6D, "zoom-out"), (b'0', "zoom-reset"), (0x60, "zoom-reset"),
         ] {
             assert_eq!(browser_shortcut(vk.into(), true, false, false, false), Some(expected));
             assert_eq!(browser_shortcut(vk.into(), true, false, false, true), None);
             assert_eq!(browser_shortcut(vk.into(), true, false, true, false), None);
             assert_eq!(browser_shortcut(vk.into(), false, false, false, false), None);
         }
-        for vk in b"ACDFKVXYZ" {
+        for vk in b"ACDKVXYZ" {
             assert_eq!(browser_shortcut((*vk).into(), true, false, false, false), None);
         }
         assert_eq!(browser_shortcut(0x7B, false, false, false, true), Some("devtools"));
         assert_eq!(browser_shortcut(b'D'.into(), true, true, false, false), Some("design"));
+        assert_eq!(browser_shortcut(b'R'.into(), true, true, false, false), Some("hard-reload"));
+        assert_eq!(browser_shortcut(0xBB, true, true, false, false), Some("zoom-in"));
+        assert_eq!(browser_shortcut(b'F'.into(), true, true, false, false), None);
+        // Ctrl+Shift+T goes to the app's keys, where the Browser mod's reopen-tab key binds it.
+        assert_eq!(browser_shortcut(b'T'.into(), true, true, false, false), None);
+        assert!(is_kavex_global_shortcut(b'T'.into(), true, true, false));
     }
 
     #[test]

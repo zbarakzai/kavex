@@ -23,20 +23,29 @@ use std::{
     collections::HashMap,
     ffi::{CStr, c_char, c_void},
     ptr,
-    sync::{Once, OnceLock},
+    sync::{
+        Once, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[cfg(feature = "test-support")]
 mod test_support;
 
 #[link(name = "WebKit", kind = "framework")]
-unsafe extern "C" {}
+unsafe extern "C" {
+    static WKWebsiteDataTypeDiskCache: id;
+    static WKWebsiteDataTypeMemoryCache: id;
+}
 
 const TAB_ID_IVAR: &str = "kavexTabId";
 const HOST_VIEW_IVAR: &str = "kavexHostView";
 const ALLOWS_FOCUS_IVAR: &str = "kavexAllowsFocus";
 const ALLOWS_GESTURES_IVAR: &str = "kavexAllowsGestures";
 const KEYS_TO_HOST_IVAR: &str = "kavexKeysToHost";
+const MOD_SHORTCUTS_IVAR: &str = "kavexModShortcuts";
+const DOWNLOAD_ID_IVAR: &str = "kavexDownloadId";
+const DOWNLOAD_IVAR: &str = "kavexDownload";
 const NS_EVENT_TYPE_SMART_MAGNIFY: u64 = 32;
 const PAGE_ZOOM_LEVELS: &[f64] = &[
     0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
@@ -45,15 +54,21 @@ const NS_BITMAP_IMAGE_FILE_TYPE_PNG: NSUInteger = 4;
 const WK_USER_SCRIPT_INJECTION_TIME_AT_DOCUMENT_START: NSInteger = 0;
 const WK_NAVIGATION_ACTION_POLICY_CANCEL: NSInteger = 0;
 const WK_NAVIGATION_ACTION_POLICY_ALLOW: NSInteger = 1;
+const WK_NAVIGATION_ACTION_POLICY_DOWNLOAD: NSInteger = 2;
+const WK_NAVIGATION_RESPONSE_POLICY_CANCEL: NSInteger = 0;
+const WK_NAVIGATION_RESPONSE_POLICY_ALLOW: NSInteger = 1;
+const WK_NAVIGATION_RESPONSE_POLICY_DOWNLOAD: NSInteger = 2;
+const NS_URL_ERROR_CANCELLED: NSInteger = -999;
 const NS_URL_SESSION_AUTH_CHALLENGE_USE_CREDENTIAL: NSInteger = 0;
 const NS_URL_SESSION_AUTH_CHALLENGE_PERFORM_DEFAULT_HANDLING: NSInteger = 1;
-const NS_ALERT_FIRST_BUTTON_RETURN: NSInteger = 1000;
 const NS_MODAL_RESPONSE_OK: NSInteger = 1;
 const SAFARI_APPLICATION_UA: &str = "Version/18.3 Safari/605.1.15";
 
 static CLASSES_INIT: Once = Once::new();
 static mut WK_WEBVIEW_SUBCLASS: *const Class = ptr::null();
 static mut WK_DELEGATE_CLASS: *const Class = ptr::null();
+static mut WK_DOWNLOAD_DELEGATE_CLASS: *const Class = ptr::null();
+static NEXT_DOWNLOAD: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static SHARED_PROCESS_POOL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -149,14 +164,21 @@ pub enum WebViewEvent {
     Popup { tab_id: u64, url: String, activate: bool },
     ProcessTerminated { tab_id: u64 },
     ScriptMessage { tab_id: u64, body: String },
+    Shortcut { tab_id: u64, key: &'static str },
+    Dialog { tab_id: u64, kind: &'static str, message: String, default_text: Option<String> },
+    DownloadStarted { tab_id: u64, id: u64, url: String, path: String, total: Option<u64> },
+    DownloadProgress { id: u64, received: u64, total: Option<u64> },
+    DownloadFinished { id: u64, error: Option<String> },
 }
 
 type EventSink = Box<dyn Fn(WebViewEvent) + Send + Sync>;
 type PolicyCheck = Box<dyn Fn(u64, &str) -> bool + Send + Sync>;
+type DownloadTarget = Box<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 
 static EVENT_SINK: OnceLock<Mutex<Option<EventSink>>> = OnceLock::new();
 static POLICY_CHECK: OnceLock<Mutex<Option<PolicyCheck>>> = OnceLock::new();
 static WEBVIEW_BY_TAB: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+static DOWNLOAD_TARGET: OnceLock<Mutex<Option<DownloadTarget>>> = OnceLock::new();
 
 fn event_sink() -> &'static Mutex<Option<EventSink>> {
     EVENT_SINK.get_or_init(|| Mutex::new(None))
@@ -182,6 +204,16 @@ pub fn set_callbacks(
 ) {
     *event_sink().lock() = Some(Box::new(on_event));
     *policy_check().lock() = Some(Box::new(allow_nav));
+}
+
+/// `target` names the new file a download with this suggested name and URL is
+/// written to, or None to cancel it. Needs WKDownload (macOS 11.3).
+pub fn set_download_target(target: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static) {
+    *DOWNLOAD_TARGET.get_or_init(|| Mutex::new(None)).lock() = Some(Box::new(target));
+}
+
+fn downloads_supported() -> bool {
+    Class::get("WKDownload").is_some()
 }
 
 pub fn host_ns_view(window: &gpui::Window) -> Option<usize> {
@@ -271,16 +303,16 @@ pub fn is_pre_webview_macos_shortcut(
     if shift {
         return matches!(
             lower.as_str(),
-            "b" | "i" | "p" | "w" | "[" | "{" | "]" | "}" | "\r" | "\u{0003}"
+            "b" | "i" | "p" | "t" | "w" | "[" | "{" | "]" | "}" | "\r" | "\u{0003}"
         );
     }
     matches!(lower.as_str(), "h" | "l" | "q" | "t" | "w" | ",")
 }
 
-/// Returns true for standard macOS browser shortcuts (page zoom, history
-/// navigation, reload/stop) that execute natively on `WKWebView` AFTER
-/// WebContent gets a chance to `preventDefault()` them (so web canvases like
-/// Figma / Bloom Studio still own Cmd+/-/0, Cmd+Shift+R, etc.).
+/// Returns true for standard macOS browser shortcuts (page zoom, find, history
+/// navigation, reload/stop) that run AFTER WebContent gets a chance to
+/// `preventDefault()` them (so web canvases like Figma / Bloom Studio still
+/// own Cmd+/-/0, Cmd+F, Cmd+Shift+R, etc.).
 pub fn is_browser_fallback_macos_shortcut(
     key: &str,
     cmd: bool,
@@ -297,7 +329,7 @@ pub fn is_browser_fallback_macos_shortcut(
     if matches!(lower.as_str(), "=" | "+" | "-") {
         return true;
     }
-    if !shift && lower == "0" {
+    if !shift && matches!(lower.as_str(), "0" | "f") {
         return true;
     }
     // Cmd+R reload, Cmd+Shift+R hard reload.
@@ -540,6 +572,24 @@ unsafe fn adjust_wk_page_zoom(wv: id, delta: i32) {
     }
 }
 
+// Page zoom and find of a Browser page belong to the Browser mod, which keeps zoom per host.
+unsafe fn emit_shortcut(wv: id, key: &'static str, focus_host: bool) -> bool {
+    let ptr = wv as usize;
+    let Some(tab_id) = webview_map()
+        .lock()
+        .iter()
+        .find_map(|(&tab, &view)| (view == ptr).then_some(tab))
+    else {
+        return false;
+    };
+    if focus_host {
+        let host: usize = unsafe { *(*(wv as *const Object)).get_ivar(HOST_VIEW_IVAR) };
+        return_focus_to_host(host);
+    }
+    emit_event(WebViewEvent::Shortcut { tab_id, key });
+    true
+}
+
 unsafe fn dispatch_wk_browser_shortcut(wv: id, event: id) -> bool {
     unsafe {
         let flags: NSEventModifierFlags = msg_send![event, modifierFlags];
@@ -554,6 +604,19 @@ unsafe fn dispatch_wk_browser_shortcut(wv: id, event: id) -> bool {
         }
         let first_u16 = key.chars().next().map(|c| c as u16);
         let lower = key.to_ascii_lowercase();
+        let to_mod: BOOL = *(*(wv as *const Object)).get_ivar(MOD_SHORTCUTS_IVAR);
+        if to_mod == YES {
+            let shortcut = match lower.as_str() {
+                "=" | "+" => Some(("zoom-in", false)),
+                "-" => Some(("zoom-out", false)),
+                "0" if !shift => Some(("zoom-reset", false)),
+                "f" if !shift => Some(("find", true)),
+                _ => None,
+            };
+            if let Some((key, focus_host)) = shortcut {
+                return emit_shortcut(wv, key, focus_host);
+            }
+        }
         match lower.as_str() {
             "=" | "+" => {
                 adjust_wk_page_zoom(wv, 1);
@@ -863,22 +926,230 @@ extern "C" fn delegate_decide_policy(
             let main: BOOL = msg_send![target_frame, isMainFrame];
             main == YES
         };
-        let allow = if !is_main {
+        let responds: BOOL =
+            msg_send![navigation_action, respondsToSelector: sel!(shouldPerformDownload)];
+        let download = responds == YES && downloads_supported() && {
+            let wanted: BOOL = msg_send![navigation_action, shouldPerformDownload];
+            wanted == YES
+        };
+        // A download isn't a navigation: it's allowed while an agent drives the page, as on the
+        // other engines, but only from the web.
+        let allow = if download {
+            ["http:", "https:", "blob:", "data:"].iter().any(|scheme| url.starts_with(scheme))
+        } else if !is_main {
             true
         } else if let Some(check) = policy_check().lock().as_ref() {
             check(tab_id, &url)
         } else {
             true
         };
-        let policy = if allow {
-            WK_NAVIGATION_ACTION_POLICY_ALLOW
-        } else {
+        let policy = if !allow {
             WK_NAVIGATION_ACTION_POLICY_CANCEL
+        } else if download {
+            WK_NAVIGATION_ACTION_POLICY_DOWNLOAD
+        } else {
+            WK_NAVIGATION_ACTION_POLICY_ALLOW
         };
         if !decision_handler.is_null() {
             let block = &*(decision_handler as *const Block<dyn Fn(NSInteger)>);
             block.call((policy,));
         }
+    }
+}
+
+/// A response the page can't show, or one the server sends as an attachment, downloads.
+extern "C" fn delegate_decide_response(
+    _this: &Object,
+    _sel: Sel,
+    _webview: id,
+    navigation_response: id,
+    decision_handler: *const c_void,
+) {
+    unsafe {
+        if decision_handler.is_null() {
+            return;
+        }
+        let can_show: BOOL = msg_send![navigation_response, canShowMIMEType];
+        let response: id = msg_send![navigation_response, response];
+        let policy = if downloads_supported() && (can_show == NO || is_attachment(response)) {
+            WK_NAVIGATION_RESPONSE_POLICY_DOWNLOAD
+        } else if can_show == YES {
+            WK_NAVIGATION_RESPONSE_POLICY_ALLOW
+        } else {
+            WK_NAVIGATION_RESPONSE_POLICY_CANCEL
+        };
+        let block = &*(decision_handler as *const Block<dyn Fn(NSInteger)>);
+        block.call((policy,));
+    }
+}
+
+unsafe fn is_attachment(response: id) -> bool {
+    unsafe {
+        if response.is_null() {
+            return false;
+        }
+        let http: BOOL = msg_send![response, isKindOfClass: class!(NSHTTPURLResponse)];
+        if http != YES {
+            return false;
+        }
+        let key = nsstring("Content-Disposition");
+        let value: id = msg_send![response, valueForHTTPHeaderField: key];
+        let _: () = msg_send![key, release];
+        from_nsstring(value)
+            .split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
+    }
+}
+
+/// WKDownload holds its delegate weakly: each download's own delegate keeps
+/// itself and the download until it ends.
+extern "C" fn delegate_did_become_download(
+    this: &Object,
+    _sel: Sel,
+    _webview: id,
+    _source: id,
+    download: id,
+) {
+    unsafe {
+        let class = WK_DOWNLOAD_DELEGATE_CLASS;
+        if download.is_null() || class.is_null() {
+            return;
+        }
+        let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
+        let delegate: id = msg_send![class, new];
+        let download: id = msg_send![download, retain];
+        (*delegate).set_ivar(TAB_ID_IVAR, tab_id);
+        (*delegate).set_ivar(DOWNLOAD_ID_IVAR, 0u64);
+        (*delegate).set_ivar(DOWNLOAD_IVAR, download as usize);
+        let _: () = msg_send![download, setDelegate: delegate];
+    }
+}
+
+extern "C" fn download_decide_destination(
+    this: &Object,
+    _sel: Sel,
+    download: id,
+    response: id,
+    suggested: id,
+    completion_handler: *const c_void,
+) {
+    unsafe {
+        if completion_handler.is_null() {
+            return;
+        }
+        let block = &*(completion_handler as *const Block<dyn Fn(*mut AnyObject)>);
+        let name = from_nsstring(suggested);
+        let request: id = msg_send![download, originalRequest];
+        let url_obj: id = if request.is_null() { nil } else { msg_send![request, URL] };
+        let url = if url_obj.is_null() {
+            String::new()
+        } else {
+            let abs: id = msg_send![url_obj, absoluteString];
+            from_nsstring(abs)
+        };
+        let path = DOWNLOAD_TARGET
+            .get()
+            .and_then(|target| target.lock().as_ref().and_then(|target| target(&name, &url)));
+        let Some(path) = path else {
+            block.call((nil as *mut AnyObject,));
+            return;
+        };
+        let number = NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed);
+        let this_mut = this as *const Object as *mut Object;
+        (*this_mut).set_ivar(DOWNLOAD_ID_IVAR, number);
+        let expected: i64 = if response.is_null() { -1 } else { msg_send![response, expectedContentLength] };
+        let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
+        emit_event(WebViewEvent::DownloadStarted {
+            tab_id,
+            id: number,
+            url,
+            path: path.clone(),
+            total: u64::try_from(expected).ok(),
+        });
+        let progress: id = msg_send![download, progress];
+        if !progress.is_null() {
+            let key = nsstring("completedUnitCount");
+            let observer = this as *const Object as id;
+            let _: () = msg_send![progress, addObserver: observer forKeyPath: key options: NS_KEY_VALUE_OBSERVING_OPTION_NEW context: ptr::null_mut::<c_void>()];
+            let _: () = msg_send![key, release];
+        }
+        let path_obj = nsstring(&path);
+        let file_url: id = msg_send![class!(NSURL), fileURLWithPath: path_obj];
+        let _: () = msg_send![path_obj, release];
+        block.call((file_url as *mut AnyObject,));
+    }
+}
+
+extern "C" fn download_observe_progress(
+    this: &Object,
+    _sel: Sel,
+    _key_path: id,
+    object: id,
+    _change: id,
+    _context: *mut c_void,
+) {
+    unsafe {
+        let number: u64 = *this.get_ivar(DOWNLOAD_ID_IVAR);
+        if number == 0 || object.is_null() {
+            return;
+        }
+        let received: i64 = msg_send![object, completedUnitCount];
+        let total: i64 = msg_send![object, totalUnitCount];
+        emit_event(WebViewEvent::DownloadProgress {
+            id: number,
+            received: received.max(0) as u64,
+            total: u64::try_from(total).ok().filter(|&total| total > 0),
+        });
+    }
+}
+
+extern "C" fn download_did_finish(this: &Object, _sel: Sel, _download: id) {
+    unsafe { end_download(this, None) };
+}
+
+extern "C" fn download_did_fail(this: &Object, _sel: Sel, _download: id, error: id, _resume: id) {
+    unsafe {
+        let message = if error.is_null() {
+            "Download failed".to_owned()
+        } else {
+            let code: NSInteger = msg_send![error, code];
+            let desc: id = msg_send![error, localizedDescription];
+            let text = from_nsstring(desc);
+            if code == NS_URL_ERROR_CANCELLED {
+                "Canceled".to_owned()
+            } else if text.is_empty() {
+                "Download failed".to_owned()
+            } else {
+                text
+            }
+        };
+        end_download(this, Some(message));
+    }
+}
+
+unsafe fn end_download(this: &Object, error: Option<String>) {
+    unsafe {
+        let download = *this.get_ivar::<usize>(DOWNLOAD_IVAR) as id;
+        if download.is_null() {
+            return;
+        }
+        let this_mut = this as *const Object as *mut Object;
+        (*this_mut).set_ivar(DOWNLOAD_IVAR, 0usize);
+        let number: u64 = *this.get_ivar(DOWNLOAD_ID_IVAR);
+        if number != 0 {
+            let progress: id = msg_send![download, progress];
+            if !progress.is_null() {
+                let key = nsstring("completedUnitCount");
+                let observer = this_mut as id;
+                let _: () = msg_send![progress, removeObserver: observer forKeyPath: key];
+                let _: () = msg_send![key, release];
+            }
+            emit_event(WebViewEvent::DownloadFinished { id: number, error });
+        }
+        let _: () = msg_send![download, setDelegate: nil];
+        let _: () = msg_send![download, release];
+        let _: id = msg_send![this, autorelease];
     }
 }
 
@@ -1035,8 +1306,48 @@ extern "C" fn delegate_create_webview(
     }
 }
 
+// HERDR: page dialogs wait for Kavex's own UI or an agent instead of a modal
+// NSAlert, which froze the whole app (and any agent action) until answered.
+enum PendingDialog {
+    Alert(RcBlock<dyn Fn()>),
+    Confirm(RcBlock<dyn Fn(objc2::runtime::Bool)>),
+    Prompt(RcBlock<dyn Fn(*mut AnyObject)>),
+}
+
+impl PendingDialog {
+    fn answer(self, accept: bool, text: Option<&str>) {
+        match self {
+            Self::Alert(block) => block.call(()),
+            Self::Confirm(block) => block.call((objc2::runtime::Bool::new(accept),)),
+            Self::Prompt(block) => unsafe {
+                let result = if accept { nsstring(text.unwrap_or_default()) } else { nil };
+                block.call((result as *mut AnyObject,));
+                if !result.is_null() {
+                    let _: () = msg_send![result, release];
+                }
+            },
+        }
+    }
+}
+
+thread_local! {
+    static DIALOGS: std::cell::RefCell<HashMap<u64, PendingDialog>> = Default::default();
+}
+
+unsafe fn hold_dialog(this: &Object, kind: &'static str, message: id, default_text: id, pending: Option<PendingDialog>) {
+    let Some(pending) = pending else { return };
+    let tab_id: u64 = unsafe { *this.get_ivar(TAB_ID_IVAR) };
+    // A page waits on one dialog at a time; a second one (another frame) is dismissed.
+    if DIALOGS.with_borrow(|dialogs| dialogs.contains_key(&tab_id)) {
+        return pending.answer(false, None);
+    }
+    DIALOGS.with_borrow_mut(|dialogs| dialogs.insert(tab_id, pending));
+    let default_text = (kind == "prompt").then(|| unsafe { from_nsstring(default_text) });
+    emit_event(WebViewEvent::Dialog { tab_id, kind, message: unsafe { from_nsstring(message) }, default_text });
+}
+
 extern "C" fn delegate_js_alert(
-    _this: &Object,
+    this: &Object,
     _sel: Sel,
     _webview: id,
     message: id,
@@ -1044,30 +1355,13 @@ extern "C" fn delegate_js_alert(
     completion_handler: *const c_void,
 ) {
     unsafe {
-        let pool = NSAutoreleasePool::new(nil);
-        let alert: id = msg_send![class!(NSAlert), alloc];
-        let alert: id = msg_send![alert, init];
-        let title = nsstring("Page Alert");
-        let _: () = msg_send![alert, setMessageText: title];
-        let _: () = msg_send![title, release];
-        if !message.is_null() {
-            let _: () = msg_send![alert, setInformativeText: message];
-        }
-        let ok = nsstring("OK");
-        let _: id = msg_send![alert, addButtonWithTitle: ok];
-        let _: () = msg_send![ok, release];
-        let _: NSInteger = msg_send![alert, runModal];
-        let _: () = msg_send![alert, release];
-        pool.drain();
-        if !completion_handler.is_null() {
-            let block = &*(completion_handler as *const Block<dyn Fn()>);
-            block.call(());
-        }
+        let block = RcBlock::copy(completion_handler as *mut Block<dyn Fn()>);
+        hold_dialog(this, "alert", message, nil, block.map(PendingDialog::Alert));
     }
 }
 
 extern "C" fn delegate_js_confirm(
-    _this: &Object,
+    this: &Object,
     _sel: Sel,
     _webview: id,
     message: id,
@@ -1075,33 +1369,28 @@ extern "C" fn delegate_js_confirm(
     completion_handler: *const c_void,
 ) {
     unsafe {
-        let pool = NSAutoreleasePool::new(nil);
-        let alert: id = msg_send![class!(NSAlert), alloc];
-        let alert: id = msg_send![alert, init];
-        let title = nsstring("Confirm");
-        let _: () = msg_send![alert, setMessageText: title];
-        let _: () = msg_send![title, release];
-        if !message.is_null() {
-            let _: () = msg_send![alert, setInformativeText: message];
-        }
-        let ok = nsstring("OK");
-        let _: id = msg_send![alert, addButtonWithTitle: ok];
-        let _: () = msg_send![ok, release];
-        let cancel = nsstring("Cancel");
-        let _: id = msg_send![alert, addButtonWithTitle: cancel];
-        let _: () = msg_send![cancel, release];
-        let resp: NSInteger = msg_send![alert, runModal];
-        let _: () = msg_send![alert, release];
-        pool.drain();
-        if !completion_handler.is_null() {
-            let block = &*(completion_handler as *const Block<dyn Fn(objc2::runtime::Bool)>);
-            block.call((objc2::runtime::Bool::new(resp == NS_ALERT_FIRST_BUTTON_RETURN),));
-        }
+        let block = RcBlock::copy(completion_handler as *mut Block<dyn Fn(objc2::runtime::Bool)>);
+        hold_dialog(this, "confirm", message, nil, block.map(PendingDialog::Confirm));
+    }
+}
+
+// The private WKUIDelegate method for "Leave this page?"; without it WebKit leaves silently.
+extern "C" fn delegate_before_unload(
+    this: &Object,
+    _sel: Sel,
+    _webview: id,
+    message: id,
+    _frame: id,
+    completion_handler: *const c_void,
+) {
+    unsafe {
+        let block = RcBlock::copy(completion_handler as *mut Block<dyn Fn(objc2::runtime::Bool)>);
+        hold_dialog(this, "beforeunload", message, nil, block.map(PendingDialog::Confirm));
     }
 }
 
 extern "C" fn delegate_js_prompt(
-    _this: &Object,
+    this: &Object,
     _sel: Sel,
     _webview: id,
     prompt: id,
@@ -1110,47 +1399,8 @@ extern "C" fn delegate_js_prompt(
     completion_handler: *const c_void,
 ) {
     unsafe {
-        let pool = NSAutoreleasePool::new(nil);
-        let alert: id = msg_send![class!(NSAlert), alloc];
-        let alert: id = msg_send![alert, init];
-        let title = nsstring("Prompt");
-        let _: () = msg_send![alert, setMessageText: title];
-        let _: () = msg_send![title, release];
-        if !prompt.is_null() {
-            let _: () = msg_send![alert, setInformativeText: prompt];
-        }
-        let field: id = msg_send![class!(NSTextField), alloc];
-        let field: id = NSView::initWithFrame_(
-            field,
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(280.0, 24.0)),
-        );
-        if !default_text.is_null() {
-            let _: () = msg_send![field, setStringValue: default_text];
-        }
-        let _: () = msg_send![alert, setAccessoryView: field];
-        let ok = nsstring("OK");
-        let _: id = msg_send![alert, addButtonWithTitle: ok];
-        let _: () = msg_send![ok, release];
-        let cancel = nsstring("Cancel");
-        let _: id = msg_send![alert, addButtonWithTitle: cancel];
-        let _: () = msg_send![cancel, release];
-        let resp: NSInteger = msg_send![alert, runModal];
-        let result: id = if resp == NS_ALERT_FIRST_BUTTON_RETURN {
-            let val: id = msg_send![field, stringValue];
-            msg_send![val, retain]
-        } else {
-            nil
-        };
-        let _: () = msg_send![field, release];
-        let _: () = msg_send![alert, release];
-        pool.drain();
-        if !completion_handler.is_null() {
-            let block = &*(completion_handler as *const Block<dyn Fn(*mut AnyObject)>);
-            block.call((result as *mut AnyObject,));
-        }
-        if !result.is_null() {
-            let _: () = msg_send![result, release];
-        }
+        let block = RcBlock::copy(completion_handler as *mut Block<dyn Fn(*mut AnyObject)>);
+        hold_dialog(this, "prompt", prompt, default_text, block.map(PendingDialog::Prompt));
     }
 }
 
@@ -1257,6 +1507,7 @@ fn ensure_classes() {
         wv_decl.add_ivar::<BOOL>(ALLOWS_FOCUS_IVAR);
         wv_decl.add_ivar::<BOOL>(ALLOWS_GESTURES_IVAR);
         wv_decl.add_ivar::<BOOL>(KEYS_TO_HOST_IVAR);
+        wv_decl.add_ivar::<BOOL>(MOD_SHORTCUTS_IVAR);
         wv_decl.add_method(
             sel!(canBecomeKeyView),
             wk_can_become_key_view as extern "C" fn(&Object, Sel) -> BOOL,
@@ -1304,6 +1555,18 @@ fn ensure_classes() {
             delegate_decide_policy as extern "C" fn(&Object, Sel, id, id, *const c_void),
         );
         del_decl.add_method(
+            sel!(webView:decidePolicyForNavigationResponse:decisionHandler:),
+            delegate_decide_response as extern "C" fn(&Object, Sel, id, id, *const c_void),
+        );
+        del_decl.add_method(
+            sel!(webView:navigationAction:didBecomeDownload:),
+            delegate_did_become_download as extern "C" fn(&Object, Sel, id, id, id),
+        );
+        del_decl.add_method(
+            sel!(webView:navigationResponse:didBecomeDownload:),
+            delegate_did_become_download as extern "C" fn(&Object, Sel, id, id, id),
+        );
+        del_decl.add_method(
             sel!(webView:didReceiveAuthenticationChallenge:completionHandler:),
             delegate_auth_challenge as extern "C" fn(&Object, Sel, id, id, *const c_void),
         );
@@ -1348,6 +1611,10 @@ fn ensure_classes() {
             delegate_js_prompt as extern "C" fn(&Object, Sel, id, id, id, id, *const c_void),
         );
         del_decl.add_method(
+            sel!(_webView:runBeforeUnloadConfirmPanelWithMessage:initiatedByFrame:completionHandler:),
+            delegate_before_unload as extern "C" fn(&Object, Sel, id, id, id, *const c_void),
+        );
+        del_decl.add_method(
             sel!(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:),
             delegate_open_panel as extern "C" fn(&Object, Sel, id, id, id, *const c_void),
         );
@@ -1360,6 +1627,34 @@ fn ensure_classes() {
             delegate_observe_value as extern "C" fn(&Object, Sel, id, id, id, *mut c_void),
         );
         WK_DELEGATE_CLASS = del_decl.register();
+
+        if downloads_supported() {
+            let mut dl_decl = ClassDecl::new("KavexWKDownloadDelegate", class!(NSObject))
+                .expect("register KavexWKDownloadDelegate");
+            dl_decl.add_ivar::<u64>(TAB_ID_IVAR);
+            dl_decl.add_ivar::<u64>(DOWNLOAD_ID_IVAR);
+            dl_decl.add_ivar::<usize>(DOWNLOAD_IVAR);
+            if let Some(proto) = Protocol::get("WKDownloadDelegate") {
+                dl_decl.add_protocol(proto);
+            }
+            dl_decl.add_method(
+                sel!(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:),
+                download_decide_destination as extern "C" fn(&Object, Sel, id, id, id, *const c_void),
+            );
+            dl_decl.add_method(
+                sel!(downloadDidFinish:),
+                download_did_finish as extern "C" fn(&Object, Sel, id),
+            );
+            dl_decl.add_method(
+                sel!(download:didFailWithError:resumeData:),
+                download_did_fail as extern "C" fn(&Object, Sel, id, id, id),
+            );
+            dl_decl.add_method(
+                sel!(observeValueForKeyPath:ofObject:change:context:),
+                download_observe_progress as extern "C" fn(&Object, Sel, id, id, id, *mut c_void),
+            );
+            WK_DOWNLOAD_DELEGATE_CLASS = dl_decl.register();
+        }
     });
 }
 
@@ -1394,6 +1689,84 @@ unsafe fn shared_data_store(non_persistent: bool) -> id {
             store
         }
     })
+}
+
+/// HERDR: Removes website data from the store the previews use: the disk and memory
+/// caches, or every other type (cookies, storage, service workers). Main thread only.
+pub fn clear_website_data(non_persistent: bool, cache: bool, done: impl FnOnce() + 'static) {
+    let done = std::cell::RefCell::new(Some(done));
+    let block = RcBlock::new(move || {
+        if let Some(done) = done.borrow_mut().take() {
+            done();
+        }
+    });
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let caches: id = msg_send![class!(NSMutableSet), set];
+        let _: () = msg_send![caches, addObject: WKWebsiteDataTypeDiskCache];
+        let _: () = msg_send![caches, addObject: WKWebsiteDataTypeMemoryCache];
+        let types: id = if cache {
+            caches
+        } else {
+            let all: id = msg_send![class!(WKWebsiteDataStore), allWebsiteDataTypes];
+            let rest: id = msg_send![all, mutableCopy];
+            let _: () = msg_send![rest, minusSet: caches];
+            msg_send![rest, autorelease]
+        };
+        let since: id = msg_send![class!(NSDate), distantPast];
+        let block_ptr = RcBlock::as_ptr(&block) as *const c_void;
+        let _: () = msg_send![
+            shared_data_store(non_persistent),
+            removeDataOfTypes: types
+            modifiedSince: since
+            completionHandler: block_ptr
+        ];
+        pool.drain();
+    }
+}
+
+/// HERDR: A non-persistent store keeps service workers whatever `removeDataOfTypes:` is
+/// asked, so the open pages unregister theirs. `done` runs once every page answered
+/// (a page stuck in a script never does). Main thread only.
+pub fn unregister_service_workers(done: impl FnOnce() + 'static) {
+    const UNREGISTER: &str = "const workers = navigator.serviceWorker;\
+        if (workers) for (const r of await workers.getRegistrations()) await r.unregister();";
+    // callAsyncJavaScript and content worlds came in macOS 11.
+    let Some(world_class) = Class::get("WKContentWorld") else { return done() };
+    let views: Vec<usize> = webview_map().lock().values().copied().collect();
+    let left = std::cell::Cell::new(views.len() + 1);
+    let done = std::cell::RefCell::new(Some(done));
+    let answered = std::rc::Rc::new(move || {
+        left.set(left.get() - 1);
+        if left.get() == 0 && let Some(done) = done.borrow_mut().take() {
+            done();
+        }
+    });
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let body = nsstring(UNREGISTER);
+        let arguments: id = msg_send![class!(NSDictionary), dictionary];
+        let world: id = msg_send![world_class, defaultClientWorld];
+        for view in views {
+            let once = std::cell::Cell::new(Some(answered.clone()));
+            let block = RcBlock::new(move |_: *mut AnyObject, _: *mut AnyObject| {
+                if let Some(answered) = once.take() {
+                    answered();
+                }
+            });
+            let _: () = msg_send![
+                view as id,
+                callAsyncJavaScript: body
+                arguments: arguments
+                inFrame: nil
+                inContentWorld: world
+                completionHandler: RcBlock::as_ptr(&block) as *const c_void
+            ];
+        }
+        let _: () = msg_send![body, release];
+        pool.drain();
+    }
+    answered();
 }
 
 unsafe fn configure_webview_config(config: id, non_persistent: bool) {
@@ -1524,6 +1897,7 @@ impl NativeWebView {
             (*webview).set_ivar(ALLOWS_FOCUS_IVAR, NO);
             (*webview).set_ivar(ALLOWS_GESTURES_IVAR, YES);
             (*webview).set_ivar(KEYS_TO_HOST_IVAR, NO);
+            (*webview).set_ivar(MOD_SHORTCUTS_IVAR, NO);
             let can_magnify: BOOL =
                 msg_send![webview, respondsToSelector: sel!(setAllowsMagnification:)];
             if can_magnify == YES {
@@ -1669,6 +2043,12 @@ impl NativeWebView {
         }
     }
 
+    pub fn reload_from_origin(&self) {
+        unsafe {
+            let _: id = msg_send![self.webview, reloadFromOrigin];
+        }
+    }
+
     pub fn stop(&self) {
         unsafe {
             let _: () = msg_send![self.webview, stopLoading];
@@ -1721,11 +2101,30 @@ impl NativeWebView {
         }
     }
 
+    /// WebKit answers `prefers-color-scheme` from the view's effective
+    /// appearance; `None` inherits the window's, which follows the system.
+    pub fn set_dark_appearance(&self, dark: Option<bool>) {
+        unsafe {
+            let appearance: id = match dark {
+                Some(dark) => {
+                    let name = if dark {
+                        crate::window_appearance::NSAppearanceNameDarkAqua
+                    } else {
+                        crate::window_appearance::NSAppearanceNameAqua
+                    };
+                    msg_send![class!(NSAppearance), appearanceNamed: name]
+                }
+                None => nil,
+            };
+            let _: () = msg_send![self.webview, setAppearance: appearance];
+        }
+    }
+
     pub fn set_page_zoom(&self, zoom: f64) {
         unsafe {
             let responds: BOOL = msg_send![self.webview, respondsToSelector: sel!(setPageZoom:)];
             if responds == YES {
-                let _: () = msg_send![self.webview, setPageZoom: zoom.clamp(0.25, 4.0)];
+                let _: () = msg_send![self.webview, setPageZoom: zoom.clamp(0.05, 10.0)];
             }
         }
     }
@@ -1824,6 +2223,12 @@ impl NativeWebView {
         }
     }
 
+    pub fn set_mod_shortcuts(&self, on: bool) {
+        unsafe {
+            (*(self.webview as *mut Object)).set_ivar(MOD_SHORTCUTS_IVAR, if on { YES } else { NO });
+        }
+    }
+
     pub fn set_allows_gestures(&self, allows: bool) {
         unsafe {
             (*(self.webview as *mut Object))
@@ -1833,6 +2238,26 @@ impl NativeWebView {
 
     pub fn forward_current_mouse_or_scroll(&self, kind: &str, button: Option<gpui::MouseButton>) -> bool {
         forward_event_for_tab(self.tab_id, kind, button, false)
+    }
+
+    /// HERDR: WebKit can't stop a page script that never returns, and a closed
+    /// view leaves its content process spinning. This ends that process (the
+    /// plain `_killWebContentProcess` doesn't end a spinning one).
+    pub fn kill_content_process(&self) {
+        unsafe {
+            let sel = sel!(_killWebContentProcessAndResetState);
+            let can: BOOL = msg_send![self.webview, respondsToSelector: sel];
+            if can == YES {
+                let _: () = msg_send![self.webview, _killWebContentProcessAndResetState];
+            }
+        }
+    }
+
+    /// Answers the page's open dialog; false when it shows none.
+    pub fn answer_dialog(&self, accept: bool, text: Option<&str>) -> bool {
+        // At exit thread-locals drop newest first, so DIALOGS may be gone before the web views.
+        let pending = DIALOGS.try_with(|dialogs| dialogs.borrow_mut().remove(&self.tab_id)).ok().flatten();
+        pending.map(|pending| pending.answer(accept, text)).is_some()
     }
 
     pub fn eval_js_string(&self, script: &str, done: impl FnOnce(Result<String, String>) + 'static) {
@@ -1845,8 +2270,18 @@ impl NativeWebView {
                 let result = result as id;
                 let error = error as id;
                 if !error.is_null() {
-                    let desc: id = msg_send![error, localizedDescription];
-                    cb(Err(from_nsstring(desc)));
+                    // HERDR: the page's own message ("SyntaxError: ...") beats WebKit's generic one.
+                    let info: id = msg_send![error, userInfo];
+                    let key = nsstring("WKJavaScriptExceptionMessage");
+                    let message: id = if info.is_null() { nil } else { msg_send![info, objectForKey: key] };
+                    let _: () = msg_send![key, release];
+                    let text = if message.is_null() { String::new() } else { from_nsstring(message) };
+                    if text.is_empty() {
+                        let desc: id = msg_send![error, localizedDescription];
+                        cb(Err(from_nsstring(desc)));
+                    } else {
+                        cb(Err(text));
+                    }
                 } else if result.is_null() {
                     cb(Ok(String::new()));
                 } else {
@@ -1969,6 +2404,8 @@ impl NativeWebView {
 
 impl Drop for NativeWebView {
     fn drop(&mut self) {
+        // WebKit raises if a dialog's completion handler is released uncalled.
+        self.answer_dialog(false, None);
         self.unfocus();
         webview_map().lock().remove(&self.tab_id);
         unsafe {

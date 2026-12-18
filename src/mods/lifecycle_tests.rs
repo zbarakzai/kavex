@@ -481,6 +481,17 @@ export default class extends View {
     visual.update(|window, cx| window.draw(cx).clear(cx));
     visual.run_until_parked();
     assert_eq!(values.borrow().last().map(String::as_str), Some("x"), "typed after select-all: {:?}", values.borrow());
+
+    // In the Browser mod its reopen key beats the global new tab; a `mod:browser` binding beats it.
+    let first = |cx: &mut gpui::App| {
+        let stack = ["Kavex", "Mod mod = browser"].map(|c| gpui::KeyContext::parse(c).unwrap());
+        let (found, _) = cx.key_bindings().borrow().bindings_for_input(&[gpui::Keystroke::parse("secondary-shift-t").unwrap()], &stack);
+        found[0].action().as_any().downcast_ref::<gpui_shell::action::ShellAction>().unwrap().id().to_owned()
+    };
+    assert_eq!(cx.update(first), "browser.reopen-tab");
+    let mine = crate::keys::parse(r#"{ "mod:browser": { "secondary-shift-t": "tab.new" } }"#).unwrap();
+    cx.update(|cx| crate::keys::install(mine, cx));
+    assert_eq!(cx.update(first), "tab.new");
 }
 
 #[gpui::test]

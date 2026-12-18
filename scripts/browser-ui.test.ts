@@ -2,6 +2,7 @@ import { beforeEach, expect, mock, test } from "bun:test";
 import { noteMessage, screenshotPaths } from "../defaults/mods/browser/state.js";
 import { describeRuntimeError } from "../defaults/mods/browser/runtime-setup.js";
 import { deviceGrips } from "../defaults/mods/browser/device.js";
+import { readSchemes, readZooms, setScheme, setZoom, stepZoom } from "../defaults/mods/browser/zoom.js";
 
 test("responsive grips use the clipped native projection for the matching viewport", () => {
   const stage = { width: 600, height: 400 }, device = { width: 412, height: 915 };
@@ -21,14 +22,18 @@ type GroupImage = { path: string; width: number; height: number; mimeType: strin
 let groupRequests: { tab: string; params: GroupRequest }[];
 let groupCapture: (params: GroupRequest) => Promise<GroupImage>;
 const crop = (name = "filed", width = 216): GroupImage => ({ path: `C:/scratch/${name}.png`, width, height: 85, mimeType: "image/png" });
-let entries: {address: string; space: string; tab_name: string; program: {name: string}}[];
+let entries: {address: string; space: string; tab_name: string; program: {name: string}; tab?: string; pid?: number}[];
 let focusedAddress: string;
 let state: Record<string, unknown>, storage: Map<string, string>, bridgeError: Error | null, sendCode: number, stopped: boolean;
 let sendWait: Promise<void> | null;
+let findReply: (params: any) => unknown;
 let opening: {url: string; serial: number; localStartup?: boolean} | undefined, activeSpace: string, panelProps: Record<string, unknown>;
-let focusCount: number, timers: (() => void)[];
-let hostPanel: { id: string; size: { px: number }; max?: number; min?: number };
-let regionMode: boolean[], copies: string[], execCalls: { cmd: string; args: string[] }[];
+let focusCount: number, timers: ((() => void) & { ms?: number })[];
+let hostPanel: { id: string; size: { px: number }; max?: number; min?: number; hidden?: boolean; children?: { id: string; active: string }[] };
+type SpaceMock = { active: boolean; id: string; name?: string; machine?: string; tabs?: { id: string; name: string; named: boolean }[] };
+let spaceList: SpaceMock[] | null, execReply: ((cmd: string, args: string[]) => { code: number; stdout: string; stderr: string } | undefined) | null;
+let regionMode: boolean[], copies: string[], execCalls: { cmd: string; args: string[]; on?: string }[];
+let hcCalls: string[][], hcReply: (args: string[]) => { code: number; stdout: string; stderr: string } | undefined;
 type ClickHandler = (event: unknown, context: typeof cx) => void;
 type SizeHandler = (size: { width: number; height: number }, context: typeof cx) => void;
 let clickHandlers: Map<string, ClickHandler>;
@@ -52,6 +57,7 @@ let sizeHandlers: Map<string, SizeHandler>;
 let keyBindings: {keystroke: string; action: string; context?: string}[];
 let actionHandlers: Map<string, ClickHandler>;
 let noteKeyContext: string | undefined;
+let sharedValues: Map<string, unknown>, overlays: { props: any }[], nextCommands: ((name: string) => void)[], toasts: unknown[];
 // Only use cursor styles exposed by the Browser mod's GPUI shell bindings.
 // Rust CursorStyle variants are not automatically exposed as builder methods.
 const browserCursorMethods = new Set([
@@ -84,7 +90,7 @@ function element(initialId?: string) {
       };
       if (key === "on_key_down") return (handler: ClickHandler) => { keyHandlers.set(id, handler); return node; };
       if (key === "on_action") return (action: string, handler: ClickHandler) => { actionHandlers.set(action, handler); return node; };
-      if (key === "key_context") return (context: string) => { noteKeyContext = context; return node; };
+      if (key === "key_context") return (context: string) => { if (context !== "KavexBrowserAddress") noteKeyContext = context; return node; };
       if (key === "child") return (value: unknown) => { if (typeof value === "string") renderedText.add(value); return node; };
       if (typeof key === "string" && ["absolute", "bg", "border_1", "w", "h", "top", "bottom", "max_w", "max_h", "size_full", "flex_none", "tab_index", "text_color", "overflow_y_scrollbar"].includes(key)) {
         return (value: unknown = true) => {
@@ -157,7 +163,7 @@ const colors: Record<string, string> = { background: kavex.background, foregroun
 mock.module("gpui-kit", () => ({ View: class {}, div: element, image: element, svg: (path: string) => { renderedSvg.add(path); return element(); } }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: Field, TextareaState: InlineField,
   Input: { new: () => element("web-address-field") }, Textarea: { new: element } }));
-let mockPlatform = "windows", appZoom = 1;
+let mockPlatform = "windows", appZoom = 1, windowActive = true, downloadList: unknown[] = [];
 mock.module("herdr", () => ({
   settings: () => ({ zoom: appZoom }),
   theme: () => colors, BrowserSurface: { new: (id: string) => { surfaceIds.push(id); return element(id); } },
@@ -180,22 +186,34 @@ mock.module("herdr", () => ({
     calls.push({ method, params });
     if (bridgeError) throw bridgeError;
     if (method === "emulation") return setEmulation(params);
+    if (method === "find") return findReply(params);
+    if (method === "downloads") return downloadList;
     if (method === "screenshot") return {path: "C:/scratch/region.png"};
     return method === "console" || method === "network" ? [] : state;
   },
   browserNextEvent: async () => new Promise(() => {}),
-  spaces: () => [{ active: true, id: activeSpace }],
+  spaces: () => spaceList ?? [{ active: true, id: activeSpace }],
   focused: () => ({ terminal: focusedAddress }),
   agents: () => entries,
   terminals: () => entries,
-  panes: () => entries.map(entry => ({ terminal: entry.address })),
-  window: () => ({ platform: mockPlatform }),
+  panes: () => entries.map(entry => ({ terminal: entry.address, tab: entry.tab })),
+  window: () => ({ platform: mockPlatform, active: windowActive }),
   layout: () => ({ id: "root", children: [hostPanel] }),
   props: () => panelProps,
-  shared: () => opening,
+  shared: (key: string) => key === "browser.open" ? opening : sharedValues.get(key),
+  setShared: (key: string, value: unknown) => { sharedValues.set(key, value); },
+  openOverlay: (overlay: { props: unknown }) => { overlays.push(overlay); },
+  nextCommand: () => new Promise<string>(resolve => { nextCommands.push(resolve); }),
   run: (name: string, args: unknown) => { commands.push({ name, args }); },
-  exec: async (cmd: string, args: string[] = []) => { execCalls.push({ cmd, args }); return { code: 0, stdout: "", stderr: "" }; },
-  notify: () => {},
+  exec: async (cmd: string, args: string[] = [], options?: { on?: string }) => {
+    execCalls.push({ cmd, args, ...(options?.on ? { on: options.on } : {}) });
+    return execReply?.(cmd, args) ?? { code: 0, stdout: "", stderr: "" };
+  },
+  hc: async (args: string[]) => {
+    hcCalls.push(args);
+    return hcReply(args) ?? { code: 0, stdout: "{}", stderr: "" };
+  },
+  notify: (toast: unknown) => { toasts.push(toast); },
 }));
 mock.module("../defaults/mods/browser/delivery.js", () => ({
   submitBrowserNotes: async (target: { address: string }, notes: Parameters<typeof noteMessage>[0], options?: Parameters<typeof noteMessage>[1]) => {
@@ -211,7 +229,7 @@ const cx = {
   focus_handle: () => { const handle = { focus() { focusedHandle = handle; } }; return handle; },
   spawn: (run: Function) => { tasks.push(run(cx)); },
   bind_keys: (bindings: typeof keyBindings) => keyBindings.push(...bindings),
-  timer: { after: (_ms: number, f: Function) => { timers.push(() => f(cx)); } }, notify() {}, stop_propagation: () => { stopped = true; },
+  timer: { after: (ms: number, f: Function) => { timers.push(Object.assign(() => f(cx), { ms })); } }, notify() {}, stop_propagation: () => { stopped = true; },
   write_to_clipboard: (value: string) => { copies.push(value); },
 };
 // GPUI gives each synchronous render and click its own context.
@@ -289,6 +307,12 @@ function choose(view: any, address: string) {
   click(view, "browser-recipient-" + address);
   openMenuClose(view);
 }
+// Device preview and DevTools are in Browser options until they're on; then also in the header.
+function tool(view: any, id: string) {
+  render(view);
+  if (!clickHandlers.has(id)) openMenu(view, "browser");
+  return click(view, id);
+}
 function openMenuClose(view: any) {
   view.key({ key: "escape", modifiers: {} }, cx);
 }
@@ -336,10 +360,12 @@ beforeEach(() => {
   groupCapture = async () => crop();
   sendWait = null;
   opening = undefined; activeSpace = "project"; panelProps = {};
+  sharedValues = new Map(); overlays = []; nextCommands = []; toasts = [];
   focusedAddress = "t2";
-  focusCount = 0; timers = [];
+  focusCount = 0; timers = []; windowActive = true;
   hostPanel = { id: "panel", size: { px: 680 } };
-  regionMode = []; copies = []; execCalls = [];
+  regionMode = []; copies = []; execCalls = []; spaceList = null; execReply = null;
+  hcCalls = []; hcReply = () => ({ code: 2, stdout: "", stderr: "unrecognized subcommand 'forward'" });
   clickHandlers = new Map();
   sizeHandlers = new Map();
   dropHandlers = new Map();
@@ -349,6 +375,7 @@ beforeEach(() => {
   dockRequests = [];
   openDevTools = async tab => ({ surfaceId: `${tab}:devtools` });
   setEmulation = async () => null;
+  findReply = () => ({ matches: 0, active: 0 });
   overlayPointerHandlers = new Map();
   keyHandlers = new Map(); focusedHandle = undefined; renderedSvg = new Set();
   actionHandlers = new Map(); keyBindings = [];
@@ -369,7 +396,7 @@ test("ordinary browsing has the tab strip and address row on the panel and no du
   const view = open();
   view.receive({ event: "state", data: state }, cx);
   render(view);
-  expect(renderedSizing.get("browser-tabs")).toMatchObject({ h: 43 });
+  expect(renderedSizing.get("browser-tabs")).toMatchObject({ h: 34 });
   expect(renderedSizing.get("browser-tabs")?.bg).toBeUndefined();
   expect(renderedSizing.get("browser-toolbar")?.bg).toBeUndefined();
   expect(renderedSizing.get("browser-panel")?.bg).toBe(colors.panel);
@@ -442,6 +469,11 @@ test("browsing uses the design's outline icons and mutes the URL without changin
   const view = open();
   view.receive({ event: "state", data: state }, cx);
   render(view);
+  // Device preview and DevTools sit in Browser options until they're on.
+  expect(renderedIds.has("browser-device") || renderedIds.has("browser-devtools")).toBe(false);
+  view.tab.devicePreview = true;
+  view.tab.devtoolsWanted = true;
+  render(view);
   for (const file of ["zoom", "term", "phone"]) {
     const path = `mods/workspace-chrome/icons/kx/${file}.svg`;
     expect(renderedSvg.has(path)).toBe(true);
@@ -482,6 +514,89 @@ test("Browser options opens at the top right with the page tools only; Batch sta
   expect(renderedIds.has("browser-batch-edits")).toBe(true);
 });
 
+test("Browser options clears data only through its confirm dialog, then reloads open pages and says so", async () => {
+  const view = open();
+  timers.shift()!();
+  view.tab.started = true;
+  view.receive({ event: "state", data: state }, cx);
+  const command = async (name: string) => {
+    nextCommands.shift()!(name);
+    await new Promise(resolve => setTimeout(resolve, 0));
+  };
+  const ask = (id: string) => {
+    openMenu(view, "browser");
+    click(view, id);
+    const props = overlays.at(-1)!.props;
+    expect(props.command.name).toMatch(/^browser\.clear-[0-9a-f-]{36}$/);
+    return { props, confirmed: props.command.name.slice("browser.".length) };
+  };
+  calls = [];
+  await command("clear");
+  const site = ask("browser-clear-site-data");
+  expect(view.noteContext().menu).toBeNull();
+  expect(site.props).toMatchObject({ title: "Clear cookies and site data?", danger: true, cancel: { name: "browser.clear-cancel" } });
+  await command("clear");
+  await command(site.confirmed);
+  const cancelled = ask("browser-clear-cache");
+  expect(cancelled.props.title).toBe("Clear cache?");
+  expect(cancelled.confirmed).not.toBe(site.confirmed);
+  await command("clear-cancel");
+  await command(cancelled.confirmed);
+  expect(calls).toEqual([]);
+  await command(ask("browser-clear-cache").confirmed);
+  await tasks.at(-1);
+  expect(calls).toEqual([{ method: "clearData", params: { data: "cache" } }]);
+  expect(toasts).toEqual([{ title: "Cache cleared", level: "success" }]);
+  render(view);
+  timers.at(-1)!();
+  expect(calls.at(-1)).toMatchObject({ method: "reload" });
+  const scheduled = timers.length;
+  render(view);
+  expect(timers).toHaveLength(scheduled);
+});
+
+test("a download shows its progress on a card, then Show and Open, and Browser options lists this session's", async () => {
+  const view = open();
+  timers.shift()!();
+  view.tab.started = true;
+  view.receive({ event: "state", data: state }, cx);
+  const report = { id: 7, name: "report.csv", path: "C:/Users/me/Downloads/report.csv", size: 1500, total: 3000,
+    state: "downloading", url: "http://localhost:3000/report.csv" };
+  view.receive({ event: "download", data: report }, cx);
+  render(view);
+  expect(renderedIds.has("browser-download-card")).toBe(true);
+  expect(renderedText.has("1.5 KB of 3.0 KB")).toBe(true);
+  expect(renderedIds.has("browser-download-open")).toBe(false);
+  view.receive({ event: "download", data: { ...report, id: 8, name: "other.zip", size: 10 } }, cx);
+  render(view);
+  expect(renderedText.has("report.csv")).toBe(true);
+  view.receive({ event: "download", data: { ...report, size: 3000, state: "done" } }, cx);
+  calls = [];
+  click(view, "browser-download-reveal");
+  click(view, "browser-download-open");
+  expect(renderedText.has("Show in Explorer")).toBe(true);
+  expect(calls).toEqual([{ method: "download", params: { id: 7, action: "reveal" } },
+    { method: "download", params: { id: 7, action: "open" } }]);
+  expect(timers.at(-1)!.ms).toBe(8000);
+  timers.at(-1)!();
+  render(view);
+  expect(renderedIds.has("browser-download-card")).toBe(false);
+
+  downloadList = [{ ...report, size: 3000, state: "done" },
+    { id: 6, name: "old.zip", path: "C:/Users/me/Downloads/old.zip", size: 0, state: "failed", error: "Network error" }];
+  openMenu(view, "browser");
+  click(view, "browser-downloads");
+  expect(view.noteContext().menu).toBe("downloads");
+  await tasks.at(-1);
+  render(view);
+  expect(["3.0 KB · Done", "Network error"].every(text => renderedText.has(text))).toBe(true);
+  expect(renderedIds.has("browser-download-reveal-6")).toBe(false);
+  calls = [];
+  click(view, "browser-download-reveal-7");
+  expect(calls).toEqual([{ method: "download", params: { id: 7, action: "reveal" } }]);
+  downloadList = [];
+});
+
 test("keyboard opens Browser options and toggles Device preview at both widths", () => {
   const view = open();
   view.tab.started = true;
@@ -493,6 +608,7 @@ test("keyboard opens Browser options and toggles Device preview at both widths",
     expect(handler).toBeDefined();
     withCallContext(cx => handler!({ key, modifiers: {} }, cx));
   };
+  press("browser-overflow", "enter");
   press("browser-device", "space");
   expect(view.tab.devicePreview).toBe(true);
   view.chromeWidth = 280;
@@ -587,7 +703,7 @@ test("expand restores the panel width and narrow chrome keeps preview, DevTools,
   expect(renderedIds.has("browser-devtools")).toBe(false);
   expect(renderedIds.has("browser-console")).toBe(false);
   click(view, "browser-overflow");
-  click(view, "browser-device");
+  tool(view, "browser-device");
   render(view);
   expect(renderedIds.has("browser-device-toolbar")).toBe(true);
   expect(renderedSizing.get("browser-page-frame")?.max_w).toBeUndefined();
@@ -615,10 +731,10 @@ function liveBrowser() {
 test("responsive toolbar applies CSS dimensions and toggles native display overlays independently", async () => {
   const view = liveBrowser();
   view.chromeWidth = 660;
-  click(view, "browser-device");
+  tool(view, "browser-device");
   await tasks.at(-1);
   const last = () => calls.filter(call => call.method === "emulation").at(-1)?.params;
-  expect(last()).toEqual({ enabled: true, width: 412, height: 915, scale: "fit", dpr: 2, touch: true, mobile: true, uaProfile: "android-mobile", xray: false, rulers: false });
+  expect(last()).toEqual({ enabled: true, preset: "responsive", width: 412, height: 915, scale: "fit", dpr: 2, touch: true, mobile: true, uaProfile: "android-mobile", xray: false, rulers: false });
   render(view);
   expect(renderedIds.has("browser-device-toolbar")).toBe(true);
   expect(renderedText.has("DPR 2 · Touch")).toBe(true);
@@ -648,17 +764,17 @@ test("responsive toolbar applies CSS dimensions and toggles native display overl
   click(view, "browser-device-dpr-3");
   await tasks.at(-1);
   expect(last()).toMatchObject({ dpr: 3 });
-  click(view, "browser-device");
+  tool(view, "browser-device");
   await tasks.at(-1);
   expect(last()).toEqual({ enabled: false });
-  click(view, "browser-device");
+  tool(view, "browser-device");
   await tasks.at(-1);
   expect(last()).toMatchObject({ enabled: true, dpr: 3, xray: false, rulers: false });
 });
 
 test("presets, rotated and edited viewports, and Fit use CSS units independently of zoom", async () => {
   const view = liveBrowser();
-  click(view, "browser-device");
+  tool(view, "browser-device");
   await tasks.at(-1);
   click(view, "browser-device-preset");
   const presets = ["390 × 844", "402 × 874", "440 × 956", "466 × 678", "951 × 669", "412 × 923", "384 × 832",
@@ -713,7 +829,7 @@ test("DevTools reserves its measured dock during open without replacing the prev
   withCallContext(cx => sizeHandlers.get("browser-viewport")!({ width: 658.4, height: 493.6 }, cx));
   let finish!: (value: { surfaceId: string }) => void;
   openDevTools = () => new Promise(resolve => { finish = resolve; });
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   const opening = tasks.at(-1);
 
   expect(render(view).has("Opening DevTools…")).toBe(true);
@@ -735,11 +851,11 @@ test("closing a pending DevTools open immediately restores the unsplit preview",
   const view = liveBrowser();
   let finish!: (value: { surfaceId: string }) => void;
   openDevTools = () => new Promise(resolve => { finish = resolve; });
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   const opening = tasks.at(-1);
   expect(render(view).has("Opening DevTools…")).toBe(true);
   expect(dockRequests).toEqual([{ tab: "preview", method: "devtoolsOpen" }]);
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   expect(render(view).has("Opening DevTools…")).toBe(false);
   expect(renderedIds.has("browser-devtools-dock")).toBe(false);
   finish({ surfaceId: "preview:devtools" });
@@ -752,9 +868,9 @@ test("closing a pending DevTools open immediately restores the unsplit preview",
 test("DevTools keeps the same surface when switching tabs and resizes from the 500 px default", async () => {
   const view = liveBrowser();
   view.chromeWidth = 900;
-  click(view, "browser-device");
+  tool(view, "browser-device");
   await tasks.at(-1);
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   await tasks.at(-1);
   render(view);
   expect(surfaceIds).toEqual(["preview", "preview:devtools"]);
@@ -797,7 +913,7 @@ test("a late or failed DevTools open never mounts on another tab, and frontend c
   const view = liveBrowser();
   let finish!: (value: { surfaceId: string }) => void;
   openDevTools = () => new Promise(resolve => { finish = resolve; });
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   const opening = tasks.at(-1);
   click(view, "browser-new-tab");
   finish({ surfaceId: "preview:devtools" });
@@ -808,16 +924,16 @@ test("a late or failed DevTools open never mounts on another tab, and frontend c
   click(view, "browser-tab-preview");
   render(view);
   expect(surfaceIds).toEqual(["preview", "preview:devtools"]);
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   await tasks.at(-1);
   openDevTools = async () => { throw new Error("DevTools cannot attach"); };
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   await tasks.at(-1);
   expect(render(view).has("DevTools cannot attach")).toBe(true);
   expect(renderedIds.has("browser-devtools-dock")).toBe(false);
   expect(surfaceIds).toEqual(["preview"]);
   openDevTools = async tab => ({ surfaceId: `${tab}:devtools` });
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   await tasks.at(-1);
   view.receive({ event: "devtools", data: { open: false } }, cx);
   render(view);
@@ -881,7 +997,7 @@ test("macOS Browser shortcuts open/close Browser tabs, navigate back/forward, an
 test("Responsive has eight grips and dragging a corner resizes both CSS axes around the center", async () => {
   const view = liveBrowser();
   view.previewSize = { width: 900, height: 1000 };
-  click(view, "browser-device");
+  tool(view, "browser-device");
   await tasks.at(-1);
   view.receive({ event: "emulation-layout", data: { width: 412, height: 915, scale: 1 } }, cx);
   render(view);
@@ -929,11 +1045,11 @@ test("rapid responsive changes apply the latest full profile after a slow reques
   const view = liveBrowser();
   let finish!: (value: unknown) => void;
   setEmulation = () => new Promise(resolve => { finish = resolve; });
-  click(view, "browser-device");
+  tool(view, "browser-device");
   const applying = tasks.at(-1);
   click(view, "browser-device-rotate");
   click(view, "browser-device-rulers");
-  click(view, "browser-device");
+  tool(view, "browser-device");
   expect(calls.filter(call => call.method === "emulation")).toHaveLength(1);
   setEmulation = async () => null;
   finish(null);
@@ -1322,10 +1438,186 @@ test("clicking + with Batch on queues the note using a live event context after 
   expect(sends).toEqual([]);
 });
 
+test("a blank tab and the focused address list running servers, nearest first, and poll only while shown", async () => {
+  mockPlatform = "macos";
+  try {
+    hostPanel.children = [{ id: "panel-body", active: "browser" }];
+    spaceList = [{ active: true, id: "project", name: "web", tabs: [{ id: "tab-a", name: "1", named: false }] },
+      { active: false, id: "api", name: "api", tabs: [{ id: "tab-b", name: "Server", named: true }] }];
+    entries = [{ address: "t2", space: "project", tab: "tab-a", tab_name: "web", program: { name: "zsh" }, pid: 100 },
+      { address: "t7", space: "api", tab: "tab-b", tab_name: "Server", program: { name: "zsh" }, pid: 200 }];
+    const lsof = ["p300", "cnode", "f20", "n127.0.0.1:8080", "p301", "cnode", "f21", "n*:5173", "f22", "n[::1]:5173",
+      "p302", "cPython", "f3", "n*:3000", "p303", "cclaude", "f9", "n127.0.0.1:63086",
+      "p305", "cpython3.11", "f3", "n127.0.0.1:63097", "p306", "cnode", "f4", "n*:51000",
+      "p307", "ccom.docker.backend", "f5", "n*:8081", "f6", "n*:35496"].join("\n");
+    const args = "  305 /home/me/.claude/plugins/ida-pro-mcp/.venv/bin/python -m server\n  306 node /work/web/node_modules/.bin/vite --port 51000\n";
+    const docker = "admin\tphpmyadmin/phpmyadmin\t0.0.0.0:8081->80/tcp\nweb-db-1\tpostgres:16\t0.0.0.0:35496->5432/tcp\n";
+    execReply = (cmd, argv) => cmd === "/usr/sbin/lsof" ? { code: 0, stdout: lsof, stderr: "" }
+      : cmd === "docker" ? { code: 0, stdout: docker, stderr: "" }
+      : cmd === "ps" && argv[0] === "-o" ? { code: 0, stdout: args, stderr: "" }
+      : cmd === "ps" ? { code: 0, stdout: "  300   200\n  301   150\n  150   100\n  302     1\n  305   100\n  306   150\n", stderr: "" } : undefined;
+    const view = open();
+    timers.shift()!();
+    render(view);
+    expect(timers).toHaveLength(1);
+    timers.shift()!();
+    await tasks.at(-1);
+    expect(execCalls.map(call => call.cmd)).toEqual(["/usr/sbin/lsof", "docker", "ps", "ps"]);
+    expect(execCalls[3].args).toEqual(["-o", "pid=,args=", "-p", "306,305"]);
+    expect(timers.map(timer => timer.ms)).toEqual([3000]);
+    render(view);
+    expect([...renderedIds].filter(id => id.startsWith("browser-server-start-")))
+      .toEqual(["browser-server-start-5173", "browser-server-start-51000", "browser-server-start-8080", "browser-server-start-3000", "browser-server-start-8081"]);
+    expect(renderedLabels.get("browser-server-start-8080")).toBe("Open localhost:8080, node, api · Server");
+    expect(renderedLabels.get("browser-server-start-8081")).toBe("Open localhost:8081, admin, Docker");
+    expect(renderedLabels.get("browser-server-start-5173")).toBe("Open localhost:5173, node, web");
+
+    hostPanel.hidden = true;
+    timers.shift()!();
+    expect(execCalls).toHaveLength(4);
+    expect(timers).toHaveLength(0);
+    hostPanel.hidden = false;
+    render(view);
+    expect(timers).toHaveLength(1);
+    windowActive = false;
+    timers.shift()!();
+    await tasks.at(-1);
+    expect(execCalls).toHaveLength(7);
+    expect(timers.map(timer => timer.ms)).toEqual([15000]);
+    render(view);
+    windowActive = true;
+    render(view);
+    expect(timers.map(timer => timer.ms)).toEqual([15000, 0]);
+    timers.shift()!();
+    expect(execCalls).toHaveLength(7);
+    timers.length = 0;
+
+    withCallContext(cx => overlayPointerHandlers.get("browser-server-start-8080:on_mouse_up:middle")!({}, cx));
+    withCallContext(cx => clickHandlers.get("browser-server-start-3000")!({ modifiers: { platform: true } }, cx));
+    expect(view.tabs.map((tab: { lastAddress: string }) => tab.lastAddress)).toEqual(["", "http://localhost:8080/", "http://localhost:3000/"]);
+    expect(view.tab).toBe(view.tabs[0]);
+    click(view, "browser-server-start-5173");
+    expect(view.tab.lastAddress).toBe("http://localhost:5173/");
+    expect(calls.filter(call => call.method === "navigate").map(call => call.params))
+      .toEqual(["8080", "3000", "5173"].map(port => ({ url: `http://localhost:${port}/` })));
+
+    const addressKey = (keystroke: string) => {
+      render(view);
+      const binding = keyBindings.find(row => row.keystroke === keystroke && row.context === "KavexBrowserAddress > Input")!;
+      withCallContext(cx => actionHandlers.get(binding.action)!({}, cx));
+    };
+    withCallContext(cx => view.addressInput.listeners.get("focus")({}, cx));
+    render(view);
+    expect(renderedIds.has("browser-server-menu-5173")).toBe(true);
+    addressKey("up"); addressKey("down"); addressKey("down"); addressKey("down");
+    render(view);
+    expect(renderedSizing.get("browser-server-menu-8080")?.bg).toBe(view.themeLook().pill);
+    expect(renderedSizing.get("browser-server-menu-5173")?.bg).toBeUndefined();
+    addressKey("enter");
+    expect(view.tab.lastAddress).toBe("http://localhost:8080/");
+    addressKey("escape");
+    render(view);
+    expect(renderedIds.has("browser-server-menu")).toBe(false);
+    const focusesBefore = focusCount;
+    addressKey("escape");
+    expect(focusCount).toBe(focusesBefore + 1);
+    view.addressInput.set_value("300");
+    withCallContext(cx => view.addressInput.listeners.get("change")({}, cx));
+    render(view);
+    expect([...renderedIds].filter(id => id.startsWith("browser-server-menu-"))).toEqual(["browser-server-menu-list", "browser-server-menu-3000"]);
+    withCallContext(cx => overlayPointerHandlers.get("browser-server-menu-3000:on_mouse_down:left")!({ modifiers: {} }, cx));
+    expect(view.tab.lastAddress).toBe("http://localhost:3000/");
+    expect(view.tabs).toHaveLength(3);
+  } finally {
+    mockPlatform = "windows";
+  }
+});
+
+test("a space on another machine lists its servers and loads localhost through a shared forward, or explains the tunnel without one", async () => {
+  const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+  const opened: string[] = [];
+  activeSpace = "devbox/s1";
+  spaceList = [{ active: true, id: "devbox/s1", name: "api", machine: "devbox", tabs: [] }];
+  hostPanel.children = [{ id: "panel-body", active: "browser" }];
+  hcReply = args => args[1] === "ls" ? { code: 0, stdout: '{"forwards":[]}', stderr: "" }
+    : args[1] === "open" ? (opened.push(args[5]), { code: 0, stdout: JSON.stringify({ id: "f" + opened.length, local: "127.0.0.1:53211" }), stderr: "" })
+    : undefined;
+  execReply = cmd => cmd === "ss" ? { code: 0, stdout: 'LISTEN 0 511 *:5173 *:* users:(("node",pid=4242,fd=23))\n', stderr: "" } : undefined;
+  const view = open();
+  timers.shift()!();
+  render(view);
+  timers.shift()!();
+  await tasks.at(-1);
+  expect(execCalls[0]).toEqual({ cmd: "ss", args: ["-ltnp"], on: "devbox" });
+  expect(render(view).has("Choose a server running on devbox, or enter an address above.")).toBe(true);
+  expect(renderedLabels.get("browser-server-start-5173")).toBe("Open localhost:5173, node");
+
+  state = { ...state, url: "http://localhost:53211/app?x=1", title: "" };
+  withCallContext(cx => view.go(cx, "localhost:5173/app?x=1"));
+  await tasks.at(-1);
+  await tasks.at(-1);
+  expect(hcCalls).toEqual([["forward", "ls", "--json"], ["forward", "open", "--on", "devbox", "--port", "5173", "--json"]]);
+  expect(calls.at(-1)).toEqual({ method: "navigate", params: { url: "http://localhost:53211/app?x=1",
+    forwards: [{ machine: "devbox", port: 53211, remote: "localhost:5173" }] } });
+  expect(view.tab.lastAddress).toBe("http://localhost:5173/app?x=1");
+  expect(view.addressInput.value()).toBe("http://localhost:5173/app?x=1");
+  render(view);
+  expect(renderedLabels.get("browser-machine")).toBe("Runs on devbox");
+  expect(renderedLabels.get("browser-tab-preview")).toBe("devbox · localhost:5173/app?x=1");
+  // Kept for the server on devbox, not for the port it has here; the engine gets that port.
+  withCallContext(cx => view.changeZoom(1, cx));
+  withCallContext(cx => view.changeScheme(view.hostKey(view.tab), "dark", cx));
+  await Promise.all(tasks.slice(-2));
+  expect([storage.get("browser.zoom"), storage.get("browser.appearance")]).toEqual(['{"devbox/localhost:5173":1.1}', '{"devbox/localhost:5173":"dark"}']);
+  expect(calls.slice(-2)).toEqual([{ method: "zoom", params: { factor: 1.1 } }, { method: "appearance", params: { schemes: { "localhost:53211": "dark" } } }]);
+  render(view);
+  expect(renderedLabels.get("browser-appearance-badge")).toBe("Page appearance Dark, follow the system");
+  withCallContext(cx => view.changeScheme(view.hostKey(view.tab), "system", cx));
+  view.receive({ event: "state", data: { ...state, error: "Could not connect to the server." } }, cx);
+  expect(render(view).has("Check that the server is running on devbox, then try again.")).toBe(true);
+
+  const first = view.tab, second = withCallContext(cx => view.addTab(cx));
+  withCallContext(cx => view.go(cx, "http://localhost:5173/"));
+  await tasks.at(-1);
+  await tasks.at(-1);
+  expect(opened).toEqual(["5173"]);
+  withCallContext(cx => view.closeTab(first, cx));
+  withCallContext(cx => view.closeTab(second, cx));
+  await flush();
+  expect(hcCalls.filter(args => args[1] === "close")).toEqual([["forward", "close", "f1", "--json"]]);
+
+  hcCalls = [];
+  hcReply = args => args[0] === "machine" ? { code: 0, stdout: JSON.stringify({ machines: [{ name: "devbox", target: "me@devbox.example", via: false }] }), stderr: "" }
+    : { code: 2, stdout: "", stderr: "unrecognized subcommand 'forward'" };
+  state = { ...state, url: "http://localhost:3000/" };
+  const plain = open();
+  withCallContext(cx => plain.go(cx, "localhost:3000/"));
+  await tasks.at(-1);
+  await tasks.at(-1);
+  await flush();
+  expect(calls.at(-1)).toEqual({ method: "navigate", params: { url: "http://localhost:3000/" } });
+  plain.receive({ event: "state", data: { ...state, url: "http://localhost:3000/", error: "Could not connect to the server." } }, cx);
+  render(plain);
+  expect(renderedText.has("This page runs on devbox")).toBe(true);
+  expect(renderedText.has("ssh -L 3000:localhost:3000 me@devbox.example")).toBe(true);
+  expect(renderedIds.has("browser-machine")).toBe(false);
+
+  hcReply = args => args[1] === "ls" ? { code: 0, stdout: '{"forwards":[]}', stderr: "" }
+    : { code: 0, stdout: JSON.stringify({ id: "f9", local: "127.0.0.1:3000" }), stderr: "" };
+  click(plain, "browser-retry");
+  await tasks.at(-1);
+  await tasks.at(-1);
+  expect(calls.at(-1)).toEqual({ method: "navigate", params: { url: "http://localhost:3000/",
+    forwards: [{ machine: "devbox", port: 3000, remote: "localhost:3000" }] } });
+  plain.close();
+  await flush();
+  expect(hcCalls.at(-1)).toEqual(["forward", "close", "f9", "--json"]);
+});
+
 test("a blank panel does not start Chromium; navigation buttons use the retained session", async () => {
   const view = open();
   timers.shift()!(); // mount the otherwise idle event listener
-  tasks.shift(); // the event listener is intentionally still waiting
+  tasks.length = 0; // the event and command listeners are intentionally still waiting
   expect(calls).toEqual([]);
   view.addressInput.set_value("localhost:5173");
   submitAddress(view);
@@ -2091,6 +2383,181 @@ test("diagnostic buttons load, refresh and close logs, and restart the preview",
   expect(calls.map((call) => call.method)).toEqual(["navigate", "console", "network", "network", "restart"]);
 });
 
+test("zoom steps like a browser, keeps to 25-500% and forgets 100% and broken saved values", () => {
+  expect(stepZoom(1, 1)).toBe(1.1);
+  expect(stepZoom(1, -1)).toBe(0.9);
+  expect(stepZoom(1.25, 0)).toBe(1);
+  expect(stepZoom(0.25, -1)).toBe(0.25);
+  expect(stepZoom(5, 1)).toBe(5);
+  expect(readZooms("not json")).toEqual({});
+  expect(readZooms(JSON.stringify({ "a.test": 1.5, "b.test": 1, "c.test": 9, "d.test": "2" }))).toEqual({ "a.test": 1.5 });
+  let zooms = {};
+  for (let i = 0; i < 205; i++) zooms = setZoom(zooms, `site${i}.test`, 1.5);
+  expect(Object.keys(zooms)).toHaveLength(200);
+  expect(zooms).not.toHaveProperty("site0.test");
+  expect(setZoom(zooms, "site204.test", 1)).not.toHaveProperty("site204.test");
+  expect(readSchemes(JSON.stringify({ "a.test": "dark", "b.test": "system", "c.test": "sepia", "d.test": "light" }))).toEqual({ "a.test": "dark", "d.test": "light" });
+  expect(setScheme(setScheme({}, "a.test", "dark"), "a.test", "system")).toEqual({});
+});
+
+test("appearance is kept per host and shown beside the address, and agents resize and set it through the same controls", async () => {
+  const view = liveBrowser();
+  openMenu(view, "browser");
+  click(view, "browser-appearance-dark");
+  await Promise.all(tasks);
+  expect(calls.at(-1)).toEqual({ method: "appearance", params: { schemes: { "localhost:5173": "dark" } } });
+  expect(JSON.parse(storage.get("browser.appearance")!)).toEqual({ "localhost:5173": "dark" });
+  render(view);
+  expect(renderedSizing.get("browser-appearance-dark")?.bg).toBeDefined();
+  expect(renderedSizing.get("browser-appearance-system")?.bg).toBeUndefined();
+  expect(renderedLabels.get("browser-appearance-badge")).toBe("Page appearance Dark, follow the system");
+  calls.length = 0;
+  const restarted = open();
+  restarted.addressInput.set_value("localhost:4000");
+  submitAddress(restarted);
+  await Promise.all(tasks);
+  // A page on another host gets the map too: a link or a redirect can lead to a dark one.
+  expect(calls).toEqual([{ method: "navigate", params: { url: "http://localhost:4000/", schemes: { "localhost:5173": "dark" } } }]);
+  click(view, "browser-appearance-badge");
+  await Promise.all(tasks);
+  expect(storage.get("browser.appearance")).toBe("{}");
+  expect(calls.at(-1)).toEqual({ method: "appearance", params: { schemes: {} } });
+
+  const ask = async (id: number, method: string, args: object) => {
+    view.receive({ event: "agentAsk", data: { id, method, args } }, cx);
+    await Promise.all(tasks);
+    return calls.filter(call => call.method === "agentReply").at(-1)?.params;
+  };
+  const emulation = () => calls.filter(call => call.method === "emulation").at(-1)?.params;
+  expect(await ask(7, "resize", { preset: "mobile" })).toEqual({ id: 7 });
+  expect(view.tab.devicePreview).toBe(true);
+  expect(emulation()).toMatchObject({ enabled: true, preset: "iphone-17", width: 402, height: 874, uaProfile: "iphone-17" });
+  expect(await ask(8, "resize", { width: 800, height: 600 })).toEqual({ id: 8 });
+  expect(emulation()).toMatchObject({ preset: "responsive", width: 800, height: 600, uaProfile: "android-mobile" });
+  expect(view.deviceInputs.width.value()).toBe("800");
+  expect((await ask(9, "resize", { preset: "watch" }))?.error).toContain("Unknown size");
+  for (const [width, height] of [[0, 0], [-1, 500], [99999, 100]]) {
+    expect((await ask(13, "resize", { width, height }))?.error).toBe(`${width} × ${height} is out of range. Width and height can each be 50 to 4096 CSS pixels.`);
+  }
+  for (const args of [{ preset: 390 }, { height: 844 }]) expect((await ask(14, "resize", args))?.error).toStartWith("Give a width and a height");
+  expect((await ask(15, "resize", { width: "wide", height: 844 }))?.error).toContain("in CSS pixels");
+  expect(emulation()).toMatchObject({ width: 800, height: 600 });
+  expect(await ask(16, "resize", { preset: "Tablet" })).toEqual({ id: 16 });
+  expect(emulation()).toMatchObject({ preset: "ipad-air-11" });
+  expect(await ask(10, "resize", { preset: "RESET" })).toEqual({ id: 10 });
+  expect(view.tab.devicePreview).toBe(false);
+  expect(emulation()).toEqual({ enabled: false });
+  expect(await ask(11, "appearance", { scheme: "LIGHT" })).toEqual({ id: 11 });
+  expect((await ask(12, "appearance", { scheme: "sepia" }))?.error).toBe("Use light, dark or system.");
+  expect(JSON.parse(storage.get("browser.appearance")!)).toEqual({ "localhost:5173": "light" });
+  render(view);
+  expect(renderedLabels.get("browser-appearance-badge")).toBe("Page appearance Light, follow the system");
+});
+
+test("a tab strip that overflows keeps the selected tab in view and scrolls with the wheel", () => {
+  const view = open();
+  withCallContext(cx => { for (let i = 0; i < 5; i++) view.addTab(cx, false); });
+  render(view);
+  expect(view.stripX).toBe(0);
+  // Six 160 px tabs, 2 px apart, in 400 px. A restored selection shows as soon as the strip is measured.
+  withCallContext(cx => view.selectTab(view.tabs[3], cx));
+  sizeHandlers.get("browser-tab-scroll")!({ width: 400, height: 28 }, cx);
+  render(view);
+  expect(view.stripX).toBe(246);
+  const wheel = (x: number, y = 0) => { overlayPointerHandlers.get("browser-tab-scroll:wheel")!({ delta: { x, y } }, cx); render(view); };
+  wheel(-1000);
+  expect(view.stripX).toBe(570);
+  wheel(0, 100);
+  expect(view.stripX).toBe(470);
+  wheel(1000);
+  expect(view.stripX).toBe(0);
+  withCallContext(cx => view.selectTab(view.tabs[5], cx));
+  render(view);
+  expect(view.stripX).toBe(570);
+});
+
+test("page zoom is kept per host across restarts, sits out Device preview, and hard reload skips the cache", async () => {
+  const view = open();
+  view.addressInput.set_value("localhost:5173");
+  submitAddress(view);
+  await tasks.at(-1);
+  view.receive({ event: "shortcut", data: { key: "zoom-in" } }, cx);
+  openMenu(view, "browser");
+  click(view, "browser-zoom-in");
+  await Promise.all(tasks);
+  render(view);
+  expect(renderedText.has("125%")).toBe(true);
+  expect(JSON.parse(storage.get("browser.zoom")!)).toEqual({ "localhost:5173": 1.25 });
+  view.toggleDevice(cx);
+  view.toggleDevice(cx);
+  click(view, "browser-zoom-badge");
+  await Promise.all(tasks);
+  expect(storage.get("browser.zoom")).toBe("{}");
+  view.receive({ event: "shortcut", data: { key: "zoom-out" } }, cx);
+  openMenu(view, "browser");
+  click(view, "browser-hard-reload");
+  view.receive({ event: "shortcut", data: { key: "hard-reload" } }, cx);
+  await Promise.all(tasks);
+  expect(calls.filter(call => call.method !== "navigate" && call.method !== "emulation")).toEqual([
+    { method: "zoom", params: { factor: 1.1 } }, { method: "zoom", params: { factor: 1.25 } },
+    { method: "zoom", params: { factor: 1 } }, { method: "zoom", params: { factor: 1.25 } },
+    { method: "zoom", params: { factor: 1 } }, { method: "zoom", params: { factor: 0.9 } },
+    { method: "reload", params: { ignoreCache: true } }, { method: "reload", params: { ignoreCache: true } },
+    { method: "zoom", params: { factor: 0.9 } },
+  ]);
+  calls.length = 0;
+  const restarted = open();
+  restarted.addressInput.set_value("localhost:5173");
+  submitAddress(restarted);
+  await Promise.all(tasks);
+  expect(calls.filter(call => call.method === "zoom")).toEqual([{ method: "zoom", params: { factor: 0.9 } }]);
+});
+
+test("find on page searches as you type, steps with Enter and Shift+Enter, clears on Escape, and stays out of Design Mode", async () => {
+  findReply = params => params.clear ? null : { matches: 3, active: params.step < 0 ? 3 : params.step > 0 ? 2 : 1 };
+  const view = open();
+  view.addressInput.set_value("localhost:5173");
+  submitAddress(view);
+  await tasks.at(-1);
+  view.receive({ event: "shortcut", data: { key: "find" } }, cx);
+  render(view);
+  expect(renderedIds.has("browser-find")).toBe(true);
+  const typed = timers.length;
+  view.findInput.set_value("save");
+  view.findInput.listeners.get("change")({}, cx);
+  timers.slice(typed).forEach(run => run());
+  await tasks.at(-1);
+  expect(render(view).has("1 of 3")).toBe(true);
+  view.findInput.listeners.get("submit")({ shift: false }, cx);
+  await tasks.at(-1);
+  expect(render(view).has("2 of 3")).toBe(true);
+  view.findInput.listeners.get("submit")({ shift: true }, cx);
+  await tasks.at(-1);
+  view.key({ key: "escape", modifiers: {} }, cx);
+  render(view);
+  expect(renderedIds.has("browser-find")).toBe(false);
+  expect(calls.filter(call => call.method === "find").map(call => call.params)).toEqual([
+    { query: "save", step: 0 }, { query: "save", step: 1 }, { query: "save", step: -1 }, { clear: true },
+  ]);
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  view.receive({ event: "shortcut", data: { key: "find" } }, cx);
+  render(view);
+  expect(renderedIds.has("browser-find")).toBe(false);
+  view.receive({ event: "state", data: state }, cx);
+  openMenu(view, "browser");
+  render(view);
+  expect(renderedIds.has("browser-find-open")).toBe(true);
+  openMenuClose(view);
+  bridgeError = new Error("find isn't available with the legacy browser helper");
+  view.openFind(cx);
+  view.runFind(1, cx);
+  await tasks.at(-1);
+  openMenu(view, "browser");
+  render(view);
+  expect(["browser-find", "browser-find-open"].some(id => renderedIds.has(id))).toBe(false);
+  expect(renderedIds.has("browser-hard-reload")).toBe(true);
+});
+
 test("typing in an annotation draft skips redundant annotation syncs until chips change", async () => {
   const view = open();
   view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
@@ -2636,4 +3103,58 @@ test("sent notes and copied drafts include the active tab's Kavex Browser sessio
   click(view, "browser-copy-draft");
   expect(copies.at(-1)).toContain(`Kavex Browser session: 1-${view.tab.id}.`);
   expect(copies.at(-1)).toContain(`--session 1-${view.tab.id}`);
+});
+
+test("page dialogs answer from the Browser's own card, Take control pauses the agent, and agent access is kept per space", async () => {
+  const view = open();
+  view.addressInput.set_value("localhost:5173");
+  submitAddress(view);
+  await Promise.all(tasks);
+  view.receive({ event: "dialog", data: { kind: "prompt", message: "Your name?", defaultText: "Ada", url: "http://localhost:5173/" } }, cx);
+  render(view);
+  expect(renderedText.has("localhost:5173 says") && renderedText.has("Your name?")).toBe(true);
+  expect(view.tab.dialog.input.value()).toBe("Ada");
+  view.tab.dialog.input.set_value("Grace");
+  click(view, "browser-dialog-accept");
+  await Promise.all(tasks);
+  view.receive({ event: "dialog", data: { kind: "beforeunload", message: "", url: "http://localhost:5173/" } }, cx);
+  render(view);
+  expect(renderedText.has("Leave this page?")).toBe(true);
+  click(view, "browser-dialog-dismiss");
+  await Promise.all(tasks);
+  expect(calls.filter(call => call.method === "dialog")).toEqual([
+    { method: "dialog", params: { accept: true, text: "Grace" } }, { method: "dialog", params: { accept: false } },
+  ]);
+  expect(view.tab.dialog).toBeNull();
+  expect(render(view).has("Leave this page?")).toBe(false);
+
+  view.chromeWidth = 680;
+  view.receive({ event: "agent", data: { terminal: "t1", paused: false } }, cx);
+  expect(render(view).has("T1") && renderedText.has("Take control")).toBe(true);
+  expect(renderedLabels.get("browser-agent-chip")).toBe("T1 is using this page");
+  expect(renderedIds.has("browser-agent-seam")).toBe(true);
+  click(view, "browser-take-control");
+  await Promise.all(tasks);
+  view.receive({ event: "agent", data: { terminal: "t1", paused: true } }, cx);
+  expect(render(view).has("Let T1 continue")).toBe(true);
+  expect(renderedLabels.get("browser-agent-chip")).toBe("You have control. T1 waits for you.");
+  view.chromeWidth = 440;
+  expect(render(view).has("Continue") && !renderedText.has("Let T1 continue")).toBe(true);
+  view.chromeWidth = 680;
+  click(view, "browser-agent-continue");
+  await Promise.all(tasks);
+  expect(calls.filter(call => call.method === "control")).toEqual([
+    { method: "control", params: { paused: true } }, { method: "control", params: { paused: false } },
+  ]);
+
+  view.receive({ event: "agent", data: { terminal: "t1", paused: false } }, cx);
+  openMenu(view, "browser");
+  click(view, "browser-agent-access");
+  expect(sharedValues.get("browser.agent-access")).toEqual({ project: false });
+  render(view);
+  expect(renderedIds.has("browser-agent-chip")).toBe(false);
+  click(view, "browser-agent-access");
+  expect(sharedValues.get("browser.agent-access")).toEqual({});
+  render(view);
+  expect(renderedIds.has("browser-agent-chip")).toBe(true);
 });

@@ -16,12 +16,13 @@ const knownMethods = new Set([
   ...devToolsMethods,
   'state', 'navigate', 'back', 'forward', 'reload', 'stop', 'restart', 'close', 'history', 'adopt',
   'resize', 'visibility', 'pointer', 'key', 'text', 'clipboard', 'inspect', 'pick', 'screenshot', 'snapshot', 'console', 'network', 'annotations',
-  'emulation',
+  'emulation', 'appearance', 'script', 'clearData', 'dialog', 'saveDownload',
 ])
 const localMethods = new Set([...knownMethods].filter(method =>
-  !devToolsMethods.has(method) && !['resize', 'visibility', 'adopt', 'annotations', 'emulation', 'clipboard'].includes(method)))
+  !devToolsMethods.has(method) && !['resize', 'visibility', 'adopt', 'annotations', 'emulation', 'appearance', 'clipboard', 'clearData', 'saveDownload'].includes(method)))
 const manualNetworkActions = new Set(['navigate', 'back', 'forward', 'reload', 'restart', 'pointer', 'key', 'clipboard'])
 const previewInput = new Set(['pointer', 'key', 'text', 'clipboard'])
+const dialogReads = new Set(['state', 'history', 'console', 'network'])
 const dockInput = new Set(['devtoolsPointer', 'devtoolsKey', 'devtoolsText', 'devtoolsClipboard'])
 
 function modifiersKey(modifiers) {
@@ -106,14 +107,24 @@ function popupUrl(url) {
   try { return Boolean(normalizeUrl(url)) } catch { return false }
 }
 
+// Playwright's null follows the system.
+function schemeFor(schemes, url) {
+  try {
+    const scheme = schemes?.[new URL(url).host]
+    return scheme === 'light' || scheme === 'dark' ? scheme : null
+  } catch { return null }
+}
+
 export class BrowserController {
   #profile
   #executable
   #emit
   #entries = new Map()
   #prepared = new Map()
+  #schemes = new Map()
   #visible = new Set()
   #popups = new Map()
+  #downloads = new Map()
   #ownedPages = new WeakSet()
   #queues = new Map()
   #dockQueues = new Map()
@@ -189,7 +200,7 @@ export class BrowserController {
           ...(this.#executable ? { executablePath: this.#executable } : {}),
           ...(launchScale !== 1 ? { args: [`--force-device-scale-factor=${launchScale}`] } : {}),
           viewport: defaultViewport,
-          acceptDownloads: false,
+          acceptDownloads: true,
           timeout: navigationTimeout,
         }),
         writeRuntime,
@@ -273,8 +284,14 @@ export class BrowserController {
     this.#entries.set(id, tab)
     if (options.viewport) await view.resize(options.viewport.width, options.viewport.height, options.scale)
     if (options.emulation) await view.emulate(options.emulation)
+    if (options.colorScheme) await view.colorScheme(options.colorScheme)
     view.visibility(this.#visible.has(id))
     if (options.localOnly) await this.#restrict(tab, true)
+    // A page loads in the color scheme chosen for its host, however the navigation started.
+    const useScheme = url => {
+      const scheme = schemeFor(this.#schemes.get(id), url)
+      if (scheme !== view.displayOptions().colorScheme) view.colorScheme(scheme).catch(() => {})
+    }
     const mainNavigation = request => {
       try { return request.isNavigationRequest() && request.frame() === page.mainFrame() }
       catch { return false }
@@ -283,6 +300,7 @@ export class BrowserController {
       if (!mainNavigation(request)) return
       const url = request.url()
       if (tab.localOnly && !localUrl(url)) return
+      useScheme(url)
       view.resetDocument()
       tab.loading = true
       tab.requested = url
@@ -294,18 +312,33 @@ export class BrowserController {
       const reason = request.failure()?.errorText
       if (reason && reason !== 'net::ERR_ABORTED') tab.error = tab.policyError ?? reason
       tab.loading = false
+      useScheme(page.url())
       this.#changed(tab)
     })
     page.on('framenavigated', frame => {
       if (frame !== page.mainFrame()) return
       const url = frame.url()
+      useScheme(url)
       if (url === 'about:blank' || /^https?:/i.test(url)) this.#save(id, url)
       this.#changed(tab)
     })
     page.on('popup', popup => this.#popup(tab, popup))
+    // A dialog waits for Kavex's Browser or an agent to answer it (`dialog`); a second one is dismissed.
+    page.on('dialog', dialog => {
+      if (tab.dialog || this.#closing || this.#entries.get(id) !== tab) return void dialog.dismiss().catch(() => {})
+      tab.dialog = dialog
+      const kind = dialog.type()
+      this.#emit(id, 'dialog', { kind, message: dialog.message(), defaultText: kind === 'prompt' ? dialog.defaultValue() : null, url: this.#tabUrl(tab) })
+    })
+    page.on('download', download => {
+      const key = randomUUID()
+      this.#downloads.set(key, { id, download })
+      this.#emit(id, 'download', { phase: 'start', key, url: download.url(), name: download.suggestedFilename() })
+    })
     page.on('domcontentloaded', () => { tab.loading = false; this.#changed(tab) })
     page.on('load', () => { tab.loading = false; this.#changed(tab) })
     page.on('crash', () => {
+      this.#dropDialog(tab)
       view.visibility(false)
       tab.loading = false
       tab.error = 'This browser page crashed. Restart it to continue.'
@@ -314,6 +347,7 @@ export class BrowserController {
     page.on('close', () => {
       view.dispose()
       if (this.#entries.get(id) !== tab || this.#closing) return
+      this.#dropDialog(tab)
       tab.loading = false
       tab.error = 'This browser page closed unexpectedly. Restart it to continue.'
       this.#changed(tab)
@@ -386,10 +420,13 @@ export class BrowserController {
   }
 
   async #state(tab) {
+    // A page showing a dialog can't tell its title.
     const [title, history] = await Promise.all([
-      tab.page.isClosed() || tab.error && tab.page.url().startsWith('chrome-error:') ? '' : tab.page.title().catch(() => ''),
+      tab.page.isClosed() || tab.error && tab.page.url().startsWith('chrome-error:') ? '' :
+        tab.dialog ? tab.title ?? '' : tab.page.title().catch(() => ''),
       this.#history(tab),
     ])
+    tab.title = title
     return {
       url: this.#tabUrl(tab),
       title,
@@ -425,11 +462,16 @@ export class BrowserController {
     tab.policyError = null
     tab.requested = requested ?? this.#tabUrl(tab)
     this.#changed(tab)
+    const stayed = Promise.withResolvers()
+    tab.stay = stayed.resolve
     try {
-      const response = await tab.view.navigate(action)
+      const response = await tab.view.navigate(() => Promise.race([action(), stayed.promise]))
       if (response?.status() >= 400) tab.error = `HTTP ${response.status()}: ${response.statusText()}`.trimEnd()
     } catch (error) {
-      tab.error = tab.policyError ?? String(error.message).split('\n')[0].slice(0, 500)
+      // An address that serves a file downloads it and keeps the page.
+      if (tab.policyError || !String(error.message).includes('Download is starting')) {
+        tab.error = tab.policyError ?? String(error.message).split('\n')[0].slice(0, 500)
+      }
     } finally {
       tab.loading = false
       this.#changed(tab)
@@ -437,6 +479,24 @@ export class BrowserController {
     // The command can be followed immediately by annotations for the new
     // document. Let the native surface leave its loading state first.
     return this.#publishState(tab, await this.#state(tab))
+  }
+
+  #dropDialog(tab) {
+    if (!tab.dialog) return
+    tab.dialog = null
+    this.#emit(tab.id, 'dialog', null)
+  }
+
+  // Never queued: the queued request may be the one the dialog holds.
+  async #answer(id, params) {
+    const tab = this.#entries.get(id), dialog = tab?.dialog
+    if (!dialog) throw new Error("The page isn't showing a dialog.")
+    this.#dropDialog(tab)
+    // Playwright waits out, or reports as failed, a navigation the page's beforeunload prompt refused.
+    if (dialog.type() === 'beforeunload' && params.accept !== true) tab.stay?.()
+    if (params.accept === true) await dialog.accept(typeof params.text === 'string' ? params.text : undefined)
+    else await dialog.dismiss()
+    return { ok: true }
   }
 
   async #close(tab) {
@@ -579,6 +639,7 @@ export class BrowserController {
       const display = local ? (existing?.view.displayOptions() ?? settings) : undefined
       if (existing) await this.#close(existing)
       if (!local) this.#visible.delete(id)
+      this.#schemes.delete(id)
       this.#save(id, null)
       this.#remember(id, { ...display, closed: true })
       return null
@@ -594,6 +655,13 @@ export class BrowserController {
       else this.#remember(id, { ...settings, emulation })
       this.#emit(id, 'emulation-state', emulation)
       return emulation
+    }
+    if (params.schemes) this.#schemes.set(id, params.schemes)
+    if (method === 'appearance') {
+      const colorScheme = ['light', 'dark'].includes(params.scheme) ? params.scheme : null
+      if (existing && !existing.page.isClosed()) await existing.view.colorScheme(colorScheme)
+      else this.#remember(id, { ...settings, colorScheme })
+      return { scheme: colorScheme ?? 'system' }
     }
     if (settings?.closed && !['state', 'navigate', 'restart'].includes(method)) {
       throw new Error('This browser tab has closed. Open it again to continue.')
@@ -645,7 +713,10 @@ export class BrowserController {
         return this.#navigation(tab, () => method === 'back' ?
           tab.page.goBack(this.#navigateOptions()) : tab.page.goForward(this.#navigateOptions()))
       }
-      case 'reload': return this.#navigation(tab, () => tab.page.reload(this.#navigateOptions()))
+      case 'reload': return this.#navigation(tab, () => params.ignoreCache !== true
+        ? tab.page.reload(this.#navigateOptions())
+        : Promise.all([tab.page.waitForNavigation(this.#navigateOptions()), tab.cdp.send('Page.reload', { ignoreCache: true })])
+          .then(([response]) => response))
       case 'history': return this.#history(tab, local)
       case 'stop':
         await tab.cdp.send('Page.stopLoading')
@@ -667,6 +738,12 @@ export class BrowserController {
       case 'pick': return tab.view.pick(params.x, params.y)
       case 'screenshot': return tab.view.screenshot(params.rect)
       case 'snapshot': return tab.view.snapshot()
+      case 'script': {
+        const timeout = Number.isFinite(params.timeout) ? params.timeout : undefined
+        const { result, exceptionDetails } = await tab.cdp.send('Runtime.evaluate', { expression: String(params.expression ?? ''), returnByValue: true, timeout })
+        if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text ?? 'The page script failed.')
+        return result.value
+      }
       case 'console': return tab.view.console().filter(entry => !local || localUrl(entry.url))
       case 'network': return tab.view.network().filter(entry => !local || localUrl(entry.url))
     }
@@ -732,7 +809,19 @@ export class BrowserController {
       this.#entries.get(id)?.dock?.view.visibility(shown)
       return Promise.resolve(null)
     }
-    if (method === 'stop' && this.#entries.has(id)) return this.#run(id, method, params)
+    if (method === 'dialog') return this.#answer(id, params)
+    // An open dialog can hold the request at the head of the queue; these don't need the page.
+    if (dialogReads.has(method) && this.#entries.get(id)?.dialog) return this.#run(id, method, params)
+    // A page script can run until its timeout, so like stop it never waits in or holds the queue.
+    if ((method === 'stop' || method === 'script') && this.#entries.has(id)) return this.#run(id, method, params)
+    if (method === 'clearData') {
+      if (params.localOnly === true) return Promise.reject(new Error(localError))
+      return this.#clearData(params.data === 'cache')
+    }
+    if (method === 'saveDownload') {
+      if (params.localOnly === true) return Promise.reject(new Error(localError))
+      return this.#saveDownload(params)
+    }
     const dock = devToolsMethods.has(method)
     const queues = dock ? this.#dockQueues : this.#queues
     const tab = this.#entries.get(id)
@@ -759,6 +848,43 @@ export class BrowserController {
       })
     }
     return promise
+  }
+
+  // Kavex names the file in the person's Downloads folder; no path cancels the download.
+  async #saveDownload({ key, path }) {
+    const entry = this.#downloads.get(key)
+    this.#downloads.delete(key)
+    if (!entry) return null
+    const { id, download } = entry
+    if (typeof path !== 'string' || !path) {
+      await download.cancel().catch(() => {})
+      return null
+    }
+    download.saveAs(path).then(
+      () => this.#emit(id, 'download', { phase: 'done', key }),
+      async error => this.#emit(id, 'download', {
+        phase: 'failed', key, error: await download.failure().catch(() => null) ?? error.message,
+      }))
+    return null
+  }
+
+  // The profile is shared by every tab. Chromium clears storage one origin at a time and can't
+  // list them, so site storage is cleared for the open pages; cookies and cache for every site.
+  async #clearData(cache) {
+    const context = await this.#start()
+    const tabs = [...this.#entries.values()].filter(tab => !tab.page.isClosed())
+    const cdp = tabs[0]?.cdp
+    if (!cdp) throw new Error('Open a page in Browser first.')
+    if (cache) {
+      await cdp.send('Network.clearBrowserCache')
+      return { ok: true }
+    }
+    await context.clearCookies()
+    const origins = new Set(tabs.map(tab => {
+      try { return new URL(this.#tabUrl(tab)).origin } catch { return 'null' }
+    }).filter(origin => /^https?:/.test(origin)))
+    for (const origin of origins) await cdp.send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' })
+    return { ok: true, openPagesOnly: true }
   }
 
   async dispose() {

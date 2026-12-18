@@ -39,7 +39,8 @@ page. The Kavex Browser mod uses a new ID when a person opens a new tab.
 | --- | --- | --- |
 | `state` | none | `{url,title,loading,canBack,canForward,error,inspecting}` |
 | `navigate` | `{url}` | Updated state. Schemeless hostnames use HTTPS, loopback uses HTTP. |
-| `back`, `forward`, `reload`, `stop`, `restart`, `close` | none | Updated state, or null after close. Restart recreates that page at its last URL. |
+| `back`, `forward`, `stop`, `restart`, `close` | none | Updated state, or null after close. Restart recreates that page at its last URL. |
+| `reload` | optional `{ignoreCache: true}` | Updated state. `ignoreCache` reloads without the HTTP cache. |
 | `history` | none | `{entries:[{url,title}],currentIndex}` |
 | `resize` | `{width,height,scale}` | Actual viewport `{width,height}` in CSS pixels. |
 | `visibility` | `{visible}` | Null. Only visible tabs stream frames. |
@@ -52,6 +53,11 @@ page. The Kavex Browser mod uses a new ID when a person opens a new tab.
 | `screenshot` | optional `{rect:{x,y,width,height}}` | `{path,width,height,mimeType:"image/png"}` |
 | `snapshot` | none | `{url,title,text,elements}`, bounded top-level document context. |
 | `console`, `network` | none | Bounded array of records for this page. |
+| `script` | `{expression, timeout?}` | The expression's value from the page's own world; V8 stops it after `timeout` ms. Kavex sends it only for agent actions, outside the tab's queue. |
+| `appearance` | `{scheme:"light"\|"dark"\|"system"}` | `{scheme}`. Emulates `prefers-color-scheme` for this page; `system` clears it. Kept across restart. Browser UI only. |
+| `saveDownload` | `{key,path}` | Null. Saves the `download` event's file at `path`, which Kavex picks; no `path` cancels it. Browser UI only. |
+| `clearData` | `{data:"site"\|"cache"}` | `{ok:true,openPagesOnly?}`. Clears the whole profile's cookies or HTTP cache. Site storage is cleared per origin, so only for open pages. Browser UI only. |
+| `dialog` | `{accept, text?}` | `{ok:true}`. Answers the page's open dialog (`text` for a prompt), outside the tab's queue; fails when none is open. |
 
 Pointer kinds are `move`, `down`, `up`, `click`, and `wheel`. Buttons are
 `left`, `middle`, and `right`. Modifiers are `alt`, `control`, `meta`, and
@@ -60,7 +66,12 @@ desktop. Input is directed only to the requested tab.
 
 Events are `state`, `frame` (`{png,width,height}`), `selection`
 (`{kind:"hover"|"pick"|"clear",element?,screenshot?}`), `console`, and
-`network`, and `popup` (`{token,activate}`). A visible page can emit a `popup`
+`network`, `popup` (`{token,activate}`), `download`
+(`{phase:"start",key,url,name}`, then `{phase:"done"|"failed",key,error?}`;
+there is no progress), and `dialog`
+(`{kind:"alert"|"confirm"|"prompt"|"beforeunload",message,defaultText,url}`, or
+`null` once answered or gone). A dialog waits for `dialog`; a second one while
+it waits is dismissed. A visible page can emit a `popup`
 after a person's input. The mod claims the new page with `adopt` in a fresh
 session. If unclaimed, the helper closes it after five seconds or when its
 opener closes. Selection elements include a descriptive selector, tag, text,
@@ -115,11 +126,12 @@ commands cannot open or drive the dock and keep their loopback-only scope.
   `node node_modules/playwright-core/cli.js install-deps --dry-run chromium`.
   See [Playwright supported systems](https://playwright.dev/docs/intro#system-requirements).
 
-- Chromium's sandbox is enabled. Device permissions, downloads and external
-  protocols are not bridged through this helper.
-- The agent snapshot and Design Mode picker cover the top-level document using
-  fixed code in a Chromium isolated world. They do not run caller-supplied
+- Chromium's sandbox is enabled. Device permissions and external protocols
+  are not bridged through this helper.
+- The Design Mode picker and the `snapshot` method cover the top-level document
+  using fixed code in a Chromium isolated world. They do not run caller-supplied
   JavaScript or inject an API into the website. A nested frame is represented
-  by its iframe element.
+  by its iframe element. Agent actions, their snapshot refs and `evaluate` use
+  `script` in the page's own world, so page code can observe them.
 - The browser service is not a replacement for an OS browser. OS file dialogs,
   browser extensions and a separate native Chromium window are not provided.

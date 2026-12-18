@@ -3955,6 +3955,11 @@ impl AppWindow {
                     Ok(owner) => owner.unwrap_or_else(|| selected.clone()),
                     Err(error) => return self.fail(error),
                 };
+                if matches!(source, OpenSource::Terminal)
+                    && let Err(error) = crate::browser::agent_may_open(&owner)
+                {
+                    return self.fail(error);
+                }
                 let background = owner != selected;
                 let file = Self::arg(a, "file").unwrap_or_default().trim().to_owned();
                 let url = if !file.is_empty() {
@@ -4436,8 +4441,9 @@ impl AppWindow {
                         };
                         let method = method.to_owned();
                         let params = cmd["args"].clone();
+                        let timer = cx.background_executor().clone();
                         cx.spawn(async move |_, _| {
-                            let value = crate::browser::agent(&method, params, owner.as_ref()).await.unwrap_or_else(|error| json!({"error":error}));
+                            let value = crate::browser::agent(&method, params, owner.as_ref(), &timer).await.unwrap_or_else(|error| json!({"error":error}));
                             let _ = reply.send(value);
                         }).detach();
                     } else if let Some(path) = cmd.get("shot").and_then(Value::as_str)

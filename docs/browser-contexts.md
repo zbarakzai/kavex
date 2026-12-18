@@ -57,7 +57,9 @@ visible agent block; hidden/inactive blocks do not affect ownership.
 
 The CLI passes the calling terminal's `HC_TERMINAL_ID` to the window for
 `browser.open` and `kavex browser` operations. The window resolves the owner
-before queuing an open for the Browser mod. A background request loads the
+before queuing an open for the Browser mod, and refuses a terminal's open while
+the person has control of that owner's tab or turned off agent access for its
+space. A background request loads the
 owner's selected page and records its panel preference without changing the
 visible layout. A missing terminal fails the request. A shell outside Kavex
 keeps the previous visible-only behavior.

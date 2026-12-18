@@ -22,6 +22,7 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::ptr;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -34,6 +35,7 @@ use super::cef_ffi::*;
 use super::native_common::{
     LOCAL_ERROR, MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, SELECT_ALL_JS, STYLE_FIELDS,
     cdp_modifier_mask, crop_bgra_to_css_rect, next_evidence_filename, normalize_url, now_ms, rect_key,
+    scheme_for, scheme_media,
 };
 use super::{EmulationState, FrameUpdate, Session, Viewport, find, local_address};
 
@@ -697,6 +699,27 @@ fn handle_helper_json(
                 session.event(name, data);
             }
         }
+        Some("download") => {
+            let key = msg["key"].as_str().unwrap_or_default();
+            let total = msg["total"].as_u64();
+            match msg["phase"].as_str() {
+                Some("start") => {
+                    let session = msg["session"].as_str().and_then(find);
+                    let path = PathBuf::from(msg["path"].as_str().unwrap_or_default());
+                    let url = msg["url"].as_str().unwrap_or_default();
+                    super::downloads::begin(session.as_deref(), key.to_owned(), path, url, total);
+                }
+                Some("progress") => {
+                    super::downloads::progress(key, msg["received"].as_u64().unwrap_or(0), total);
+                }
+                Some("done") => super::downloads::finish(key, Ok(())),
+                Some("failed") => {
+                    let error = msg["error"].as_str().unwrap_or("Download failed").to_owned();
+                    super::downloads::finish(key, Err(error));
+                }
+                _ => {}
+            }
+        }
         Some("cursor") => {
             if let Some(key) = msg["session"].as_str()
                 && let Some(code) = msg["code"].as_u64()
@@ -1242,12 +1265,19 @@ struct CefTab {
     annotations: AnnotationGeometry,
     region_evidence: HashMap<String, Value>,
     emulation: Value,
+    // Hosts with a chosen color scheme, and the one the page has now.
+    schemes: Value,
+    scheme: &'static str,
     devtools_reg: *mut c_void,
     next_cdp_id: i64,
     cdp_pending: HashMap<i64, CdpCallback>,
     pending_create: Vec<(u64, String, Value)>,
     pending_nav: Option<PendingNav>,
     inspector: InspectorInput,
+    // Set while an agent drives the page: main-frame navigation stays on loopback.
+    local_only: bool,
+    // The open dialog's `cef_jsdialog_callback_t` (one reference held), or null.
+    dialog: *mut c_void,
 }
 
 impl CefTab {
@@ -1289,6 +1319,17 @@ impl CefTab {
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
         unsafe { cef_add_ref(self.main.browser) };
         Some((id, self.main.browser, bytes))
+    }
+
+    /// Sets the color scheme chosen for the host of `url`. A chosen scheme is sent for every
+    /// load, as a new page process can start without it.
+    fn queue_scheme(&mut self, url: &str) -> Option<(i64, *mut c_void, Vec<u8>)> {
+        let scheme = scheme_for(&self.schemes, url);
+        if scheme == "system" && self.scheme == scheme {
+            return None;
+        }
+        self.scheme = scheme;
+        self.queue_cdp("Emulation.setEmulatedMedia", scheme_media(scheme), None)
     }
 
     // CEF 156's wheel API sends an end event at the old position 500 ms
@@ -1420,6 +1461,13 @@ fn emit_state(writer: &HostWrite, tab: &CefTab) {
     }));
 }
 
+fn web_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    (["http", "https"].iter().any(|web| scheme.eq_ignore_ascii_case(web)) && !authority.is_empty())
+        .then(|| format!("{scheme}://{authority}").to_ascii_lowercase())
+}
+
 fn reply_ok(writer: &HostWrite, id: u64, ok: Value) {
     writer.send_json(&json!({ "op": "reply", "id": id, "ok": ok }));
 }
@@ -1443,6 +1491,8 @@ struct ClientData {
     load: *mut c_void,
     display: *mut c_void,
     request: *mut c_void,
+    jsdialog: *mut c_void,
+    download: *mut c_void,
 }
 
 impl Drop for ClientData {
@@ -1453,7 +1503,116 @@ impl Drop for ClientData {
             cef_release(self.load);
             cef_release(self.display);
             cef_release(self.request);
+            cef_release(self.jsdialog);
+            cef_release(self.download);
         }
+    }
+}
+
+unsafe extern "C" fn client_get_jsdialog(self_ptr: *mut c_void) -> *mut c_void {
+    let obj = self_ptr as *mut CefObj<SIZE_CLIENT, ClientData>;
+    let h = unsafe { (*obj).state.jsdialog };
+    unsafe { cef_add_ref(h) };
+    h
+}
+
+// Page dialogs wait for Kavex's own UI or an agent (`dialog`), never a native one.
+unsafe extern "C" fn jsdialog_on_jsdialog(
+    self_ptr: *mut c_void,
+    browser: *mut c_void,
+    _origin_url: *const CefString,
+    dialog_type: c_int,
+    message: *const CefString,
+    default_prompt_text: *const CefString,
+    callback: *mut c_void,
+    _suppress_message: *mut c_int,
+) -> c_int {
+    let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_JSDIALOG_HANDLER, HandlerTag>)).state };
+    let kind = match dialog_type {
+        1 => "confirm",
+        2 => "prompt",
+        _ => "alert",
+    };
+    hold_dialog(tag, browser, kind, message, (kind == "prompt").then_some(default_prompt_text), callback);
+    unsafe { cef_release(browser) };
+    1
+}
+
+unsafe extern "C" fn jsdialog_on_before_unload(
+    self_ptr: *mut c_void,
+    browser: *mut c_void,
+    message: *const CefString,
+    _is_reload: c_int,
+    callback: *mut c_void,
+) -> c_int {
+    let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_JSDIALOG_HANDLER, HandlerTag>)).state };
+    hold_dialog(tag, browser, "beforeunload", message, None, callback);
+    unsafe { cef_release(browser) };
+    1
+}
+
+unsafe extern "C" fn jsdialog_on_reset(self_ptr: *mut c_void, browser: *mut c_void) {
+    let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_JSDIALOG_HANDLER, HandlerTag>)).state };
+    if !tag.dock {
+        dismiss_dialog(&tag.session);
+    }
+    unsafe { cef_release(browser) };
+}
+
+/// Keeps the callback's reference until the dialog is answered. A second
+/// dialog while one waits, or one from DevTools, is dismissed at once.
+fn hold_dialog(
+    tag: &HandlerTag,
+    browser: *mut c_void,
+    kind: &str,
+    message: *const CefString,
+    default_text: Option<*const CefString>,
+    callback: *mut c_void,
+) {
+    let held = !tag.dock
+        && with_host(|host| {
+            let message = host.lib.from_cef_string(message);
+            let default_text = default_text.map(|text| host.lib.from_cef_string(text));
+            // `tab.url` may already name the page it is leaving for.
+            let frame = unsafe { browser_get_main_frame(browser) };
+            let url = if frame.is_null() {
+                String::new()
+            } else {
+                let url = host.lib.take_userfree_string(unsafe { frame_get_url(frame) });
+                unsafe { cef_release(frame) };
+                url
+            };
+            let tab = host.tabs.get_mut(&tag.session).filter(|tab| tab.dialog.is_null())?;
+            tab.dialog = callback;
+            let url = if url.is_empty() { &tab.url } else { &url };
+            let data = json!({ "kind": kind, "message": message, "defaultText": default_text, "url": url });
+            host.writer.send_json(&json!({ "op": "event", "session": tag.session, "event": "dialog", "data": data }));
+            Some(())
+        })
+        .flatten()
+        .is_some();
+    if !held {
+        unsafe {
+            jsdialog_continue(callback, false, ptr::null());
+            cef_release(callback);
+        }
+    }
+}
+
+fn take_dialog(session: &str) -> Option<*mut c_void> {
+    with_host(|host| host.tabs.get_mut(session).map(|tab| std::mem::replace(&mut tab.dialog, ptr::null_mut())))
+        .flatten()
+        .filter(|callback| !callback.is_null())
+}
+
+/// Continuing can re-enter CEF's handlers, so it runs outside `with_host`.
+fn dismiss_dialog(session: &str) {
+    if let Some(callback) = take_dialog(session) {
+        unsafe {
+            jsdialog_continue(callback, false, ptr::null());
+            cef_release(callback);
+        }
+        with_host(|host| host.writer.send_json(&json!({ "op": "event", "session": session, "event": "dialog", "data": null })));
     }
 }
 
@@ -1488,6 +1647,13 @@ unsafe extern "C" fn client_get_display(self_ptr: *mut c_void) -> *mut c_void {
 unsafe extern "C" fn client_get_request(self_ptr: *mut c_void) -> *mut c_void {
     let obj = self_ptr as *mut CefObj<SIZE_CLIENT, ClientData>;
     let h = unsafe { (*obj).state.request };
+    unsafe { cef_add_ref(h) };
+    h
+}
+
+unsafe extern "C" fn client_get_download(self_ptr: *mut c_void) -> *mut c_void {
+    let obj = self_ptr as *mut CefObj<SIZE_CLIENT, ClientData>;
+    let h = unsafe { (*obj).state.download };
     unsafe { cef_add_ref(h) };
     h
 }
@@ -1702,7 +1868,7 @@ unsafe extern "C" fn render_on_paint(
 }
 
 unsafe extern "C" fn life_span_on_before_popup(
-    _self: *mut c_void,
+    self_ptr: *mut c_void,
     browser: *mut c_void,
     frame: *mut c_void,
     _popup_id: c_int,
@@ -1718,7 +1884,10 @@ unsafe extern "C" fn life_span_on_before_popup(
     _no_js: *mut c_int,
 ) -> c_int {
     // Redirect target="_blank" popups into the same tab (matches WebView2/WKWebView).
-    if !target_url.is_null() && !browser.is_null() {
+    // While an agent drives the page, new windows stay closed.
+    let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_LIFE_SPAN_HANDLER, HandlerTag>)).state };
+    let locked = with_host(|host| host.tabs.get(&tag.session).is_some_and(|tab| tab.local_only)).unwrap_or(false);
+    if !locked && !target_url.is_null() && !browser.is_null() {
         let main = unsafe { browser_get_main_frame(browser) };
         if !main.is_null() {
             unsafe {
@@ -1816,6 +1985,9 @@ unsafe extern "C" fn life_span_on_before_close(self_ptr: *mut c_void, browser: *
     let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_LIFE_SPAN_HANDLER, HandlerTag>)).state };
     let session = tag.session.clone();
     let dock = tag.dock;
+    if !dock {
+        dismiss_dialog(&session);
+    }
     let (should_quit, lib, pending_cbs) = with_host(|host| {
         let mut cbs = Vec::new();
         if let Some(tab) = host.tabs.get_mut(&session) {
@@ -1877,6 +2049,7 @@ unsafe extern "C" fn load_on_loading_state_change(
 ) {
     let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_LOAD_HANDLER, HandlerTag>)).state };
     if !tag.dock {
+        let mut scheme = None;
         with_host(|host| {
             if let Some(tab) = host.tabs.get_mut(&tag.session) {
                 tab.loading = is_loading != 0;
@@ -1889,8 +2062,14 @@ unsafe extern "C" fn load_on_loading_state_change(
                 {
                     reply_ok(&host.writer, nav.req_id, tab.state_json());
                 }
+                // A cancelled load or a download leaves the old page its own scheme.
+                if !tab.loading {
+                    let url = tab.url.clone();
+                    scheme = tab.queue_scheme(&url);
+                }
             }
         });
+        dispatch_cdp(&tag.session, scheme);
     }
     unsafe { cef_release(browser) };
 }
@@ -2092,18 +2271,30 @@ unsafe extern "C" fn display_on_cursor_change(
 }
 
 unsafe extern "C" fn request_on_before_browse(
-    _self: *mut c_void,
+    self_ptr: *mut c_void,
     browser: *mut c_void,
     frame: *mut c_void,
     request: *mut c_void,
     _user_gesture: c_int,
     _is_redirect: c_int,
 ) -> c_int {
+    let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_REQUEST_HANDLER, HandlerTag>)).state };
+    let main = !tag.dock && !frame.is_null() && unsafe { frame_is_main(frame) };
     let mut block = 0;
+    let mut scheme = None;
     if !request.is_null() {
         with_host(|host| {
             let url = host.lib.take_userfree_string(unsafe { request_get_url(request) });
-            if !url.is_empty()
+            if main
+                && (url.starts_with("http://") || url.starts_with("https://"))
+                && !local_address(&url)
+                && let Some(tab) = host.tabs.get_mut(&tag.session).filter(|tab| tab.local_only)
+            {
+                block = 1;
+                tab.error = Some(LOCAL_ERROR.to_owned());
+                tab.loading = false;
+                emit_state(&host.writer, tab);
+            } else if !url.is_empty()
                 && !url.starts_with("http://")
                 && !url.starts_with("https://")
                 && !url.starts_with("about:")
@@ -2113,15 +2304,111 @@ unsafe extern "C" fn request_on_before_browse(
                 && !url.starts_with("blob:")
             {
                 block = 1;
+            } else if main && let Some(tab) = host.tabs.get_mut(&tag.session) {
+                // Before the page commits, however the navigation started; redirects come here too.
+                scheme = tab.queue_scheme(&url);
             }
         });
     }
+    dispatch_cdp(&tag.session, scheme);
     unsafe {
         cef_release(request);
         cef_release(frame);
         cef_release(browser);
     }
     block
+}
+
+/// CEF's download ids are its own process's, so the key names the host too.
+fn download_key(item: *mut c_void) -> String {
+    format!("cef:{}:{}", std::process::id(), unsafe { download_id(item) })
+}
+
+/// Saves a preview's download in the Downloads folder; returning 0 lets the
+/// Alloy runtime cancel it (DevTools' own saves).
+unsafe extern "C" fn download_on_before(
+    self_ptr: *mut c_void,
+    browser: *mut c_void,
+    item: *mut c_void,
+    suggested: *const CefString,
+    callback: *mut c_void,
+) -> c_int {
+    let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_DOWNLOAD_HANDLER, HandlerTag>)).state };
+    let chosen = (!tag.dock && !item.is_null() && !callback.is_null())
+        .then(|| {
+            with_host(|host| {
+                let name = host.lib.from_cef_string(suggested);
+                let url = host.lib.take_userfree_string(unsafe { download_url(item) });
+                let path = super::downloads::target(&name, &url)?.to_string_lossy().into_owned();
+                let total = u64::try_from(unsafe { download_total_bytes(item) }).ok().filter(|&n| n > 0);
+                host.writer.send_json(&json!({
+                    "op": "download", "session": tag.session, "key": download_key(item),
+                    "phase": "start", "path": path, "url": url, "total": total,
+                }));
+                Some((host.lib, path))
+            })
+            .flatten()
+        })
+        .flatten();
+    // Continue can report the download's first update at once, which borrows the host again.
+    let handled = chosen.is_some();
+    if let Some((lib, path)) = chosen {
+        let mut cef_path = lib.to_cef_string(&path);
+        unsafe { before_download_continue(callback, &cef_path) };
+        lib.clear_cef_string(&mut cef_path);
+    }
+    unsafe {
+        cef_release(callback);
+        cef_release(item);
+        cef_release(browser);
+    }
+    handled as c_int
+}
+
+unsafe extern "C" fn download_on_updated(
+    self_ptr: *mut c_void,
+    browser: *mut c_void,
+    item: *mut c_void,
+    callback: *mut c_void,
+) {
+    let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_DOWNLOAD_HANDLER, HandlerTag>)).state };
+    if !tag.dock && !item.is_null() {
+        with_host(|host| {
+            let (phase, error) = if unsafe { download_is_complete(item) } {
+                ("done", None)
+            } else if unsafe { download_is_canceled(item) } {
+                ("failed", Some("Canceled"))
+            } else if unsafe { download_is_interrupted(item) } {
+                // Chromium's download interrupt reasons.
+                let error = match unsafe { download_interrupt_reason(item) } {
+                    3 => "Not enough disk space",
+                    20..=24 => "Network error",
+                    40 | 41 => "Canceled",
+                    _ => "Download failed",
+                };
+                ("failed", Some(error))
+            } else {
+                ("progress", None)
+            };
+            if phase != "progress" {
+                let path = host.lib.take_userfree_string(unsafe { download_full_path(item) });
+                if !path.is_empty() {
+                    super::downloads::release(std::path::Path::new(&path));
+                }
+            }
+            let received = u64::try_from(unsafe { download_received_bytes(item) }).unwrap_or(0);
+            let total = u64::try_from(unsafe { download_total_bytes(item) }).ok().filter(|&n| n > 0);
+            host.writer.send_json(&json!({
+                "op": "download", "session": tag.session, "key": download_key(item),
+                "phase": phase, "error": error, "received": received, "total": total,
+            }));
+        });
+    }
+    unsafe {
+        cef_release(callback);
+        cef_release(item);
+        cef_release(browser);
+    }
 }
 
 unsafe extern "C" fn devtools_on_message(
@@ -2346,6 +2633,53 @@ fn create_client(
         );
     }
 
+    let jsdialog = CefObj::<SIZE_JSDIALOG_HANDLER, HandlerTag>::alloc(tag.clone());
+    unsafe {
+        (*jsdialog).set_fn(
+            OFF_JSDIALOG_ON_JSDIALOG,
+            jsdialog_on_jsdialog
+                as unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *const CefString,
+                    c_int,
+                    *const CefString,
+                    *const CefString,
+                    *mut c_void,
+                    *mut c_int,
+                ) -> c_int,
+        );
+        (*jsdialog).set_fn(
+            OFF_JSDIALOG_ON_BEFORE_UNLOAD,
+            jsdialog_on_before_unload
+                as unsafe extern "C" fn(*mut c_void, *mut c_void, *const CefString, c_int, *mut c_void) -> c_int,
+        );
+        (*jsdialog).set_fn(
+            OFF_JSDIALOG_ON_RESET,
+            jsdialog_on_reset as unsafe extern "C" fn(*mut c_void, *mut c_void),
+        );
+    }
+
+    let download = CefObj::<SIZE_DOWNLOAD_HANDLER, HandlerTag>::alloc(tag.clone());
+    unsafe {
+        (*download).set_fn(
+            OFF_DOWNLOAD_ON_BEFORE,
+            download_on_before
+                as unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *mut c_void,
+                    *const CefString,
+                    *mut c_void,
+                ) -> c_int,
+        );
+        (*download).set_fn(
+            OFF_DOWNLOAD_ON_UPDATED,
+            download_on_updated
+                as unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void),
+        );
+    }
+
     let request = CefObj::<SIZE_REQUEST_HANDLER, HandlerTag>::alloc(tag);
     unsafe {
         (*request).set_fn(
@@ -2368,6 +2702,8 @@ fn create_client(
         load: load as *mut c_void,
         display: display as *mut c_void,
         request: request as *mut c_void,
+        jsdialog: jsdialog as *mut c_void,
+        download: download as *mut c_void,
     });
     unsafe {
         (*client).set_fn(
@@ -2389,6 +2725,14 @@ fn create_client(
         (*client).set_fn(
             OFF_CLIENT_GET_REQUEST,
             client_get_request as unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        );
+        (*client).set_fn(
+            OFF_CLIENT_GET_JSDIALOG,
+            client_get_jsdialog as unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        );
+        (*client).set_fn(
+            OFF_CLIENT_GET_DOWNLOAD,
+            client_get_download as unsafe extern "C" fn(*mut c_void) -> *mut c_void,
         );
     }
     client
@@ -2461,12 +2805,16 @@ fn ensure_tab_entry(
             annotations: AnnotationGeometry::default(),
             region_evidence: HashMap::new(),
             emulation: Value::Null,
+            schemes: Value::Null,
+            scheme: "system",
             devtools_reg: ptr::null_mut(),
             next_cdp_id: 1,
             cdp_pending: HashMap::new(),
             pending_create: Vec::new(),
             pending_nav: None,
             inspector: Default::default(),
+            local_only: false,
+            dialog: ptr::null_mut(),
         },
     );
     Some((host.lib, main_geom))
@@ -3100,6 +3448,35 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
         None => return,
     };
 
+    if method == "dialog" {
+        let Some((callback, lib)) = take_dialog(session).zip(with_host(|host| host.lib)) else {
+            return reply_err(&writer, req_id, "The page isn't showing a dialog.");
+        };
+        let mut input = lib.to_cef_string(params["text"].as_str().unwrap_or_default());
+        unsafe {
+            jsdialog_continue(callback, params["accept"] == true, &input);
+            cef_release(callback);
+        }
+        lib.clear_cef_string(&mut input);
+        writer.send_json(&json!({ "op": "event", "session": session, "event": "dialog", "data": null }));
+        // Chromium reports nothing for a navigation the page's beforeunload prompt refused.
+        if let Some(url) = params["stay"].as_str() {
+            with_host(|host| {
+                let Some(tab) = host.tabs.get_mut(session) else { return };
+                tab.url = url.to_owned();
+                tab.loading = false;
+                emit_state(&host.writer, tab);
+                if let Some(nav) = tab.pending_nav.take() {
+                    reply_ok(&host.writer, nav.req_id, tab.state_json());
+                }
+            });
+        }
+        return reply_ok(&writer, req_id, json!({ "ok": true }));
+    }
+    if method == "close" {
+        dismiss_dialog(session);
+    }
+
     if matches!(method, "state" | "close") {
         let close_browser_ref = with_host(|host| {
             let Some(tab) = host.tabs.get_mut(session) else {
@@ -3199,6 +3576,14 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
         }
     }
 
+    if params["schemes"].is_object() {
+        with_host(|host| {
+            if let Some(tab) = host.tabs.get_mut(session) {
+                tab.schemes = params["schemes"].clone();
+            }
+        });
+    }
+
     match method {
         "navigate" => {
             let Some(raw_url) = params["url"].as_str() else {
@@ -3218,6 +3603,7 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
                     reply_ok(&host.writer, prev.req_id, tab.state_json());
                 }
                 tab.url = url.clone();
+                tab.local_only = local_only;
                 tab.inspector.reset();
                 tab.loading = true;
                 tab.error = None;
@@ -3301,7 +3687,11 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
             if let Some((b, state)) = info {
                 if !b.is_null() {
                     unsafe {
-                        browser_reload(b);
+                        if method == "reload" && params["ignoreCache"] == true {
+                            browser_reload_ignore_cache(b);
+                        } else {
+                            browser_reload(b);
+                        }
                         cef_release(b);
                     }
                 }
@@ -3364,6 +3754,39 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
                 }
             });
         }
+        "zoom" => {
+            let factor = params["factor"].as_f64().filter(|f| f.is_finite()).unwrap_or(1.0).clamp(0.25, 5.0);
+            let b = with_host(|host| take_browser_ref(host, session, false)).unwrap_or(ptr::null_mut());
+            if !b.is_null() {
+                unsafe {
+                    let h = browser_get_host(b);
+                    if !h.is_null() {
+                        // CEF zoom levels are logarithmic: each step is 20%.
+                        host_set_zoom_level(h, factor.ln() / 1.2f64.ln());
+                        cef_release(h);
+                    }
+                    cef_release(b);
+                }
+            }
+            reply_ok(&writer, req_id, json!({ "factor": factor }));
+        }
+        "find" => {
+            let w = writer.clone();
+            let pkt = with_host(|host| {
+                host.tabs.get_mut(session)?.queue_read_page(
+                    Value::Null,
+                    json!("find"),
+                    Value::Null,
+                    params.clone(),
+                    move |res| match res {
+                        Ok(v) => reply_ok(&w, req_id, v),
+                        Err(e) => reply_err(&w, req_id, e),
+                    },
+                )
+            })
+            .flatten();
+            dispatch_cdp(session, pkt);
+        }
         "snapshot" => {
             let w = writer.clone();
             let pkt = with_host(|host| {
@@ -3389,6 +3812,36 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
                         }
                         Err(e) => reply_err(&w, req_id, e),
                     },
+                )
+            })
+            .flatten();
+            dispatch_cdp(session, pkt);
+        }
+        "script" => {
+            let w = writer.clone();
+            // `timeout` makes V8 stop a script that never returns.
+            let evaluate = json!({
+                "expression": params["expression"],
+                "returnByValue": true,
+                "timeout": params["timeout"],
+            });
+            let pkt = with_host(|host| {
+                let tab = host.tabs.get_mut(session)?;
+                if local_only && params["restrict"] == true {
+                    tab.local_only = true;
+                }
+                tab.queue_cdp(
+                    "Runtime.evaluate",
+                    evaluate,
+                    Some(Box::new(move |res| match res {
+                        Ok(v) if v.get("exceptionDetails").is_some() => {
+                            let details = &v["exceptionDetails"];
+                            let message = details["exception"]["description"].as_str().or_else(|| details["text"].as_str());
+                            reply_err(&w, req_id, message.unwrap_or("The page script failed."))
+                        }
+                        Ok(v) => reply_ok(&w, req_id, v["result"]["value"].clone()),
+                        Err(e) => reply_err(&w, req_id, e),
+                    })),
                 )
             })
             .flatten();
@@ -3550,6 +4003,16 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
                 dispatch_cdp(session, pkt);
             }
         }
+        "appearance" => {
+            let pkt = with_host(|host| {
+                let tab = host.tabs.get_mut(session)?;
+                let url = tab.url.clone();
+                tab.queue_scheme(&url)
+            })
+            .flatten();
+            dispatch_cdp(session, pkt);
+            reply_ok(&writer, req_id, json!({ "scheme": params["scheme"] }));
+        }
         "clipboard" | "devtoolsClipboard" => {
             let action = params["action"].as_str().unwrap_or("copy").to_owned();
             let dock = method == "devtoolsClipboard";
@@ -3693,6 +4156,48 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
                     unsafe { cef_release(b) };
                 }
                 reply_ok(&writer, req_id, json!({ "open": false }));
+            }
+        }
+        "clearData" => {
+            let site = params["data"] != "cache";
+            let first = if site { "Network.clearBrowserCookies" } else { "Network.clearBrowserCache" };
+            let mut calls = vec![(first, json!({}))];
+            if site {
+                // CDP clears storage one origin at a time and can't list them: clear the open pages'.
+                let mut origins = with_host(|host| host.tabs.values().filter_map(|t| web_origin(&t.url)).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                origins.sort();
+                origins.dedup();
+                calls.extend(origins.into_iter().map(|origin| {
+                    ("Storage.clearDataForOrigin", json!({ "origin": origin, "storageTypes": "all" }))
+                }));
+            }
+            let left = Rc::new(RefCell::new((calls.len(), None::<String>)));
+            let packets = with_host(|host| {
+                let tab = host.tabs.get_mut(session)?;
+                Some(calls.into_iter().map(|(method, params)| {
+                    let (writer, left) = (writer.clone(), left.clone());
+                    tab.queue_cdp(method, params, Some(Box::new(move |result: Result<Value, String>| {
+                        let mut state = left.borrow_mut();
+                        state.0 -= 1;
+                        if let Err(error) = result {
+                            state.1.get_or_insert(error);
+                        }
+                        if state.0 == 0 {
+                            match state.1.take() {
+                                Some(error) => reply_err(&writer, req_id, error),
+                                None => reply_ok(&writer, req_id, json!({ "ok": true, "openPagesOnly": site })),
+                            }
+                        }
+                    })))
+                }).collect::<Vec<_>>())
+            })
+            .flatten();
+            let Some(packets) = packets else {
+                return reply_err(&writer, req_id, "the browser preview closed");
+            };
+            for packet in packets {
+                dispatch_cdp(session, packet);
             }
         }
         "pointer" | "key" | "text" | "devtoolsPointer" | "devtoolsKey" | "devtoolsText" => {
@@ -4012,6 +4517,15 @@ fn run_cef_browser_host(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_site_data_reaches_the_origins_of_open_web_pages_only() {
+        assert_eq!(web_origin("HTTP://user@LocalHost:5173/a?b#c").as_deref(), Some("http://localhost:5173"));
+        assert_eq!(web_origin("https://example.com").as_deref(), Some("https://example.com"));
+        for other in ["about:blank", "data:text/html,x", "chrome-error://chromewebdata/", "file:///tmp/a.html"] {
+            assert_eq!(web_origin(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn native_menu_pixels_are_scaled_and_clipped_to_the_view() {

@@ -1,14 +1,19 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
+import { randomUUID } from "crypto";
 import * as herdr from "herdr";
-import { BrowserSurface, browserActivate, browserRelease, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, terminals, panes, focused, spaces, window, layout, props, shared, run, theme, notify } from "herdr";
-import { addressFor, cleanText, eligibleRecipients, errorHint, evidenceRect, filingScreenshot, localPaths, makePin, makeRegionPin, MAX_PINS, noteMessage, withFilingScreenshot } from "./state.js";
+import { BrowserSurface, browserActivate, browserRelease, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, terminals, panes, focused, spaces, window, layout, props, shared, setShared, run, theme, notify, openOverlay, nextCommand } from "herdr";
+import { addressFor, cleanNote, cleanText, eligibleRecipients, errorHint, evidenceRect, filingScreenshot, localPaths, makePin, makeRegionPin, MAX_PINS, noteMessage, withFilingScreenshot } from "./state.js";
 import { describeRuntimeError } from "./runtime-setup.js";
 import { noteAnchor } from "./note-anchor.js";
 import { insertChip, readComment, removeChip, seedComment } from "./note-runs.js";
 import { submitBrowserNotes } from "./delivery.js";
-import { clampDimension, cssDimension, DEVICE_DPRS, DEVICE_SCALES, DEVICES, deviceGrips, dockWidth, dprLabel, fitDevice, initialDevice, percent } from "./device.js";
+import { clampDimension, cssDimension, DEVICE_DPRS, DEVICE_SCALES, DEVICES, deviceGrips, devicePreset, dockWidth, dprLabel, fitDevice, initialDevice, MAX_SIDE, MIN_SIDE, percent, RESPONSIVE } from "./device.js";
 import { kx, look, popoverOn, menuSeparator, MONO, soft, spinner } from "./look.js";
+import { findServers } from "./servers.js";
+import { Forwards, loopbackTarget, machineOf } from "./remote.js";
+import { readSchemes, readZooms, SCHEMES, setScheme, setZoom, stepZoom, ZOOM_LEVELS, zoomHost, zoomPercent } from "./zoom.js";
+import { keepSpaces, liveRecord, loadedMachines, pushClosed, putOwner, readRestore, restoreEntry, stripScroll } from "./tabs.js";
 
 const EMPTY = { url: "", title: "", loading: false, canBack: false, canForward: false, error: null, inspecting: false };
 const ICONS = "mods/workspace-chrome/icons/heroicons/";
@@ -16,6 +21,15 @@ const ADDRESS = "browser.last-address";
 const QUEUE = "browser.notes";
 const BATCH_MODE = "browser.batch-edits";
 const DEVTOOLS_WIDTH = "browser.devtools-width";
+const ZOOM = "browser.zoom";
+const APPEARANCE = "browser.appearance";
+const SCHEME_LABELS = { system: "System", light: "Light", dark: "Dark" };
+const CLEARED = "browser.cleared";
+const RESTORE = "browser.saved-tabs";
+const REOPEN = "browser.reopen-tab";
+// Spaces whose Browser agents may not use, `{ [space id]: false }`; Kavex refuses their `kavex browser` commands.
+const AGENT_ACCESS = "browser.agent-access";
+const AGENT_ICON = "mods/workspace-chrome/icons/agent.svg";
 const BROWSER_ICONS = "mods/browser/icons/";
 const hero = name => ICONS + name + ".svg";
 const deviceLabel = tab => tab.devicePreview ? "Return to desktop preview" : "Device preview";
@@ -47,6 +61,9 @@ const pathCount = paths => paths.length === 1 ? "1 path" : `${paths.length} path
 const NOTE_CONTEXT = "KavexBrowserNote";
 const SEND_NOTE = "kavex-browser-send-note";
 const CANCEL_NOTE = "kavex-browser-cancel-note";
+const ADDRESS_CONTEXT = "KavexBrowserAddress";
+const SERVER_KEYS = { up: "kavex-browser-server-up", down: "kavex-browser-server-down",
+  enter: "kavex-browser-server-open", escape: "kavex-browser-server-close" };
 const cancelLabel = draft => draft.submitting ? "Close editor" : draft.editing ? "Cancel edit" : "Cancel annotation";
 const tokenKey = (tokens) => tokens.map(span => span.token.id).join("\0");
 const sameTheme = (a, b) => {
@@ -80,6 +97,13 @@ const ownerKey = id => JSON.stringify([id, selectedTerminal()]);
 const agentName = (agent) => cleanText(agent?.tab_name || agent?.program?.name || agent?.address, 44) || "agent";
 const targetFor = (agent) => ({ address: agent.address, program: { name: agentName(agent) }, tab_name: agent.tab_name });
 const pinLabel = (pin) => pin.kind === "region" ? "Screenshot region" : pin.selector || pin.tag;
+const fileSize = (bytes) => !Number.isFinite(bytes) ? "" : bytes < 1000 ? `${bytes} B`
+  : bytes < 1e6 ? `${(bytes / 1e3).toFixed(bytes < 1e4 ? 1 : 0)} KB`
+  : bytes < 1e9 ? `${(bytes / 1e6).toFixed(bytes < 1e7 ? 1 : 0)} MB` : `${(bytes / 1e9).toFixed(1)} GB`;
+const folderName = () => ({ macos: "Finder", windows: "Explorer" })[window()?.platform] ?? "Files";
+const downloadStatus = (d) => d.state === "failed" ? d.error || "Download failed"
+  : d.state === "done" ? fileSize(d.size)
+  : d.total ? `${fileSize(d.size)} of ${fileSize(d.total)}` : d.size ? fileSize(d.size) : "Downloading…";
 const prettyError = (error) => cleanText(error?.message ?? String(error), 400) || "The browser didn't respond.";
 const savedValue = (key) => {
   try { return localStorage.getItem(key) ?? ""; } catch { return ""; }
@@ -141,7 +165,9 @@ function gripCursor(el, dx, dy) {
 const RECIPIENT_ROW = 32, RECIPIENT_GAP = 2, RECIPIENT_PADDING = 4, RECIPIENT_MAX = 144;
 const PIN_ROW = 34, PIN_MAX = 140, LOG_ROW = 22, LOG_MAX = 132, DRAFT_LINE = 18, DRAFT_MAX = 108;
 // Menus: 6 px padding, 30 px rows 2 px apart, an 11 px separator.
-const MENU_ROW = 30, MENU_GAP = 2, MENU_SEPARATOR = 11, FEEDBACK = 20;
+const MENU_ROW = 30, MENU_GAP = 2, MENU_SEPARATOR = 11, MENU_LABEL = 22, FEEDBACK = 20;
+const DOWNLOAD_ROW = 44, DOWNLOAD_SHOWN = { done: 8000, failed: 12000 };
+const SERVER_ROW = 34, SERVER_POLL = 3000, SERVER_SLOW = 15000;
 
 const icon = path => svg(path).size(16).flex_none();
 const separator = (k, color = k.border) => div().w(1).h(18).flex_none().bg(color);
@@ -220,6 +246,7 @@ export default class Browser extends View {
     this.deviceMenuFocus = cx.focus_handle();
     this.deviceTriggerFocus = Object.fromEntries(["preset", "scale", "dpr"].map(key => [key, cx.focus_handle()]));
     this.contexts = new Map();
+    this.keptTabs = new Map();
     this.nextTabId = Number(sessionStorage.getItem("browser.next-tab")) || readTabs()?.next || 0;
     const host = props(), pinned = host?.pane || host?.browserTab || host?.overlay;
     // A standalone copy can initialize before its new mod tab's focus is
@@ -238,6 +265,7 @@ export default class Browser extends View {
       return [axis, input];
     }));
     this.queue = readQueue();
+    this.cleared = shared(CLEARED);
     this.pendingPins = new Set();
     this.claimLegacyPins(context.space);
     this.adoptNotes(context);
@@ -251,6 +279,7 @@ export default class Browser extends View {
     this.setupCopied = null;
     this.addressInput = InputState.new({ value: this.tab.address, placeholder: "Type a URL" });
     this.addressInput.on("change", (_e, cx) => {
+      this.serverPick = this.serverMenuClosed = null;
       this.tab.address = this.addressInput.value();
       this.tab.addressError = null;
       this.tab.editingAddress = this.tab.address !== this.tab.displayedAddress;
@@ -258,12 +287,22 @@ export default class Browser extends View {
       cx.notify();
     });
     this.addressInput.on("submit", (_e, cx) => this.go(cx));
-    this.addressInput.on("focus", (_e, cx) => { this.addressFocused = true; cx.notify(); });
-    this.addressInput.on("blur", (_e, cx) => { this.addressFocused = false; cx.notify(); });
+    this.addressInput.on("focus", (_e, cx) => { this.addressFocused = true; this.serverPick = this.serverMenuClosed = null; cx.notify(); });
+    this.addressInput.on("blur", (_e, cx) => { this.addressFocused = false; this.serverPick = this.serverMenuClosed = null; cx.notify(); });
+    this.zooms = readZooms(savedValue(ZOOM));
+    this.schemes = readSchemes(savedValue(APPEARANCE));
+    this.unsupported = new Set();
+    this.forwards = new Forwards(herdr.hc);
+    this.find = null;
+    this.findSeq = 0;
+    this.findInput = InputState.new({ placeholder: "Find on page" });
+    this.findInput.on("change", (_e, cx) => this.searchSoon(cx));
+    this.findInput.on("submit", (e, cx) => this.runFind(e?.shift ? -1 : 1, cx));
     // Match at the native textarea's Input depth. Shift+Enter stays native.
     cx.bind_keys?.([
       { keystroke: "enter", action: SEND_NOTE, context: NOTE_CONTEXT + " > Input" },
       { keystroke: "escape", action: CANCEL_NOTE, context: NOTE_CONTEXT + " > Input" },
+      ...Object.entries(SERVER_KEYS).map(([keystroke, action]) => ({ keystroke, action, context: ADDRESS_CONTEXT + " > Input" })),
     ]);
     cx.timer.after(0, (cx) => this.start(cx));
   }
@@ -316,15 +355,21 @@ export default class Browser extends View {
     const legacy = !legacyOwner || legacyOwner === key;
     if (!legacyOwner) saveValue("browser.legacy-owner", key);
     if (!saved && legacy) saved = readTabs();
+    const kept = readRestore(savedValue(RESTORE))[key];
     const last = savedValue(ADDRESS + ":" + key) || (legacy ? savedValue(ADDRESS) : "");
     let previewOwner = sessionStorage.getItem("browser.preview-owner");
     if (!previewOwner) {
       previewOwner = readTabs()?.tabs?.length ? legacyOwner || key : key;
       sessionStorage.setItem("browser.preview-owner", previewOwner);
     }
+    const firstId = () => previewOwner === key ? "preview" : this.newTabId();
+    // After a restart the tabs come back unloaded: the selected one loads now, the others when picked.
     const tabs = saved?.tabs?.length ? saved.tabs.map(tab => makeTab(tab.id, tab.lastAddress, tab))
-      : [makeTab(previewOwner === key ? "preview" : this.newTabId(), last)];
-    const context = { key, space: spaceId, tabs, tab: tabs.find(tab => tab.id === saved?.active) ?? tabs[0] };
+      : kept?.tabs.length ? kept.tabs.map(({ url, title = "", device, devicePreview }, i) =>
+        makeTab(i ? this.newTabId() : firstId(), url, { page: { title }, device, devicePreview }))
+      : [makeTab(firstId(), last)];
+    const active = saved?.tabs?.length ? tabs.find(tab => tab.id === saved.active) : kept && tabs[kept.active];
+    const context = { key, space: spaceId, tabs, tab: active ?? tabs[0], closed: kept?.closed ?? [] };
     for (const tab of tabs) { tab.owner = key; tab.ownerSpace = spaceId; }
     this.contexts.set(key, context);
     return context;
@@ -354,6 +399,7 @@ export default class Browser extends View {
     this.claimLegacyPins(spaceId);
     this.adoptNotes(context);
     this.designAnchor = this.captureError = this.deviceMenu = this.deviceDrag = this.dockDrag = null;
+    this.closeFind(cx, false);
     this.addressInput.set_value(this.tab.address);
     this.refreshDeviceInputs();
     this.activateTab(this.tab);
@@ -385,11 +431,24 @@ export default class Browser extends View {
         noteTargets: Object.fromEntries([...noteContexts].filter(([, context]) => context.target).map(([id, context]) => [id, context.target])) }));
     try { sessionStorage.setItem("browser.tabs:" + owner, JSON.stringify({ active: context.tab.id, tabs })); } catch {}
     saveValue(ADDRESS + ":" + owner, context.tab.lastAddress);
+    const entry = restoreEntry(context.tabs.map(liveRecord), context.tabs.indexOf(context.tab), context.closed);
+    const json = JSON.stringify(entry);
+    if (this.keptTabs.get(owner) === json) return;
+    this.keptTabs.set(owner, json);
+    saveValue(RESTORE, JSON.stringify(putOwner(readRestore(savedValue(RESTORE)), owner, entry)));
   }
 
   start(cx) {
     if (this.watching) return;
     this.watching = true;
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const command = await nextCommand(), pending = this.pendingClear;
+        this.pendingClear = null;
+        if (pending && command === "clear-" + pending.token) this.clearData(pending, cx);
+      }
+    });
+    this.forgetClosedSpaces();
     const id = space(), selected = this.selectedOwner(id);
     if (this.owner !== selected) this.switchContext(selected, id, cx, true);
     else {
@@ -402,6 +461,15 @@ export default class Browser extends View {
     if (this.started) this.restore(cx);
     else if (this.lastAddress) this.restoreAddress(cx);
     else if (!open && !this.dockHidden()) this.focusAddress();
+  }
+
+  // Saved tabs of deleted spaces go, at start and as each machine's spaces load.
+  forgetClosedSpaces() {
+    const open = spaces(), loaded = JSON.stringify([...loadedMachines(open)]);
+    if (this.checkedMachines === loaded) return;
+    this.checkedMachines = loaded;
+    const all = readRestore(savedValue(RESTORE)), kept = keepSpaces(all, open);
+    if (Object.keys(kept).length < Object.keys(all).length) saveValue(RESTORE, JSON.stringify(kept));
   }
 
   dockHidden() {
@@ -455,6 +523,7 @@ export default class Browser extends View {
     this.designAnchor = null;
     this.captureError = null;
     this.deviceMenu = this.deviceDrag = this.dockDrag = null;
+    this.closeFind(cx, false);
     this.tab = tab;
     this.activateTab(tab);
     this.refreshDeviceInputs();
@@ -463,6 +532,7 @@ export default class Browser extends View {
     this.restoreDesignAnchor(tab);
     this.syncAnnotations(cx, tab);
     this.addressInput.set_value(tab.address);
+    if (!tab.started && tab.lastAddress && !tab.editingAddress) this.restoreAddress(cx);
     this.saveTabs();
     if (focus) {
       if (!tab.started) this.focusAddress();
@@ -472,8 +542,9 @@ export default class Browser extends View {
   }
 
   closeTab(tab, cx) {
-    const index = this.tabs.indexOf(tab);
+    const index = this.tabs.indexOf(tab), context = this.contexts.get(this.owner);
     if (index < 0) return;
+    if (tab.lastAddress) context.closed = pushClosed(context.closed, tab, index);
     this.tabs.splice(index, 1);
     const closingLast = !this.tabs.length;
     if (tab === this.tab) {
@@ -488,9 +559,24 @@ export default class Browser extends View {
     }
     this.adoptNotes();
     browserRelease(tab.id);
+    this.forwards.release(tab);
     this.saveTabs();
-    if (closingLast) this.close(cx);
+    if (closingLast) this.closePanel(cx);
     else cx.notify();
+  }
+
+  // Back where it was, in place of the blank tab left by closing the last one.
+  reopenTab(cx) {
+    const context = this.contexts.get(this.owner), last = context.closed.at(-1);
+    if (!last) return;
+    context.closed = context.closed.slice(0, -1);
+    const blank = this.tabs.length === 1 && !this.started && !this.lastAddress && !this.tab.address ? this.tab : null;
+    const tab = makeTab(this.newTabId(), last.url, { page: { title: last.title ?? "" }, device: last.device, devicePreview: last.devicePreview });
+    tab.owner = this.owner; tab.ownerSpace = context.space;
+    this.tabs.splice(Math.min(last.index, this.tabs.length), 0, tab);
+    this.watch(tab, cx);
+    this.selectTab(tab, cx);
+    if (blank) this.closeTab(blank, cx);
   }
 
   readOpen(cx) {
@@ -528,6 +614,10 @@ export default class Browser extends View {
         const state = await browserRequest(tab.id, "state");
         if (tab.closed || id !== tab.commandId) return;
         this.applyPage(state, tab);
+        this.showDialog(tab, state?.dialog);
+        tab.agent = state?.agent ?? null;
+        this.syncZoom(tab, cx);
+        this.syncSchemes(tab, cx);
         if ((!state?.url || state.url === "about:blank") && tab.lastAddress) this.navigateTab(tab, tab.lastAddress, cx);
       } catch (error) {
         if (tab.closed || id !== tab.commandId) return;
@@ -584,7 +674,61 @@ export default class Browser extends View {
     const params = { url };
     if (open?.localStartup) params.localStartup = true;
     if (open?.byTerminal) params.owner = open.owner;
-    this.command("navigate", cx, params, tab);
+    const machine = this.machineFor(tab), target = machine && loopbackTarget(url);
+    if (target) return this.forwardTo(tab, machine, target, params, cx);
+    this.command("navigate", cx, this.pageParams(params, tab), tab);
+  }
+
+  machineFor(tab) {
+    return machineOf(tab.ownerSpace, spaces());
+  }
+
+  // What a page's engine needs before it loads: the forwards it may use, and the color schemes
+  // when they changed since it last got them.
+  pageParams(params, tab) {
+    const forwards = this.forwards.forwardsFor(tab), schemes = this.schemesFor(tab), key = JSON.stringify(schemes);
+    const changed = key !== (tab.schemes ?? "{}");
+    tab.schemes = key;
+    return { ...params, ...(forwards.length ? { forwards } : {}), ...(changed ? { schemes } : {}) };
+  }
+
+  // Zoom and appearance belong to the server: a forwarded page's are kept by its machine and
+  // address there, as the port here changes.
+  hostKey(tab, url = tab.page.url) {
+    const remote = this.forwards.remote(tab, url);
+    return remote ? `${remote.machine}/${zoomHost(remote.url)}` : zoomHost(url);
+  }
+
+  // The chosen color schemes by the host this tab loads them from, forwarded pages by their port here.
+  schemesFor(tab) {
+    const schemes = Object.fromEntries(Object.entries(this.schemes).filter(([host]) => !host.includes("/")));
+    for (const { machine, port, remote } of this.forwards.forwardsFor(tab)) {
+      const local = `localhost:${port}`, scheme = this.schemes[`${machine}/${remote}`];
+      delete schemes[local];
+      if (scheme) schemes[local] = scheme;
+    }
+    return schemes;
+  }
+
+  // In a space on another machine, localhost is that machine: load it through a forward, or
+  // without `hc forward` here as before (a failure then says where it runs).
+  forwardTo(tab, machine, target, params, cx) {
+    const id = ++tab.commandId;
+    tab.started = true;
+    tab.page = { ...tab.page, error: null, loading: true };
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let entry;
+      try { entry = await this.forwards.acquire(tab, machine, target); }
+      catch (error) {
+        if (tab.closed || id !== tab.commandId) return;
+        tab.page = { ...tab.page, error: `Couldn't forward ${target.authority} from ${machine}: ${prettyError(error)}`, loading: false };
+        return cx.notify();
+      }
+      if (tab.closed || id !== tab.commandId) return;
+      const url = entry ? params.url.replace(target.authority, `localhost:${entry.port}`) : params.url;
+      this.command("navigate", cx, this.pageParams({ ...params, url }, tab), tab);
+    });
   }
 
   applyPage(details, tab = this.tab) {
@@ -592,26 +736,44 @@ export default class Browser extends View {
     if (details.url !== tab.page.url || (details.loading && !tab.page.loading)
       || (!details.inspecting && tab.page.inspecting) || (details.error && !tab.page.error)) tab.filingRevision++;
     if (tab === this.tab && (details.url !== tab.page.url || !details.inspecting || details.loading)) this.cancelRegion();
-    if (details.loading || details.url !== tab.page.url) tab.annotations = undefined;
-    tab.page = { ...EMPTY, ...details };
-    if (/^https?:\/\//i.test(details.url)) {
-      tab.lastAddress = details.url;
+    if (details.loading || details.url !== tab.page.url) {
+      tab.annotations = undefined;
+      if (this.find?.tab === tab) Object.assign(this.find, { matches: null, searched: false });
     }
-    if (!tab.editingAddress) this.displayAddress(details.url === "about:blank" ? "" : details.url, tab);
+    // Some engines reset zoom when a page loads; zoomed pages get theirs again.
+    if (tab.page.loading && !details.loading && (tab.zoom ?? 1) !== 1) tab.zoom = undefined;
+    tab.page = { ...EMPTY, ...details };
+    const shown = this.forwards.remote(tab, details.url)?.url ?? details.url;
+    if (/^https?:\/\//i.test(details.url)) {
+      tab.lastAddress = shown;
+    }
+    if (!tab.editingAddress) this.displayAddress(details.url === "about:blank" ? "" : shown, tab);
     if (this.designAnchor?.tab === tab && (!details.inspecting || details.loading || details.error || details.url !== this.designAnchor.url)) this.designAnchor = null;
     this.saveTabs(tab.owner);
   }
 
   receive(event, cx, tab = this.tab) {
     if (event?.event === "open") return this.readOpen(cx);
+    if (event?.event === "agentAsk") return this.answerAgent(event.data ?? {}, tab, cx);
     if (event?.event === "popup" && typeof event.data?.token === "string") {
       const popup = this.addTab(cx, false, tab);
       if (event.data.activate === true && tab === this.tab) {
         popup.started = true;
         this.selectTab(popup, cx);
       }
-      return this.command("adopt", cx, { token: event.data.token }, popup);
+      return this.command("adopt", cx, this.pageParams({ token: event.data.token }, popup), popup);
     }
+    if (event?.event === "dialog") {
+      this.showDialog(tab, event.data);
+      if (tab === this.tab) cx.notify();
+      return;
+    }
+    if (event?.event === "agent") {
+      tab.agent = event.data ?? null;
+      if (tab === this.tab) cx.notify();
+      return;
+    }
+    if (event?.event === "download") return this.downloaded(event.data, cx);
     if (event?.event === "devtools") {
       if (event.data?.open === false && tab.devtoolsSurface && tab.devtoolsPending !== "close") {
         tab.devtoolsSurface = null;
@@ -631,6 +793,7 @@ export default class Browser extends View {
     }
     if (event?.event === "state") {
       this.applyPage(event.data, tab);
+      this.syncZoom(tab, cx);
       if (tab === this.tab) {
         this.restoreDesignAnchor(tab);
         this.syncAnnotations(cx, tab);
@@ -649,6 +812,11 @@ export default class Browser extends View {
       else if (event.data?.key === "forward") { if (this.page.canForward) this.command("forward", cx); }
       else if (event.data?.key === "design") this.toggleDesign(cx);
       else if (event.data?.key === "devtools") return this.toggleDevtools(cx, true);
+      else if (event.data?.key === "zoom-in") this.changeZoom(1, cx);
+      else if (event.data?.key === "zoom-out") this.changeZoom(-1, cx);
+      else if (event.data?.key === "zoom-reset") this.changeZoom(0, cx);
+      else if (event.data?.key === "find") return this.openFind(cx);
+      else if (event.data?.key === "hard-reload" && this.started) this.hardReload(cx);
       else return;
     } else if (event?.event === "region") return this.captureRegion(event.data?.rect, cx, event.data?.implicit);
     else if (event?.event === "annotation-open" && this.page.inspecting) return this.editPin(event.data?.id, cx, true);
@@ -721,8 +889,10 @@ export default class Browser extends View {
       try {
         const next = await browserRequest(tab.id, method, params);
         if (tab.closed || id !== tab.commandId) return;
-        if (typeof next?.url === "string") this.applyPage(next, tab);
-        else if (method === "stop") tab.page.loading = false;
+        if (typeof next?.url === "string") {
+          this.applyPage(next, tab);
+          this.syncZoom(tab, cx);
+        } else if (method === "stop") tab.page.loading = false;
         if (tab === this.tab) {
           if (method === "inspect" && params.enabled && !this.draft) this.focusPreview();
           else if (method === "inspect" || method === "reload") this.focusDraft();
@@ -744,6 +914,7 @@ export default class Browser extends View {
     if (this.page.url && !this.page.loading && !this.page.error) {
       const context = this.noteContext();
       if (context.menu === "browser") { context.menu = null; context.picker = false; }
+      this.closeFind(cx, false);
       this.command("inspect", cx, { enabled: !this.page.inspecting });
     }
   }
@@ -751,10 +922,199 @@ export default class Browser extends View {
   retry(cx) {
     if (this.editingAddress) this.go(cx, this.addressInput.value(), false);
     else if (!this.page.url || this.page.url === "about:blank") this.go(cx, this.lastAddress, false);
-    else this.command("reload", cx);
+    else if (this.page.error && this.machineFor(this.tab) && loopbackTarget(this.lastAddress)) {
+      this.forwards.recheck();
+      this.forwards.release(this.tab);
+      this.navigateTab(this.tab, this.lastAddress, cx);
+    } else this.command("reload", cx);
   }
 
-  close(cx) {
+  hardReload(cx) {
+    if (this.editingAddress || !this.page.url || this.page.url === "about:blank") this.retry(cx);
+    else this.command("reload", cx, { ignoreCache: true });
+  }
+
+  // Device preview lays the page out at 100% so its CSS sizes stay exact.
+  zoomFor(tab) {
+    return tab.devicePreview || this.unsupported.has("zoom") ? 1 : this.zooms[this.hostKey(tab)] ?? 1;
+  }
+
+  syncZoom(tab, cx) {
+    const factor = this.zoomFor(tab);
+    if (this.unsupported.has("zoom") || !tab.started || (tab.zoom ?? 1) === factor) return;
+    tab.zoom = factor;
+    cx.spawn(async (cx) => {
+      try {
+        await browserRequest(tab.id, "zoom", { factor });
+        if (tab === this.tab && tab.page.inspecting) {
+          tab.annotations = undefined;
+          this.syncAnnotations(cx, tab);
+        }
+      } catch (error) {
+        if (tab.zoom === factor) tab.zoom = undefined;
+        if (/legacy browser helper/.test(prettyError(error))) this.unsupported.add("zoom");
+      }
+      if (tab === this.tab) cx.notify();
+    });
+  }
+
+  changeZoom(step, cx) {
+    const host = this.hostKey(this.tab);
+    if (!host || this.tab.devicePreview || this.unsupported.has("zoom")) return;
+    this.zooms = setZoom(this.zooms, host, stepZoom(this.zooms[host] ?? 1, step));
+    saveValue(ZOOM, JSON.stringify(this.zooms));
+    for (const context of this.contexts.values()) {
+      for (const tab of context.tabs) if (this.hostKey(tab) === host) this.syncZoom(tab, cx);
+    }
+    cx.notify();
+  }
+
+  schemeFor(tab) { return this.schemes[this.hostKey(tab)] ?? "system"; }
+
+  // The engine gets every host's scheme and sets the right one before a page loads, also after a
+  // link, a redirect or an agent's navigate. Resolves once the open page has its own.
+  syncSchemes(tab, cx) {
+    const schemes = this.schemesFor(tab), key = JSON.stringify(schemes);
+    if (!tab.started || (tab.schemes ?? "{}") === key) return tab.schemeSync;
+    tab.schemes = key;
+    return tab.schemeSync = new Promise(resolve => cx.spawn(async (cx) => {
+      try {
+        await browserRequest(tab.id, "appearance", { schemes });
+        tab.schemeError = null;
+      } catch (error) {
+        if (tab.schemes === key) tab.schemes = undefined;
+        tab.schemeError = prettyError(error);
+      }
+      resolve();
+      if (tab === this.tab) cx.notify();
+    }));
+  }
+
+  changeScheme(host, scheme, cx) {
+    if (!host) return;
+    this.schemes = setScheme(this.schemes, host, scheme);
+    saveValue(APPEARANCE, JSON.stringify(this.schemes));
+    for (const context of this.contexts.values()) {
+      for (const tab of context.tabs) this.syncSchemes(tab, cx);
+    }
+    cx.notify();
+  }
+
+  // An agent's resize or appearance goes through the person's own controls, so they show it.
+  answerAgent({ id, method, args }, tab, cx) {
+    const answer = reply => browserRequest(tab.id, "agentReply", { id, ...reply }).catch(() => {});
+    cx.spawn(async (cx) => {
+      try {
+        await (method === "appearance" ? this.agentScheme(tab, args ?? {}, cx) : this.agentResize(tab, args ?? {}, cx));
+        answer({});
+      } catch (error) {
+        answer({ error: prettyError(error) });
+      }
+    });
+  }
+
+  async agentScheme(tab, args, cx) {
+    const scheme = String(args.scheme).toLowerCase();
+    if (!SCHEMES.includes(scheme)) throw new Error("Use light, dark or system.");
+    this.changeScheme(this.hostKey(tab), scheme, cx);
+    await this.syncSchemes(tab, cx);
+    if (tab.schemeError) throw new Error(tab.schemeError);
+  }
+
+  async agentResize(tab, { preset, width, height }, cx) {
+    let device = tab.device;
+    const reset = String(preset).toLowerCase() === "reset";
+    const oneSide = Number.isFinite(Number(preset ?? NaN)) || (preset === undefined && (width === undefined) !== (height === undefined));
+    if (oneSide) throw new Error("Give a width and a height, such as kavex browser resize 390 844.");
+    if (preset !== undefined && !reset) {
+      const entry = devicePreset(preset);
+      if (!entry) throw new Error(`Unknown size ${JSON.stringify(preset)}. Use a width and height, mobile, tablet, reset or one of ${DEVICES.map(item => item.id).join(", ")}.`);
+      const { id, name: _name, width: presetWidth, height: presetHeight, ...profile } = entry;
+      device = { ...device, ...profile, preset: id, ...(id === "responsive" ? {} : { width: presetWidth, height: presetHeight }) };
+    } else if (preset === undefined) {
+      const [w, h] = [width, height].map(value => Math.round(Number(String(value ?? "").trim() || NaN)));
+      if (!Number.isFinite(w) || !Number.isFinite(h)) throw new Error("Give a width and height in CSS pixels, a preset, or reset.");
+      if (Math.min(w, h) < MIN_SIDE || Math.max(w, h) > MAX_SIDE) {
+        throw new Error(`${w} × ${h} is out of range. Width and height can each be ${MIN_SIDE} to ${MAX_SIDE} CSS pixels.`);
+      }
+      const { width: _w, height: _h, ...responsive } = RESPONSIVE;
+      device = { ...device, ...(device.preset === "responsive" ? {} : responsive), preset: "responsive", width: w, height: h };
+    }
+    if (tab === this.tab) this.deviceMenu = this.deviceDrag = null;
+    tab.devicePreview = !reset;
+    tab.device = tab.devicePreview ? { ...device, rotated: false } : { ...device, xray: false, rulers: false };
+    tab.deviceLayout = null;
+    if (tab === this.tab) this.refreshDeviceInputs();
+    this.syncZoom(tab, cx);
+    await this.syncDevice(tab, cx);
+    if (tab.deviceError) throw new Error(tab.deviceError);
+  }
+
+  get canFind() {
+    return this.started && !this.page.inspecting && !this.page.error && Boolean(zoomHost(this.page.url)) && !this.unsupported.has("find");
+  }
+
+  openFind(cx) {
+    if (!this.canFind) return;
+    if (this.find?.tab !== this.tab) this.find = { tab: this.tab, matches: null, active: 0, searched: false };
+    const select = () => {
+      this.findInput.focus();
+      this.findInput.set_selected_range({ start: 0, end: this.findInput.value().length });
+    };
+    select();
+    cx.timer.after(0, () => { if (this.find?.tab === this.tab) select(); });
+    if (this.findInput.value() && !this.find.searched) this.runFind(0, cx);
+    cx.notify();
+  }
+
+  closeFind(cx, focus = true) {
+    const find = this.find;
+    if (!find) return;
+    this.find = null;
+    this.findSeq++;
+    if (find.searched && !find.tab.closed) browserRequest(find.tab.id, "find", { clear: true }).catch(() => {});
+    if (focus && find.tab === this.tab) this.focusPreview();
+    cx.notify();
+  }
+
+  searchSoon(cx) {
+    if (!this.find) return;
+    const token = ++this.findSeq;
+    cx.timer.after(120, (cx) => { if (token === this.findSeq) this.runFind(0, cx); });
+  }
+
+  runFind(step, cx) {
+    const find = this.find, query = this.findInput.value();
+    if (!find || find.tab !== this.tab) return;
+    const token = ++this.findSeq;
+    if (!query && !find.searched) {
+      find.matches = null;
+      return cx.notify();
+    }
+    find.searched = Boolean(query);
+    cx.spawn(async (cx) => {
+      try {
+        const result = await browserRequest(find.tab.id, "find", query ? { query, step } : { clear: true });
+        if (token !== this.findSeq || this.find !== find) return;
+        Object.assign(find, { matches: query ? Number(result?.matches) || 0 : null, active: Number(result?.active) || 0,
+          capped: result?.capped === true, error: null });
+      } catch (error) {
+        if (token !== this.findSeq || this.find !== find) return;
+        if (/legacy browser helper/.test(prettyError(error))) {
+          this.unsupported.add("find");
+          this.find = null;
+        } else find.error = prettyError(error);
+      }
+      cx.notify();
+    });
+  }
+
+  // The host's last call for this copy (`close` is that hook's name): give the forwards back.
+  close() {
+    this.forwards.closeAll();
+  }
+
+  closePanel(cx) {
     this.cancelRegion();
     this.deviceDrag = null;
     this.closeDevtools(this.tab, cx);
@@ -765,6 +1125,15 @@ export default class Browser extends View {
     else if (p?.browserTab) run("tab.close");
     else run("layout.hide", { id: "panel" });
     cx.notify();
+  }
+
+  // A closed space's tabs give their forwards back, once its machine's layout has loaded to tell.
+  releaseClosedSpaces() {
+    const live = new Set(spaces().map(item => item.id));
+    const ready = new Set((herdr.machines?.() ?? []).filter(item => item.layout === "ready").map(item => item.name));
+    for (const context of this.contexts.values()) {
+      if (!live.has(context.space) && ready.has(machineOf(context.space, []))) for (const tab of context.tabs) this.forwards.release(tab);
+    }
   }
 
   setDesignAnchor(draft, geometry) {
@@ -1412,6 +1781,11 @@ export default class Browser extends View {
     else if (shortcut && key === "w") this.closeTab(this.tab, cx);
     else if (shortcut && key === "[") { if (this.page.canBack) this.command("back", cx); }
     else if (shortcut && key === "]") { if (this.page.canForward) this.command("forward", cx); }
+    else if (cmd && !e.modifiers?.alt && (key === "=" || key === "+")) this.changeZoom(1, cx);
+    else if (shortcut && key === "-") this.changeZoom(-1, cx);
+    else if (shortcut && key === "0") this.changeZoom(0, cx);
+    else if (shortcut && key === "f") this.openFind(cx);
+    else if (cmd && e.modifiers?.shift && !e.modifiers?.alt && key === "r" && this.started) this.hardReload(cx);
     else if (e.key === "escape") {
       const context = this.noteContext();
       if (this.deviceDrag || this.dockDrag) this.deviceDrag = this.dockDrag = null;
@@ -1426,6 +1800,7 @@ export default class Browser extends View {
         return this.annotationMenu(context.menu, cx);
       }
       else if (this.addressFocused && !this.page.inspecting) { this.displayAddress(this.tab.displayedAddress); this.focusPreview(); }
+      else if (this.find) this.closeFind(cx);
       else if (this.draft) {
         cx.stop_propagation?.();
         return this.cancelNote(cx);
@@ -1446,14 +1821,20 @@ export default class Browser extends View {
 
   get narrowChrome() { return (this.chromeWidth ?? 512) < 368; }
 
-  // The "Browser" tab with its globe, a tab per page, +; then the browsing tools (Design mode has
-  // its own in the design bar), expand, and the side-panel button that hides the Browser.
+  // A tab per page, +; then Device preview and DevTools while they're on (Browser options has them
+  // otherwise), Browser options, expand, and the side-panel button that hides the Browser.
   tabStrip(k) {
     const host = props(), dock = !host?.pane && !host?.browserTab && !host?.overlay && findNode(layout(), "panel");
     const panelMax = dock?.max ?? 1200;
     const panelWidth = dock?.size?.px ?? 680, expanded = panelWidth >= panelMax;
     const narrow = this.narrowChrome, design = this.page.inspecting;
-    const tabWidth = narrow ? 112 : 160;
+    const tabWidth = narrow ? 112 : 160, strip = { count: this.tabs.length, tab: tabWidth, gap: 2, width: this.stripWidth ?? Infinity };
+    // The selected tab comes into view when it changes (or the strip does); then the wheel is free.
+    const shown = [this.tab.id, strip.count, tabWidth, strip.width].join();
+    if (shown !== this.stripShown) {
+      this.stripShown = shown;
+      this.stripX = stripScroll(this.stripX ?? 0, { ...strip, show: this.tabs.indexOf(this.tab) });
+    }
     const expand = (cx) => {
       if (host?.pane) run("pane.zoom", { pane: host.pane });
       else if (dock) {
@@ -1464,14 +1845,19 @@ export default class Browser extends View {
       }
       cx.notify();
     };
-    return h_flex().id("browser-tabs").h(43).flex_none().min_w(0).px(10).pt(9).pb(6).gap(2).items_center()
-      .child(h_flex().h(28).flex_none().pl(10).pr(narrow ? 10 : 12).gap(8).items_center().text_color(k.text_secondary)
-        .child(icon(hero("globe-alt"))).when(!narrow, el => el.child("Browser")))
-      .child(h_flex().id("browser-tab-scroll").w(this.tabs.length * (tabWidth + 2) - 2).min_w(0).h_full().gap(2)
-        .items_center().overflow_x_scroll()
-        .children(this.tabs.map((tab) => {
-          const loading = Boolean(tab.page.loading);
-          const title = cleanText(tab.page.title, 120) || tab.lastAddress || (loading ? "Loading…" : "New tab");
+    return h_flex().id("browser-tabs").h(34).flex_none().min_w(0).px(8).pt(6).gap(2).items_center()
+      .child(h_flex().id("browser-tab-scroll").w(this.tabs.length * (tabWidth + 2) - 2).min_w(0).h_full()
+        .items_center().overflow_hidden()
+        .on_size_change(({ width }, cx) => { if (width !== this.stripWidth) { this.stripWidth = width; cx.notify(); } })
+        .on_scroll_wheel(({ delta }, cx) => {
+          const next = stripScroll(this.stripX, { ...strip, by: -(delta.x || delta.y) });
+          if (next !== this.stripX) { this.stripX = next; cx.notify(); }
+        })
+        .child(h_flex().h_full().flex_none().items_center().gap(2).ml(-this.stripX).children(this.tabs.map((tab) => {
+          const loading = Boolean(tab.page.loading), remote = this.forwards.remote(tab, tab.page.url);
+          const named = cleanText(tab.page.title, 120);
+          const title = (remote && named ? `${named} · ${remote.machine}` : named)
+            || (remote ? `${remote.machine} · ${remote.url.replace(/^https?:\/\//i, "")}` : tab.lastAddress) || (loading ? "Loading…" : "New tab");
           const selected = tab === this.tab;
           return h_flex().id("browser-tab-frame-" + tab.id).w(tabWidth).h(28).flex_none().pr(3).items_center().rounded(9)
             .when(selected, el => el.bg(k.pill)).when(!selected, el => el.hover(style => style.bg(k.card)))
@@ -1491,21 +1877,20 @@ export default class Browser extends View {
             // Always laid out, so the title doesn't shift; shown on the current tab and under the pointer.
             .child(iconControl(k, "browser-tab-close-" + tab.id, "Close " + title, hero("x-mark"), cx => this.closeTab(tab, cx), { size: 22 })
               .when(!selected && this.hoverTab !== tab.id, el => el.invisible()));
-        })))
+        }))))
       .child(iconControl(k, "browser-new-tab", "New tab", hero("plus"), cx => this.addTab(cx)))
       .child(div().flex_1().min_w(0))
-      .when(!design && !narrow, row => row
-        .child(iconControl(k, "browser-device", deviceLabel(this.tab), kx("phone"),
-          cx => this.toggleDevice(cx), { active: this.tab.devicePreview, disabled: !this.started }))
-        .child(iconControl(k, "browser-devtools", devtoolsLabel(this.tab), kx("term"), cx => this.toggleDevtools(cx),
-          { active: this.tab.devtoolsWanted, disabled: this.devtoolsDisabled })))
+      .when(!design && this.tab.devicePreview, row => row.child(iconControl(k, "browser-device", deviceLabel(this.tab), kx("phone"),
+        cx => this.toggleDevice(cx), { active: true, disabled: !this.started })))
+      .when(!design && Boolean(this.tab.devtoolsWanted), row => row.child(iconControl(k, "browser-devtools", devtoolsLabel(this.tab),
+        kx("term"), cx => this.toggleDevtools(cx), { active: true, disabled: this.devtoolsDisabled })))
       .when(!design, row => row
         .child(iconControl(k, "browser-overflow", "Browser options", hero("ellipsis-horizontal"),
           cx => this.toggleBrowserMenu(cx), { active: this.noteContext().menu === "browser", focus: this.browserOptionsFocus }))
         .child(div().w(1).h(18).mx(4).flex_none().bg(k.border)))
       .when(Boolean(dock || host?.pane), row => row.child(iconControl(k, "browser-expand", expanded ? "Restore browser panel width"
         : host?.pane ? "Toggle browser pane zoom" : "Expand browser panel", expanded ? BROWSER_ICONS + "restore.svg" : kx("zoom"), expand)))
-      .child(iconControl(k, "browser-close", "Close Browser", kx("panelr"), cx => this.close(cx)));
+      .child(iconControl(k, "browser-close", "Close Browser", kx("panelr"), cx => this.closePanel(cx)));
   }
 
   toggleDevice(cx) {
@@ -1516,6 +1901,7 @@ export default class Browser extends View {
     this.deviceMenu = this.deviceDrag = null;
     this.dismissChromeMenu(cx);
     this.syncDevice(tab, cx);
+    this.syncZoom(tab, cx);
   }
 
   restoreDevice(tab, cx) {
@@ -1526,16 +1912,16 @@ export default class Browser extends View {
     tab.deviceRequested = true;
     tab.deviceDirty = true;
     tab.deviceError = null;
-    this.saveTabs();
+    this.saveTabs(tab.owner);
     cx.notify();
-    if (tab.devicePending) return;
+    if (tab.devicePending) return tab.deviceSync;
     tab.devicePending = true;
-    cx.spawn(async cx => {
+    return tab.deviceSync = new Promise(resolve => cx.spawn(async cx => {
       // Repeated edits send the latest complete settings in order. A slow
       // enable cannot land after a later disable or reapply an older preset.
       while (tab.deviceDirty && !tab.closed) {
         tab.deviceDirty = false;
-        const { preset, rotated, ...options } = tab.device;
+        const { rotated, ...options } = tab.device;
         try {
           await browserRequest(tab.id, "emulation", tab.devicePreview ? { enabled: true, ...options } : { enabled: false });
         } catch (error) {
@@ -1543,8 +1929,9 @@ export default class Browser extends View {
         }
       }
       tab.devicePending = false;
+      resolve();
       if (tab === this.tab) cx.notify();
-    });
+    }));
   }
 
   refreshDeviceInputs() {
@@ -1682,6 +2069,163 @@ export default class Browser extends View {
     });
   }
 
+  // Any tab's download shows on the card until it's done, unless another is still going. A finished
+  // card hides by itself.
+  downloaded(download, cx) {
+    if (!Number.isFinite(download?.id)) return;
+    const card = this.downloadCard;
+    if (!card || card.id === download.id || card.state !== "downloading" || download.state !== "downloading") {
+      this.downloadCard = download;
+      if (download.state !== "downloading") cx.timer.after(DOWNLOAD_SHOWN[download.state] ?? 8000, (cx) => {
+        if (this.downloadCard === download) { this.downloadCard = null; cx.notify(); }
+      });
+    }
+    if (this.downloadList) {
+      const at = this.downloadList.findIndex(d => d.id === download.id);
+      if (at >= 0) this.downloadList[at] = download;
+      else this.downloadList.unshift(download);
+    }
+    cx.notify();
+  }
+
+  showDownloads(cx) {
+    const tab = this.tab;
+    this.downloadList = null;
+    this.annotationMenu("downloads", cx);
+    cx.spawn(async (cx) => {
+      try {
+        const list = await browserRequest(tab.id, "downloads");
+        this.downloadList = Array.isArray(list) ? list : [];
+      } catch {
+        this.downloadList = [];
+      }
+      cx.notify();
+    });
+  }
+
+  downloadAction(download, action, cx) {
+    const tab = this.tab;
+    cx.spawn(async () => {
+      try {
+        await browserRequest(tab.id, "download", { id: download.id, action });
+      } catch (error) {
+        notify({ title: "Couldn't open the download", body: prettyError(error), level: "error" });
+      }
+    });
+  }
+
+  downloadRow(k, d) {
+    const failed = d.state === "failed";
+    return h_flex().id(`browser-download-${d.id}`).min_h(DOWNLOAD_ROW).pl(9).pr(2).gap(10).flex_none().items_center().rounded(9)
+      .child(icon(hero("arrow-down-tray")).text_color(failed ? k.failed_text : k.muted))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().min_w(0).truncate().tooltip(d.path).child(d.name))
+        .child(div().min_w(0).truncate().text_size(12).text_color(failed ? k.failed_text : k.text_secondary)
+          .child(d.state === "done" ? `${downloadStatus(d)} · Done` : downloadStatus(d))))
+      .when(!failed, el => el.child(iconControl(k, `browser-download-reveal-${d.id}`, "Show in " + folderName(),
+        hero("folder-open"), cx => this.downloadAction(d, "reveal", cx), { size: 26 })));
+  }
+
+  // The latest download over the page, at the bottom right: progress, then Show and Open, or why it failed.
+  downloadCardView(k) {
+    const d = this.downloadCard, done = d.state === "done", failed = d.state === "failed";
+    return pageOverlay(v_flex().id("browser-download-card")).absolute().bottom(8).right(8).w(300).max_w("95%")
+      .p(10).gap(8).rounded(14).bg(k.popover).shadow_md()
+      .child(h_flex().gap(10).items_center()
+        .child(done || failed ? icon(kx(done ? "check" : "warn")).text_color(done ? k.done : k.failed_text) : spinner(k, 16, k.text_secondary))
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().min_w(0).truncate().tooltip(d.path).child(d.name))
+          .child(div().min_w(0).truncate().text_size(12).text_color(failed ? k.failed_text : k.text_secondary).child(downloadStatus(d))))
+        .child(iconControl(k, "browser-download-dismiss", "Dismiss", hero("x-mark"), cx => {
+          this.downloadCard = null;
+          cx.notify();
+        }, { size: 24 })))
+      .when(done, el => el.child(h_flex().gap(6).justify_end()
+        .child(textButton(k, "browser-download-reveal", "Show in " + folderName(), cx => this.downloadAction(d, "reveal", cx)))
+        .child(textButton(k, "browser-download-open", "Open", cx => this.downloadAction(d, "open", cx), { kind: "primary" }))));
+  }
+
+  // Only the dialog knows the token, so no other command (`kavex do browser.clear` included) can
+  // clear; any command, its cancel included, disarms it.
+  askClear(data, cx) {
+    this.dismissChromeMenu(cx);
+    const token = randomUUID();
+    this.pendingClear = { data, tab: this.tab, token };
+    const site = data === "site";
+    openOverlay({ mod: "confirm", kind: "dialog", width: 400, height: 200, props: {
+      title: site ? "Clear cookies and site data?" : "Clear cache?",
+      detail: (site ? "Signs you out of sites in Kavex's Browser and removes their local storage, IndexedDB and service workers."
+        : "Removes cached images and files from Kavex's Browser.") + " Your usual browser isn't affected. Open pages reload.",
+      yes: "Clear", danger: true, command: { name: "browser.clear-" + token }, cancel: { name: "browser.clear-cancel" } } });
+  }
+
+  clearData({ data, tab }, cx) {
+    if (tab.closed) tab = this.tab;
+    cx.spawn(async () => {
+      try {
+        const done = await browserRequest(tab.id, "clearData", { data });
+        setShared(CLEARED, Date.now());
+        notify({ title: data === "site" ? "Cookies and site data cleared" : "Cache cleared", level: "success",
+          ...(done?.openPagesOnly ? { body: "Site storage was cleared for open pages." } : {}) });
+      } catch (error) {
+        notify({ title: "Couldn't clear Browser data", body: prettyError(error), level: "error" });
+      }
+    });
+  }
+
+  reloadPages(cx) {
+    for (const context of this.contexts.values()) {
+      for (const tab of context.tabs) {
+        if (tab.started && !tab.closed && /^https?:\/\//i.test(tab.page.url)) this.command("reload", cx, undefined, tab);
+      }
+    }
+  }
+
+  // The page's alert, confirm, prompt or "leave?" waits for this card (or an agent) to answer.
+  showDialog(tab, data) {
+    tab.dialog = data?.kind ? { ...data, input: data.kind === "prompt" ? InputState.new({ value: data.defaultText ?? "" }) : null } : null;
+    tab.dialog?.input?.on("submit", (_e, cx) => this.answerDialog(tab, true, cx));
+  }
+
+  answerDialog(tab, accept, cx) {
+    const dialog = tab.dialog;
+    if (!dialog || dialog.answering) return;
+    dialog.answering = true;
+    const text = accept && dialog.input ? { text: dialog.input.value() } : {};
+    cx.spawn(async (cx) => {
+      // A dialog that is already gone (the page moved on) has nothing left to answer.
+      await browserRequest(tab.id, "dialog", { accept, ...text }).catch(() => {});
+      if (tab.dialog === dialog) tab.dialog = null;
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  agentsAllowed(tab = this.tab) {
+    return shared(AGENT_ACCESS)?.[tab.ownerSpace ?? space()] !== false;
+  }
+
+  toggleAgentAccess(cx) {
+    const id = this.tab.ownerSpace ?? space(), { [id]: _old, ...rest } = shared(AGENT_ACCESS) ?? {};
+    setShared(AGENT_ACCESS, this.agentsAllowed() ? { ...rest, [id]: false } : rest);
+    cx.notify();
+  }
+
+  // Take control pauses the agent's actions on this tab; Let agent continue hands it back.
+  handOver(paused, cx) {
+    const tab = this.tab;
+    cx.spawn(async (cx) => {
+      try { tab.agent = await browserRequest(tab.id, "control", { paused }); } catch {}
+      if (tab === this.tab) cx.notify();
+    });
+  }
+
+  agentLabel(agent) {
+    const found = agent?.terminal ? agents().find(item => item.address === agent.terminal) : null;
+    const name = found ? cleanText(found.program?.name, 44) || agentName(found) : "An agent";
+    return name[0].toUpperCase() + name.slice(1);
+  }
+
   dismissChromeMenu(cx) {
     const context = this.noteContext();
     const returnFocus = context.menu === "browser";
@@ -1698,25 +2242,49 @@ export default class Browser extends View {
     const narrow = this.narrowChrome, page = this.page, error = this.tab.addressError;
     const designDisabled = !page.url || page.url === "about:blank" || page.loading || Boolean(page.error);
     const send = page.inspecting ? null : this.sendSplit(k, false);
-    return h_flex().id("browser-toolbar").flex_none().min_w(0).px(10).pb(8).items_start()
+    const serverKey = key => (_e, cx) => { cx.stop_propagation(); this.serverKey(key, cx); };
+    const zoom = this.zoomFor(this.tab), remote = this.forwards.remote(this.tab, page.url), scheme = this.schemeFor(this.tab);
+    const agent = !page.inspecting && this.agentShown ? this.tab.agent : null, paused = agent?.paused === true;
+    const outline = error ? k.failed : this.addressFocused ? k.accent : agent && !paused ? k.accent : paused ? k.hover_strong : k.border;
+    return h_flex().id("browser-toolbar").relative().flex_none().min_w(0).px(8).py(3).items_start()
       .child(h_flex().h(30).gap(2).flex_none().items_center()
         .child(iconControl(k, "browser-back", "Back", hero("chevron-left"), cx => this.command("back", cx), { disabled: !page.canBack }))
         .child(iconControl(k, "browser-forward", "Forward", hero("chevron-right"), cx => this.command("forward", cx), { disabled: !page.canForward }))
         .child(page.loading
           ? iconControl(k, "browser-stop", "Stop loading", hero("x-mark"), cx => this.command("stop", cx))
           : iconControl(k, "browser-reload", "Reload", hero("arrow-path"), cx => this.retry(cx), { disabled: !this.started })))
-      .child(v_flex().id("browser-address").flex_1().min_w(0).px(narrow ? 4 : 8).gap(4)
-        .child(h_flex().h(30).min_w(0).px(12).items_center().rounded(10).bg(k.well).border_1()
-          .border_color(error ? k.failed : this.addressFocused ? k.accent : k.border)
+      .child(v_flex().id("browser-address").flex_1().min_w(0).pl(4).pr(narrow ? 4 : 6).gap(4)
+        .child(h_flex().h(30).min_w(0).pl(agent ? 3 : 12).pr(12).items_center().rounded(10).bg(k.well).border_1()
+          .key_context(ADDRESS_CONTEXT).on_action(SERVER_KEYS.up, serverKey("up")).on_action(SERVER_KEYS.down, serverKey("down"))
+          .on_action(SERVER_KEYS.enter, serverKey("enter")).on_action(SERVER_KEYS.escape, serverKey("escape"))
+          .border_color(outline)
+          .when(Boolean(agent), el => el.child(this.agentChip(k, agent)))
+          .when(Boolean(remote), el => el.child(h_flex().id("browser-machine").accessibility_label(`Runs on ${remote.machine}`)
+            .tooltip(`Runs on ${remote.machine}, forwarded to this computer`).h(22).max_w(120).mr(6).px(7).flex_none().items_center()
+            .rounded(7).bg(k.pill).text_size(11.5).text_color(k.text_secondary).child(div().min_w(0).truncate().child(remote.machine))))
           // The address reads quieter until it's being edited.
           .child(Input.new(this.addressInput).accessibility_label("Web address").w_full().h(28).min_w(0)
-            .font_family(MONO).text_size(12).text_color(this.addressFocused ? k.foreground : k.text_secondary)))
+            .font_family(MONO).text_size(12).text_color(this.addressFocused ? k.foreground : k.text_secondary))
+          .when(zoom !== 1, el => el.child(activateButton(h_flex().id("browser-zoom-badge").role("button")
+            .accessibility_label(`Page zoom ${zoomPercent(zoom)}, reset to 100%`).tooltip("Reset zoom to 100%")
+            .h(22).px(7).flex_none().items_center().rounded(7).bg(k.pill).text_size(11.5).text_color(k.text_secondary)
+            .cursor_pointer().hover(s => s.text_color(k.foreground)), cx => this.changeZoom(0, cx), k).child(zoomPercent(zoom))))
+          .when(scheme !== "system", el => el.child(activateButton(h_flex().id("browser-appearance-badge").role("button")
+            .accessibility_label(`Page appearance ${SCHEME_LABELS[scheme]}, follow the system`).tooltip("Follow the system appearance")
+            .h(22).ml(4).px(7).flex_none().items_center().rounded(7).bg(k.pill).text_size(11.5).text_color(k.text_secondary)
+            .cursor_pointer().hover(s => s.text_color(k.foreground)), cx => this.changeScheme(this.hostKey(this.tab), "system", cx), k)
+            .child(SCHEME_LABELS[scheme]))))
         .when(Boolean(error), el => el.child(div().text_size(12).text_color(k.failed_text).child(error))))
       .child(h_flex().h(30).gap(6).flex_none().items_center()
         .when(Boolean(send), el => el.child(send))
         .child(pillToggle(k, "browser-design-mode", "Design mode", "Design", kx("target"), page.inspecting,
-          cx => this.toggleDesign(cx), { disabled: designDisabled, iconOnly: narrow })));
+          cx => this.toggleDesign(cx), { disabled: designDisabled, iconOnly: narrow || Boolean(agent) && this.compactAgent })))
+      .when(Boolean(agent), el => el.child(this.agentSeam(k, paused)));
   }
+
+  get agentShown() { return Boolean(this.tab.agent) && this.started && this.agentsAllowed(); }
+
+  get compactAgent() { return (this.chromeWidth ?? 512) < 520; }
 
   // The device bar's widths decide where its menus open; Design mode's frame takes 20 px.
   get deviceBarSize() {
@@ -2145,13 +2713,36 @@ export default class Browser extends View {
       if (pending.some(pin => !this.pinBelongs(pin, tab))) {
         row("browser-saved-notes", "Saved notes", cx => this.annotationMenu("queue", cx));
       }
-      if (this.narrowChrome) {
-        row("browser-device", deviceLabel(tab), cx => this.toggleDevice(cx), { disabled: !this.started });
-        row("browser-devtools", devtoolsLabel(tab), cx => this.toggleDevtools(cx), { disabled: this.devtoolsDisabled });
+      const label = text => parts.push([div().h(MENU_LABEL).px(9).pt(6).flex_none().text_size(11).text_color(k.text_faint).child(text), MENU_LABEL]);
+      label("Page");
+      if (!this.unsupported.has("find")) {
+        row("browser-find-open", "Find on page", cx => { this.dismissChromeMenu(cx); this.openFind(cx); }, { disabled: !this.canFind });
       }
+      if (!this.unsupported.has("zoom")) parts.push([this.zoomRow(k, tab), MENU_ROW]);
+      parts.push([this.appearanceRow(k, tab), MENU_ROW]);
+      row("browser-hard-reload", "Hard reload", cx => { this.dismissChromeMenu(cx); this.hardReload(cx); }, { disabled: !this.started });
+      row("browser-restart", "Restart preview", cx => { this.dismissChromeMenu(cx); this.command("restart", cx); }, { disabled: !this.started });
+      parts.push([menuSeparator(k), MENU_SEPARATOR]);
+      label("Tools");
+      row("browser-device", deviceLabel(tab), cx => this.toggleDevice(cx), { disabled: !this.started });
+      row("browser-devtools", devtoolsLabel(tab), cx => this.toggleDevtools(cx), { disabled: this.devtoolsDisabled });
       row("browser-console", "Console", cx => this.toggleConsole(cx), { disabled: !this.started });
       row("browser-network", "Network", cx => { this.dismissChromeMenu(cx); this.diagnose("network", cx); }, { disabled: !this.started });
-      row("browser-restart", "Restart preview", cx => { this.dismissChromeMenu(cx); this.command("restart", cx); }, { disabled: !this.started });
+      parts.push([menuSeparator(k), MENU_SEPARATOR]);
+      row("browser-agent-access", "Let agents use this browser", cx => this.toggleAgentAccess(cx), { checked: this.agentsAllowed() });
+      row("browser-downloads", "Downloads", cx => this.showDownloads(cx), { path: hero("arrow-down-tray") });
+      row("browser-reopen-tab", "Reopen closed tab", cx => { this.dismissChromeMenu(cx); this.reopenTab(cx); },
+        { disabled: !this.contexts.get(this.owner)?.closed.length });
+      parts.push([menuSeparator(k), MENU_SEPARATOR]);
+      row("browser-clear-site-data", "Clear cookies and site data", cx => this.askClear("site", cx), { disabled: !this.started });
+      row("browser-clear-cache", "Clear cache", cx => this.askClear("cache", cx), { disabled: !this.started });
+    }
+    if (mode === "downloads") {
+      const list = this.downloadList;
+      if (!list?.length) {
+        parts.push([div().h(MENU_ROW).px(9).flex_none().text_color(k.muted).child(list ? "No downloads yet" : "Loading…"), MENU_ROW]);
+      }
+      for (const d of list ?? []) parts.push([this.downloadRow(k, d), DOWNLOAD_ROW]);
     }
     if (mode === "settings") {
       row("browser-annotation-open-queue", "Show pending annotations", cx => this.annotationMenu("queue", cx));
@@ -2182,6 +2773,100 @@ export default class Browser extends View {
         .focus(style => style.border_color(k.accent)))
       .child(v_flex().id("browser-annotation-menu-rows").size_full().p(6).gap(MENU_GAP).overflow_y_scrollbar()
         .children(parts.map(([el]) => el)));
+  }
+
+  // Zoom − 110% +: the percent resets to 100%. Device preview always shows 100%.
+  zoomRow(k, tab) {
+    const factor = this.zoomFor(tab), off = !this.started || !zoomHost(tab.page.url) || tab.devicePreview;
+    const reset = !off && factor !== 1;
+    return h_flex().id("browser-zoom").min_h(MENU_ROW).pl(9).pr(2).gap(2).flex_none().items_center()
+      .text_color(off ? k.text_faint : k.foreground)
+      .child(div().flex_1().min_w(0).truncate().child(tab.devicePreview ? "Zoom (100% in Device preview)" : "Zoom"))
+      .child(iconControl(k, "browser-zoom-out", "Zoom out", kx("minus"), cx => this.changeZoom(-1, cx),
+        { size: 26, disabled: off || factor <= ZOOM_LEVELS[0] }))
+      .child(h_flex().id("browser-zoom-percent").role("button").accessibility_label(reset ? "Reset zoom to 100%" : "Zoom level")
+        .when(reset, el => activateButton(el.tooltip("Reset to 100%").cursor_pointer().hover(s => s.bg(k.hover)), cx => this.changeZoom(0, cx), k))
+        .w(48).h(26).flex_none().items_center().justify_center().rounded(8).text_size(12).font_family(MONO)
+        .child(zoomPercent(factor)))
+      .child(iconControl(k, "browser-zoom-in", "Zoom in", kx("plus"), cx => this.changeZoom(1, cx),
+        { size: 26, disabled: off || factor >= ZOOM_LEVELS.at(-1) }));
+  }
+
+  // While an agent acts on the page: who it is, with Take control (or Let agent continue).
+  // The agent using the page, inside the address: its name, then Take control or, once the person
+  // has it, Let it continue. The mark breathes while the agent works.
+  agentChip(k, agent) {
+    const paused = agent.paused === true, who = this.agentLabel(agent), compact = this.compactAgent;
+    const tip = paused ? `You have control. ${who} waits for you.` : `${who} is using this page`;
+    const mark = svg(AGENT_ICON).size(14).flex_none().text_color(paused ? k.muted : k.accent_text)
+      .when(!paused, el => el.loop("opacity", { from: 0.55, to: 1, period: 2800 }));
+    const label = paused ? (compact ? "Continue" : `Let ${who} continue`) : "Take control";
+    const action = activateButton(h_flex().id(paused ? "browser-agent-continue" : "browser-take-control").role("button")
+      .accessibility_label(paused ? `Let ${who} continue` : "Take control").h_full().pl(compact ? 6 : 7).pr(8).gap(5)
+      .items_center().cursor_pointer().text_color(paused ? k.accent_text : k.foreground)
+      .when(!compact, el => el.border_l_1().border_color(paused ? k.hover_strong : k.accent_text_soft))
+      .hover(s => s.bg(paused ? k.hover_strong : k.accent_text_soft)), cx => this.handOver(!paused, cx), k)
+      .when(compact, el => el.child(mark))
+      .child(svg(BROWSER_ICONS + (paused ? "play.svg" : "pause.svg")).size(10).flex_none())
+      .child(label);
+    return h_flex().id("browser-agent-chip").accessibility_label(tip).tooltip(tip).h(22).mr(8).flex_none().items_center()
+      .rounded(7).overflow_hidden().bg(paused ? k.pill : k.accent_text_soft).text_size(11.5).font_semibold()
+      .when(!compact, el => el.child(h_flex().h_full().max_w(140).pl(6).pr(7).gap(5).items_center()
+        .text_color(paused ? k.text_secondary : k.accent_text).child(mark).child(div().min_w(0).truncate().child(paused ? "You" : who))))
+      .child(action);
+  }
+
+  // A line under the header: a light runs along it while the agent works, dashes while the person has control.
+  agentSeam(k, paused) {
+    const width = this.chromeWidth ?? 680, run = Math.round(width * 0.4);
+    return h_flex().id("browser-agent-seam").absolute().left(0).right(0).bottom(0).h(2).overflow_hidden()
+      .when(paused, el => el.gap(4).children(Array.from({ length: Math.ceil(width / 10) }, () => div().w(6).h(2).flex_none().bg(k.hover_strong))))
+      .when(!paused, el => el.child(div().absolute().top(0).h(2).w(run).rounded(1).bg(k.accent)
+        .loop("left", { from: -run, to: width, period: 2400 })));
+  }
+
+  // The page's dialog in the Browser's own card, over the top of the page.
+  dialogCard(k, dialog) {
+    const leave = dialog.kind === "beforeunload", busy = Boolean(dialog.answering);
+    const title = leave ? "Leave this page?" : `${zoomHost(dialog.url) || "This page"} says`;
+    const message = cleanNote(dialog.message, 600) || (leave ? "Changes you made may not be saved." : "");
+    return h_flex().absolute().top(12).left(0).right(0).justify_center()
+      .child(pageOverlay(v_flex().id("browser-page-dialog")).accessibility_label(title).w(380).max_w("92%").p(14).gap(10)
+        .rounded(14).bg(k.popover).border_1().border_color(k.border).shadow_lg()
+        .child(div().font_semibold().child(title))
+        .when(Boolean(message), el => el.child(div().text_color(k.text_secondary).child(message)))
+        .when(Boolean(dialog.input), el => el.child(h_flex().h(30).px(10).items_center().rounded(8).bg(k.well).border_1()
+          .border_color(k.border).child(Input.new(dialog.input).accessibility_label("Answer").w_full().h(28).text_size(13))))
+        .child(h_flex().gap(8).justify_end()
+          .when(dialog.kind !== "alert", el => el.child(textButton(k, "browser-dialog-dismiss", leave ? "Stay" : "Cancel",
+            cx => this.answerDialog(this.tab, false, cx), { disabled: busy })))
+          .child(textButton(k, "browser-dialog-accept", leave ? "Leave" : "OK",
+            cx => this.answerDialog(this.tab, true, cx), { kind: "primary", disabled: busy }))));
+  }
+
+  // Appearance System Light Dark: the page's prefers-color-scheme for this host.
+  appearanceRow(k, tab) {
+    const host = this.hostKey(tab), current = this.schemeFor(tab), off = !this.started || !host;
+    return h_flex().id("browser-appearance").min_h(MENU_ROW).pl(9).pr(2).gap(2).flex_none().items_center()
+      .text_color(off ? k.text_faint : k.foreground)
+      .child(div().flex_1().min_w(0).truncate().child("Appearance"))
+      .children(SCHEMES.map(scheme => textButton(k, "browser-appearance-" + scheme, SCHEME_LABELS[scheme],
+        cx => this.changeScheme(host, scheme, cx), { kind: "ghost", active: scheme === current, disabled: off })));
+  }
+
+  // Find on page: the field, "2 of 9", previous and next, and close. Enter and Shift+Enter step too.
+  findBar(k) {
+    const find = this.find, query = this.findInput.value();
+    const status = find.error ? "Search failed" : !query || find.matches == null ? ""
+      : find.matches ? `${find.active} of ${find.matches}${find.capped ? "+" : ""}` : "No results";
+    return pageOverlay(h_flex().id("browser-find")).absolute().top(8).right(8).w(320).max_w("95%").h(40).pl(12).pr(5).gap(4)
+      .items_center().rounded(12).bg(k.popover).border_1().border_color(k.border).shadow_md()
+      .child(Input.new(this.findInput).accessibility_label("Find on page").flex_1().min_w(0).h(28).text_size(13))
+      .when(Boolean(status), el => el.child(div().flex_none().text_size(12)
+        .text_color(find.error || find.matches === 0 ? k.failed_text : k.muted).when(Boolean(find.error), el => el.tooltip(find.error)).child(status)))
+      .child(iconControl(k, "browser-find-previous", "Previous match", kx("up"), cx => this.runFind(-1, cx), { size: 26, disabled: !find.matches }))
+      .child(iconControl(k, "browser-find-next", "Next match", kx("down"), cx => this.runFind(1, cx), { size: 26, disabled: !find.matches }))
+      .child(iconControl(k, "browser-find-close", "Close find", hero("x-mark"), cx => this.closeFind(cx), { size: 26 }));
   }
 
   // "To {agent}", the way to change it, and the list of local agents to choose from.
@@ -2426,10 +3111,11 @@ export default class Browser extends View {
   // Couldn't open the page: why, the error itself, and Try again. A missing native runtime or
   // helper failure gets a guided setup card in Kavex's design tokens.
   pageError(k, error) {
-    const setup = describeRuntimeError(error, window()?.platform ?? "windows");
+    const setup = describeRuntimeError(error, window()?.platform ?? "windows") ?? this.remoteSetup(error);
     if (setup) return this.runtimeSetupCard(k, setup);
     const retry = h_flex().child(textButton(k, "browser-retry", "Try again", cx => this.retry(cx), { kind: "primary", large: true }));
-    const hint = errorHint(error);
+    const remote = this.forwards.remote(this.tab, this.page.url);
+    const hint = remote ? `Check that the server is running on ${remote.machine}, then try again.` : errorHint(error);
     return v_flex().gap(8).pt(26).px(22).pb(30)
       .child(div().text_size(15).font_semibold().child("Couldn't open this page"))
       .when(Boolean(hint), el => el.child(div().text_color(k.text_secondary).child(hint)))
@@ -2437,13 +3123,151 @@ export default class Browser extends View {
       .child(retry);
   }
 
-  emptyState(k) {
+  // Without `hc forward`, a localhost page of a space on another machine loads here and fails.
+  remoteSetup(error) {
+    const machine = this.machineFor(this.tab);
+    const target = machine && this.forwards.supported === false && loopbackTarget(this.page.url || this.lastAddress);
+    if (!target) return null;
+    return { badge: machine, title: `This page runs on ${machine}`,
+      summary: `Browser shows pages on this computer, and this herdr-core can't forward ${target.authority} from ${machine} yet.`,
+      steps: ["Run this in a terminal on this computer and leave it open.", "Click Try again."],
+      command: this.forwards.tunnel(machine, target), commandLabel: `Forward port ${target.port} from ${machine}`, detail: error };
+  }
+
+  emptyState(k, servers) {
+    const room = () => (this.previewSize?.height ?? 400) / (herdr.settings().zoom || 1) - 120;
     return v_flex().gap(6).pt(26).px(22).pb(40)
       .child(div().text_size(15).font_semibold().child("Open a development preview"))
-      .child(div().text_color(k.text_secondary).child("Start your server, then enter its address above."));
+      .child(div().text_color(k.text_secondary).child(servers.length
+        ? `Choose a server running on ${this.serversOn ?? "this computer"}, or enter an address above.`
+        : "Start your server, then enter its address above."))
+      .when(servers.length > 0, el => el.child(scrollRows("browser-servers", servers.length, SERVER_ROW,
+        Math.max(3 * SERVER_ROW, room())).mt(8).children(servers.map(server => this.serverRow(k, server, false)))));
+  }
+
+  serverView() {
+    if (this.page.inspecting) return null;
+    if (!this.started && !this.page.error) return "start";
+    return this.addressFocused ? "menu" : null;
+  }
+
+  wantsServers() {
+    if (typeof herdr.exec !== "function" || !this.serverView() || this.dockHidden()) return false;
+    const host = props();
+    if (!host?.browserTab && !host?.pane) return true;
+    const tab = focused()?.tab;
+    return panes().some(pane => pane.mod === "browser" && pane.tab === tab);
+  }
+
+  // Every 3 s while the window is focused and every 15 s while it isn't; render starts a new
+  // run when focus comes back, and the old run's timer then ends it.
+  pollServers(cx, run) {
+    if (run !== this.serverPoll) return;
+    if (!this.wantsServers()) { this.serverPoll = null; return; }
+    cx.spawn(async cx => {
+      let found = null, on = null;
+      try {
+        // A space on another machine lists that machine's servers, which open through a forward.
+        const machine = this.machineFor(this.tab);
+        on = machine && await this.forwards.check() ? machine : null;
+        found = on ? await findServers("linux", (cmd, args) => herdr.exec(cmd, args, { on }), null, [])
+          : await findServers(window()?.platform, herdr.exec, herdr.systemSnapshot, terminals());
+      } catch {}
+      if (found && (JSON.stringify(found) !== JSON.stringify(this.servers) || on !== this.serversOn)) {
+        this.servers = found;
+        this.serversOn = on;
+        cx.notify();
+      }
+      run.active = window()?.active !== false;
+      cx.timer.after(found && run.active ? SERVER_POLL : SERVER_SLOW, cx => this.pollServers(cx, run));
+    });
+  }
+
+  // This Browser's terminal first, then its space, other Kavex terminals, then the rest.
+  serverRows() {
+    const machine = this.forwards.supported && this.machineFor(this.tab);
+    if (!this.servers?.length || (machine || null) !== (this.serversOn ?? null)) return [];
+    let owner = [];
+    try { owner = JSON.parse(this.owner); } catch {}
+    const tabs = new Map(spaces().flatMap(item => (item.tabs ?? []).map(tab => [tab.id, { space: item, tab }])));
+    const paneTabs = new Map(panes().filter(pane => pane.terminal).map(pane => [pane.terminal, pane.tab]));
+    return this.servers.map(server => {
+      const chain = server.chain ?? [], place = chain.map(address => tabs.get(paneTabs.get(address))).find(Boolean);
+      const rank = chain.includes(owner[1]) ? 0 : place?.space.id === owner[0] ? 1 : chain.length ? 2 : 3;
+      const where = place ? [place.space.name, place.tab.named ? place.tab.name : ""].filter(Boolean).join(" · ") : server.via ?? "";
+      return { ...server, rank, where };
+    }).sort((a, b) => a.rank - b.rank || a.port - b.port);
+  }
+
+  serverMenuRows() {
+    if (this.serverView() !== "menu" || this.serverMenuClosed || this.noteContext().menu || this.deviceMenu) return [];
+    const typed = this.tab.editingAddress ? this.addressInput.value().trim().toLowerCase().replace(/^https?:\/\//, "") : "";
+    return this.serverRows().filter(server => !typed || `localhost:${server.port}`.includes(typed) || server.name.toLowerCase().includes(typed));
+  }
+
+  // The address field's Up, Down, Enter and Escape, bound at its depth so they reach the open menu.
+  serverKey(key, cx) {
+    const rows = this.serverMenuRows(), at = rows.findIndex(server => server.port === this.serverPick);
+    if (key === "enter") {
+      if (at < 0) this.go(cx);
+      else this.openServer(rows[at].port, false, cx);
+    } else if (key === "escape") {
+      if (!rows.length) return this.key({ key: "escape", modifiers: {} }, cx);
+      this.serverMenuClosed = true;
+      this.serverPick = null;
+    } else if (rows.length) {
+      this.serverPick = rows[key === "down" ? (at + 1) % rows.length : at < 1 ? rows.length - 1 : at - 1].port;
+    } else {
+      const end = key === "down" ? this.addressInput.value().length : 0;
+      this.addressInput.set_selected_range({ start: end, end });
+    }
+    cx.notify();
+  }
+
+  openServer(port, background, cx) {
+    const url = `http://localhost:${port}/`;
+    if (background) this.go(cx, url, false, this.addTab(cx, false));
+    else this.go(cx, url);
+  }
+
+  serverRow(k, server, menu) {
+    const address = `localhost:${server.port}`, mac = window()?.platform === "macos";
+    const apart = event => Boolean(mac ? event?.modifiers?.platform : event?.modifiers?.control);
+    const open = (background, cx) => { cx.stop_propagation(); this.openServer(server.port, background, cx); };
+    const row = h_flex().id(`browser-server-${menu ? "menu" : "start"}-${server.port}`).role("button")
+      .accessibility_label(`Open ${address}, ${server.name}${server.where ? `, ${server.where}` : ""}`)
+      .tooltip(`Open ${address} · ${mac ? "Cmd" : "Ctrl"}-click or middle-click for a new tab`)
+      .h(SERVER_ROW).px(10).gap(10).flex_none().min_w(0).items_center().rounded(9).cursor_pointer().hover(s => s.bg(k.hover))
+      .when(menu && server.port === this.serverPick, el => el.bg(k.pill))
+      .child(icon(hero("server-stack")).text_color(k.muted))
+      .child(div().flex_none().font_family(MONO).text_size(12).text_color(k.foreground).child(address))
+      .child(div().flex_1().min_w(0).truncate().text_color(k.text_secondary).child(server.name))
+      .when(Boolean(server.where), el => el.child(div().max_w("45%").min_w(0).truncate().text_size(12).text_color(k.muted).child(server.where)));
+    // The address keeps focus under its menu: act on the press, before anything can blur it.
+    if (menu) return row.on_mouse_down("left", (event, cx) => open(apart(event), cx)).on_mouse_down("middle", (_event, cx) => open(true, cx));
+    return row.tab_index(0).focus(style => style.border_2().border_color(k.foreground))
+      .on_key_down((event, cx) => { if (event.key === "enter" || event.key === "space") open(false, cx); })
+      .on_click((event, cx) => open(apart(event), cx))
+      .on_mouse_up("middle", (_event, cx) => open(true, cx));
+  }
+
+  serverMenu(k, servers) {
+    const left = this.narrowChrome ? 102 : 106;
+    const width = Math.max(1, Math.min(420, (this.bodyWidth ?? this.chromeWidth ?? 512) - left - 8));
+    return pageOverlay(v_flex().id("browser-server-menu")).absolute().top(4).left(left).w(width).p(6)
+      .rounded(14).bg(popoverOn(k, k.well)).shadow_md().accessibility_label("Running servers")
+      .child(div().h(22).px(10).flex_none().text_size(12).text_color(k.muted).child(`Running on ${this.serversOn ?? "this computer"}`))
+      .child(scrollRows("browser-server-menu-list", servers.length, SERVER_ROW, 6 * SERVER_ROW)
+        .children(servers.map(server => this.serverRow(k, server, true))));
   }
 
   render(cx) {
+    // Every copy, this one included, reloads its pages after the shared profile is cleared.
+    const cleared = shared(CLEARED);
+    if (cleared !== this.cleared) {
+      this.cleared = cleared;
+      cx.timer.after(0, cx => this.reloadPages(cx));
+    }
     const id = space();
     const owner = this.selectedOwner(id);
     if (owner !== this.owner) {
@@ -2465,9 +3289,16 @@ export default class Browser extends View {
         if (this.ownsSelection(tab) && !tab.started) this.restoreAddress(cx);
       });
     }
+    this.forgetClosedSpaces();
+    if (this.forwards.size) this.releaseClosedSpaces();
+    if (this.wantsServers() && (!this.serverPoll || (window()?.active !== false && !this.serverPoll.active))) {
+      const run = this.serverPoll = { active: true };
+      cx.timer.after(0, cx => this.pollServers(cx, run));
+    }
     this._frame = { id, tab: this.tab, recipients: null, pins: null };
     try {
       const k = this.themeLook(), context = this.noteContext(this.tab, id), design = this.page.inspecting;
+      const servers = this.serverView() === "start" ? this.serverRows() : [], menuServers = this.serverMenuRows();
       const draft = context.draft ?? null, error = this.page.error;
       const responsive = this.tab.devicePreview, dock = this.devtoolsSurface;
       const showDock = this.tab.devtoolsWanted;
@@ -2495,8 +3326,10 @@ export default class Browser extends View {
           if (this.draft) this.fitNoteRows(this.draft);
           if (resizeDevice || this.draft || this.deviceMenu === "scale") cx.notify();
         })
-        .child(error ? this.pageError(k, error) : this.started ? BrowserSurface.new(this.tab.id).size_full() : this.emptyState(k))
+        .child(error ? this.pageError(k, error) : this.started ? BrowserSurface.new(this.tab.id).size_full() : this.emptyState(k, servers))
         .when(resizeDevice, el => el.children(this.gripElements(k)))
+        .when(this.find?.tab === this.tab && !design && !error && this.started, el => el.child(this.findBar(k)))
+        .when(Boolean(this.tab.dialog) && this.started && !error, el => el.child(this.dialogCard(k, this.tab.dialog)))
         .when(Boolean(draft && (design || draft.editing)), el => el.child(pageOverlay(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock")).absolute()
           .flex_none()
           .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width)
@@ -2546,6 +3379,7 @@ export default class Browser extends View {
           .child(pageOverlay(div().id("browser-device-menu-backdrop").absolute().inset(0))
             .on_click((_event, cx) => this.closeDeviceMenu(cx)))
           .child(this.devicePopup(k)))
+        .when(menuServers.length > 0, el => el.child(this.serverMenu(k, menuServers)))
         .when(Boolean(this.dockDrag && showDock), el => el.child(this.devtoolsDragLayer()))
         .when(Boolean(this.deviceDrag && resizeDevice), el => el.child(this.deviceDragLayer()))
         .when(Boolean(toolError) && !this.deviceMenu, el => el.child(pageOverlay(h_flex().id("browser-tool-error"))
@@ -2556,11 +3390,13 @@ export default class Browser extends View {
             this.tab.devtoolsError = this.tab.deviceError = null;
             cx.notify();
           }, { size: 24, color: k.failed_text }))))
+        .when(Boolean(this.downloadCard) && !(!context.menu && !draft && notice), el => el.child(this.downloadCardView(k)))
         .when(!context.menu && !draft && Boolean(notice), el =>
           el.child(pageOverlay(div().id("browser-note-notice")).absolute().bottom(8).right(8).max_w("95%").px(4).py(8)
             .rounded(14).bg(k.popover).shadow_md()
             .child(feedbackLine(k, { error: Boolean(this.captureError || context.feedback?.error), text: notice }, context.sending))));
       return v_flex().id("browser-panel").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
+        .on_action(REOPEN, (_e, cx) => this.reopenTab(cx))
         .size_full().min_h(0).min_w(0).overflow_hidden().rounded(16).bg(k.panel).text_color(k.foreground).text_size(13)
         .on_size_change(({ width }, cx) => { if (width !== this.chromeWidth) { this.chromeWidth = width; cx.notify(); } })
         .child(this.tabStrip(k))

@@ -1,6 +1,7 @@
 // Asks before something destructive, e.g. "Close space?". Opened as a
-// dialog with props { title, detail, command: { name, args }, yes?, danger? }.
+// dialog with props { title, detail, command: { name, args }, cancel?, yes?, danger? }.
 // Enter confirms (runs the command), Esc cancels. `yes` names the button; `danger` makes it red.
+// `cancel` ({ name, args }) runs when the dialog closes any other way.
 
 import { View, div } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
@@ -18,8 +19,14 @@ export default class Confirm extends View {
 
   yes() {
     const p = props();
+    this.answered = true;
     closeOverlay(p.overlay);
     run(p.command.name, p.command.args ?? {});
+  }
+
+  close() {
+    const cancel = props()?.cancel;
+    if (!this.answered && cancel) run(cancel.name, cancel.args ?? {});
   }
 
   render(cx) {

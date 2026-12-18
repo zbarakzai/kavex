@@ -16,6 +16,9 @@ class Page extends EventEmitter {
   title() { return Promise.resolve(this.address); }
   isClosed() { return this.closed; }
   viewportSize() { return { width: 1000, height: 700 }; }
+  schemes: (string | null)[] = [];
+  mainFrame() { return this; }
+  async emulateMedia({ colorScheme }: { colorScheme: string | null }) { this.schemes.push(colorScheme); }
   async close() { this.closed = true; this.emit("close"); }
   async screenshot() { this.captures++; throw new Error("no image in fake page"); }
 }
@@ -108,6 +111,14 @@ test("a human-opened popup is adopted once without reloading, and abandoned page
     opener.address = "http://localhost:5173/";
     await browser.request("opener", "visibility", { visible: true });
     await browser.request("opener", "state", {});
+    // A page the opener reaches by itself loads in its host's scheme; a stopped load gives the old one back.
+    await browser.request("opener", "appearance", { scheme: "system", schemes: { "localhost:4000": "dark" } });
+    const load = (url: string) => ({ url: () => url, method: () => "GET", resourceType: () => "document", isNavigationRequest: () => true, frame: () => opener, failure: () => ({ errorText: "net::ERR_ABORTED" }) });
+    opener.emit("request", load("http://localhost:4000/next"));
+    expect(opener.schemes.at(-1)).toBe("dark");
+    opener.emit("requestfailed", load("http://localhost:4000/next"));
+    expect(opener.schemes.at(-1)).toBe(null);
+
     const unprompted = new Page();
     opener.emit("popup", unprompted);
     expect(unprompted.closed).toBe(true);
@@ -141,3 +152,39 @@ test("a human-opened popup is adopted once without reloading, and abandoned page
     await rm(profile, { recursive: true, force: true });
   }
 });
+
+test("a page dialog never holds up reads, and Stay ends the navigation its prompt refused", async () => {
+  const profile = await mkdtemp(join(import.meta.dir, ".browser-tabs-"));
+  const { context, page } = fixture();
+  const events: any[] = [];
+  launch = () => context;
+  const browser = new BrowserController({ profile, emit(_id: string, event: string, data: any) {
+    if (event === "dialog") events.push(data);
+  } });
+  try {
+    page.address = "http://localhost:5173/form";
+    await browser.request("tab-a", "visibility", { visible: true });
+    await browser.request("tab-a", "state", {});
+    const answers: string[] = [];
+    Object.assign(page, {
+      title: () => new Promise(() => {}),
+      reload: () => {
+        page.emit("dialog", { type: () => "beforeunload", message: () => "", dismiss: async () => { answers.push("stay"); } });
+        return new Promise(() => {});
+      },
+    });
+    const reload = browser.request("tab-a", "reload", {});
+    while (!events.length) await Bun.sleep(1);
+    expect(events[0]).toMatchObject({ kind: "beforeunload", url: page.address });
+    expect(await browser.request("tab-a", "state", {})).toMatchObject({ loading: true, title: page.address });
+    expect(await browser.request("tab-a", "console", {})).toEqual([]);
+    page.title = () => Promise.resolve("Form");
+    await browser.request("tab-a", "dialog", { accept: false });
+    expect(await reload).toMatchObject({ loading: false, error: null, title: "Form", url: page.address });
+    expect(answers).toEqual(["stay"]);
+    expect(events.at(-1)).toBeNull();
+  } finally {
+    await browser.dispose();
+    await rm(profile, { recursive: true, force: true });
+  }
+}, 5_000);

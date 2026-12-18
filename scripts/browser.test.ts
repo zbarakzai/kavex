@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { addressFor, eligibleRecipients, errorHint, makePin, noteMessage } from "../defaults/mods/browser/state.js";
 import { noteAnchor } from "../defaults/mods/browser/note-anchor.js";
+import { findServers, fromLsof, fromSs, nameContainers, webServers } from "../defaults/mods/browser/servers.js";
+import { Forwards, loopbackTarget, machineOf } from "../defaults/mods/browser/remote.js";
 
 test("the page note avoids the label and stays inside the fitted viewport", () => {
   const surface = { width: 800, height: 600 }, viewport = { width: 800, height: 400 };
@@ -204,4 +206,118 @@ test("notes identify Kavex Browser and include the exact CLI session only for lo
     { ...localPin, id: "b2", number: 2, note: "Second" },
   ], { session: "3-preview" });
   expect(batch.match(/Kavex Browser session: 3-preview\./g)).toHaveLength(1);
+});
+
+test("server scans keep this user's web ports on loopback or any address and skip databases, Kavex and system or sync apps", () => {
+  const lsof = ["p10", "cnode", "f20", "n*:5173", "f21", "n[::1]:5173", "p11", "cpostgres", "f5", "n127.0.0.1:5433",
+    "p12", "ccom.docker.backend", "f6", "n*:6379", "f7", "n*:8081", "p13", "ckavex", "f8", "n127.0.0.1:4100",
+    "p14", "cclaude", "f9", "n127.0.0.1:63086", "p15", "cnode", "f9", "n192.168.1.4:4000", "f10", "n[fe80::1%lo0]:4001",
+    "p16", "cGoogle Drive", "f3", "n[::1]:7679", "p17", "chc", "f4", "n127.0.0.1:4200", "p18", "cControlCenter", "f10", "n*:7000",
+    "f12", "n*:5000", "p19", "cOneDrive Sync Service", "f55", "n[::1]:42050", "p20", "cDropbox", "f9", "n127.0.0.1:17600"].join("\n");
+  expect(webServers(fromLsof(lsof))).toEqual([
+    { port: 5173, pid: 10, name: "node" }, { port: 8081, pid: 12, name: "com.docker.backend" }, { port: 63086, pid: 14, name: "claude" }]);
+  const ss = [
+    "State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process",
+    'LISTEN 0      511        127.0.0.1:3000       0.0.0.0:*    users:(("next-server (v",pid=41,fd=21))',
+    "LISTEN 0      128          0.0.0.0:22         0.0.0.0:*",
+    'LISTEN 0      4096       127.0.0.1%lo:8000    0.0.0.0:*    users:(("python3",pid=42,fd=3),("python3",pid=43,fd=3))',
+    'LISTEN 0      511                *:41234            *:*    users:(("node",pid=44,fd=19))',
+  ].join("\n");
+  expect(webServers(fromSs(ss))).toEqual([
+    { port: 3000, pid: 41, name: "next-server (v" }, { port: 8000, pid: 42, name: "python3" }, { port: 41234, pid: 44, name: "node" }]);
+});
+
+test("Windows servers come from netstat in Kavex's session, map to their terminal, and keep system-assigned ports only when linked", async () => {
+  const netstat = [
+    "  Proto  Local Address          Foreign Address        State           PID",
+    "  TCP    0.0.0.0:135            0.0.0.0:0              ABHÖREN         900",
+    "  TCP    127.0.0.1:5173         0.0.0.0:0              ABHÖREN         30",
+    "  TCP    127.0.0.1:5173         127.0.0.1:52011        HERGESTELLT     30",
+    "  TCP    [::1]:8080             [::]:0                 ABHÖREN         31",
+    "  TCP    [::]:3000              [::]:0                 ABHÖREN         32",
+    "  TCP    127.0.0.1:4555         0.0.0.0:0              ABHÖREN         5",
+    "  TCP    127.0.0.1:61000        0.0.0.0:0              ABHÖREN         30",
+    "  TCP    127.0.0.1:50000        0.0.0.0:0              ABHÖREN         31",
+    "  TCP    127.0.0.1:62000        0.0.0.0:0              ABHÖREN         7",
+    "  UDP    0.0.0.0:5353           *:*                                    30",
+  ].join("\r\n");
+  const tasklist = ['"svchost.exe","900","Services","0","9,000 K"', '"node.exe","30","Console","1","45,000 K"',
+    '"python.exe","31","Console","1","20,000 K"', '"codex.exe","7","Console","1","80,000 K"', '"node.exe","32","RDP-Tcp#1","2","30,000 K"', '"kavex.exe","5","Console","1","90,000 K"'].join("\r\n");
+  const calls: string[] = [];
+  const exec = async (cmd: string) => {
+    calls.push(cmd);
+    return { code: 0, stdout: cmd === "netstat" ? netstat : tasklist, stderr: "" };
+  };
+  const snapshot = async () => ({ appPid: 5, processes: [{ pid: 30, parent: 20 }, { pid: 20, parent: 7 }, { pid: 31, parent: 4 }] });
+  const terminals = [{ address: "t3", pid: 7, parent: "t1" }, { address: "t1", pid: 2 }, { address: "vps/t4", pid: 4 }];
+  expect(await findServers("windows", exec, snapshot, terminals)).toEqual([
+    { port: 5173, pid: 30, name: "node", chain: ["t3", "t1"] }, { port: 8080, pid: 31, name: "python" },
+    { port: 61000, pid: 30, name: "node", chain: ["t3", "t1"] }]);
+  expect(calls).toEqual(["netstat", "tasklist"]);
+});
+
+test("container ports show as their containers, skip databases, and ask the runtime again only when its ports change", async () => {
+  const docker = [
+    "web-db-1\tpostgres:16-alpine\t0.0.0.0:35496->5432/tcp, [::]:35496->5432/tcp",
+    "cache\tredis:7-alpine\t0.0.0.0:6380->6379/tcp",
+    "store\tghcr.io/acme/mongo:7\t0.0.0.0:7017->27017/tcp",
+    "admin\tphpmyadmin/phpmyadmin\t0.0.0.0:8081->80/tcp",
+    "files\tminio/minio:latest\t0.0.0.0:9001->9001/tcp, 0.0.0.0:9009->9000/tcp",
+    "range\tlocalhost:5000/app@sha256:ab\t127.0.0.1:8100-8101->3000-3001/tcp, 33060/tcp",
+  ].join("\n");
+  const calls: string[][] = [];
+  const exec = async (cmd: string, args: string[]) => {
+    calls.push([cmd, ...args]);
+    if (cmd === "podman") throw new Error("cannot run podman");
+    return { code: 0, stdout: docker, stderr: "" };
+  };
+  const backend = (port: number) => ({ port, pid: 9, name: "com.docker.backend" });
+  const servers = [{ port: 3000, pid: 4, name: "node" }, ...[6380, 7017, 8081, 8100, 8101, 9001, 9009, 35496].map(backend), { port: 8085, pid: 8, name: "gvproxy" }];
+  const named = [{ port: 3000, pid: 4, name: "node" }, { port: 8081, pid: 9, name: "admin", via: "Docker" },
+    { port: 8100, pid: 9, name: "range", via: "Docker" }, { port: 8101, pid: 9, name: "range", via: "Docker" },
+    { port: 9001, pid: 9, name: "files", via: "Docker" }, { port: 9009, pid: 9, name: "files", via: "Docker" }];
+  expect(await nameContainers(servers, exec)).toEqual(named);
+  expect(calls).toEqual([["docker", "ps", "--format", "{{.Names}}\\t{{.Image}}\\t{{.Ports}}"], ["podman", "ps", "--format", "{{.Names}}\\t{{.Image}}\\t{{.Ports}}"]]);
+  expect(await nameContainers(servers, exec)).toEqual(named);
+  expect(calls).toHaveLength(2);
+  expect(await nameContainers(servers.filter(server => server.port !== 9009), exec)).toEqual(named.filter(server => server.port !== 9009));
+  expect(calls.map(call => call[0])).toEqual(["docker", "podman", "docker"]);
+});
+
+test("forwards are shared per machine and port, close with their last tab, and map addresses back", async () => {
+  const calls: string[][] = [], flush = () => new Promise(resolve => setTimeout(resolve, 0));
+  let opened = 0, offline = false;
+  const forwards = new Forwards(async (args: string[]) => {
+    calls.push(args);
+    if (args[1] !== "open") return { code: 0, stdout: "{}", stderr: "" };
+    return offline ? { code: 1, stdout: '{"error":{"kind":"unreachable","message":"devbox is offline"}}', stderr: "" }
+      : { code: 0, stdout: JSON.stringify({ id: `f${++opened}`, local: `127.0.0.1:${53000 + opened}` }), stderr: "" };
+  });
+  const a = {}, b = {}, app = loopbackTarget("http://localhost:3000/app")!, ipv6 = loopbackTarget("https://[::1]/")!;
+  expect(ipv6).toEqual({ host: "::1", port: 443, authority: "[::1]" });
+  expect(loopbackTarget("http://10.0.0.2:3000/")).toBeNull();
+  const [one, two] = await Promise.all([forwards.acquire(a, "devbox", app), forwards.acquire(b, "devbox", app)]);
+  expect(one).toBe(two);
+  await forwards.acquire(a, "devbox", ipv6);
+  expect(calls).toEqual([["forward", "ls", "--json"], ["forward", "open", "--on", "devbox", "--port", "3000", "--json"],
+    ["forward", "open", "--on", "devbox", "--port", "443", "--host", "::1", "--json"]]);
+  expect(forwards.remote(a, "http://localhost:53001/app#top")).toEqual({ url: "http://localhost:3000/app#top", machine: "devbox" });
+  expect(forwards.remote(b, "https://localhost:53002/")).toBeNull();
+  expect(forwards.forwardsFor(b)).toEqual([{ machine: "devbox", port: 53001, remote: "localhost:3000" }]);
+  expect(forwards.tunnel("devbox", ipv6)).toBe("ssh -L 443:[::1]:443 devbox");
+
+  forwards.release(a);
+  await flush();
+  expect(calls.at(-1)).toEqual(["forward", "close", "f2", "--json"]);
+  offline = true;
+  await expect(forwards.acquire(a, "devbox", loopbackTarget("http://localhost:8080/")!)).rejects.toThrow("devbox is offline");
+  expect(forwards.size).toBe(1);
+  forwards.closeAll();
+  await flush();
+  expect(calls.at(-1)).toEqual(["forward", "close", "f1", "--json"]);
+  expect(forwards.size).toBe(0);
+
+  expect(machineOf("devbox/s4", [])).toBe("devbox");
+  expect(machineOf("s1", [{ id: "s1", machine: null }])).toBeNull();
+  expect(machineOf("s1", [])).toBeNull();
 });

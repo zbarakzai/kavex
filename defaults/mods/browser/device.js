@@ -19,6 +19,12 @@ export const DEVICES = [
   { id: "desktop", name: "Desktop", ...desktop(1920, 1080) },
 ];
 
+// Agents can say mobile or tablet as well as a preset's id.
+export function devicePreset(name) {
+  const id = String(name).toLowerCase();
+  return DEVICES.find(device => device.id === ({ mobile: "iphone-17", tablet: "ipad-air-11" }[id] ?? id));
+}
+
 export const DEVICE_SCALES = ["fit", 0.5, 0.75, 1, 1.25, 1.5];
 export const DEVICE_DPRS = [0, 0.5, 1, 1.5, 2, 2.5, 2.625, 2.8125, 3, 4];
 export const dprLabel = dpr => dpr === 0 ? "DPR Auto" : `DPR ${dpr}`;
@@ -26,7 +32,8 @@ export const percent = scale => `${Math.round(scale * 100)}%`;
 export const initialDevice = () => ({ ...RESPONSIVE, preset: "responsive", rotated: false, scale: "fit", xray: false, rulers: false });
 
 // Match the helper's documented CSS surface bound, not the available pane size.
-export const clampDimension = value => Math.max(50, Math.min(4096, Math.round(value)));
+export const MIN_SIDE = 50, MAX_SIDE = 4096;
+export const clampDimension = value => Math.max(MIN_SIDE, Math.min(MAX_SIDE, Math.round(value)));
 export function cssDimension(value) {
   const text = value.trim();
   const size = Number(text);

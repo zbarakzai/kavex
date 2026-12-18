@@ -1,6 +1,8 @@
 //! The app's Browser surface and its private helper transport. Browser policy,
 //! navigation chrome, notes and agent handoff stay in the Browser mod.
 
+mod actions;
+mod downloads;
 mod local_files;
 mod native_common;
 mod surface;
@@ -20,7 +22,7 @@ mod cef_ffi;
 mod cef_linux;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -62,6 +64,16 @@ const METHODS: &[&str] = &[
 ];
 const DEVTOOLS_SUFFIX: &str = ":devtools";
 const DEVTOOLS_MOD_METHODS: &[&str] = &["devtoolsOpen", "devtoolsClose", "devtoolsInspect"];
+/// Commands that only read the page keep working while the person has control.
+const AGENT_READS: &[&str] = &["state", "history", "snapshot", "screenshot", "console", "network", "wait"];
+/// Spaces whose Browser the person closed to agents: `{"<space id>": false}`, set by the Browser mod.
+const AGENT_ACCESS: &str = "browser.agent-access";
+/// How soon after "Leave" the same page's prompt for the navigation that replaced the first one comes.
+const ASKS_AGAIN: Duration = Duration::from_secs(3);
+const ACCESS_OFF: &str = "The person turned off agent access to Kavex's Browser for this space. \
+    They can turn it back on in Browser options → Let agents use this browser.";
+const TAKEN: &str = "The person took control of this page. Wait until they click Let agent continue \
+    in the Browser, then try again. Reading commands (state, snapshot, screenshot, console, network) still work.";
 
 type Reply = Result<Value, String>;
 type Sender = async_channel::Sender<Reply>;
@@ -72,6 +84,7 @@ static SESSIONS: Mutex<Vec<Arc<Session>>> = Mutex::new(Vec::new());
 static RECENCY: AtomicU64 = AtomicU64::new(1);
 static OPEN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static SERVICE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+static ASK_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static DISPLAY_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 
 pub(super) fn note_display_scale(scale: f32) {
@@ -236,7 +249,7 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
             let id = args.string(0)?.to_owned();
             let session = get(copy, &id).map_err(HostError::new)?;
             let method = args.string(1)?.to_owned();
-            if !matches!(method.as_str(), "adopt" | "annotations" | "emulation")
+            if !matches!(method.as_str(), "adopt" | "annotations" | "emulation" | "zoom" | "find" | "clearData" | "dialog" | "control" | "appearance" | "agentReply" | "downloads" | "download")
                 && !DEVTOOLS_MOD_METHODS.contains(&method.as_str())
             {
                 validate_method(&method).map_err(HostError::new)?;
@@ -245,7 +258,14 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
                 .get(2)
                 .map(crate::mods::from_host)
                 .unwrap_or(Value::Null);
+            if let Some(schemes) = params.as_object_mut().and_then(|p| p.remove("schemes")) {
+                *session.schemes.lock().unwrap() = schemes;
+            }
             if method == "navigate" {
+                let forwards = params.as_object_mut().and_then(|p| p.remove("forwards"));
+                *session.forwards.lock().unwrap() = forwards
+                    .and_then(|forwards| serde_json::from_value(forwards).ok())
+                    .unwrap_or_default();
                 // A background tab isn't activated for display, so the Browser
                 // mod returns the owner captured when its open was dispatched.
                 let owner = params.as_object_mut().and_then(|p| p.remove("owner"));
@@ -256,10 +276,31 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
                     params["_ownerOpen"] = json!(true);
                 } else {
                     session.agent_open.store(false, Relaxed);
+                    session.release_agent();
                 }
             }
             Ok(async move {
-                let value = session.request(&method, params).await.map_err(HostError::new)?;
+                if let Some(reply) = downloads::request(&method, &params) {
+                    return reply.map(|value| crate::mods::to_host(&value)).map_err(HostError::new);
+                }
+                if method == "agentReply" {
+                    session.answer(&params);
+                    return Ok(HostValue::Null);
+                }
+                let device = (method == "emulation").then(|| params.clone());
+                let mut value = match method.as_str() {
+                    "dialog" => session.answer_dialog(params["accept"] == true, params["text"].as_str()).await,
+                    "control" => Ok(session.hand_over(params["paused"] == true)),
+                    _ => session.request(&method, params).await,
+                }
+                .map_err(HostError::new)?;
+                if let Some(params) = device {
+                    session.note_device(&params);
+                }
+                if method == "state" && value.is_object() {
+                    value["dialog"] = session.dialog.lock().unwrap().clone();
+                    value["agent"] = session.agent.lock().unwrap().clone();
+                }
                 if method == "devtoolsOpen" {
                     let surface_id = format!("{id}{DEVTOOLS_SUFFIX}");
                     return Ok(crate::mods::to_host(&json!({"surfaceId":surface_id})));
@@ -274,9 +315,7 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
             let session = get(copy, args.string(0)?).map_err(HostError::new)?;
             Ok(async move {
                 session
-                    .events
-                    .1
-                    .recv()
+                    .next_event()
                     .await
                     .map(|v| crate::mods::to_host(&v))
                     .map_err(|_| HostError::new("the browser preview closed"))
@@ -384,6 +423,7 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
         owner: OnceLock::new(),
         agent_open: AtomicBool::new(false),
         selected: AtomicBool::new(false),
+        front: AtomicBool::new(false),
         shown: AtomicBool::new(false),
         retired: Mutex::new(false),
         generation: AtomicU64::new(0),
@@ -394,6 +434,9 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
         emulation: Mutex::new(Value::Null),
         emulation_state: Mutex::new(EmulationState::default()),
         emulation_layout: Mutex::new(None),
+        device: Mutex::new(Value::Null),
+        schemes: Mutex::new(Value::Null),
+        asks: Mutex::default(),
         ruler_guides: Mutex::new(surface::RulerGuides::default()),
         events: async_channel::bounded(64),
         frames: async_channel::bounded(1),
@@ -405,6 +448,11 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
             frames: async_channel::bounded(1),
         },
         state: Mutex::new(Value::Null),
+        forwards: Mutex::default(),
+        dialog: Mutex::new(Value::Null),
+        dialog_waits: Mutex::default(),
+        leaving: Mutex::default(),
+        agent: Mutex::new(Value::Null),
         highlight: Mutex::new(surface::Highlight::default()),
         region: AtomicBool::new(false),
         #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -421,12 +469,14 @@ fn select(session: &Session, copy_shown: bool) {
     {
         if previous.owner.get() == session.owner.get() {
             previous.agent_open.store(false, Relaxed);
+            previous.front.store(false, Relaxed);
         }
         if previous.selected.swap(false, Relaxed) {
             previous.update_visibility(false);
         }
     }
     session.selected.store(true, Relaxed);
+    session.front.store(true, Relaxed);
     session.update_visibility(copy_shown);
     session.touched();
 }
@@ -457,6 +507,16 @@ fn find(key: &str) -> Option<Arc<Session>> {
         .iter()
         .find(|s| s.key == key)
         .cloned()
+}
+
+fn native_engine() -> bool {
+    #[cfg(target_os = "windows")]
+    let native = webview2::is_enabled();
+    #[cfg(target_os = "macos")]
+    let native = webkit_macos::is_enabled();
+    #[cfg(target_os = "linux")]
+    let native = cef_linux::is_enabled();
+    native
 }
 
 fn release(session: &Session) {
@@ -544,6 +604,7 @@ fn shutdown_inner(sync_timeout: Option<Duration>) {
             cef_linux::shutdown();
         }
     }
+    downloads::abandon();
     if let Some(service) = SERVICE.lock().unwrap().take() {
         service.write.close();
         service.decoder.close();
@@ -583,36 +644,137 @@ fn terminate_helper_process(child: &mut Child, timeout: Duration) {
     let _ = child.wait();
 }
 
-pub async fn agent(method: &str, params: Value, owner: Option<&Owner>) -> Reply {
-    let sessions = all_sessions();
-    if method == "list" {
-        return Ok(Value::Array(
-            sessions
-                .iter()
-                .filter(|s| s.available_to(owner))
-                .filter_map(|s| {
-                    let state = s.state.lock().unwrap().clone();
-                    local_address(state["url"].as_str()?)
-                        .then(|| json!({"session":s.key,"state":state}))
-                })
-                .collect(),
-        ));
+fn agents_allowed(owner: &Owner) -> bool {
+    crate::mods::shared(AGENT_ACCESS).is_none_or(|access| access[&owner.0] != false)
+}
+
+/// `browser.open` from a Kavex terminal moves its Browser as an agent's
+/// `navigate` does, so the person's access and Take control choices hold too.
+pub fn agent_may_open(owner: &Owner) -> Result<(), String> {
+    if !agents_allowed(owner) {
+        return Err(ACCESS_OFF.into());
     }
-    validate_method(method)?;
+    let taken = all_sessions().iter().any(|session| {
+        session.front.load(Relaxed)
+            && session.owner.get() == Some(owner)
+            && session.agent.lock().unwrap()["paused"] == true
+    });
+    if taken { Err(TAKEN.into()) } else { Ok(()) }
+}
+
+pub async fn agent(
+    method: &str,
+    params: Value,
+    owner: Option<&Owner>,
+    timer: &gpui::BackgroundExecutor,
+) -> Reply {
+    if owner.is_some_and(|owner| !agents_allowed(owner)) {
+        return Err(ACCESS_OFF.into());
+    }
+    let sessions = all_sessions();
+    if matches!(method, "list" | "downloads") {
+        let listed = sessions.iter().filter(|s| {
+            s.available_to(owner)
+                && s.owner.get().is_none_or(agents_allowed)
+                && s.state.lock().unwrap()["url"].as_str().is_some_and(local_address)
+        });
+        if method == "downloads" {
+            let visible: Vec<&str> = listed.map(|s| s.key.as_str()).collect();
+            return Ok(downloads::for_agent(owner, &visible, params["session"].as_str()));
+        }
+        return Ok(listed
+            .map(|s| {
+                let state = s.remote_view(s.state.lock().unwrap().clone());
+                json!({"session":s.key,"state":state,"dialog":s.dialog.lock().unwrap().clone()})
+            })
+            .collect());
+    }
+    if method != "dialog" {
+        validate_agent_method(method)?;
+    }
     let session = agent_target(&sessions, params["session"].as_str(), owner)
         .ok_or("no active Browser preview; open a local page in Kavex first")?;
+    if session.owner.get().is_some_and(|owner| !agents_allowed(owner)) {
+        return Err(ACCESS_OFF.into());
+    }
     if method == "navigate" && !params["url"].as_str().is_some_and(local_address) {
         return Err("agent browser commands are limited to localhost previews".into());
     }
+    let action = params["action"].as_str();
+    if method == "dialog" && action.is_none() {
+        return Ok(json!({"dialog": session.dialog.lock().unwrap().clone()}));
+    }
+    if !AGENT_READS.contains(&method) {
+        session.take_turn(owner)?;
+    }
+    if method == "dialog" {
+        return match action {
+            Some(action @ ("accept" | "dismiss")) => {
+                let text = params["text"].as_str().map(str::to_owned);
+                session.answer_dialog(action == "accept", text.as_deref()).await
+            }
+            _ => Err("Use kavex browser dialog accept [text] or kavex browser dialog dismiss.".into()),
+        };
+    }
     let mut params = params.as_object().cloned().unwrap_or_default();
     params.remove("session");
-    params.insert("localOnly".into(), Value::Bool(true));
     // Never trust a caller-provided override of backend visibility checks.
-    params.insert(
-        "_ownerOpen".into(),
-        json!(owner.is_some() && session.agent_open.load(Relaxed)),
-    );
-    session.request(method, Value::Object(params)).await
+    let access = json!({
+        "localOnly": true,
+        "_ownerOpen": owner.is_some() && session.agent_open.load(Relaxed),
+    });
+    if matches!(method, "resize" | "appearance") {
+        actions::refuse_during_design_mode(session)?;
+        session.ask_mod(method, params, timer).await?;
+        return Ok(session.view(actions::page_size(session, &access, method == "resize", timer).await));
+    }
+    if let Some(url) = params.get("url").and_then(Value::as_str) {
+        let url = session.local_url(url);
+        params.insert("url".into(), json!(url));
+    }
+    params.extend(access.as_object().cloned().unwrap_or_default());
+    let reply = if actions::handles(method) {
+        actions::run(session, method, params, timer).await
+    } else if matches!(method, "navigate" | "back" | "forward" | "reload") {
+        actions::navigate(session, method, Value::Object(params), timer).await
+    } else if method == "screenshot" {
+        actions::unless_dialog(session, session.request(method, Value::Object(params))).await
+    } else {
+        let mut reply = session.request(method, Value::Object(params)).await;
+        if method == "state"
+            && let Ok(reply) = &mut reply
+            && reply.is_object()
+        {
+            let view = session.view(actions::page_size(session, &access, false, timer).await);
+            reply["dialog"] = session.dialog.lock().unwrap().clone();
+            reply["viewport"] = view["viewport"].clone();
+            reply["colorScheme"] = view["colorScheme"].clone();
+        }
+        reply
+    };
+    reply.map(|value| session.remote_view(value))
+}
+
+/// A port of another machine that herdr-core forwards to `localhost:port`
+/// here, as the Browser mod opened it for a space on that machine.
+#[derive(Deserialize)]
+struct Forward {
+    machine: String,
+    port: u16,
+    remote: String,
+}
+
+/// A forwarded page's address on its machine (`remote` replaces the local
+/// host and port), and that machine.
+fn forwarded(url: &str, forwards: &[Forward]) -> Option<(String, String)> {
+    if !local_address(url) {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let port: u16 = rest[..end].rsplit_once(':')?.1.parse().ok()?;
+    let forward = forwards.iter().find(|f| f.port == port)?;
+    Some((format!("{scheme}://{}{}", forward.remote, &rest[end..]), forward.machine.clone()))
 }
 
 fn agent_target<'a>(
@@ -654,6 +816,17 @@ pub fn local_address(url: &str) -> bool {
             || suffix
                 .strip_prefix(':')
                 .is_some_and(|port| port.parse::<u16>().is_ok()))
+}
+
+/// Design Mode is the person's: an agent that could leave it could also lift
+/// the refusal that protects their annotations.
+fn validate_agent_method(method: &str) -> Result<(), String> {
+    match method {
+        "inspect" => Err("Design Mode is the person's to turn on and off.".into()),
+        "resize" | "appearance" => Ok(()),
+        _ if actions::handles(method) => Ok(()),
+        _ => validate_method(method),
+    }
 }
 
 fn validate_method(method: &str) -> Result<(), String> {
@@ -734,6 +907,8 @@ struct Session {
     agent_open: AtomicBool,
     recent: AtomicU64,
     selected: AtomicBool,
+    // Its owner's chosen tab, kept while the mod shows another owner.
+    front: AtomicBool,
     shown: AtomicBool,
     retired: Mutex<bool>,
     generation: AtomicU64,
@@ -741,6 +916,13 @@ struct Session {
     emulation: Mutex<Value>,
     emulation_state: Mutex<EmulationState>,
     emulation_layout: Mutex<Option<(Viewport, Rect)>>,
+    // The device preview the Browser mod last applied ({width, height, device}), or null.
+    device: Mutex<Value>,
+    // The color scheme of each host that doesn't follow the system, as this tab loads it: the
+    // engines set it before a page loads, however the navigation started.
+    schemes: Mutex<Value>,
+    // Agent resize and appearance requests waiting for the Browser mod, in order.
+    asks: Mutex<BTreeMap<u64, Ask>>,
     ruler_guides: Mutex<surface::RulerGuides>,
     events: (async_channel::Sender<Value>, async_channel::Receiver<Value>),
     frames: (
@@ -748,11 +930,27 @@ struct Session {
         async_channel::Receiver<FrameUpdate>,
     ),
     state: Mutex<Value>,
+    // Agents see and give the other machine's address of a forwarded page.
+    forwards: Mutex<Vec<Forward>>,
+    // The page's open alert, confirm, prompt or beforeunload ({kind, message, defaultText, url}), or null.
+    dialog: Mutex<Value>,
+    // Closed whenever `dialog` changes.
+    dialog_waits: Mutex<Vec<async_channel::Sender<()>>>,
+    // When a navigation answered "Leave" to a beforeunload prompt.
+    leaving: Mutex<Option<Instant>>,
+    // The agent driving this page ({terminal, paused}), or null; `paused` while the person has control.
+    agent: Mutex<Value>,
     dock: Dock,
     highlight: Mutex<surface::Highlight>,
     region: AtomicBool,
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     native_cursor: AtomicU8,
+}
+
+struct Ask {
+    // What the Browser mod is told, until it takes it.
+    event: Option<Value>,
+    sender: Sender,
 }
 
 struct Dock {
@@ -793,7 +991,216 @@ impl Session {
         self.recent.store(RECENCY.fetch_add(1, Relaxed), Relaxed);
     }
 
+    fn remote_view(&self, mut value: Value) -> Value {
+        let forwards = self.forwards.lock().unwrap();
+        if let Some((url, machine)) = value["url"].as_str().and_then(|url| forwarded(url, &forwards)) {
+            value["url"] = json!(url);
+            value["machine"] = json!(machine);
+        }
+        value
+    }
+
+    /// `navigate --url` and `wait --url` name the other machine's address.
+    fn local_url(&self, url: &str) -> String {
+        for f in self.forwards.lock().unwrap().iter() {
+            if let Some(at) = url.find(&f.remote)
+                && !url[at + f.remote.len()..].starts_with(|c: char| c == ':' || c.is_ascii_digit())
+            {
+                return format!("{}localhost:{}{}", &url[..at], f.port, &url[at + f.remote.len()..]);
+            }
+        }
+        url.to_owned()
+    }
+
+    /// An agent's command that changes the page: refused while the person has
+    /// control, otherwise the Browser shows that this agent is using the page.
+    fn take_turn(&self, owner: Option<&Owner>) -> Result<(), String> {
+        let mut agent = self.agent.lock().unwrap();
+        if agent["paused"] == true {
+            return Err(TAKEN.into());
+        }
+        let next = json!({"terminal": owner.and_then(|owner| owner.1.clone()), "paused": false});
+        if *agent != next {
+            *agent = next.clone();
+            drop(agent);
+            self.event("agent", next);
+        }
+        Ok(())
+    }
+
+    /// Take control (`paused`) or let the agent continue, from the Browser's bar.
+    fn hand_over(&self, paused: bool) -> Value {
+        let mut agent = self.agent.lock().unwrap();
+        if agent.is_null() || agent["paused"] == paused {
+            return agent.clone();
+        }
+        agent["paused"] = json!(paused);
+        let value = agent.clone();
+        drop(agent);
+        self.event("agent", value.clone());
+        value
+    }
+
+    /// The person entered an address: the page is theirs again, unless they
+    /// took control, which only they hand back.
+    fn release_agent(&self) {
+        let mut agent = self.agent.lock().unwrap();
+        if agent.is_object() && agent["paused"] != true {
+            *agent = Value::Null;
+            drop(agent);
+            self.event("agent", Value::Null);
+        }
+    }
+
+    async fn answer_dialog(self: &Arc<Self>, accept: bool, text: Option<&str>) -> Reply {
+        // The engine reports the dialog closed itself, before any dialog the page opens next.
+        let dialog = self.dialog.lock().unwrap().clone();
+        let kind = dialog["kind"].as_str().ok_or("The page isn't showing a dialog.")?;
+        let text = text.or(dialog["defaultText"].as_str()).filter(|_| accept && kind == "prompt");
+        // `stay`: the address of the page that keeps its place, as engines already show where it was going.
+        let stay = dialog["url"].as_str().filter(|_| !accept && kind == "beforeunload");
+        if let Err(error) = self.request("dialog", json!({"accept": accept, "text": text, "stay": stay})).await {
+            if *self.dialog.lock().unwrap() == dialog {
+                self.event("dialog", Value::Null);
+            }
+            return Err(error);
+        }
+        Ok(json!({"answered": kind, "accepted": accept}))
+    }
+
+    /// Navigating answers the page's dialog as a browser does: it leaves on a
+    /// beforeunload prompt and dismisses anything else. The new navigation
+    /// replaces the one the prompt held, so the page may ask once more.
+    async fn leave_dialog(self: &Arc<Self>) {
+        let kind = self.dialog.lock().unwrap()["kind"].clone();
+        if kind.is_string() {
+            let leave = kind == "beforeunload";
+            // Chromium takes one answer for both; WebKit would first start the navigation the prompt held.
+            #[cfg(target_os = "macos")]
+            let accept = leave && !webkit_macos::is_enabled();
+            #[cfg(not(target_os = "macos"))]
+            let accept = leave;
+            let _ = self.answer_dialog(accept, None).await;
+            *self.leaving.lock().unwrap() = leave.then(Instant::now);
+        }
+    }
+
+    /// Closes when the page's dialog opens, closes or changes after this call.
+    fn dialog_changes(&self) -> async_channel::Receiver<()> {
+        let (sender, changes) = async_channel::bounded(1);
+        let mut waits = self.dialog_waits.lock().unwrap();
+        waits.retain(|wait| !wait.is_closed());
+        waits.push(sender);
+        changes
+    }
+
+    /// The Browser mod owns the device preview and color scheme, so its
+    /// controls show what an agent set: the mod applies the change, then answers.
+    async fn ask_mod(
+        &self,
+        method: &str,
+        args: serde_json::Map<String, Value>,
+        timer: &gpui::BackgroundExecutor,
+    ) -> Reply {
+        use gpui::FutureExt as _;
+        let (id, answer) = self.ask(method, args);
+        let answer = answer.recv().with_timeout(Duration::from_secs(10), timer).await;
+        self.asks.lock().unwrap().remove(&id);
+        match answer {
+            Ok(Ok(Ok(_))) => Ok(Value::Null),
+            Ok(Ok(Err(error))) => Err(error),
+            _ => Err("The Browser didn't answer. Is Kavex's Browser still open?".into()),
+        }
+    }
+
+    /// The event queue drops its oldest when full, so a request waits in `asks`
+    /// and the queue only wakes the mod: a full one is about to anyway.
+    fn ask(&self, method: &str, args: serde_json::Map<String, Value>) -> (u64, async_channel::Receiver<Reply>) {
+        let id = ASK_SEQUENCE.fetch_add(1, Relaxed);
+        let (sender, answer) = async_channel::bounded(1);
+        let event = json!({"event":"agentAsk","data":{"id":id,"method":method,"args":args}});
+        self.asks.lock().unwrap().insert(id, Ask { event: Some(event), sender });
+        let _ = self.events.0.try_send(json!({"event":"agentAsk"}));
+        (id, answer)
+    }
+
+    async fn next_event(&self) -> Result<Value, async_channel::RecvError> {
+        loop {
+            let ask = self.asks.lock().unwrap().values_mut().find_map(|ask| ask.event.take());
+            if let Some(ask) = ask {
+                return Ok(ask);
+            }
+            let event = self.events.1.recv().await?;
+            if event["event"] != "agentAsk" {
+                return Ok(event);
+            }
+        }
+    }
+
+    fn answer(&self, reply: &Value) {
+        let Some(ask) = reply["id"].as_u64().and_then(|id| self.asks.lock().unwrap().remove(&id)) else {
+            return;
+        };
+        let _ = ask.sender.try_send(match reply["error"].as_str() {
+            Some(error) => Err(error.to_owned()),
+            None => Ok(Value::Null),
+        });
+    }
+
+    fn note_device(&self, params: &Value) {
+        *self.device.lock().unwrap() = match params["enabled"] == true {
+            true => json!({"width": params["width"], "height": params["height"], "device": params["preset"]}),
+            false => Value::Null,
+        };
+    }
+
+    fn scheme_for(&self, url: &str) -> &'static str {
+        native_common::scheme_for(&self.schemes.lock().unwrap(), url)
+    }
+
+    /// Whether the page lays out at the device preview's size. Scaling rounds to whole points.
+    fn fits_device(&self, size: (u64, u64)) -> bool {
+        let device = self.device.lock().unwrap();
+        let close = |key: &str, got: u64| device[key].as_u64().is_none_or(|asked| got.abs_diff(asked) * 100 <= asked.max(200));
+        close("width", size.0) && close("height", size.1)
+    }
+
+    /// The page's CSS viewport as the page measured it, its device preset when Device preview
+    /// is on, and its color scheme. `requested` names the size the page should have when it
+    /// has another, or when it couldn't be measured (`width` and `height` are null then).
+    fn view(&self, measured: Option<(u64, u64)>) -> Value {
+        let device = self.device.lock().unwrap().clone();
+        let mut viewport = json!({
+            "width": measured.map(|size| size.0),
+            "height": measured.map(|size| size.1),
+            "device": device["device"],
+        });
+        if !measured.is_some_and(|size| self.fits_device(size)) {
+            let panel = *self.viewport.lock().unwrap();
+            viewport["requested"] = match device.is_object() {
+                true => json!({"width": device["width"], "height": device["height"]}),
+                false => json!({"width": panel.map(|size| size.width), "height": panel.map(|size| size.height)}),
+            };
+        }
+        let scheme = self.scheme_for(self.state.lock().unwrap()["url"].as_str().unwrap_or_default());
+        json!({"viewport": viewport, "colorScheme": scheme})
+    }
+
     async fn request(self: &Arc<Self>, method: &str, mut params: Value) -> Reply {
+        if matches!(method, "navigate" | "back" | "forward" | "reload" | "restart") {
+            Box::pin(self.leave_dialog()).await;
+        }
+        // CEF and the helper load pages in their own process, so they get the whole map.
+        if matches!(method, "navigate" | "adopt" | "restart" | "appearance") {
+            if !params.is_object() {
+                params = json!({});
+            }
+            params["schemes"] = self.schemes.lock().unwrap().clone();
+            if method == "appearance" {
+                let url = self.state.lock().unwrap()["url"].as_str().unwrap_or_default().to_owned();
+                params["scheme"] = json!(self.scheme_for(&url));
+            }
+        }
         if params["localOnly"] == true
             && !self.shown.load(Relaxed)
             && !(params["_ownerOpen"] == true && self.agent_open.load(Relaxed))
@@ -859,6 +1266,9 @@ impl Session {
                 let _ = self.frames.0.force_send(FrameUpdate::Clear);
             }
             return reply;
+        }
+        if matches!(method, "zoom" | "find") {
+            return Err(format!("{method} isn't available with the legacy browser helper"));
         }
         let (service, recv) = {
             let retired = self.retired.lock().unwrap();
@@ -932,11 +1342,17 @@ impl Session {
         if *retired || !self.shown.load(Relaxed) {
             return;
         }
+        // The helper would reopen a page that closed in between.
+        let _open = (!native_engine()).then_some(retired);
+        self.fire(method, params);
+    }
+
+    /// Sends the page's engine a request nobody waits for.
+    fn fire(&self, method: &str, params: Value) {
         #[cfg(test)]
         self.inputs.lock().unwrap().push((method.to_owned(), params.clone()));
         #[cfg(target_os = "windows")]
         if webview2::is_enabled() {
-            drop(retired);
             if let Some(session) = find(&self.key) {
                 webview2::fire_request(session, method, params);
             }
@@ -944,7 +1360,6 @@ impl Session {
         }
         #[cfg(target_os = "macos")]
         if webkit_macos::is_enabled() {
-            drop(retired);
             if let Some(session) = find(&self.key) {
                 webkit_macos::fire_request(session, method, params);
             }
@@ -952,7 +1367,6 @@ impl Session {
         }
         #[cfg(target_os = "linux")]
         if cef_linux::is_enabled() {
-            drop(retired);
             if let Some(session) = find(&self.key) {
                 cef_linux::fire_request(session, method, params);
             }
@@ -1190,6 +1604,21 @@ impl Session {
                 *self.dock.sent_viewport.lock().unwrap() = None;
                 let _ = self.dock.frames.0.force_send(FrameUpdate::Clear);
             }
+        }
+        if event == "dialog" {
+            if data["kind"] == "beforeunload"
+                && self.leaving.lock().unwrap().take().is_some_and(|at| at.elapsed() < ASKS_AGAIN)
+            {
+                return self.fire("dialog", json!({"accept": true}));
+            }
+            {
+                let mut dialog = self.dialog.lock().unwrap();
+                if *dialog == data {
+                    return;
+                }
+                *dialog = data.clone();
+            }
+            self.dialog_waits.lock().unwrap().clear();
         }
         if event == "emulation-state" {
             let mut current = self.emulation.lock().unwrap();
@@ -1792,6 +2221,9 @@ impl Service {
         let Some(key) = message["session"].as_str() else {
             return;
         };
+        if message["event"] == "download" {
+            return self.download(key, &message["data"]);
+        }
         let Some(session) = find(key).filter(|s| s.generation.load(Relaxed) == self.generation)
         else {
             return;
@@ -1815,6 +2247,24 @@ impl Service {
         }
     }
 
+    /// The helper saves a download where Kavex says, which outlives its tab.
+    fn download(&self, key: &str, data: &Value) {
+        let native = format!("helper:{}:{}", self.generation, data["key"].as_str().unwrap_or_default());
+        match data["phase"].as_str() {
+            Some("start") => {
+                let url = data["url"].as_str().unwrap_or_default();
+                let path = downloads::target(data["name"].as_str().unwrap_or_default(), url);
+                if let Some(path) = &path {
+                    downloads::begin(find(key).as_deref(), native, path.clone(), url, None);
+                }
+                let _ = self.send(key, "saveDownload", json!({"key": data["key"], "path": path.as_deref().map(Path::to_string_lossy)}), None);
+            }
+            Some("done") => downloads::finish(&native, Ok(())),
+            Some("failed") => downloads::finish(&native, Err(data["error"].as_str().unwrap_or("Download failed").to_owned())),
+            _ => {}
+        }
+    }
+
     fn disconnect(&self) {
         if !self.alive.swap(false, Relaxed) {
             return;
@@ -1832,6 +2282,7 @@ impl Service {
             if session.dock.open.load(Relaxed) {
                 session.event("devtools", json!({"open":false}));
             }
+            session.event("dialog", Value::Null);
             let mut state = session.state.lock().unwrap().clone();
             if !state.is_object() {
                 state = json!({});
@@ -2217,7 +2668,7 @@ mod tests {
 
     #[test]
     fn devtools_lifecycle_stays_with_the_preview_and_out_of_the_agent_api() {
-        for method in DEVTOOLS_MOD_METHODS {
+        for method in DEVTOOLS_MOD_METHODS.iter().chain(&["zoom", "find"]) {
             assert!(validate_method(method).is_err());
         }
         assert!(session_key(7, "test:devtools").is_err());
@@ -2236,6 +2687,59 @@ mod tests {
         release(&session);
         assert!(!session.dock.open.load(Relaxed));
         assert!(session.dock.frames.0.is_closed());
+    }
+
+    #[test]
+    fn agent_resize_and_appearance_are_answered_by_the_mod_and_state_reports_what_it_applied() {
+        assert!(validate_agent_method("resize").is_ok() && validate_agent_method("appearance").is_ok());
+        let session = get(78005, "view").unwrap();
+        *session.viewport.lock().unwrap() = Some(Viewport { width: 680, height: 500, scale: 2.0 });
+        // A page zoomed to 125% has fewer CSS pixels than its panel; one that can't be measured has none.
+        assert_eq!(session.view(Some((544, 400))), json!({"viewport": {"width": 544, "height": 400, "device": null}, "colorScheme": "system"}));
+        assert_eq!(session.view(None)["viewport"], json!({"width": null, "height": null, "device": null, "requested": {"width": 680, "height": 500}}));
+        session.note_device(&json!({"enabled": true, "width": 402, "height": 874, "preset": "iphone-17", "dpr": 3}));
+        *session.schemes.lock().unwrap() = json!({"localhost:3000": "dark", "example.com": "light"});
+        *session.state.lock().unwrap() = json!({"url": "http://localhost:3000/app"});
+        assert_eq!(
+            session.view(Some((402, 873))),
+            json!({"viewport": {"width": 402, "height": 873, "device": "iphone-17"}, "colorScheme": "dark"})
+        );
+        assert_eq!(session.view(Some((980, 2130)))["viewport"]["requested"], json!({"width": 402, "height": 874}));
+        for (url, scheme) in [
+            ("https://me@Example.com:443/a?b", "light"),
+            ("http://example.com:8080/", "system"),
+            ("http://localhost:3001/?to=http://localhost:3000/", "system"),
+            ("about:blank", "system"),
+        ] {
+            assert_eq!(session.scheme_for(url), scheme, "{url}");
+        }
+        session.note_device(&json!({"enabled": false}));
+        assert!(session.fits_device((1, 1)));
+
+        let next = || {
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            match std::future::Future::poll(std::pin::pin!(session.next_event()), &mut context) {
+                std::task::Poll::Ready(event) => Some(event.unwrap()),
+                std::task::Poll::Pending => None,
+            }
+        };
+        let (first, answer) = session.ask("resize", Default::default());
+        let (second, _) = session.ask("appearance", Default::default());
+        let (gone, _) = session.ask("resize", Default::default());
+        session.asks.lock().unwrap().remove(&gone);
+        for title in 0..100 {
+            session.event("state", json!({"title": title}));
+        }
+        assert_eq!(next().unwrap()["data"], json!({"id": first, "method": "resize", "args": {}}));
+        assert_eq!(next().unwrap()["data"]["id"], second);
+        let rest: Vec<_> = std::iter::from_fn(next).collect();
+        assert!(rest.len() == 64 && rest.iter().all(|event| event["event"] == "state"));
+        session.answer(&json!({"id": first, "error": "Unknown size"}));
+        session.answer(&json!({"id": first}));
+        session.answer(&json!({"id": second}));
+        assert_eq!(answer.try_recv().unwrap(), Err("Unknown size".to_owned()));
+        assert!(session.asks.lock().unwrap().is_empty());
+        release(&session);
     }
 
     #[test]
@@ -2404,6 +2908,81 @@ mod tests {
         let first = session.events.1.try_recv().unwrap();
         assert_eq!(first["event"].as_str(), Some("state"));
         assert!(session.events.1.try_recv().is_err());
+        release(&session);
+    }
+
+    #[test]
+    fn agents_see_and_give_the_other_machines_address_of_a_forwarded_preview() {
+        let session = get(78100, "forwarded").unwrap();
+        *session.forwards.lock().unwrap() = vec![Forward { machine: "devbox".into(), port: 53211, remote: "localhost:3000".into() }];
+        assert_eq!(
+            session.remote_view(json!({"url":"http://localhost:53211/a?b#c","title":"App"})),
+            json!({"url":"http://localhost:3000/a?b#c","title":"App","machine":"devbox"})
+        );
+        assert_eq!(session.remote_view(json!({"url":"http://localhost:5173/"})), json!({"url":"http://localhost:5173/"}));
+        assert_eq!(session.remote_view(json!("text")), json!("text"));
+        assert_eq!(session.local_url("http://localhost:3000/next"), "http://localhost:53211/next");
+        assert_eq!(session.local_url("localhost:30001/x"), "localhost:30001/x");
+        assert_eq!(session.local_url("/done"), "/done");
+        release(&session);
+    }
+
+    #[test]
+    fn a_page_keeps_its_dialog_and_the_person_can_take_control_from_an_agent() {
+        let session = get(78140, "dialog-control").unwrap();
+        let alert = json!({"kind": "alert", "message": "Saved", "defaultText": null, "url": "http://localhost:3000/"});
+        let mut waits = std::pin::pin!(actions::unless_dialog(&session, std::future::pending::<Reply>()));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waits.as_mut().poll(&mut cx).is_pending());
+        session.event("dialog", alert.clone());
+        session.event("dialog", alert.clone());
+        assert!(matches!(waits.as_mut().poll(&mut cx), std::task::Poll::Ready(Err(error)) if error.contains("an alert dialog: \"Saved\"")));
+        assert_eq!(*session.dialog.lock().unwrap(), alert);
+        assert_eq!(session.events.1.try_recv().unwrap(), json!({"event": "dialog", "data": alert}));
+        assert!(session.events.1.try_recv().is_err());
+        session.event("dialog", Value::Null);
+        assert!(session.dialog.lock().unwrap().is_null());
+        let _ = session.events.1.try_recv();
+
+        // After "Leave", the page's second prompt is answered unseen; a later one asks again.
+        let leave = json!({"kind": "beforeunload", "message": "", "defaultText": null, "url": "http://localhost:3000/"});
+        *session.leaving.lock().unwrap() = Some(Instant::now());
+        session.event("dialog", leave.clone());
+        assert!(session.dialog.lock().unwrap().is_null() && session.events.1.try_recv().is_err());
+        assert_eq!(std::mem::take(&mut *session.inputs.lock().unwrap()), [("dialog".to_owned(), json!({"accept": true}))]);
+        session.event("dialog", leave.clone());
+        assert_eq!(*session.dialog.lock().unwrap(), leave);
+        assert!(session.inputs.lock().unwrap().is_empty());
+        session.event("dialog", Value::Null);
+
+        let owner = ("take-control-test".to_owned(), Some("t1".to_owned()));
+        session.owner.set(owner.clone()).unwrap();
+        select(&session, true);
+        assert!(session.hand_over(true).is_null());
+        assert!(session.take_turn(Some(&owner)).is_ok());
+        assert_eq!(*session.agent.lock().unwrap(), json!({"terminal": "t1", "paused": false}));
+        assert_eq!(session.hand_over(true)["paused"], true);
+        assert_eq!(session.take_turn(Some(&owner)), Err(TAKEN.to_owned()));
+        let elsewhere = get(78140, "other-owner").unwrap();
+        elsewhere.owner.set(("take-control-test".into(), Some("t2".into()))).unwrap();
+        select(&elsewhere, true);
+        assert_eq!(agent_may_open(&owner), Err(TAKEN.to_owned()));
+        assert!(agent_may_open(elsewhere.owner.get().unwrap()).is_ok());
+        let sibling = get(78140, "same-owner").unwrap();
+        sibling.owner.set(owner.clone()).unwrap();
+        select(&sibling, true);
+        assert!(agent_may_open(&owner).is_ok());
+        select(&session, true);
+        assert!(agent_may_open(&owner).is_err());
+        release(&elsewhere);
+        release(&sibling);
+        session.release_agent();
+        assert_eq!(session.agent.lock().unwrap()["paused"], true);
+        assert_eq!(session.hand_over(false)["paused"], false);
+        assert!(agent_may_open(&owner).is_ok());
+        assert!(session.take_turn(Some(&owner)).is_ok());
+        session.release_agent();
+        assert!(session.agent.lock().unwrap().is_null());
         release(&session);
     }
 }

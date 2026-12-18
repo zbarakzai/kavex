@@ -5,7 +5,7 @@ type Page = { url: string; title: string; canBack?: boolean; canForward?: boolea
 type Event = { event: string; data: Page | { token: string; activate: boolean } };
 type Call = { id: string; method: string; params?: { url?: string; token?: string } };
 
-let clicks: Map<string, Click>, texts: string[], surfaces: string[];
+let clicks: Map<string, Click>, actions: Map<string, Click>, texts: string[], surfaces: string[];
 let active: string, released: string[], focused: string[], addressFocus: number;
 let calls: Call[], commands: { name: string; args?: unknown }[], tasks: Promise<unknown>[], timers: (() => void)[];
 let waiting: Map<string, (event: Event) => void>;
@@ -15,6 +15,7 @@ let contextAgent: string | null, contextLayout: any, liveTerminals: string[], re
 let hostProps: Record<string, unknown>;
 type Opening = { serial: number; owner: [string, string]; url: string; localStartup: boolean; background: boolean; byTerminal?: boolean };
 let openings: Opening[];
+let otherSpaces: { id: string; machine: string }[];
 
 function element() {
   let id: string;
@@ -23,6 +24,7 @@ function element() {
       if (key === "when") return (show: boolean, build: (el: any) => any) => show ? build(node) : node;
       if (key === "id") return (value: string) => { id = value; return node; };
       if (key === "on_click") return (handler: Click) => { clicks.set(id, handler); return node; };
+      if (key === "on_action") return (action: string, handler: Click) => { actions.set(action, handler); return node; };
       if (key === "child") return (child: unknown) => { if (typeof child === "string") texts.push(child); return node; };
       return () => node;
     },
@@ -61,12 +63,14 @@ mock.module("herdr", () => ({
   browserNextEvent: (id: string) => new Promise<Event>(resolve => waiting.set(id, resolve)),
   agents: () => [], terminals: () => liveTerminals.map(address => ({ address })),
   panes: () => retainedTerminals.map(terminal => ({ terminal })),
-  focused: () => ({ terminal: contextTerminal, agent: contextAgent }), spaces: () => [{ active: true, id: contextSpace }],
+  focused: () => ({ terminal: contextTerminal, agent: contextAgent }), spaces: () => [{ active: true, id: contextSpace }, ...otherSpaces],
   window: () => ({ platform: "windows" }), layout: () => contextLayout, props: () => hostProps,
   shared: (key: string) => key === "browser.open" ? openings.shift() ?? null : null,
+  setShared: () => {}, openOverlay: () => {}, nextCommand: () => new Promise(() => {}),
   run: (name: string, args?: unknown) => { commands.push({ name, args }); }, hc: () => { throw new Error("unexpected send"); }, notify: () => {},
 }));
 const { default: Browser } = await import("../defaults/mods/browser/main.js");
+const { MAX_CLOSED, pushClosed, readRestore, restoreEntry } = await import("../defaults/mods/browser/tabs.js");
 const cx = {
   focus_handle: () => ({ focus() {} }), notify() {},
   spawn: (run: Function) => { tasks.push(run(cx)); },
@@ -80,8 +84,8 @@ beforeEach(() => {
   contextAgent = null; contextLayout = null; liveTerminals = ["t1", "t2", "t3"];
   retainedTerminals = [];
   hostProps = {};
-  openings = [];
-  clicks = new Map(); texts = []; surfaces = [];
+  openings = []; otherSpaces = [];
+  clicks = new Map(); actions = new Map(); texts = []; surfaces = [];
   active = ""; released = []; focused = []; addressFocus = 0;
   calls = []; commands = []; tasks = []; timers = []; waiting = new Map();
   request = ({ params }) => ({ title: "", url: params?.url ?? "about:blank" });
@@ -96,7 +100,7 @@ beforeEach(() => {
 
 function runTimers() { while (timers.length) timers.shift()!(); }
 function open() { const view = new Browser(); view.init({}, cx); runTimers(); return view; }
-function render(view: any) { clicks.clear(); texts = []; surfaces = []; view.render(cx); }
+function render(view: any) { clicks.clear(); actions.clear(); texts = []; surfaces = []; view.render(cx); }
 function click(view: any, id: string) {
   render(view);
   expect(clicks.has(id)).toBe(true);
@@ -498,11 +502,13 @@ test("closing during navigation cannot repaint or focus the replacement tab", as
   expect(focused).toEqual([]);
 });
 
-test("restarting the app starts one tab at the last selected address", async () => {
+test("restarting the app restores the tabs unloaded, loads the selected one and the rest when picked", async () => {
   const view = open();
   await go(view, url("first"));
   click(view, "browser-new-tab");
   await go(view, url("second"));
+  const saved = JSON.parse(localStorage.getItem("browser.saved-tabs")!);
+  localStorage.setItem("browser.saved-tabs", JSON.stringify({ ...saved, '["gone","t9"]': saved[view.owner], '["mini/s1","t1"]': saved[view.owner] }));
   Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: { getItem: () => null, setItem() {} } });
   calls = [];
   request = ({ method, params }) => method === "state"
@@ -511,7 +517,70 @@ test("restarting the app starts one tab at the last selected address", async () 
   const reopened = open();
   await tasks.at(-1);
   expect(reopened.addressInput.value()).toBe(url("second"));
-  expect(calls).toEqual([{ id: "preview", method: "navigate", params: { url: url("second") } }]);
+  expect(reopened.tabs.map((tab: any) => [tab.lastAddress, tab.started])).toEqual([[url("first"), false], [url("second"), true]]);
+  expect(calls).toEqual([{ id: reopened.tab.id, method: "navigate", params: { url: url("second") } }]);
+  // Another machine's space may still be loading: it goes only once that machine's spaces are here without it.
+  const savedOwners = () => Object.keys(JSON.parse(localStorage.getItem("browser.saved-tabs")!)).sort();
+  expect(savedOwners()).toEqual([reopened.owner, '["mini/s1","t1"]'].sort());
+  otherSpaces = [{ id: "mini/s2", machine: "mini" }];
+  render(reopened);
+  expect(savedOwners()).toEqual([reopened.owner]);
+  click(reopened, tabButton(reopened.tabs[0].id));
+  await tasks.at(-1);
+  expect(calls.at(-1)).toEqual({ id: reopened.tabs[0].id, method: "navigate", params: { url: url("first") } });
+
+  // An install from before tab restore has only the selected address.
+  localStorage.setItem("browser.saved-tabs", "{}");
+  localStorage.setItem("browser.last-address:" + reopened.owner, url("older"));
+  calls = [];
+  const upgraded = open();
+  await tasks.at(-1);
+  expect(upgraded.tabs.map((tab: any) => tab.lastAddress)).toEqual([url("older")]);
+  expect(calls).toEqual([{ id: "preview", method: "navigate", params: { url: url("older") } }]);
+
+  expect(readRestore('{"o":{"tabs":[{"url":"javascript:alert(1)","title":7}],"active":9}}')).toEqual({ o: { tabs: [{ url: "" }], active: 0, closed: [] } });
+  expect(readRestore("not json")).toEqual({});
+  const many = Array.from({ length: 25 }, (_, i) => ({ url: url(String(i)) }));
+  expect(restoreEntry(many, 24, []).tabs[0].url).toBe(url("5"));
+  expect(restoreEntry(many, 24, []).active).toBe(19);
+  const closed = many.reduce((list: any[], tab) => pushClosed(list, { lastAddress: tab.url, page: {} }, 0), []);
+  expect(closed).toHaveLength(MAX_CLOSED);
+});
+
+test("Cmd/Ctrl+Shift+T and Browser options reopen closed tabs in place, also after a restart", async () => {
+  const view = open();
+  for (const [i, name] of ["one", "two", "three"].entries()) {
+    if (i) click(view, "browser-new-tab");
+    request = ({ params }) => ({ title: name.toUpperCase(), url: params?.url ?? "about:blank" });
+    await go(view, url(name));
+  }
+  const [, two, three] = view.tabs.map((tab: any) => tab.id);
+  click(view, closeButton(two));
+  click(view, closeButton(three));
+  Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: { getItem: () => null, setItem() {} } });
+  const reopened = open();
+  await tasks.at(-1);
+  calls = [];
+  request = ({ params }) => ({ title: "Loaded", url: params?.url ?? "about:blank" });
+  render(reopened);
+  actions.get("browser.reopen-tab")!({}, cx);
+  expect(reopened.tab.page.title).toBe("THREE");
+  await tasks.at(-1);
+  expect(reopened.tabs.map((tab: any) => tab.lastAddress)).toEqual([url("one"), url("three")]);
+  expect(calls).toEqual([{ id: reopened.tab.id, method: "navigate", params: { url: url("three") } }]);
+  click(reopened, "browser-overflow");
+  click(reopened, "browser-reopen-tab");
+  expect(reopened.tabs.map((tab: any) => tab.lastAddress)).toEqual([url("one"), url("two"), url("three")]);
+  expect(reopened.addressInput.value()).toBe(url("two"));
+  click(reopened, "browser-overflow");
+  expect(clicks.has("browser-reopen-tab")).toBe(false);
+
+  // Closing the last tab leaves a blank one; reopening takes its place.
+  for (const tab of [...reopened.tabs]) click(reopened, closeButton(tab.id));
+  render(reopened);
+  actions.get("browser.reopen-tab")!({}, cx);
+  expect(reopened.tabs.map((tab: any) => tab.lastAddress)).toEqual([url("three")]);
+  expect(released).not.toContain(reopened.tab.id);
 });
 
 test("a page opening a new window adopts its live page into a Browser tab", async () => {

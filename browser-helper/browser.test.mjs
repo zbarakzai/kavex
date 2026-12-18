@@ -111,6 +111,9 @@ async function fixture(t, observe = () => {}) {
       const saved = /(?:^|; )kavex_browser_smoke=1(?:;|$)/.test(req.headers.cookie ?? '')
       return res.end(saved ? '<title>Cookie present</title>' : '<title>No cookie</title>')
     }
+    if (req.url === '/storage') {
+      return res.end(`<script>document.title = localStorage.getItem('saved') ?? 'Empty'; localStorage.setItem('saved', 'Stored')</script>`)
+    }
     if (req.url === '/redirect') {
       res.writeHead(302, { Location: `http://0.0.0.0:${server.address().port}/unexpected` })
       return res.end()
@@ -485,7 +488,7 @@ test('navigates local addresses, returns usable history, and isolates tab naviga
   assert.equal(journal.entries[journal.currentIndex].url, url + '/second')
 })
 
-test('restores private cookies and the committed URL after restart, not a closed tab', async t => {
+test('restores private cookies and the committed URL after restart, not a closed tab, until data is cleared', async t => {
   const url = await fixture(t)
   const dir = await profile(t)
   const first = launch(dir)
@@ -498,6 +501,12 @@ test('restores private cookies and the committed URL after restart, not a closed
   assert.equal((await second.call('state')).url, url + '/second')
   assert.equal((await second.call('state', {}, 'closed-tab')).url, 'about:blank')
   assert.equal((await second.call('navigate', { url: url + '/cookie' })).title, 'Cookie present')
+  await second.call('navigate', { url: url + '/storage' })
+  assert.equal((await second.call('navigate', { url: url + '/storage' })).title, 'Stored')
+  assert.deepEqual(await second.call('clearData', { data: 'site' }), { ok: true, openPagesOnly: true })
+  assert.equal((await second.call('navigate', { url: url + '/cookie' })).title, 'No cookie')
+  assert.equal((await second.call('navigate', { url: url + '/storage' })).title, 'Empty')
+  assert.deepEqual(await second.call('clearData', { data: 'cache' }), { ok: true })
   const separate = launch(await profile(t))
   assert.equal((await separate.call('navigate', { url: url + '/cookie' })).title, 'No cookie')
 })
@@ -791,6 +800,24 @@ test('agent mode requires a visible loopback tab and stops a non-loopback redire
   assert.equal((await child.send('snapshot', { localOnly: true })).ok, false)
   await child.call('visibility', { visible: true })
   assert.match((await child.call('snapshot', { localOnly: true })).url, /127\.0\.0\.1/)
+  const agent = await readFile(new URL('../src/browser/agent.js', import.meta.url), 'utf8')
+  const readPage = await readFile(new URL('../src/browser/read_page.js', import.meta.url), 'utf8')
+  const act = async args => JSON.parse(await child.call('script', {
+    localOnly: true, restrict: true,
+    expression: `(${agent})(${args.op === 'snapshot' ? readPage : 'null'}, ${JSON.stringify(args)}, null)`,
+  }))
+  const { elements } = await act({ op: 'snapshot' })
+  const ref = selector => elements.find(element => element.selector === selector).ref
+  assert.deepEqual(await act({ op: 'type', ref: ref('#editor'), text: 'typed' }), {})
+  assert.deepEqual(await act({ op: 'click', ref: ref('#inspect-me') }), {})
+  assert.deepEqual(await act({ op: 'probe', selector: '#inspect-me', text: 'Clicked' }), { done: true })
+  assert.equal((await child.call('script', { localOnly: true, expression: 'document.getElementById("editor").value' })), 'typed')
+  assert.match((await act({ op: 'click', ref: 'e999' })).error, /Unknown ref e999/)
+  assert.match((await child.send('script', { localOnly: true, expression: '1 +' })).error, /SyntaxError/)
+  assert.match((await act({ op: 'evaluate', limit: 100, expression: '1)+(2' })).error, /SyntaxError/)
+  assert.match((await act({ op: 'scroll', ref: ref('#inspect-me'), dy: 10 })).error, /does not scroll/)
+  assert.match((await child.send('script', { localOnly: true, expression: 'while (true) {}', timeout: 300 })).error, /terminated/i)
+  assert.equal(await child.call('script', { localOnly: true, expression: '1 + 1' }), 2)
   const history = await child.call('history', { localOnly: true })
   assert.ok(history.entries.every(entry => entry.url.startsWith(url + '/')))
   assert.equal(history.entries[history.currentIndex].url, url + '/')

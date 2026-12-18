@@ -90,7 +90,7 @@ pub fn client(args: &[String]) -> i32 {
         },
         [verb] if verb == "status" => json!({ "status": true }),
         [verb] if verb == "ls" => json!({ "ls": true }),
-        [verb, method, rest @ ..] if verb == "browser" => match parse_args(rest) {
+        [verb, method, rest @ ..] if verb == "browser" => match browser_args(method, rest) {
             Ok(args) => json!({"browser":method,"args":args}),
             Err(e) => return fail(&e),
         },
@@ -142,6 +142,50 @@ fn from_here(command: &str, mut args: Value) -> Value {
         args["on"] = Value::Null;
     }
     args
+}
+
+/// `dialog accept [text]` and `dialog dismiss` read as words; flags may follow.
+fn browser_args(method: &str, rest: &[String]) -> Result<Value, String> {
+    let rest = &named_words(method, rest);
+    let words = if method == "dialog" { rest.iter().take(2).take_while(|word| !word.starts_with("--")).count() } else { 0 };
+    let flags = &rest[words..];
+    let mut args = keep_page_text(parse_args(flags)?, flags);
+    if words > 0 {
+        if args.is_null() {
+            args = json!({});
+        }
+        args["action"] = json!(rest[0]);
+        if let Some(text) = rest.get(1).filter(|_| words == 2) {
+            args["text"] = json!(text);
+        }
+    }
+    Ok(args)
+}
+
+/// Text for the page stays as typed: `--text '{"a":1}'` types those characters.
+fn keep_page_text(mut args: Value, rest: &[String]) -> Value {
+    for pair in rest.chunks(2) {
+        if let [flag, value] = pair
+            && let Some(key) = flag.strip_prefix("--")
+            && ["text", "value", "key", "selector", "url", "expression"].contains(&key)
+        {
+            args[key] = json!(value);
+        }
+    }
+    args
+}
+
+/// `resize 390 844`, `resize mobile` and `appearance dark` name their setting without a flag.
+fn named_words(method: &str, rest: &[String]) -> Vec<String> {
+    let words = rest.iter().take_while(|word| !word.starts_with("--") && !word.trim_start().starts_with('{')).count();
+    let keys: &[&str] = match (method, words) {
+        ("resize", 2) => &["width", "height"],
+        ("resize", 1) => &["preset"],
+        ("appearance", 1) => &["scheme"],
+        _ => &[],
+    };
+    let named = keys.iter().zip(rest).flat_map(|(key, word)| [format!("--{key}"), word.clone()]);
+    named.chain(rest[keys.len()..].iter().cloned()).collect()
 }
 
 /// `--name api --argv '["pi"]'` (values that parse as JSON are JSON), or one JSON object.
@@ -212,6 +256,26 @@ mod tests {
         let elsewhere = json!({ "file": "plan.md", "on": "vps" });
         assert_eq!(from_here("file.preview", elsewhere.clone()), elsewhere);
         assert_eq!(from_here("tab.new", json!({ "file": "plan.md" })), json!({ "file": "plan.md" }));
+    }
+
+    #[test]
+    fn browser_flags_for_the_page_stay_text() {
+        let typed: Vec<String> = ["--text", "{\"a\":1}", "--value", "null", "--expression", "[1,2]", "--timeout", "500"]
+            .map(String::from)
+            .into();
+        let args = keep_page_text(parse_args(&typed).unwrap(), &typed);
+        assert_eq!(args, json!({ "text": "{\"a\":1}", "value": "null", "expression": "[1,2]", "timeout": 500 }));
+        let words = |rest: &[&str]| browser_args("dialog", &rest.iter().map(|w| w.to_string()).collect::<Vec<_>>());
+        assert_eq!(words(&[]).unwrap(), Value::Null);
+        assert_eq!(words(&["dismiss"]).unwrap(), json!({ "action": "dismiss" }));
+        assert_eq!(words(&["accept", "42"]).unwrap(), json!({ "action": "accept", "text": "42" }));
+        assert_eq!(words(&["accept", "--session", "1-preview"]).unwrap(), json!({ "action": "accept", "session": "1-preview" }));
+        let named = |method: &str, rest: &[&str]| parse_args(&named_words(method, &rest.iter().map(|w| w.to_string()).collect::<Vec<_>>())).unwrap();
+        assert_eq!(named("resize", &["390", "844", "--session", "1-tab"]), json!({ "width": 390, "height": 844, "session": "1-tab" }));
+        assert_eq!(named("resize", &["mobile"]), json!({ "preset": "mobile" }));
+        assert_eq!(named("appearance", &["dark"]), json!({ "scheme": "dark" }));
+        assert_eq!(named("resize", &["{\"preset\":\"reset\"}"]), json!({ "preset": "reset" }));
+        assert!(parse_args(&named_words("click", &["e1".to_owned()])).is_err());
     }
 
     #[test]
