@@ -12,6 +12,7 @@ import { clampDimension, cssDimension, DEVICE_DPRS, DEVICE_SCALES, DEVICES, devi
 import { kx, look, popoverOn, menuSeparator, MONO, soft, spinner } from "./look.js";
 import { findServers } from "./servers.js";
 import { readZooms, setZoom, stepZoom, ZOOM_LEVELS, zoomHost, zoomPercent } from "./zoom.js";
+import { keepSpaces, liveRecord, pushClosed, putOwner, readRestore, restoreEntry } from "./tabs.js";
 
 const EMPTY = { url: "", title: "", loading: false, canBack: false, canForward: false, error: null, inspecting: false };
 const ICONS = "mods/workspace-chrome/icons/heroicons/";
@@ -21,6 +22,8 @@ const BATCH_MODE = "browser.batch-edits";
 const DEVTOOLS_WIDTH = "browser.devtools-width";
 const ZOOM = "browser.zoom";
 const CLEARED = "browser.cleared";
+const RESTORE = "browser.saved-tabs";
+const REOPEN = "browser.reopen-tab";
 const BROWSER_ICONS = "mods/browser/icons/";
 const hero = name => ICONS + name + ".svg";
 const deviceLabel = tab => tab.devicePreview ? "Return to desktop preview" : "Device preview";
@@ -229,6 +232,7 @@ export default class Browser extends View {
     this.deviceMenuFocus = cx.focus_handle();
     this.deviceTriggerFocus = Object.fromEntries(["preset", "scale", "dpr"].map(key => [key, cx.focus_handle()]));
     this.contexts = new Map();
+    this.keptTabs = new Map();
     this.nextTabId = Number(sessionStorage.getItem("browser.next-tab")) || readTabs()?.next || 0;
     const host = props(), pinned = host?.pane || host?.browserTab || host?.overlay;
     // A standalone copy can initialize before its new mod tab's focus is
@@ -335,15 +339,21 @@ export default class Browser extends View {
     const legacy = !legacyOwner || legacyOwner === key;
     if (!legacyOwner) saveValue("browser.legacy-owner", key);
     if (!saved && legacy) saved = readTabs();
+    const kept = readRestore(savedValue(RESTORE))[key];
     const last = savedValue(ADDRESS + ":" + key) || (legacy ? savedValue(ADDRESS) : "");
     let previewOwner = sessionStorage.getItem("browser.preview-owner");
     if (!previewOwner) {
       previewOwner = readTabs()?.tabs?.length ? legacyOwner || key : key;
       sessionStorage.setItem("browser.preview-owner", previewOwner);
     }
+    const firstId = () => previewOwner === key ? "preview" : this.newTabId();
+    // After a restart the tabs come back unloaded: the selected one loads now, the others when picked.
     const tabs = saved?.tabs?.length ? saved.tabs.map(tab => makeTab(tab.id, tab.lastAddress, tab))
-      : [makeTab(previewOwner === key ? "preview" : this.newTabId(), last)];
-    const context = { key, space: spaceId, tabs, tab: tabs.find(tab => tab.id === saved?.active) ?? tabs[0] };
+      : kept?.tabs.length ? kept.tabs.map(({ url, title = "", device, devicePreview }, i) =>
+        makeTab(i ? this.newTabId() : firstId(), url, { page: { title }, device, devicePreview }))
+      : [makeTab(firstId(), last)];
+    const active = saved?.tabs?.length ? tabs.find(tab => tab.id === saved.active) : kept && tabs[kept.active];
+    const context = { key, space: spaceId, tabs, tab: active ?? tabs[0], closed: kept?.closed ?? [] };
     for (const tab of tabs) { tab.owner = key; tab.ownerSpace = spaceId; }
     this.contexts.set(key, context);
     return context;
@@ -405,6 +415,11 @@ export default class Browser extends View {
         noteTargets: Object.fromEntries([...noteContexts].filter(([, context]) => context.target).map(([id, context]) => [id, context.target])) }));
     try { sessionStorage.setItem("browser.tabs:" + owner, JSON.stringify({ active: context.tab.id, tabs })); } catch {}
     saveValue(ADDRESS + ":" + owner, context.tab.lastAddress);
+    const entry = restoreEntry(context.tabs.map(liveRecord), context.tabs.indexOf(context.tab), context.closed);
+    const json = JSON.stringify(entry);
+    if (this.keptTabs.get(owner) === json) return;
+    this.keptTabs.set(owner, json);
+    saveValue(RESTORE, JSON.stringify(putOwner(readRestore(savedValue(RESTORE)), owner, entry)));
   }
 
   start(cx) {
@@ -417,6 +432,8 @@ export default class Browser extends View {
         if (pending && command === "clear-" + pending.token) this.clearData(pending, cx);
       }
     });
+    const ids = new Set(spaces().map(item => item.id)), all = readRestore(savedValue(RESTORE)), kept = keepSpaces(all, ids);
+    if (ids.size && Object.keys(kept).length < Object.keys(all).length) saveValue(RESTORE, JSON.stringify(kept));
     const id = space(), selected = this.selectedOwner(id);
     if (this.owner !== selected) this.switchContext(selected, id, cx, true);
     else {
@@ -491,6 +508,7 @@ export default class Browser extends View {
     this.restoreDesignAnchor(tab);
     this.syncAnnotations(cx, tab);
     this.addressInput.set_value(tab.address);
+    if (!tab.started && tab.lastAddress && !tab.editingAddress) this.restoreAddress(cx);
     this.saveTabs();
     if (focus) {
       if (!tab.started) this.focusAddress();
@@ -500,8 +518,9 @@ export default class Browser extends View {
   }
 
   closeTab(tab, cx) {
-    const index = this.tabs.indexOf(tab);
+    const index = this.tabs.indexOf(tab), context = this.contexts.get(this.owner);
     if (index < 0) return;
+    if (tab.lastAddress) context.closed = pushClosed(context.closed, tab, index);
     this.tabs.splice(index, 1);
     const closingLast = !this.tabs.length;
     if (tab === this.tab) {
@@ -519,6 +538,20 @@ export default class Browser extends View {
     this.saveTabs();
     if (closingLast) this.close(cx);
     else cx.notify();
+  }
+
+  // Back where it was, in place of the blank tab left by closing the last one.
+  reopenTab(cx) {
+    const context = this.contexts.get(this.owner), last = context.closed.at(-1);
+    if (!last) return;
+    context.closed = context.closed.slice(0, -1);
+    const blank = this.tabs.length === 1 && !this.started && !this.lastAddress && !this.tab.address ? this.tab : null;
+    const tab = makeTab(this.newTabId(), last.url, { page: { title: last.title ?? "" }, device: last.device, devicePreview: last.devicePreview });
+    tab.owner = this.owner; tab.ownerSpace = context.space;
+    this.tabs.splice(Math.min(last.index, this.tabs.length), 0, tab);
+    this.watch(tab, cx);
+    this.selectTab(tab, cx);
+    if (blank) this.closeTab(blank, cx);
   }
 
   readOpen(cx) {
@@ -2342,6 +2375,8 @@ export default class Browser extends View {
         row("browser-device", deviceLabel(tab), cx => this.toggleDevice(cx), { disabled: !this.started });
         row("browser-devtools", devtoolsLabel(tab), cx => this.toggleDevtools(cx), { disabled: this.devtoolsDisabled });
       }
+      row("browser-reopen-tab", "Reopen closed tab", cx => { this.dismissChromeMenu(cx); this.reopenTab(cx); },
+        { disabled: !this.contexts.get(this.owner)?.closed.length });
       if (!this.unsupported.has("find")) {
         row("browser-find-open", "Find on page", cx => { this.dismissChromeMenu(cx); this.openFind(cx); }, { disabled: !this.canFind });
       }
@@ -2920,6 +2955,7 @@ export default class Browser extends View {
             .rounded(14).bg(k.popover).shadow_md()
             .child(feedbackLine(k, { error: Boolean(this.captureError || context.feedback?.error), text: notice }, context.sending))));
       return v_flex().id("browser-panel").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
+        .on_action(REOPEN, (_e, cx) => this.reopenTab(cx))
         .size_full().min_h(0).min_w(0).overflow_hidden().rounded(16).bg(k.panel).text_color(k.foreground).text_size(13)
         .on_size_change(({ width }, cx) => { if (width !== this.chromeWidth) { this.chromeWidth = width; cx.notify(); } })
         .child(this.tabStrip(k))

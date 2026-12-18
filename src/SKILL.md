@@ -175,8 +175,10 @@ A Docker port shows its container's name. A server on another machine, a databas
 app's port, or a system-assigned port (49152 and up, 32768 on Linux) that no Kavex terminal started
 (or that the agent or an MCP server holds), isn't listed: give `browser.open` its URL. Click a tab to switch pages. Back and
 Forward work within each tab. Closing a tab closes its page, and closing the
-last tab closes Browser (leaving a fresh blank tab for next time). Hiding the panel keeps the live tabs. Kavex
-remembers each context's selected address after restarting, but not the tabs or history.
+last tab closes Browser (leaving a fresh blank tab for next time). Hiding the panel keeps the live tabs.
+After a restart each context's tabs come back (up to 20, address and title, not Back/Forward
+history); only the selected one loads until another is picked. The person can reopen the last
+closed tab with Cmd/Ctrl+Shift+T or **Reopen closed tab** in Browser options; there is no command for it.
 The docked Browser's tabs and visibility belong to the selected space and
 agent/terminal. Switching back restores its live pages without reloading; an
 unopened context keeps Browser hidden. A page's popups stay with its owner.
@@ -205,8 +207,8 @@ Browser control and does not extend the loopback-only agent commands.
 In narrow panels, Device preview and DevTools move into Browser options.
 
 With the page focused, Cmd/Ctrl+L selects the address, Cmd/Ctrl+R reloads,
-Cmd/Ctrl+Shift+R reloads without the cache, Cmd/Ctrl+T opens a tab and
-Cmd/Ctrl+W closes it. Cmd/Ctrl+[ and Cmd/Ctrl+] go back and forward.
+Cmd/Ctrl+Shift+R reloads without the cache, Cmd/Ctrl+T opens a tab,
+Cmd/Ctrl+W closes it and Cmd/Ctrl+Shift+T reopens it. Cmd/Ctrl+[ and Cmd/Ctrl+] go back and forward.
 Cmd/Ctrl+Shift+D enters Design mode. Cmd/Ctrl+= / - / 0 zoom the page per host
 (25% to 500%) instead of Kavex; Device preview lays the page out at 100%.
 Cmd/Ctrl+F opens a find bar with a match count (not in Design mode). Browser
@@ -241,7 +243,7 @@ Changing the recipient doesn't move queued notes. Annotation settings provide
 recipient selection and browser recovery.
 Notes, their Send count and page markers belong only to the Browser tab they
 were made in. Closing a tab moves its notes, numbers kept, to the tab that takes
-its place; after a restart they move to the reopened tab. Moved notes must be
+its place; after a restart they move to the selected tab. Moved notes must be
 assigned (Send opens the queue that does it) before they are sent. A closed
 agent's notes are under **Browser options → Saved notes**.
 Each filed element note has at most one PNG crop, covering the combined visible

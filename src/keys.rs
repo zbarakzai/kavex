@@ -195,6 +195,10 @@ pub fn parse(text: &str) -> Result<Vec<KeyBinding>, String> {
 struct KitKeys(Vec<KeyBinding>);
 impl gpui::Global for KitKeys {}
 
+/// The shipped Browser mod's keys, for every keys.json: bound before the
+/// person's own, so a `mod:browser` binding of the same key wins.
+const BROWSER_KEYS: [(&str, &str); 1] = [("secondary-shift-t", "browser.reopen-tab")];
+
 /// Restores kit bindings, installs user bindings, then adds reserved bindings.
 pub fn install(bindings: Vec<KeyBinding>, cx: &mut App) {
     if !cx.has_global::<KitKeys>() {
@@ -204,6 +208,7 @@ pub fn install(bindings: Vec<KeyBinding>, cx: &mut App) {
     let kit = cx.global::<KitKeys>().0.clone();
     cx.clear_key_bindings();
     cx.bind_keys(kit);
+    cx.bind_keys(BROWSER_KEYS.map(|(keys, action)| KeyBinding::new(keys, ShellAction::new(action), Some("mod == browser"))));
     cx.bind_keys(bindings);
     cx.bind_keys([
         KeyBinding::new(ESCAPE_HATCH, ShellAction::new("app.reset"), None),

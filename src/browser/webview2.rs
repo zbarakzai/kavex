@@ -3893,6 +3893,9 @@ mod tests {
         assert_eq!(browser_shortcut(b'R'.into(), true, true, false, false), Some("hard-reload"));
         assert_eq!(browser_shortcut(0xBB, true, true, false, false), Some("zoom-in"));
         assert_eq!(browser_shortcut(b'F'.into(), true, true, false, false), None);
+        // Ctrl+Shift+T goes to the app's keys, where the Browser mod's reopen-tab key binds it.
+        assert_eq!(browser_shortcut(b'T'.into(), true, true, false, false), None);
+        assert!(is_kavex_global_shortcut(b'T'.into(), true, true, false));
     }
 
     #[test]

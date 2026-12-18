@@ -2323,6 +2323,8 @@ mod tests {
         assert!(is_pre_webview_macos_shortcut("f12", false, false, false, false));
         assert!(is_pre_webview_macos_shortcut("b", true, true, false, false));
         assert!(is_pre_webview_macos_shortcut("p", true, true, false, false));
+        // Cmd+Shift+T reopens a closed Browser tab, as browsers reserve it.
+        assert!(is_pre_webview_macos_shortcut("T", true, true, false, false));
         assert!(is_pre_webview_macos_shortcut("[", true, true, false, false));
         assert!(is_pre_webview_macos_shortcut("{", true, true, false, false));
         assert!(is_pre_webview_macos_shortcut("]", true, true, false, false));

@@ -276,7 +276,7 @@ pub fn is_pre_webview_macos_shortcut(
     if shift {
         return matches!(
             lower.as_str(),
-            "b" | "i" | "p" | "w" | "[" | "{" | "]" | "}" | "\r" | "\u{0003}"
+            "b" | "i" | "p" | "t" | "w" | "[" | "{" | "]" | "}" | "\r" | "\u{0003}"
         );
     }
     matches!(lower.as_str(), "h" | "l" | "q" | "t" | "w" | ",")

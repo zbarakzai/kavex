@@ -80,11 +80,25 @@ the last tab leaves a fresh blank tab. In the main layout, drag the Browser's
 left edge to any width up to two-thirds of the Kavex window. The expand control
 uses that limit and restores the previous width on the next click. In small
 windows the sidebar temporarily narrows or switches to icons. The panel button hides
-Browser without closing its live pages. Kavex remembers each context's selected
-address across app restarts, but not the tab set or history. Hidden pages stop
+Browser without closing its live pages. Hidden pages stop
 preview capture while retaining their DOM; their scripts can still run. Contexts
 share Kavex's browser profile, including cookies. This is tab ownership, not a
 separate login profile for every agent.
+
+Kavex keeps each context's tabs across app restarts: their addresses, titles,
+order, the selected tab and Device preview, up to 20 tabs. After a restart
+only the selected tab loads; the others load when you pick them. Back and
+Forward history isn't restored, because not every browser engine can, so a
+restored tab starts with just its address. Tabs of a space you deleted are forgotten.
+
+Cmd+Shift+T (Ctrl+Shift+T on Windows and Linux) reopens the last closed tab at
+its old place, while Browser has focus. **Reopen closed tab** in **Browser
+options** does the same. Each context remembers its last 10 closed tabs, also
+across restarts. A reopened tab starts a new history. After you close the last
+tab, reopening one takes the place of the blank tab left behind. In Browser
+this key reopens a tab instead of opening a Kavex tab; to give it back, bind it
+in the `mod:browser` section of `keys.json`, for example
+`"mod:browser": { "ctrl-shift-t": "tab.new" }`.
 
 To test a sign-in flow from scratch, choose **Clear cookies and site data** in
 **Browser options**. It removes cookies, local and session storage, IndexedDB
@@ -115,14 +129,14 @@ HTTP(S) preview. This is a manual Browser control. Agent commands still require
 loopback. Use the divider to resize it. With the divider focused, use Left/Right or
 Home/End. Switching Browser tabs hides the current inspector and brings it
 back when you return. On Windows, F12 or Ctrl+Shift+I also toggles DevTools.
-**Console** and **Network** snapshots, **Restart preview**, **Find on page**,
-page **Zoom**, **Hard reload**, **Clear cookies and site data** and **Clear cache**
+**Reopen closed tab**, **Console** and **Network** snapshots, **Restart preview**,
+**Find on page**, page **Zoom**, **Hard reload**, **Clear cookies and site data** and **Clear cache**
 remain in **Browser options**. **Refresh** updates the selected tab's diagnostic list.
 In a narrow panel, Device preview and DevTools move into Browser options.
 
 Click the page to focus it. Use Ctrl+L to select the address, Ctrl+R to
-reload, Ctrl+Shift+R to reload without the cache, Ctrl+T to open a tab and
-Ctrl+W to close it. Ctrl+[ and Ctrl+] go back and forward. Use Cmd on macOS.
+reload, Ctrl+Shift+R to reload without the cache, Ctrl+T to open a tab,
+Ctrl+W to close it and Ctrl+Shift+T to reopen it. Ctrl+[ and Ctrl+] go back and forward. Use Cmd on macOS.
 Escape backs out of an address edit or Design mode before returning focus to
 the agent.
 
@@ -193,8 +207,8 @@ the queue is full.
 
 Notes, the Send count and page markers belong only to the Browser tab the notes
 were made in. When you close a tab, its notes move to the tab that takes its
-place, keeping their numbers; after restarting Kavex they move to the reopened
-tab. A moved note keeps its recipient but must be assigned before it's sent:
+place, keeping their numbers; after restarting Kavex they move to the selected
+tab. Reopening a closed tab doesn't bring its notes back. A moved note keeps its recipient but must be assigned before it's sent:
 **Send** opens the queue with the **Assign** button. A closed agent's notes stay
 under **Browser options → Saved notes**.
 

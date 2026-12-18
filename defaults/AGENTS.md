@@ -383,9 +383,13 @@ space's other machine, and does not use your regular browser profile.
 Use **+ New tab** inside Browser to start with a blank address field, and click
 a tab to switch. Each has its own page and Back and Forward history. Links can
 open new Browser tabs. Closing a tab closes its page and closing the last closes
-Browser (leaving a fresh blank tab for next time). Hiding the panel keeps the live tabs. Kavex remembers the
-selected address for each context after restart, but not the tab set or history. Reload retries
-a lost server at the same URL.
+Browser (leaving a fresh blank tab for next time). Hiding the panel keeps the live tabs.
+After a restart each context gets its tabs back (address, title, order, selection, Device
+preview; up to 20) unloaded: the selected one loads, the others when picked. Back and Forward
+history isn't restored (not every engine can). Tabs of deleted spaces are dropped. Cmd/Ctrl+Shift+T
+(with Browser focused) or **Reopen closed tab** in Browser options reopens the last closed tab
+at its old place; each context keeps its last 10 closed tabs, across restarts too.
+Reload retries a lost server at the same URL.
 A blank tab lists dev servers running on this computer (your TCP ports on
 localhost or every address, with the process name and the Kavex space/tab that
 started each), the selected terminal's and space's first. Click one to open
@@ -420,7 +424,7 @@ while the inspector loads. You can still use the page. Drag the divider to
 resize it. Switching tabs hides the inspector without closing it. On Windows
 use F12 or Ctrl+Shift+I to toggle DevTools. This is a manual Browser control and
 does not extend agent access.
-**Browser options** (the ••• at the top right) opens under it with **Find on page**,
+**Browser options** (the ••• at the top right) opens under it with **Reopen closed tab**, **Find on page**,
 page **Zoom** (− percent +), **Hard reload**, **Console** and **Network** snapshots
 and **Restart preview**, plus Device preview and DevTools in narrow panels. The
 Network snapshot shows metadata, not bodies or headers.
@@ -431,8 +435,8 @@ usual browser. Both ask first and reload the open pages. On Linux and with the
 and cache for every site.
 
 With the page focused, Cmd/Ctrl+L selects the address, Cmd/Ctrl+R reloads,
-Cmd/Ctrl+Shift+R reloads without the cache, Cmd/Ctrl+T opens a tab and
-Cmd/Ctrl+W closes it. Cmd/Ctrl+[ and Cmd/Ctrl+] go back and forward.
+Cmd/Ctrl+Shift+R reloads without the cache, Cmd/Ctrl+T opens a tab,
+Cmd/Ctrl+W closes it and Cmd/Ctrl+Shift+T reopens it. Cmd/Ctrl+[ and Cmd/Ctrl+] go back and forward.
 Cmd/Ctrl+Shift+D enters Design mode. Cmd/Ctrl+= / - / 0 zoom the page (25% to
 500%) instead of Kavex; zoom is kept per host across restarts and shows beside
 the address when it isn't 100%. Device preview lays the page out at 100%; its
@@ -477,7 +481,8 @@ deletes it even while editing. Changing the recipient doesn't move queued
 notes. Annotation settings provide recipient selection and browser recovery.
 Notes, their Send count and page markers belong only to the Browser tab they
 were made in. Closing a tab moves its notes, numbers kept, to the tab that takes
-its place; after a restart they move to the reopened tab. Moved notes must be
+its place; after a restart they move to the selected tab. Reopening a closed tab doesn't bring its
+notes back. Moved notes must be
 assigned (Send opens the queue that does it) before they are sent. A closed
 agent's notes are under **Browser options → Saved notes**.
 Feedback reaches one bound agent in one turn, with ordered comments and DOM
@@ -1041,6 +1046,10 @@ the build doesn't do.
 - On macOS, shifted punctuation shortcuts accept both spellings from the
   current layout: `cmd-shift-]` and `cmd-}` match the same US-layout keypress.
   Existing `keys.json` files don't need to change.
+- One key works without an entry: in the Browser mod, cmd/ctrl+shift+t is
+  `browser.reopen-tab` (reopen the last closed Browser tab), ahead of `global`.
+  A `mod:browser` binding of the same key replaces it, for example
+  `"mod:browser": { "ctrl-shift-t": "tab.new" }`.
 - Terminal keys honor the program's negotiated Kitty mode, including on Windows.
 
 ## Commands
