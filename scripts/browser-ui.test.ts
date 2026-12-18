@@ -26,7 +26,7 @@ let focusedAddress: string;
 let state: Record<string, unknown>, storage: Map<string, string>, bridgeError: Error | null, sendCode: number, stopped: boolean;
 let sendWait: Promise<void> | null;
 let opening: {url: string; serial: number; localStartup?: boolean} | undefined, activeSpace: string, panelProps: Record<string, unknown>;
-let focusCount: number, timers: (() => void)[];
+let focusCount: number, timers: ((() => void) & { ms?: number })[];
 let hostPanel: { id: string; size: { px: number }; max?: number; min?: number; hidden?: boolean; children?: { id: string; active: string }[] };
 type SpaceMock = { active: boolean; id: string; name?: string; tabs?: { id: string; name: string; named: boolean }[] };
 let spaceList: SpaceMock[] | null, execReply: ((cmd: string, args: string[]) => { code: number; stdout: string; stderr: string } | undefined) | null;
@@ -159,7 +159,7 @@ const colors: Record<string, string> = { background: kavex.background, foregroun
 mock.module("gpui-kit", () => ({ View: class {}, div: element, image: element, svg: (path: string) => { renderedSvg.add(path); return element(); } }));
 mock.module("gpui-base", () => ({ h_flex: element, v_flex: element, InputState: Field, TextareaState: InlineField,
   Input: { new: () => element("web-address-field") }, Textarea: { new: element } }));
-let mockPlatform = "windows", appZoom = 1;
+let mockPlatform = "windows", appZoom = 1, windowActive = true;
 mock.module("herdr", () => ({
   settings: () => ({ zoom: appZoom }),
   theme: () => colors, BrowserSurface: { new: (id: string) => { surfaceIds.push(id); return element(id); } },
@@ -191,7 +191,7 @@ mock.module("herdr", () => ({
   agents: () => entries,
   terminals: () => entries,
   panes: () => entries.map(entry => ({ terminal: entry.address, tab: entry.tab })),
-  window: () => ({ platform: mockPlatform }),
+  window: () => ({ platform: mockPlatform, active: windowActive }),
   layout: () => ({ id: "root", children: [hostPanel] }),
   props: () => panelProps,
   shared: () => opening,
@@ -216,7 +216,7 @@ const cx = {
   focus_handle: () => { const handle = { focus() { focusedHandle = handle; } }; return handle; },
   spawn: (run: Function) => { tasks.push(run(cx)); },
   bind_keys: (bindings: typeof keyBindings) => keyBindings.push(...bindings),
-  timer: { after: (_ms: number, f: Function) => { timers.push(() => f(cx)); } }, notify() {}, stop_propagation: () => { stopped = true; },
+  timer: { after: (ms: number, f: Function) => { timers.push(Object.assign(() => f(cx), { ms })); } }, notify() {}, stop_propagation: () => { stopped = true; },
   write_to_clipboard: (value: string) => { copies.push(value); },
 };
 // GPUI gives each synchronous render and click its own context.
@@ -342,7 +342,7 @@ beforeEach(() => {
   sendWait = null;
   opening = undefined; activeSpace = "project"; panelProps = {};
   focusedAddress = "t2";
-  focusCount = 0; timers = [];
+  focusCount = 0; timers = []; windowActive = true;
   hostPanel = { id: "panel", size: { px: 680 } };
   regionMode = []; copies = []; execCalls = []; spaceList = null; execReply = null;
   clickHandlers = new Map();
@@ -1337,9 +1337,12 @@ test("a blank tab and the focused address list running servers, nearest first, a
       { address: "t7", space: "api", tab: "tab-b", tab_name: "Server", program: { name: "zsh" }, pid: 200 }];
     const lsof = ["p300", "cnode", "f20", "n127.0.0.1:8080", "p301", "cnode", "f21", "n*:5173", "f22", "n[::1]:5173",
       "p302", "cPython", "f3", "n*:3000", "p303", "cclaude", "f9", "n127.0.0.1:63086",
-      "p305", "cpython3.11", "f3", "n127.0.0.1:63097", "p306", "cnode", "f4", "n*:51000"].join("\n");
+      "p305", "cpython3.11", "f3", "n127.0.0.1:63097", "p306", "cnode", "f4", "n*:51000",
+      "p307", "ccom.docker.backend", "f5", "n*:8081", "f6", "n*:35496"].join("\n");
     const args = "  305 /home/me/.claude/plugins/ida-pro-mcp/.venv/bin/python -m server\n  306 node /work/web/node_modules/.bin/vite --port 51000\n";
+    const docker = "admin\tphpmyadmin/phpmyadmin\t0.0.0.0:8081->80/tcp\nweb-db-1\tpostgres:16\t0.0.0.0:35496->5432/tcp\n";
     execReply = (cmd, argv) => cmd === "/usr/sbin/lsof" ? { code: 0, stdout: lsof, stderr: "" }
+      : cmd === "docker" ? { code: 0, stdout: docker, stderr: "" }
       : cmd === "ps" && argv[0] === "-o" ? { code: 0, stdout: args, stderr: "" }
       : cmd === "ps" ? { code: 0, stdout: "  300   200\n  301   150\n  150   100\n  302     1\n  305   100\n  306   150\n", stderr: "" } : undefined;
     const view = open();
@@ -1348,21 +1351,34 @@ test("a blank tab and the focused address list running servers, nearest first, a
     expect(timers).toHaveLength(1);
     timers.shift()!();
     await tasks.at(-1);
-    expect(execCalls.map(call => call.cmd)).toEqual(["/usr/sbin/lsof", "ps", "ps"]);
-    expect(execCalls[2].args).toEqual(["-o", "pid=,args=", "-p", "306,305"]);
+    expect(execCalls.map(call => call.cmd)).toEqual(["/usr/sbin/lsof", "docker", "ps", "ps"]);
+    expect(execCalls[3].args).toEqual(["-o", "pid=,args=", "-p", "306,305"]);
+    expect(timers.map(timer => timer.ms)).toEqual([3000]);
     render(view);
     expect([...renderedIds].filter(id => id.startsWith("browser-server-start-")))
-      .toEqual(["browser-server-start-5173", "browser-server-start-51000", "browser-server-start-8080", "browser-server-start-3000"]);
+      .toEqual(["browser-server-start-5173", "browser-server-start-51000", "browser-server-start-8080", "browser-server-start-3000", "browser-server-start-8081"]);
     expect(renderedLabels.get("browser-server-start-8080")).toBe("Open localhost:8080, node, api · Server");
+    expect(renderedLabels.get("browser-server-start-8081")).toBe("Open localhost:8081, admin, Docker");
     expect(renderedLabels.get("browser-server-start-5173")).toBe("Open localhost:5173, node, web");
 
     hostPanel.hidden = true;
     timers.shift()!();
-    expect(execCalls).toHaveLength(3);
+    expect(execCalls).toHaveLength(4);
     expect(timers).toHaveLength(0);
     hostPanel.hidden = false;
     render(view);
     expect(timers).toHaveLength(1);
+    windowActive = false;
+    timers.shift()!();
+    await tasks.at(-1);
+    expect(execCalls).toHaveLength(7);
+    expect(timers.map(timer => timer.ms)).toEqual([15000]);
+    render(view);
+    windowActive = true;
+    render(view);
+    expect(timers.map(timer => timer.ms)).toEqual([15000, 0]);
+    timers.shift()!();
+    expect(execCalls).toHaveLength(7);
     timers.length = 0;
 
     withCallContext(cx => overlayPointerHandlers.get("browser-server-start-8080:on_mouse_up:middle")!({}, cx));

@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { addressFor, eligibleRecipients, errorHint, makePin, noteMessage } from "../defaults/mods/browser/state.js";
 import { noteAnchor } from "../defaults/mods/browser/note-anchor.js";
-import { findServers, fromLsof, fromSs, webServers } from "../defaults/mods/browser/servers.js";
+import { findServers, fromLsof, fromSs, nameContainers, webServers } from "../defaults/mods/browser/servers.js";
 
 test("the page note avoids the label and stays inside the fitted viewport", () => {
   const surface = { width: 800, height: 600 }, viewport = { width: 800, height: 400 };
@@ -207,14 +207,14 @@ test("notes identify Kavex Browser and include the exact CLI session only for lo
   expect(batch.match(/Kavex Browser session: 3-preview\./g)).toHaveLength(1);
 });
 
-test("server scans keep this user's web ports on loopback or any address and skip databases and Kavex", () => {
+test("server scans keep this user's web ports on loopback or any address and skip databases, Kavex and system or sync apps", () => {
   const lsof = ["p10", "cnode", "f20", "n*:5173", "f21", "n[::1]:5173", "p11", "cpostgres", "f5", "n127.0.0.1:5433",
     "p12", "ccom.docker.backend", "f6", "n*:6379", "f7", "n*:8081", "p13", "ckavex", "f8", "n127.0.0.1:4100",
     "p14", "cclaude", "f9", "n127.0.0.1:63086", "p15", "cnode", "f9", "n192.168.1.4:4000", "f10", "n[fe80::1%lo0]:4001",
-    "p16", "cGoogle Drive", "f3", "n[::1]:7679", "p17", "chc", "f4", "n127.0.0.1:4200"].join("\n");
+    "p16", "cGoogle Drive", "f3", "n[::1]:7679", "p17", "chc", "f4", "n127.0.0.1:4200", "p18", "cControlCenter", "f10", "n*:7000",
+    "f12", "n*:5000", "p19", "cOneDrive Sync Service", "f55", "n[::1]:42050", "p20", "cDropbox", "f9", "n127.0.0.1:17600"].join("\n");
   expect(webServers(fromLsof(lsof))).toEqual([
-    { port: 5173, pid: 10, name: "node" }, { port: 7679, pid: 16, name: "Google Drive" }, { port: 8081, pid: 12, name: "com.docker.backend" },
-    { port: 63086, pid: 14, name: "claude" }]);
+    { port: 5173, pid: 10, name: "node" }, { port: 8081, pid: 12, name: "com.docker.backend" }, { port: 63086, pid: 14, name: "claude" }]);
   const ss = [
     "State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process",
     'LISTEN 0      511        127.0.0.1:3000       0.0.0.0:*    users:(("next-server (v",pid=41,fd=21))',
@@ -253,4 +253,32 @@ test("Windows servers come from netstat in Kavex's session, map to their termina
     { port: 5173, pid: 30, name: "node", chain: ["t3", "t1"] }, { port: 8080, pid: 31, name: "python" },
     { port: 61000, pid: 30, name: "node", chain: ["t3", "t1"] }]);
   expect(calls).toEqual(["netstat", "tasklist"]);
+});
+
+test("container ports show as their containers, skip databases, and ask the runtime again only when its ports change", async () => {
+  const docker = [
+    "web-db-1\tpostgres:16-alpine\t0.0.0.0:35496->5432/tcp, [::]:35496->5432/tcp",
+    "cache\tredis:7-alpine\t0.0.0.0:6380->6379/tcp",
+    "store\tghcr.io/acme/mongo:7\t0.0.0.0:7017->27017/tcp",
+    "admin\tphpmyadmin/phpmyadmin\t0.0.0.0:8081->80/tcp",
+    "files\tminio/minio:latest\t0.0.0.0:9001->9001/tcp, 0.0.0.0:9009->9000/tcp",
+    "range\tlocalhost:5000/app@sha256:ab\t127.0.0.1:8100-8101->3000-3001/tcp, 33060/tcp",
+  ].join("\n");
+  const calls: string[][] = [];
+  const exec = async (cmd: string, args: string[]) => {
+    calls.push([cmd, ...args]);
+    if (cmd === "podman") throw new Error("cannot run podman");
+    return { code: 0, stdout: docker, stderr: "" };
+  };
+  const backend = (port: number) => ({ port, pid: 9, name: "com.docker.backend" });
+  const servers = [{ port: 3000, pid: 4, name: "node" }, ...[6380, 7017, 8081, 8100, 8101, 9001, 9009, 35496].map(backend), { port: 8085, pid: 8, name: "gvproxy" }];
+  const named = [{ port: 3000, pid: 4, name: "node" }, { port: 8081, pid: 9, name: "admin", via: "Docker" },
+    { port: 8100, pid: 9, name: "range", via: "Docker" }, { port: 8101, pid: 9, name: "range", via: "Docker" },
+    { port: 9001, pid: 9, name: "files", via: "Docker" }, { port: 9009, pid: 9, name: "files", via: "Docker" }];
+  expect(await nameContainers(servers, exec)).toEqual(named);
+  expect(calls).toEqual([["docker", "ps", "--format", "{{.Names}}\\t{{.Image}}\\t{{.Ports}}"], ["podman", "ps", "--format", "{{.Names}}\\t{{.Image}}\\t{{.Ports}}"]]);
+  expect(await nameContainers(servers, exec)).toEqual(named);
+  expect(calls).toHaveLength(2);
+  expect(await nameContainers(servers.filter(server => server.port !== 9009), exec)).toEqual(named.filter(server => server.port !== 9009));
+  expect(calls.map(call => call[0])).toEqual(["docker", "podman", "docker"]);
 });
