@@ -165,7 +165,7 @@ function gripCursor(el, dx, dy) {
 const RECIPIENT_ROW = 32, RECIPIENT_GAP = 2, RECIPIENT_PADDING = 4, RECIPIENT_MAX = 144;
 const PIN_ROW = 34, PIN_MAX = 140, LOG_ROW = 22, LOG_MAX = 132, DRAFT_LINE = 18, DRAFT_MAX = 108;
 // Menus: 6 px padding, 30 px rows 2 px apart, an 11 px separator.
-const MENU_ROW = 30, MENU_GAP = 2, MENU_SEPARATOR = 11, FEEDBACK = 20;
+const MENU_ROW = 30, MENU_GAP = 2, MENU_SEPARATOR = 11, MENU_LABEL = 22, FEEDBACK = 20;
 const DOWNLOAD_ROW = 44, DOWNLOAD_SHOWN = { done: 8000, failed: 12000 };
 const SERVER_ROW = 34, SERVER_POLL = 3000, SERVER_SLOW = 15000;
 
@@ -1821,8 +1821,8 @@ export default class Browser extends View {
 
   get narrowChrome() { return (this.chromeWidth ?? 512) < 368; }
 
-  // The "Browser" tab with its globe, a tab per page, +; then the browsing tools (Design mode has
-  // its own in the design bar), expand, and the side-panel button that hides the Browser.
+  // A tab per page, +; then Device preview and DevTools while they're on (Browser options has them
+  // otherwise), Browser options, expand, and the side-panel button that hides the Browser.
   tabStrip(k) {
     const host = props(), dock = !host?.pane && !host?.browserTab && !host?.overlay && findNode(layout(), "panel");
     const panelMax = dock?.max ?? 1200;
@@ -1845,9 +1845,7 @@ export default class Browser extends View {
       }
       cx.notify();
     };
-    return h_flex().id("browser-tabs").h(43).flex_none().min_w(0).px(10).pt(9).pb(6).gap(2).items_center()
-      .child(h_flex().h(28).flex_none().pl(10).pr(narrow ? 10 : 12).gap(8).items_center().text_color(k.text_secondary)
-        .child(icon(hero("globe-alt"))).when(!narrow, el => el.child("Browser")))
+    return h_flex().id("browser-tabs").h(34).flex_none().min_w(0).px(8).pt(6).gap(2).items_center()
       .child(h_flex().id("browser-tab-scroll").w(this.tabs.length * (tabWidth + 2) - 2).min_w(0).h_full()
         .items_center().overflow_hidden()
         .on_size_change(({ width }, cx) => { if (width !== this.stripWidth) { this.stripWidth = width; cx.notify(); } })
@@ -1882,11 +1880,10 @@ export default class Browser extends View {
         }))))
       .child(iconControl(k, "browser-new-tab", "New tab", hero("plus"), cx => this.addTab(cx)))
       .child(div().flex_1().min_w(0))
-      .when(!design && !narrow, row => row
-        .child(iconControl(k, "browser-device", deviceLabel(this.tab), kx("phone"),
-          cx => this.toggleDevice(cx), { active: this.tab.devicePreview, disabled: !this.started }))
-        .child(iconControl(k, "browser-devtools", devtoolsLabel(this.tab), kx("term"), cx => this.toggleDevtools(cx),
-          { active: this.tab.devtoolsWanted, disabled: this.devtoolsDisabled })))
+      .when(!design && this.tab.devicePreview, row => row.child(iconControl(k, "browser-device", deviceLabel(this.tab), kx("phone"),
+        cx => this.toggleDevice(cx), { active: true, disabled: !this.started })))
+      .when(!design && Boolean(this.tab.devtoolsWanted), row => row.child(iconControl(k, "browser-devtools", devtoolsLabel(this.tab),
+        kx("term"), cx => this.toggleDevtools(cx), { active: true, disabled: this.devtoolsDisabled })))
       .when(!design, row => row
         .child(iconControl(k, "browser-overflow", "Browser options", hero("ellipsis-horizontal"),
           cx => this.toggleBrowserMenu(cx), { active: this.noteContext().menu === "browser", focus: this.browserOptionsFocus }))
@@ -2247,18 +2244,21 @@ export default class Browser extends View {
     const send = page.inspecting ? null : this.sendSplit(k, false);
     const serverKey = key => (_e, cx) => { cx.stop_propagation(); this.serverKey(key, cx); };
     const zoom = this.zoomFor(this.tab), remote = this.forwards.remote(this.tab, page.url), scheme = this.schemeFor(this.tab);
-    return h_flex().id("browser-toolbar").flex_none().min_w(0).px(10).pb(8).items_start()
+    const agent = !page.inspecting && this.agentShown ? this.tab.agent : null, paused = agent?.paused === true;
+    const outline = error ? k.failed : this.addressFocused ? k.accent : agent && !paused ? k.accent : paused ? k.hover_strong : k.border;
+    return h_flex().id("browser-toolbar").relative().flex_none().min_w(0).px(8).py(3).items_start()
       .child(h_flex().h(30).gap(2).flex_none().items_center()
         .child(iconControl(k, "browser-back", "Back", hero("chevron-left"), cx => this.command("back", cx), { disabled: !page.canBack }))
         .child(iconControl(k, "browser-forward", "Forward", hero("chevron-right"), cx => this.command("forward", cx), { disabled: !page.canForward }))
         .child(page.loading
           ? iconControl(k, "browser-stop", "Stop loading", hero("x-mark"), cx => this.command("stop", cx))
           : iconControl(k, "browser-reload", "Reload", hero("arrow-path"), cx => this.retry(cx), { disabled: !this.started })))
-      .child(v_flex().id("browser-address").flex_1().min_w(0).px(narrow ? 4 : 8).gap(4)
-        .child(h_flex().h(30).min_w(0).px(12).items_center().rounded(10).bg(k.well).border_1()
+      .child(v_flex().id("browser-address").flex_1().min_w(0).pl(4).pr(narrow ? 4 : 6).gap(4)
+        .child(h_flex().h(30).min_w(0).pl(agent ? 3 : 12).pr(12).items_center().rounded(10).bg(k.well).border_1()
           .key_context(ADDRESS_CONTEXT).on_action(SERVER_KEYS.up, serverKey("up")).on_action(SERVER_KEYS.down, serverKey("down"))
           .on_action(SERVER_KEYS.enter, serverKey("enter")).on_action(SERVER_KEYS.escape, serverKey("escape"))
-          .border_color(error ? k.failed : this.addressFocused ? k.accent : k.border)
+          .border_color(outline)
+          .when(Boolean(agent), el => el.child(this.agentChip(k, agent)))
           .when(Boolean(remote), el => el.child(h_flex().id("browser-machine").accessibility_label(`Runs on ${remote.machine}`)
             .tooltip(`Runs on ${remote.machine}, forwarded to this computer`).h(22).max_w(120).mr(6).px(7).flex_none().items_center()
             .rounded(7).bg(k.pill).text_size(11.5).text_color(k.text_secondary).child(div().min_w(0).truncate().child(remote.machine))))
@@ -2278,8 +2278,13 @@ export default class Browser extends View {
       .child(h_flex().h(30).gap(6).flex_none().items_center()
         .when(Boolean(send), el => el.child(send))
         .child(pillToggle(k, "browser-design-mode", "Design mode", "Design", kx("target"), page.inspecting,
-          cx => this.toggleDesign(cx), { disabled: designDisabled, iconOnly: narrow })));
+          cx => this.toggleDesign(cx), { disabled: designDisabled, iconOnly: narrow || Boolean(agent) && this.compactAgent })))
+      .when(Boolean(agent), el => el.child(this.agentSeam(k, paused)));
   }
+
+  get agentShown() { return Boolean(this.tab.agent) && this.started && this.agentsAllowed(); }
+
+  get compactAgent() { return (this.chromeWidth ?? 512) < 520; }
 
   // The device bar's widths decide where its menus open; Design mode's frame takes 20 px.
   get deviceBarSize() {
@@ -2708,27 +2713,29 @@ export default class Browser extends View {
       if (pending.some(pin => !this.pinBelongs(pin, tab))) {
         row("browser-saved-notes", "Saved notes", cx => this.annotationMenu("queue", cx));
       }
-      if (this.narrowChrome) {
-        row("browser-device", deviceLabel(tab), cx => this.toggleDevice(cx), { disabled: !this.started });
-        row("browser-devtools", devtoolsLabel(tab), cx => this.toggleDevtools(cx), { disabled: this.devtoolsDisabled });
-      }
-      row("browser-reopen-tab", "Reopen closed tab", cx => { this.dismissChromeMenu(cx); this.reopenTab(cx); },
-        { disabled: !this.contexts.get(this.owner)?.closed.length });
+      const label = text => parts.push([div().h(MENU_LABEL).px(9).pt(6).flex_none().text_size(11).text_color(k.text_faint).child(text), MENU_LABEL]);
+      label("Page");
       if (!this.unsupported.has("find")) {
         row("browser-find-open", "Find on page", cx => { this.dismissChromeMenu(cx); this.openFind(cx); }, { disabled: !this.canFind });
       }
       if (!this.unsupported.has("zoom")) parts.push([this.zoomRow(k, tab), MENU_ROW]);
       parts.push([this.appearanceRow(k, tab), MENU_ROW]);
       row("browser-hard-reload", "Hard reload", cx => { this.dismissChromeMenu(cx); this.hardReload(cx); }, { disabled: !this.started });
+      row("browser-restart", "Restart preview", cx => { this.dismissChromeMenu(cx); this.command("restart", cx); }, { disabled: !this.started });
+      parts.push([menuSeparator(k), MENU_SEPARATOR]);
+      label("Tools");
+      row("browser-device", deviceLabel(tab), cx => this.toggleDevice(cx), { disabled: !this.started });
+      row("browser-devtools", devtoolsLabel(tab), cx => this.toggleDevtools(cx), { disabled: this.devtoolsDisabled });
       row("browser-console", "Console", cx => this.toggleConsole(cx), { disabled: !this.started });
       row("browser-network", "Network", cx => { this.dismissChromeMenu(cx); this.diagnose("network", cx); }, { disabled: !this.started });
-      row("browser-restart", "Restart preview", cx => { this.dismissChromeMenu(cx); this.command("restart", cx); }, { disabled: !this.started });
+      parts.push([menuSeparator(k), MENU_SEPARATOR]);
+      row("browser-agent-access", "Let agents use this browser", cx => this.toggleAgentAccess(cx), { checked: this.agentsAllowed() });
       row("browser-downloads", "Downloads", cx => this.showDownloads(cx), { path: hero("arrow-down-tray") });
+      row("browser-reopen-tab", "Reopen closed tab", cx => { this.dismissChromeMenu(cx); this.reopenTab(cx); },
+        { disabled: !this.contexts.get(this.owner)?.closed.length });
       parts.push([menuSeparator(k), MENU_SEPARATOR]);
       row("browser-clear-site-data", "Clear cookies and site data", cx => this.askClear("site", cx), { disabled: !this.started });
       row("browser-clear-cache", "Clear cache", cx => this.askClear("cache", cx), { disabled: !this.started });
-      parts.push([menuSeparator(k), MENU_SEPARATOR]);
-      row("browser-agent-access", "Let agents use this browser", cx => this.toggleAgentAccess(cx), { checked: this.agentsAllowed() });
     }
     if (mode === "downloads") {
       const list = this.downloadList;
@@ -2786,15 +2793,36 @@ export default class Browser extends View {
   }
 
   // While an agent acts on the page: who it is, with Take control (or Let agent continue).
-  agentBar(k) {
-    const paused = this.tab.agent?.paused === true, who = this.agentLabel(this.tab.agent);
-    return h_flex().id("browser-agent-bar").flex_none().min_w(0).mx(10).mb(8).h(34).pl(12).pr(4).gap(8).items_center()
-      .rounded(10).bg(k.well).text_size(12).text_color(k.text_secondary)
-      .child(icon(AGENT_ICON).text_color(paused ? k.muted : k.accent))
-      .child(div().flex_1().min_w(0).truncate().child(paused ? `You have control. ${who} waits for you.` : `${who} is using this page`))
-      .child(paused
-        ? textButton(k, "browser-agent-continue", "Let agent continue", cx => this.handOver(false, cx), { kind: "primary" })
-        : textButton(k, "browser-take-control", "Take control", cx => this.handOver(true, cx)));
+  // The agent using the page, inside the address: its name, then Take control or, once the person
+  // has it, Let it continue. The mark breathes while the agent works.
+  agentChip(k, agent) {
+    const paused = agent.paused === true, who = this.agentLabel(agent), compact = this.compactAgent;
+    const tip = paused ? `You have control. ${who} waits for you.` : `${who} is using this page`;
+    const mark = svg(AGENT_ICON).size(14).flex_none().text_color(paused ? k.muted : k.accent_text)
+      .when(!paused, el => el.loop("opacity", { from: 0.55, to: 1, period: 2800 }));
+    const label = paused ? (compact ? "Continue" : `Let ${who} continue`) : "Take control";
+    const action = activateButton(h_flex().id(paused ? "browser-agent-continue" : "browser-take-control").role("button")
+      .accessibility_label(paused ? `Let ${who} continue` : "Take control").h_full().pl(compact ? 6 : 7).pr(8).gap(5)
+      .items_center().cursor_pointer().text_color(paused ? k.accent_text : k.foreground)
+      .when(!compact, el => el.border_l_1().border_color(paused ? k.hover_strong : k.accent_text_soft))
+      .hover(s => s.bg(paused ? k.hover_strong : k.accent_text_soft)), cx => this.handOver(!paused, cx), k)
+      .when(compact, el => el.child(mark))
+      .child(svg(BROWSER_ICONS + (paused ? "play.svg" : "pause.svg")).size(10).flex_none())
+      .child(label);
+    return h_flex().id("browser-agent-chip").accessibility_label(tip).tooltip(tip).h(22).mr(8).flex_none().items_center()
+      .rounded(7).overflow_hidden().bg(paused ? k.pill : k.accent_text_soft).text_size(11.5).font_semibold()
+      .when(!compact, el => el.child(h_flex().h_full().max_w(140).pl(6).pr(7).gap(5).items_center()
+        .text_color(paused ? k.text_secondary : k.accent_text).child(mark).child(div().min_w(0).truncate().child(paused ? "You" : who))))
+      .child(action);
+  }
+
+  // A line under the header: a light runs along it while the agent works, dashes while the person has control.
+  agentSeam(k, paused) {
+    const width = this.chromeWidth ?? 680, run = Math.round(width * 0.4);
+    return h_flex().id("browser-agent-seam").absolute().left(0).right(0).bottom(0).h(2).overflow_hidden()
+      .when(paused, el => el.gap(4).children(Array.from({ length: Math.ceil(width / 10) }, () => div().w(6).h(2).flex_none().bg(k.hover_strong))))
+      .when(!paused, el => el.child(div().absolute().top(0).h(2).w(run).rounded(1).bg(k.accent)
+        .loop("left", { from: -run, to: width, period: 2400 })));
   }
 
   // The page's dialog in the Browser's own card, over the top of the page.
@@ -3386,7 +3414,6 @@ export default class Browser extends View {
             svg(BROWSER_ICONS + `corner-${side}.svg`).size(12).absolute().bottom(-2)[side](-2).text_color(k.panel),
           ]))))
         .when(!design, el => el
-          .when(Boolean(this.tab.agent) && this.started && this.agentsAllowed(), panel => panel.child(this.agentBar(k)))
           .when(responsive, panel => panel.child(this.deviceToolbar(k)))
           .child(viewport)
           .when(Boolean(this.diagnostic), panel => panel.child(this.diagnostics(k))));

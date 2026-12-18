@@ -150,10 +150,12 @@ HTTP(S) preview. This is a manual Browser control. Agent commands still require
 loopback. Use the divider to resize it. With the divider focused, use Left/Right or
 Home/End. Switching Browser tabs hides the current inspector and brings it
 back when you return. On Windows, F12 or Ctrl+Shift+I also toggles DevTools.
-**Reopen closed tab**, **Console** and **Network** snapshots, **Restart preview**,
-**Find on page**, page **Zoom**, **Appearance**, **Hard reload**, **Downloads**, **Clear cookies and site data**, **Clear cache**
-and **Let agents use this browser** remain in **Browser options**. **Refresh** updates the selected tab's diagnostic list.
-In a narrow panel, Device preview and DevTools move into Browser options.
+**Browser options** (the ••• in the tab row) groups the rest. **Page** has **Find on page**, page
+**Zoom**, **Appearance**, **Hard reload** and **Restart preview**. **Tools** has **Device preview**,
+**DevTools**, and the **Console** and **Network** snapshots. Then come **Let agents use this
+browser**, **Downloads**, **Reopen closed tab**, **Clear cookies and site data** and **Clear cache**.
+While Device preview or DevTools is on, its icon also shows in the tab row, so one click turns it
+off. **Refresh** updates the selected tab's diagnostic list.
 
 Click the page to focus it. Use Ctrl+L to select the address, Ctrl+R to
 reload, Ctrl+Shift+R to reload without the cache, Ctrl+T to open a tab,
@@ -424,13 +426,15 @@ WebKit update drops it, the page leaves without asking.
 
 ### Take control
 
-While an agent acts on a tab, a bar above the page says "<agent> is using this
-page". **Take control** pauses the agent on that tab: its actions fail with
-"The person took control of this page" until you click **Let agent continue**.
+While an agent acts on a tab, the address field shows the agent's name with
+**Take control**, and a light runs along the line under the address. **Take
+control** pauses the agent on that tab: its actions fail with "The person took
+control of this page" until you click **Let <agent> continue** (**Continue** in a
+narrow panel). Meanwhile the field reads **You** and the line is dashed.
 Reading commands (`state`, `snapshot`, `screenshot`, `console`, `network`)
 still work. `kavex do browser.open` from that agent's terminal fails the same way
-while you have control of the tab it would use. The bar goes away when you enter
-an address yourself.
+while you have control of the tab it would use. The agent's name goes away when you
+enter an address yourself.
 
 ### Agent access
 

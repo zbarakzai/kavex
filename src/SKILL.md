@@ -214,7 +214,7 @@ and shows **Opening DevTools…** while the inspector loads. You can still use t
 page. Drag the divider to resize it. Switch tabs and return to restore the same
 inspector. On Windows, use F12 or Ctrl+Shift+I to toggle it. DevTools is a manual
 Browser control and does not extend the loopback-only agent commands.
-In narrow panels, Device preview and DevTools move into Browser options.
+Device preview and DevTools are in Browser options; while on, their icons also show in the tab row.
 
 With the page focused, Cmd/Ctrl+L selects the address, Cmd/Ctrl+R reloads,
 Cmd/Ctrl+Shift+R reloads without the cache, Cmd/Ctrl+T opens a tab,
@@ -313,10 +313,10 @@ navigations and `screenshot` that run into a dialog fail at once with an error
 naming it; `state`, `history`, `console` and `network` keep answering. `navigate`,
 `back`, `forward`, `reload` and `restart` started while one is open answer it as a
 browser would (leave a page that asks, dismiss the rest).
-When you act on a page the person sees "<agent> is using this page" with
+When you act on a page the person sees your name in the Browser's address field with
 **Take control**. While they have control, actions fail with "The person took
 control of this page"; reading commands (`state`, `snapshot`, `screenshot`,
-`console`, `network`) still work. Wait until they click **Let agent continue**.
+`console`, `network`) still work. Wait until they click **Let <agent> continue**.
 If every command fails with "The person turned off agent access", they switched off
 **Browser options → Let agents use this browser** for this space: ask them, don't
 work around it with another browser. `kavex do browser.open` from your terminal fails

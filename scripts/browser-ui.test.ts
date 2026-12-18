@@ -307,6 +307,12 @@ function choose(view: any, address: string) {
   click(view, "browser-recipient-" + address);
   openMenuClose(view);
 }
+// Device preview and DevTools are in Browser options until they're on; then also in the header.
+function tool(view: any, id: string) {
+  render(view);
+  if (!clickHandlers.has(id)) openMenu(view, "browser");
+  return click(view, id);
+}
 function openMenuClose(view: any) {
   view.key({ key: "escape", modifiers: {} }, cx);
 }
@@ -390,7 +396,7 @@ test("ordinary browsing has the tab strip and address row on the panel and no du
   const view = open();
   view.receive({ event: "state", data: state }, cx);
   render(view);
-  expect(renderedSizing.get("browser-tabs")).toMatchObject({ h: 43 });
+  expect(renderedSizing.get("browser-tabs")).toMatchObject({ h: 34 });
   expect(renderedSizing.get("browser-tabs")?.bg).toBeUndefined();
   expect(renderedSizing.get("browser-toolbar")?.bg).toBeUndefined();
   expect(renderedSizing.get("browser-panel")?.bg).toBe(colors.panel);
@@ -462,6 +468,11 @@ test("the normal toolbar swaps its accessible Design mode action for counted Sen
 test("browsing uses the design's outline icons and mutes the URL without changing its value", async () => {
   const view = open();
   view.receive({ event: "state", data: state }, cx);
+  render(view);
+  // Device preview and DevTools sit in Browser options until they're on.
+  expect(renderedIds.has("browser-device") || renderedIds.has("browser-devtools")).toBe(false);
+  view.tab.devicePreview = true;
+  view.tab.devtoolsWanted = true;
   render(view);
   for (const file of ["zoom", "term", "phone"]) {
     const path = `mods/workspace-chrome/icons/kx/${file}.svg`;
@@ -597,6 +608,7 @@ test("keyboard opens Browser options and toggles Device preview at both widths",
     expect(handler).toBeDefined();
     withCallContext(cx => handler!({ key, modifiers: {} }, cx));
   };
+  press("browser-overflow", "enter");
   press("browser-device", "space");
   expect(view.tab.devicePreview).toBe(true);
   view.chromeWidth = 280;
@@ -691,7 +703,7 @@ test("expand restores the panel width and narrow chrome keeps preview, DevTools,
   expect(renderedIds.has("browser-devtools")).toBe(false);
   expect(renderedIds.has("browser-console")).toBe(false);
   click(view, "browser-overflow");
-  click(view, "browser-device");
+  tool(view, "browser-device");
   render(view);
   expect(renderedIds.has("browser-device-toolbar")).toBe(true);
   expect(renderedSizing.get("browser-page-frame")?.max_w).toBeUndefined();
@@ -719,7 +731,7 @@ function liveBrowser() {
 test("responsive toolbar applies CSS dimensions and toggles native display overlays independently", async () => {
   const view = liveBrowser();
   view.chromeWidth = 660;
-  click(view, "browser-device");
+  tool(view, "browser-device");
   await tasks.at(-1);
   const last = () => calls.filter(call => call.method === "emulation").at(-1)?.params;
   expect(last()).toEqual({ enabled: true, preset: "responsive", width: 412, height: 915, scale: "fit", dpr: 2, touch: true, mobile: true, uaProfile: "android-mobile", xray: false, rulers: false });
@@ -752,17 +764,17 @@ test("responsive toolbar applies CSS dimensions and toggles native display overl
   click(view, "browser-device-dpr-3");
   await tasks.at(-1);
   expect(last()).toMatchObject({ dpr: 3 });
-  click(view, "browser-device");
+  tool(view, "browser-device");
   await tasks.at(-1);
   expect(last()).toEqual({ enabled: false });
-  click(view, "browser-device");
+  tool(view, "browser-device");
   await tasks.at(-1);
   expect(last()).toMatchObject({ enabled: true, dpr: 3, xray: false, rulers: false });
 });
 
 test("presets, rotated and edited viewports, and Fit use CSS units independently of zoom", async () => {
   const view = liveBrowser();
-  click(view, "browser-device");
+  tool(view, "browser-device");
   await tasks.at(-1);
   click(view, "browser-device-preset");
   const presets = ["390 × 844", "402 × 874", "440 × 956", "466 × 678", "951 × 669", "412 × 923", "384 × 832",
@@ -817,7 +829,7 @@ test("DevTools reserves its measured dock during open without replacing the prev
   withCallContext(cx => sizeHandlers.get("browser-viewport")!({ width: 658.4, height: 493.6 }, cx));
   let finish!: (value: { surfaceId: string }) => void;
   openDevTools = () => new Promise(resolve => { finish = resolve; });
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   const opening = tasks.at(-1);
 
   expect(render(view).has("Opening DevTools…")).toBe(true);
@@ -839,11 +851,11 @@ test("closing a pending DevTools open immediately restores the unsplit preview",
   const view = liveBrowser();
   let finish!: (value: { surfaceId: string }) => void;
   openDevTools = () => new Promise(resolve => { finish = resolve; });
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   const opening = tasks.at(-1);
   expect(render(view).has("Opening DevTools…")).toBe(true);
   expect(dockRequests).toEqual([{ tab: "preview", method: "devtoolsOpen" }]);
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   expect(render(view).has("Opening DevTools…")).toBe(false);
   expect(renderedIds.has("browser-devtools-dock")).toBe(false);
   finish({ surfaceId: "preview:devtools" });
@@ -856,9 +868,9 @@ test("closing a pending DevTools open immediately restores the unsplit preview",
 test("DevTools keeps the same surface when switching tabs and resizes from the 500 px default", async () => {
   const view = liveBrowser();
   view.chromeWidth = 900;
-  click(view, "browser-device");
+  tool(view, "browser-device");
   await tasks.at(-1);
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   await tasks.at(-1);
   render(view);
   expect(surfaceIds).toEqual(["preview", "preview:devtools"]);
@@ -901,7 +913,7 @@ test("a late or failed DevTools open never mounts on another tab, and frontend c
   const view = liveBrowser();
   let finish!: (value: { surfaceId: string }) => void;
   openDevTools = () => new Promise(resolve => { finish = resolve; });
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   const opening = tasks.at(-1);
   click(view, "browser-new-tab");
   finish({ surfaceId: "preview:devtools" });
@@ -912,16 +924,16 @@ test("a late or failed DevTools open never mounts on another tab, and frontend c
   click(view, "browser-tab-preview");
   render(view);
   expect(surfaceIds).toEqual(["preview", "preview:devtools"]);
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   await tasks.at(-1);
   openDevTools = async () => { throw new Error("DevTools cannot attach"); };
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   await tasks.at(-1);
   expect(render(view).has("DevTools cannot attach")).toBe(true);
   expect(renderedIds.has("browser-devtools-dock")).toBe(false);
   expect(surfaceIds).toEqual(["preview"]);
   openDevTools = async tab => ({ surfaceId: `${tab}:devtools` });
-  click(view, "browser-devtools");
+  tool(view, "browser-devtools");
   await tasks.at(-1);
   view.receive({ event: "devtools", data: { open: false } }, cx);
   render(view);
@@ -985,7 +997,7 @@ test("macOS Browser shortcuts open/close Browser tabs, navigate back/forward, an
 test("Responsive has eight grips and dragging a corner resizes both CSS axes around the center", async () => {
   const view = liveBrowser();
   view.previewSize = { width: 900, height: 1000 };
-  click(view, "browser-device");
+  tool(view, "browser-device");
   await tasks.at(-1);
   view.receive({ event: "emulation-layout", data: { width: 412, height: 915, scale: 1 } }, cx);
   render(view);
@@ -1033,11 +1045,11 @@ test("rapid responsive changes apply the latest full profile after a slow reques
   const view = liveBrowser();
   let finish!: (value: unknown) => void;
   setEmulation = () => new Promise(resolve => { finish = resolve; });
-  click(view, "browser-device");
+  tool(view, "browser-device");
   const applying = tasks.at(-1);
   click(view, "browser-device-rotate");
   click(view, "browser-device-rulers");
-  click(view, "browser-device");
+  tool(view, "browser-device");
   expect(calls.filter(call => call.method === "emulation")).toHaveLength(1);
   setEmulation = async () => null;
   finish(null);
@@ -3116,12 +3128,19 @@ test("page dialogs answer from the Browser's own card, Take control pauses the a
   expect(view.tab.dialog).toBeNull();
   expect(render(view).has("Leave this page?")).toBe(false);
 
+  view.chromeWidth = 680;
   view.receive({ event: "agent", data: { terminal: "t1", paused: false } }, cx);
-  expect(render(view).has("T1 is using this page")).toBe(true);
+  expect(render(view).has("T1") && renderedText.has("Take control")).toBe(true);
+  expect(renderedLabels.get("browser-agent-chip")).toBe("T1 is using this page");
+  expect(renderedIds.has("browser-agent-seam")).toBe(true);
   click(view, "browser-take-control");
   await Promise.all(tasks);
   view.receive({ event: "agent", data: { terminal: "t1", paused: true } }, cx);
-  expect(render(view).has("You have control. T1 waits for you.")).toBe(true);
+  expect(render(view).has("Let T1 continue")).toBe(true);
+  expect(renderedLabels.get("browser-agent-chip")).toBe("You have control. T1 waits for you.");
+  view.chromeWidth = 440;
+  expect(render(view).has("Continue") && !renderedText.has("Let T1 continue")).toBe(true);
+  view.chromeWidth = 680;
   click(view, "browser-agent-continue");
   await Promise.all(tasks);
   expect(calls.filter(call => call.method === "control")).toEqual([
@@ -3133,9 +3152,9 @@ test("page dialogs answer from the Browser's own card, Take control pauses the a
   click(view, "browser-agent-access");
   expect(sharedValues.get("browser.agent-access")).toEqual({ project: false });
   render(view);
-  expect(renderedIds.has("browser-agent-bar")).toBe(false);
+  expect(renderedIds.has("browser-agent-chip")).toBe(false);
   click(view, "browser-agent-access");
   expect(sharedValues.get("browser.agent-access")).toEqual({});
   render(view);
-  expect(renderedIds.has("browser-agent-bar")).toBe(true);
+  expect(renderedIds.has("browser-agent-chip")).toBe(true);
 });

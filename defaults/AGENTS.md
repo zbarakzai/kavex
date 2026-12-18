@@ -440,7 +440,7 @@ does not extend agent access.
 page **Zoom** (− percent +), **Appearance** (System, Light or Dark: the page's
 `prefers-color-scheme`, kept per host and set before a page loads; a Light or Dark badge by the address
 returns it to System), **Hard reload**, **Console** and **Network** snapshots
-and **Restart preview**, plus Device preview and DevTools in narrow panels. The
+and **Restart preview**, plus Device preview and DevTools (their icons join the tab row while on). The
 Network snapshot shows metadata, not bodies or headers.
 **Clear cookies and site data** (cookies, local and session storage, IndexedDB,
 service workers) and **Clear cache** reset Kavex's browser profile, not the person's
@@ -563,9 +563,9 @@ action, navigation or `screenshot` that runs into a dialog fails at once with an
 error naming it; `state`, `history`, `console` and `network` keep answering.
 `navigate`, `back`, `forward`, `reload` and `restart` started while one is open
 answer it as a browser would (leave a page that asks, dismiss the rest).
-While an agent acts on a page the Browser shows "<agent> is using this page".
-**Take control** pauses agent actions on that tab: they fail with "The person took
-control of this page" until the person clicks **Let agent continue**; reading
+While an agent acts on a page, the Browser's address field shows the agent's name and
+**Take control**, which pauses agent actions on that tab: they fail with "The person took
+control of this page" until the person clicks **Let <agent> continue**; reading
 commands (`state`, `snapshot`, `screenshot`, `console`, `network`) still work.
 **Browser options → Let agents use this browser** is on by default and kept per
 space: off, every `kavex browser` command for that space's previews fails with an
