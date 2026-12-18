@@ -68,6 +68,8 @@ const DEVTOOLS_MOD_METHODS: &[&str] = &["devtoolsOpen", "devtoolsClose", "devtoo
 const AGENT_READS: &[&str] = &["state", "history", "snapshot", "screenshot", "console", "network", "wait"];
 /// Spaces whose Browser the person closed to agents: `{"<space id>": false}`, set by the Browser mod.
 const AGENT_ACCESS: &str = "browser.agent-access";
+/// How soon after "Leave" the same page's prompt for the navigation that replaced the first one comes.
+const ASKS_AGAIN: Duration = Duration::from_secs(3);
 const ACCESS_OFF: &str = "The person turned off agent access to Kavex's Browser for this space. \
     They can turn it back on in Browser options → Let agents use this browser.";
 const TAKEN: &str = "The person took control of this page. Wait until they click Let agent continue \
@@ -445,6 +447,8 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
         state: Mutex::new(Value::Null),
         forwards: Mutex::default(),
         dialog: Mutex::new(Value::Null),
+        dialog_waits: Mutex::default(),
+        leaving: Mutex::default(),
         agent: Mutex::new(Value::Null),
         highlight: Mutex::new(surface::Highlight::default()),
         region: AtomicBool::new(false),
@@ -498,6 +502,16 @@ fn find(key: &str) -> Option<Arc<Session>> {
         .iter()
         .find(|s| s.key == key)
         .cloned()
+}
+
+fn native_engine() -> bool {
+    #[cfg(target_os = "windows")]
+    let native = webview2::is_enabled();
+    #[cfg(target_os = "macos")]
+    let native = webkit_macos::is_enabled();
+    #[cfg(target_os = "linux")]
+    let native = cef_linux::is_enabled();
+    native
 }
 
 fn release(session: &Session) {
@@ -697,7 +711,11 @@ pub async fn agent(
     );
     let reply = if actions::handles(method) {
         actions::run(session, method, params, timer).await
-    } else if !matches!(method, "navigate" | "back" | "forward" | "reload") {
+    } else if matches!(method, "navigate" | "back" | "forward" | "reload") {
+        actions::navigate(session, method, Value::Object(params), timer).await
+    } else if method == "screenshot" {
+        actions::unless_dialog(session, session.request(method, Value::Object(params))).await
+    } else {
         session.request(method, Value::Object(params)).await.map(|mut reply| {
             if method == "state" && reply.is_object() {
                 reply["dialog"] = session.dialog.lock().unwrap().clone();
@@ -707,10 +725,6 @@ pub async fn agent(
             }
             reply
         })
-    } else {
-        // A beforeunload prompt holds the navigation: say so instead of waiting it out.
-        session.leave_dialog().await;
-        actions::unless_dialog(session, timer, session.request(method, Value::Object(params))).await
     };
     reply.map(|value| session.remote_view(value))
 }
@@ -889,6 +903,10 @@ struct Session {
     forwards: Mutex<Vec<Forward>>,
     // The page's open alert, confirm, prompt or beforeunload ({kind, message, defaultText, url}), or null.
     dialog: Mutex<Value>,
+    // Closed whenever `dialog` changes.
+    dialog_waits: Mutex<Vec<async_channel::Sender<()>>>,
+    // When a navigation answered "Leave" to a beforeunload prompt.
+    leaving: Mutex<Option<Instant>>,
     // The agent driving this page ({terminal, paused}), or null; `paused` while the person has control.
     agent: Mutex<Value>,
     dock: Dock,
@@ -1002,7 +1020,9 @@ impl Session {
         let dialog = self.dialog.lock().unwrap().clone();
         let kind = dialog["kind"].as_str().ok_or("The page isn't showing a dialog.")?;
         let text = text.or(dialog["defaultText"].as_str()).filter(|_| accept && kind == "prompt");
-        if let Err(error) = self.request("dialog", json!({"accept": accept, "text": text})).await {
+        // `stay`: the address of the page that keeps its place, as engines already show where it was going.
+        let stay = dialog["url"].as_str().filter(|_| !accept && kind == "beforeunload");
+        if let Err(error) = self.request("dialog", json!({"accept": accept, "text": text, "stay": stay})).await {
             if *self.dialog.lock().unwrap() == dialog {
                 self.event("dialog", Value::Null);
             }
@@ -1012,12 +1032,29 @@ impl Session {
     }
 
     /// Navigating answers the page's dialog as a browser does: it leaves on a
-    /// beforeunload prompt and dismisses anything else.
+    /// beforeunload prompt and dismisses anything else. The new navigation
+    /// replaces the one the prompt held, so the page may ask once more.
     async fn leave_dialog(self: &Arc<Self>) {
         let kind = self.dialog.lock().unwrap()["kind"].clone();
         if kind.is_string() {
-            let _ = self.answer_dialog(kind == "beforeunload", None).await;
+            let leave = kind == "beforeunload";
+            // Chromium takes one answer for both; WebKit would first start the navigation the prompt held.
+            #[cfg(target_os = "macos")]
+            let accept = leave && !webkit_macos::is_enabled();
+            #[cfg(not(target_os = "macos"))]
+            let accept = leave;
+            let _ = self.answer_dialog(accept, None).await;
+            *self.leaving.lock().unwrap() = leave.then(Instant::now);
         }
+    }
+
+    /// Closes when the page's dialog opens, closes or changes after this call.
+    fn dialog_changes(&self) -> async_channel::Receiver<()> {
+        let (sender, changes) = async_channel::bounded(1);
+        let mut waits = self.dialog_waits.lock().unwrap();
+        waits.retain(|wait| !wait.is_closed());
+        waits.push(sender);
+        changes
     }
 
     /// The Browser mod owns the device preview and color scheme, so its
@@ -1230,11 +1267,17 @@ impl Session {
         if *retired || !self.shown.load(Relaxed) {
             return;
         }
+        // The helper would reopen a page that closed in between.
+        let _open = (!native_engine()).then_some(retired);
+        self.fire(method, params);
+    }
+
+    /// Sends the page's engine a request nobody waits for.
+    fn fire(&self, method: &str, params: Value) {
         #[cfg(test)]
         self.inputs.lock().unwrap().push((method.to_owned(), params.clone()));
         #[cfg(target_os = "windows")]
         if webview2::is_enabled() {
-            drop(retired);
             if let Some(session) = find(&self.key) {
                 webview2::fire_request(session, method, params);
             }
@@ -1242,7 +1285,6 @@ impl Session {
         }
         #[cfg(target_os = "macos")]
         if webkit_macos::is_enabled() {
-            drop(retired);
             if let Some(session) = find(&self.key) {
                 webkit_macos::fire_request(session, method, params);
             }
@@ -1250,7 +1292,6 @@ impl Session {
         }
         #[cfg(target_os = "linux")]
         if cef_linux::is_enabled() {
-            drop(retired);
             if let Some(session) = find(&self.key) {
                 cef_linux::fire_request(session, method, params);
             }
@@ -1490,11 +1531,19 @@ impl Session {
             }
         }
         if event == "dialog" {
-            let mut dialog = self.dialog.lock().unwrap();
-            if *dialog == data {
-                return;
+            if data["kind"] == "beforeunload"
+                && self.leaving.lock().unwrap().take().is_some_and(|at| at.elapsed() < ASKS_AGAIN)
+            {
+                return self.fire("dialog", json!({"accept": true}));
             }
-            *dialog = data.clone();
+            {
+                let mut dialog = self.dialog.lock().unwrap();
+                if *dialog == data {
+                    return;
+                }
+                *dialog = data.clone();
+            }
+            self.dialog_waits.lock().unwrap().clear();
         }
         if event == "emulation-state" {
             let mut current = self.emulation.lock().unwrap();
@@ -2779,13 +2828,29 @@ mod tests {
     fn a_page_keeps_its_dialog_and_the_person_can_take_control_from_an_agent() {
         let session = get(78140, "dialog-control").unwrap();
         let alert = json!({"kind": "alert", "message": "Saved", "defaultText": null, "url": "http://localhost:3000/"});
+        let mut waits = std::pin::pin!(actions::unless_dialog(&session, std::future::pending::<Reply>()));
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(waits.as_mut().poll(&mut cx).is_pending());
         session.event("dialog", alert.clone());
         session.event("dialog", alert.clone());
+        assert!(matches!(waits.as_mut().poll(&mut cx), std::task::Poll::Ready(Err(error)) if error.contains("an alert dialog: \"Saved\"")));
         assert_eq!(*session.dialog.lock().unwrap(), alert);
         assert_eq!(session.events.1.try_recv().unwrap(), json!({"event": "dialog", "data": alert}));
         assert!(session.events.1.try_recv().is_err());
         session.event("dialog", Value::Null);
         assert!(session.dialog.lock().unwrap().is_null());
+        let _ = session.events.1.try_recv();
+
+        // After "Leave", the page's second prompt is answered unseen; a later one asks again.
+        let leave = json!({"kind": "beforeunload", "message": "", "defaultText": null, "url": "http://localhost:3000/"});
+        *session.leaving.lock().unwrap() = Some(Instant::now());
+        session.event("dialog", leave.clone());
+        assert!(session.dialog.lock().unwrap().is_null() && session.events.1.try_recv().is_err());
+        assert_eq!(std::mem::take(&mut *session.inputs.lock().unwrap()), [("dialog".to_owned(), json!({"accept": true}))]);
+        session.event("dialog", leave.clone());
+        assert_eq!(*session.dialog.lock().unwrap(), leave);
+        assert!(session.inputs.lock().unwrap().is_empty());
+        session.event("dialog", Value::Null);
 
         let owner = ("1".to_owned(), Some("t1".to_owned()));
         assert!(session.hand_over(true).is_null());

@@ -394,11 +394,15 @@ kavex browser dialog accept "Ada"     # a prompt's answer
 kavex browser dialog dismiss          # Cancel, Stay
 ```
 
-`state` and `list` include the open `dialog`. An action that runs into a dialog
-fails at once with an error naming it instead of waiting out its timeout.
-`navigate`, `back`, `forward`, `reload` and `restart` answer it as a browser
-does: they leave a page that asks and dismiss anything else. A second dialog
-while one waits is dismissed. Every engine does this; on macOS the "Leave this
+`state` and `list` include the open `dialog`, whose `url` is the page that shows
+it. An action, navigation or `screenshot` that runs into a dialog fails at once
+with an error naming it instead of waiting out its timeout; `state`, `history`,
+`console` and `network` keep answering. When `navigate`, `back`, `forward`,
+`reload` or an action such as a link click makes a page ask "Leave this page?",
+**Leave** (`dialog accept`) lets it go on and **Stay** (`dialog dismiss`) keeps
+the page. Started while a dialog is already open, `navigate`, `back`, `forward`,
+`reload` and `restart` answer it as a browser does: they leave a page that asks
+and dismiss anything else. A second dialog while one waits is dismissed. Every engine does this; on macOS the "Leave this
 page?" question goes through a WebKit delegate Apple doesn't document, so if a
 WebKit update drops it, the page leaves without asking.
 

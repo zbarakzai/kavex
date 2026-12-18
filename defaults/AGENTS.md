@@ -553,9 +553,10 @@ Page dialogs (alert, confirm, prompt, "leave this page?") never block Kavex: the
 Browser shows them in its own card and agents see them in `state`, `list` and
 `kavex browser dialog` (kind, message, default text). Answer with
 `kavex browser dialog accept ["text"]` or `kavex browser dialog dismiss`. An
-action that runs into a dialog fails at once with an error naming it;
-`navigate`, `back`, `forward`, `reload` and `restart` answer it as a browser
-would (leave a page that asks, dismiss the rest).
+action, navigation or `screenshot` that runs into a dialog fails at once with an
+error naming it; `state`, `history`, `console` and `network` keep answering.
+`navigate`, `back`, `forward`, `reload` and `restart` started while one is open
+answer it as a browser would (leave a page that asks, dismiss the rest).
 While an agent acts on a page the Browser shows "<agent> is using this page".
 **Take control** pauses agent actions on that tab: they fail with "The person took
 control of this page" until the person clicks **Let agent continue**; reading

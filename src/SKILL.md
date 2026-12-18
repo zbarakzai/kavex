@@ -306,10 +306,11 @@ person can toggle; wait and retry instead of fighting them.
 A page's alert, confirm, prompt or "leave this page?" shows in the Browser's own
 card and never hangs Kavex. `state` and `list` include it as `dialog`, and
 `kavex browser dialog` shows its kind, message and default text. Answer it with
-`kavex browser dialog accept ["text"]` or `kavex browser dialog dismiss`. Actions
-that run into a dialog fail at once with an error naming it; `navigate`, `back`,
-`forward`, `reload` and `restart` answer it as a browser would (leave a page that
-asks, dismiss the rest).
+`kavex browser dialog accept ["text"]` or `kavex browser dialog dismiss`. Actions,
+navigations and `screenshot` that run into a dialog fail at once with an error
+naming it; `state`, `history`, `console` and `network` keep answering. `navigate`,
+`back`, `forward`, `reload` and `restart` started while one is open answer it as a
+browser would (leave a page that asks, dismiss the rest).
 When you act on a page the person sees "<agent> is using this page" with
 **Take control**. While they have control, actions fail with "The person took
 control of this page"; reading commands (`state`, `snapshot`, `screenshot`,

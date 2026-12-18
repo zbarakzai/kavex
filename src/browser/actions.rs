@@ -62,9 +62,6 @@ impl Page<'_> {
     /// Every page call has a deadline: a page script that never returns must
     /// not hold the agent. Chromium engines also stop the script at `timeout`.
     async fn script(&self, args: Value, restrict: bool, run: Option<&str>, deadline: Instant) -> Reply {
-        if let Some(error) = dialog_error(&self.session.dialog.lock().unwrap()) {
-            return Err(error);
-        }
         let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
         let read_page = if args["op"] == "snapshot" { READ_PAGE_JS } else { "null" };
         // Both copies must parse, so the expression can't close the parentheses around it.
@@ -83,7 +80,7 @@ impl Page<'_> {
                 _ => Err(busy(left)),
             }
         };
-        let raw = unless_dialog(self.session, self.timer, request).await?;
+        let raw = unless_dialog(self.session, request).await?;
         raw.as_str()
             .and_then(|raw| serde_json::from_str(raw).ok())
             .ok_or_else(|| "The page did not answer.".to_owned())
@@ -109,13 +106,6 @@ impl Page<'_> {
         })
     }
 
-    /// Only a navigation the action started is worth waiting for, not a page
-    /// that was already loading slow images.
-    fn navigating(&self, before: &Value) -> bool {
-        let now = self.session.state.lock().unwrap();
-        now["loading"] == true && (before["loading"] != true || now["url"] != before["url"])
-    }
-
     async fn act(&self, method: &str, args: Value) -> Reply {
         refuse_during_design_mode(self.session)?;
         let started = now_ms();
@@ -125,11 +115,7 @@ impl Page<'_> {
         } else {
             self.call(args, true, Instant::now() + ACTION_LIMIT).await?
         };
-        self.pause(150).await;
-        let deadline = Instant::now() + SETTLE;
-        while self.navigating(&before) && Instant::now() < deadline {
-            self.pause(100).await;
-        }
+        settle(self.session, self.timer, &before).await;
         let here = self.here().await;
         let state = self.session.state.lock().unwrap().clone();
         result["url"] = here["url"].clone();
@@ -145,6 +131,10 @@ impl Page<'_> {
         let console = self.session.request("console", self.access.clone()).await.unwrap_or_default();
         result["consoleErrors"] = json!(console_errors(&console, started));
         let dialog = self.session.dialog.lock().unwrap().clone();
+        // The action's navigation waits for the answer.
+        if dialog["kind"] == "beforeunload" {
+            return Err(dialog_error(&dialog).unwrap_or_default());
+        }
         if dialog.is_object() {
             result["dialog"] = dialog;
         }
@@ -235,6 +225,33 @@ impl Page<'_> {
     }
 }
 
+/// An agent's navigation. It fails at once when the page opens a dialog: a
+/// beforeunload prompt holds the navigation until someone answers.
+pub(super) async fn navigate(session: &Arc<Session>, method: &str, params: Value, timer: &BackgroundExecutor) -> Reply {
+    session.leave_dialog().await;
+    let before = session.state.lock().unwrap().clone();
+    let reply = unless_dialog(session, session.request(method, params)).await?;
+    // Engines answer these before the page has agreed to leave.
+    if method != "navigate" {
+        settle(session, timer, &before).await;
+    }
+    dialog_error(&session.dialog.lock().unwrap()).map_or(Ok(reply), Err)
+}
+
+/// Lets a navigation that just began load, unless a dialog holds it. Only one
+/// that began after `before` counts, not a page still loading slow images.
+async fn settle(session: &Session, timer: &BackgroundExecutor, before: &Value) {
+    let loading = || {
+        let now = session.state.lock().unwrap();
+        now["loading"] == true && (before["loading"] != true || now["url"] != before["url"])
+    };
+    timer.timer(Duration::from_millis(150)).await;
+    let deadline = Instant::now() + SETTLE;
+    while loading() && session.dialog.lock().unwrap().is_null() && Instant::now() < deadline {
+        timer.timer(Duration::from_millis(100)).await;
+    }
+}
+
 /// What an agent reads while the page holds a dialog open.
 fn dialog_error(dialog: &Value) -> Option<String> {
     let kind = dialog["kind"].as_str()?;
@@ -246,24 +263,30 @@ fn dialog_error(dialog: &Value) -> Option<String> {
         "beforeunload" => "kavex browser dialog accept (leave the page) or kavex browser dialog dismiss (stay)",
         _ => "kavex browser dialog accept or kavex browser dialog dismiss",
     };
-    Some(format!("The page opened a {kind} dialog{message}. Answer it with {answer}."))
+    let article = if kind == "alert" { "an" } else { "a" };
+    Some(format!("The page opened {article} {kind} dialog{message}. Answer it with {answer}."))
 }
 
-/// The request's reply, or an error naming a dialog the page opens meanwhile:
-/// the page's scripts wait until its dialog is answered.
-pub(super) async fn unless_dialog(session: &Session, timer: &BackgroundExecutor, request: impl Future<Output = Reply>) -> Reply {
-    let watch = async {
+/// What the page answers, or an error naming the dialog it shows or opens
+/// meanwhile: its scripts, pixels and loads wait until the dialog is answered.
+pub(super) async fn unless_dialog<T>(session: &Session, request: impl Future<Output = Result<T, String>>) -> Result<T, String> {
+    let open = || dialog_error(&session.dialog.lock().unwrap());
+    let opens = async {
         loop {
-            timer.timer(Duration::from_millis(50)).await;
-            if let Some(error) = dialog_error(&session.dialog.lock().unwrap()) {
+            let changes = session.dialog_changes();
+            if let Some(error) = open() {
                 return Err(error);
             }
+            let _ = changes.recv().await;
         }
     };
-    let (mut request, mut watch) = (std::pin::pin!(request), std::pin::pin!(watch));
+    if let Some(error) = open() {
+        return Err(error);
+    }
+    let (mut request, mut opens) = (std::pin::pin!(request), std::pin::pin!(opens));
     std::future::poll_fn(|cx| match request.as_mut().poll(cx) {
-        Poll::Ready(reply) => Poll::Ready(reply),
-        Poll::Pending => watch.as_mut().poll(cx),
+        Poll::Ready(reply) => Poll::Ready(reply.map_err(|error| open().unwrap_or(error))),
+        Poll::Pending => opens.as_mut().poll(cx),
     })
     .await
 }
@@ -364,6 +387,7 @@ mod tests {
         assert!(busy(Duration::from_millis(1_000)).contains("1000 ms"));
         assert_eq!(dialog_error(&Value::Null), None);
         let prompt = dialog_error(&json!({"kind": "prompt", "message": "Your name?"})).unwrap();
+        assert!(dialog_error(&json!({"kind": "alert"})).unwrap().starts_with("The page opened an alert dialog. Answer"));
         assert!(prompt.starts_with("The page opened a prompt dialog: \"Your name?\".") && prompt.contains("dialog dismiss"));
         assert!(dialog_error(&json!({"kind": "beforeunload", "message": ""})).unwrap().contains("a beforeunload dialog. Answer it"));
 

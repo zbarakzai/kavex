@@ -34,6 +34,7 @@ use super::webview2_com::{
     MOVE_FOCUS_PROGRAMMATIC, NewWindowRequestedEvent, WebView2, WebView2CompositionController,
     WebView2Environment, WinPoint, WinRect, web_error_message,
 };
+use super::actions::unless_dialog;
 use super::{FrameUpdate, Session, Viewport, local_address};
 
 const NAV_TIMEOUT: Duration = Duration::from_secs(12);
@@ -626,7 +627,13 @@ fn enqueue_request(
                 let Some(item) = next else {
                     break;
                 };
-                let res = handle_request(item.session, &item.method, item.params).await;
+                let request = handle_request(item.session.clone(), &item.method, item.params);
+                // A page showing a dialog answers none of these, and must not hold the requests behind them.
+                let needs_page = matches!(
+                    item.method.as_str(),
+                    "screenshot" | "snapshot" | "pick" | "annotations" | "pointer" | "key" | "text" | "clipboard" | "__refreshGeometry"
+                );
+                let res = if needs_page { unless_dialog(&item.session, request).await } else { request.await };
                 let _ = item.reply.try_send(res);
             }
         })
@@ -2058,10 +2065,11 @@ async fn cdp_call(wv: &WebView2, method: &str, params: &Value) -> Result<Value, 
     }
 }
 
-async fn wait_nav_or_timeout(rx: async_channel::Receiver<()>, timeout: Duration) {
+/// Also returns when the page opens a dialog, which holds the load.
+async fn wait_nav_or_timeout(session: &Session, rx: async_channel::Receiver<()>, timeout: Duration) {
     let deadline = Instant::now() + timeout;
     loop {
-        if rx.try_recv().is_ok() {
+        if rx.try_recv().is_ok() || session.dialog.lock().unwrap().is_object() {
             return;
         }
         let now = Instant::now();
@@ -2083,7 +2091,7 @@ async fn smol_sleep(dur: Duration) {
 }
 
 async fn navigate_tab(tab: &Rc<RefCell<WebViewTab>>, url: &str) -> Result<Value, String> {
-    let (wv, rx, same_doc_hash) = {
+    let (wv, session, rx, same_doc_hash) = {
         let mut t = tab.borrow_mut();
         let cur = tab_url_locked(&t);
         let base_cur = cur.split('#').next().unwrap_or("");
@@ -2098,7 +2106,7 @@ async fn navigate_tab(tab: &Rc<RefCell<WebViewTab>>, url: &str) -> Result<Value,
         t.requested = Some(url.to_owned());
         let (tx, rx) = async_channel::bounded(1);
         t.nav_waiters.push(tx);
-        (t.webview.clone(), rx, same_doc_hash)
+        (t.webview.clone(), t.session.clone(), rx, same_doc_hash)
     };
     publish_state(tab);
     if let Err(err) = wv.navigate(url) {
@@ -2114,7 +2122,7 @@ async fn navigate_tab(tab: &Rc<RefCell<WebViewTab>>, url: &str) -> Result<Value,
     } else {
         NAV_TIMEOUT
     };
-    wait_nav_or_timeout(rx, timeout).await;
+    wait_nav_or_timeout(&session, rx, timeout).await;
     {
         let mut t = tab.borrow_mut();
         t.loading = false;
@@ -3533,7 +3541,7 @@ async fn handle_request(
                 (t.webview.clone(), rx)
             };
             let _ = wv.go_back();
-            wait_nav_or_timeout(rx, NAV_TIMEOUT).await;
+            wait_nav_or_timeout(&session, rx, NAV_TIMEOUT).await;
             tab.borrow_mut().loading = false;
             Ok(publish_state(&tab))
         }
@@ -3548,7 +3556,7 @@ async fn handle_request(
                 (t.webview.clone(), rx)
             };
             let _ = wv.go_forward();
-            wait_nav_or_timeout(rx, NAV_TIMEOUT).await;
+            wait_nav_or_timeout(&session, rx, NAV_TIMEOUT).await;
             tab.borrow_mut().loading = false;
             Ok(publish_state(&tab))
         }
@@ -3567,7 +3575,7 @@ async fn handle_request(
             } else {
                 let _ = wv.reload();
             }
-            wait_nav_or_timeout(rx, NAV_TIMEOUT).await;
+            wait_nav_or_timeout(&session, rx, NAV_TIMEOUT).await;
             tab.borrow_mut().loading = false;
             Ok(publish_state(&tab))
         }

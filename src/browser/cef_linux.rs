@@ -1518,7 +1518,7 @@ unsafe extern "C" fn jsdialog_on_jsdialog(
         2 => "prompt",
         _ => "alert",
     };
-    hold_dialog(tag, kind, message, (kind == "prompt").then_some(default_prompt_text), callback);
+    hold_dialog(tag, browser, kind, message, (kind == "prompt").then_some(default_prompt_text), callback);
     unsafe { cef_release(browser) };
     1
 }
@@ -1531,7 +1531,7 @@ unsafe extern "C" fn jsdialog_on_before_unload(
     callback: *mut c_void,
 ) -> c_int {
     let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_JSDIALOG_HANDLER, HandlerTag>)).state };
-    hold_dialog(tag, "beforeunload", message, None, callback);
+    hold_dialog(tag, browser, "beforeunload", message, None, callback);
     unsafe { cef_release(browser) };
     1
 }
@@ -1546,14 +1546,31 @@ unsafe extern "C" fn jsdialog_on_reset(self_ptr: *mut c_void, browser: *mut c_vo
 
 /// Keeps the callback's reference until the dialog is answered. A second
 /// dialog while one waits, or one from DevTools, is dismissed at once.
-fn hold_dialog(tag: &HandlerTag, kind: &str, message: *const CefString, default_text: Option<*const CefString>, callback: *mut c_void) {
+fn hold_dialog(
+    tag: &HandlerTag,
+    browser: *mut c_void,
+    kind: &str,
+    message: *const CefString,
+    default_text: Option<*const CefString>,
+    callback: *mut c_void,
+) {
     let held = !tag.dock
         && with_host(|host| {
             let message = host.lib.from_cef_string(message);
             let default_text = default_text.map(|text| host.lib.from_cef_string(text));
+            // `tab.url` may already name the page it is leaving for.
+            let frame = unsafe { browser_get_main_frame(browser) };
+            let url = if frame.is_null() {
+                String::new()
+            } else {
+                let url = host.lib.take_userfree_string(unsafe { frame_get_url(frame) });
+                unsafe { cef_release(frame) };
+                url
+            };
             let tab = host.tabs.get_mut(&tag.session).filter(|tab| tab.dialog.is_null())?;
             tab.dialog = callback;
-            let data = json!({ "kind": kind, "message": message, "defaultText": default_text, "url": tab.url });
+            let url = if url.is_empty() { &tab.url } else { &url };
+            let data = json!({ "kind": kind, "message": message, "defaultText": default_text, "url": url });
             host.writer.send_json(&json!({ "op": "event", "session": tag.session, "event": "dialog", "data": data }));
             Some(())
         })
@@ -3413,6 +3430,18 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
         }
         lib.clear_cef_string(&mut input);
         writer.send_json(&json!({ "op": "event", "session": session, "event": "dialog", "data": null }));
+        // Chromium reports nothing for a navigation the page's beforeunload prompt refused.
+        if let Some(url) = params["stay"].as_str() {
+            with_host(|host| {
+                let Some(tab) = host.tabs.get_mut(session) else { return };
+                tab.url = url.to_owned();
+                tab.loading = false;
+                emit_state(&host.writer, tab);
+                if let Some(nav) = tab.pending_nav.take() {
+                    reply_ok(&host.writer, nav.req_id, tab.state_json());
+                }
+            });
+        }
         return reply_ok(&writer, req_id, json!({ "ok": true }));
     }
     if method == "close" {

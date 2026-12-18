@@ -22,6 +22,7 @@ const localMethods = new Set([...knownMethods].filter(method =>
   !devToolsMethods.has(method) && !['resize', 'visibility', 'adopt', 'annotations', 'emulation', 'appearance', 'clipboard', 'clearData', 'saveDownload'].includes(method)))
 const manualNetworkActions = new Set(['navigate', 'back', 'forward', 'reload', 'restart', 'pointer', 'key', 'clipboard'])
 const previewInput = new Set(['pointer', 'key', 'text', 'clipboard'])
+const dialogReads = new Set(['state', 'history', 'console', 'network'])
 const dockInput = new Set(['devtoolsPointer', 'devtoolsKey', 'devtoolsText', 'devtoolsClipboard'])
 
 function modifiersKey(modifiers) {
@@ -402,10 +403,13 @@ export class BrowserController {
   }
 
   async #state(tab) {
+    // A page showing a dialog can't tell its title.
     const [title, history] = await Promise.all([
-      tab.page.isClosed() || tab.error && tab.page.url().startsWith('chrome-error:') ? '' : tab.page.title().catch(() => ''),
+      tab.page.isClosed() || tab.error && tab.page.url().startsWith('chrome-error:') ? '' :
+        tab.dialog ? tab.title ?? '' : tab.page.title().catch(() => ''),
       this.#history(tab),
     ])
+    tab.title = title
     return {
       url: this.#tabUrl(tab),
       title,
@@ -441,8 +445,10 @@ export class BrowserController {
     tab.policyError = null
     tab.requested = requested ?? this.#tabUrl(tab)
     this.#changed(tab)
+    const stayed = Promise.withResolvers()
+    tab.stay = stayed.resolve
     try {
-      const response = await tab.view.navigate(action)
+      const response = await tab.view.navigate(() => Promise.race([action(), stayed.promise]))
       if (response?.status() >= 400) tab.error = `HTTP ${response.status()}: ${response.statusText()}`.trimEnd()
     } catch (error) {
       // An address that serves a file downloads it and keeps the page.
@@ -469,6 +475,8 @@ export class BrowserController {
     const tab = this.#entries.get(id), dialog = tab?.dialog
     if (!dialog) throw new Error("The page isn't showing a dialog.")
     this.#dropDialog(tab)
+    // Playwright waits out, or reports as failed, a navigation the page's beforeunload prompt refused.
+    if (dialog.type() === 'beforeunload' && params.accept !== true) tab.stay?.()
     if (params.accept === true) await dialog.accept(typeof params.text === 'string' ? params.text : undefined)
     else await dialog.dismiss()
     return { ok: true }
@@ -783,6 +791,8 @@ export class BrowserController {
       return Promise.resolve(null)
     }
     if (method === 'dialog') return this.#answer(id, params)
+    // An open dialog can hold the request at the head of the queue; these don't need the page.
+    if (dialogReads.has(method) && this.#entries.get(id)?.dialog) return this.#run(id, method, params)
     // A page script can run until its timeout, so like stop it never waits in or holds the queue.
     if ((method === 'stop' || method === 'script') && this.#entries.has(id)) return this.#run(id, method, params)
     if (method === 'clearData') {

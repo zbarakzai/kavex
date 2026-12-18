@@ -18,6 +18,7 @@ use super::native_common::{
     crop_and_save_png, next_evidence_filename, normalize_url, now_ms, origin_rect, rect_key,
 };
 pub(crate) use super::native_common::CapturedSurface;
+use super::actions::unless_dialog;
 use super::{FrameUpdate, Session, Viewport, local_address};
 
 const NAV_TIMEOUT: Duration = Duration::from_secs(12);
@@ -206,6 +207,8 @@ struct WebKitTab {
     last_visible: bool,
     last_dock_visible: bool,
     url: String,
+    // The document on screen; `url` may already name the page it is leaving for.
+    page_url: String,
     pending_url: Option<String>,
     title: String,
     loading: bool,
@@ -239,6 +242,17 @@ struct WebKitTab {
 impl WebKitTab {
     fn hung(&self) -> bool {
         self.evals.first().is_some_and(|(at, _)| at.elapsed() >= HUNG_AFTER)
+    }
+
+    /// WebKit drops a navigation the page's beforeunload prompt refused without reporting it.
+    fn stay(&mut self, url: &str) {
+        self.loading = false;
+        self.pending_url = None;
+        self.url = url.to_owned();
+        if self.title.is_empty() {
+            self.title = self.webview.title();
+        }
+        emit_tab_state(self);
     }
 
     fn keep_local(&mut self) {
@@ -853,6 +867,7 @@ fn handle_web_event(ev: WebViewEvent) {
                 tab.pending_url = None;
                 tab.blocked = None;
                 if !url.is_empty() {
+                    tab.page_url = url.clone();
                     tab.url = url;
                 }
                 if !title.is_empty() {
@@ -1035,7 +1050,8 @@ fn handle_web_event(ev: WebViewEvent) {
                     }
                     return;
                 }
-                let dialog = json!({ "kind": kind, "message": message, "defaultText": default_text, "url": tab.url });
+                let url = if tab.page_url.is_empty() { &tab.url } else { &tab.page_url };
+                let dialog = json!({ "kind": kind, "message": message, "defaultText": default_text, "url": url });
                 tab.session.event("dialog", dialog);
             });
         }
@@ -1083,6 +1099,7 @@ fn handle_web_event(ev: WebViewEvent) {
                         if let Some(u) = msg["url"].as_str()
                             && !u.is_empty()
                         {
+                            tab.page_url = u.to_owned();
                             tab.url = u.to_owned();
                         }
                         if let Some(t) = msg["title"].as_str()
@@ -1162,6 +1179,7 @@ fn ensure_tab(session: &Arc<Session>) -> Result<Rc<RefCell<WebKitTab>>, String> 
             last_visible: false,
             last_dock_visible: false,
             url: String::new(),
+            page_url: String::new(),
             pending_url: None,
             title: String::new(),
             loading: false,
@@ -1311,19 +1329,22 @@ fn enqueue_request(
 }
 
 async fn eval_raw(tab: &Rc<RefCell<WebKitTab>>, js: &str) -> Result<String, String> {
+    let session = tab.borrow().session.clone();
     let (tx, rx) = async_channel::bounded(1);
     let waiter = tx.clone();
-    {
-        let mut t = tab.borrow_mut();
-        t.evals.push((Instant::now(), waiter.clone()));
-        t.webview.eval_js_string(js, move |res| {
-            let _ = tx.try_send(res);
-        });
-    }
-    let res = rx
-        .recv()
-        .await
-        .map_err(|_| "WKWebView JS evaluation cancelled".to_owned())?;
+    let res = unless_dialog(&session, async {
+        {
+            let mut t = tab.borrow_mut();
+            t.evals.push((Instant::now(), waiter.clone()));
+            t.webview.eval_js_string(js, move |res| {
+                let _ = tx.try_send(res);
+            });
+        }
+        rx.recv()
+            .await
+            .map_err(|_| "WKWebView JS evaluation cancelled".to_owned())?
+    })
+    .await;
     tab.borrow_mut().evals.retain(|(_, w)| !w.same_channel(&waiter));
     res
 }
@@ -1370,16 +1391,17 @@ async fn snapshot_png(
     rect: Option<(f64, f64, f64, f64)>,
     width: Option<f64>,
 ) -> Result<Vec<u8>, String> {
-    let (tx, rx) = async_channel::bounded(1);
-    {
-        let t = tab.borrow();
-        t.webview.take_snapshot_png(rect, width, move |res| {
+    let session = tab.borrow().session.clone();
+    unless_dialog(&session, async {
+        let (tx, rx) = async_channel::bounded(1);
+        tab.borrow().webview.take_snapshot_png(rect, width, move |res| {
             let _ = tx.try_send(res);
         });
-    }
-    rx.recv()
-        .await
-        .map_err(|_| "WKWebView snapshot cancelled".to_owned())?
+        rx.recv()
+            .await
+            .map_err(|_| "WKWebView snapshot cancelled".to_owned())?
+    })
+    .await
 }
 
 async fn capture_visible_impl() -> Vec<CapturedSurface> {
@@ -1410,23 +1432,22 @@ async fn capture_visible_impl() -> Vec<CapturedSurface> {
 
     let mut captured = Vec::new();
     for (tab_rc, layout, is_dock) in targets {
-        let (tx, rx) = async_channel::bounded(1);
-        {
-            let tab = tab_rc.borrow();
-            let target_wv = if is_dock {
-                tab.dock_webview.as_ref()
-            } else {
-                Some(&tab.webview)
-            };
-            if let Some(wv) = target_wv {
-                wv.take_snapshot_png(None, None, move |res| {
+        let png = if is_dock {
+            let (tx, rx) = async_channel::bounded(1);
+            {
+                let tab = tab_rc.borrow();
+                let Some(dock) = tab.dock_webview.as_ref() else {
+                    continue;
+                };
+                dock.take_snapshot_png(None, None, move |res| {
                     let _ = tx.try_send(res);
                 });
-            } else {
-                continue;
             }
-        }
-        let Ok(Ok(png)) = rx.recv().await else {
+            rx.recv().await.ok().and_then(Result::ok)
+        } else {
+            snapshot_png(&tab_rc, None, None).await.ok()
+        };
+        let Some(png) = png else {
             continue;
         };
         let s = layout.scale as f64;
@@ -1453,20 +1474,19 @@ async fn capture_visible_impl() -> Vec<CapturedSurface> {
 
 async fn wait_for_navigation(tab: &Rc<RefCell<WebKitTab>>) -> Result<(), String> {
     let (tx, rx) = async_channel::bounded(1);
-    {
+    let session = {
         let mut t = tab.borrow_mut();
         if !t.loading {
             return Ok(());
         }
         t.nav_waiters.push(tx.clone());
-    }
+        t.session.clone()
+    };
     std::thread::spawn(move || {
         std::thread::sleep(NAV_TIMEOUT);
         let _ = tx.try_send(Err("Timed out waiting for page load".into()));
     });
-    rx.recv()
-        .await
-        .unwrap_or_else(|_| Err("Navigation cancelled".into()))
+    unless_dialog(&session, async { rx.recv().await.unwrap_or_else(|_| Err("Navigation cancelled".into())) }).await
 }
 
 async fn navigate_tab(
@@ -1599,11 +1619,14 @@ async fn dispatch_request(
 
     if method == "dialog" {
         let tab = HOST.with(|s| s.borrow().as_ref().and_then(|h| h.tabs.get(&session.key).cloned()));
-        let answered = tab.is_some_and(|tab| tab.borrow().webview.answer_dialog(params["accept"] == true, params["text"].as_str()));
+        let answered = tab.as_ref().is_some_and(|tab| tab.borrow().webview.answer_dialog(params["accept"] == true, params["text"].as_str()));
         if !answered {
             return Err("The page isn't showing a dialog.".into());
         }
         session.event("dialog", Value::Null);
+        if let Some((tab, url)) = tab.zip(params["stay"].as_str()) {
+            tab.borrow_mut().stay(url);
+        }
         return Ok(json!({ "ok": true }));
     }
 
