@@ -1746,7 +1746,7 @@ async fn dispatch_request(
             return Err("The page isn't showing a dialog.".into());
         }
         // Staying on a page that asked before leaving: it keeps its own scheme.
-        if params["accept"] != true && let Some(tab) = tab {
+        if params["accept"] != true && let Some(tab) = &tab {
             let mut t = tab.borrow_mut();
             let url = t.committed_url.clone();
             t.use_scheme(&url);
