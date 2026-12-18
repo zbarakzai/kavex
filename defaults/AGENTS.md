@@ -394,7 +394,8 @@ open new Browser tabs. Closing a tab closes its page and closing the last closes
 Browser (leaving a fresh blank tab for next time). Hiding the panel keeps the live tabs.
 After a restart each context gets its tabs back (address, title, order, selection, Device
 preview; up to 20) unloaded: the selected one loads, the others when picked. Back and Forward
-history isn't restored (not every engine can). Tabs of deleted spaces are dropped. Cmd/Ctrl+Shift+T
+history isn't restored (not every engine can). Tabs of deleted spaces are dropped (those of a
+machine that isn't connected yet are kept). Cmd/Ctrl+Shift+T
 (with Browser focused) or **Reopen closed tab** in Browser options reopens the last closed tab
 at its old place; each context keeps its last 10 closed tabs, across restarts too.
 Reload retries a lost server at the same URL.
@@ -425,7 +426,9 @@ device presets and rotation. Choose **Responsive** to edit the CSS dimensions
 or drag the preview edges and corners. **Fit** shows the calculated zoom, or
 pick a fixed percentage without changing the page's layout size. **X-ray**
 outlines elements and **Rulers** show CSS pixels. In wider panels, open the
-**DPR · Touch** readout to change the pixel ratio or toggle touch.
+**DPR · Touch** readout to change the pixel ratio or toggle touch. On macOS a
+page gets the device's size and user agent only: WebKit can't emulate touch or
+the pixel ratio.
 
 **DevTools** docks Chromium's inspector to the right of the selected live
 HTTP(S) preview. The dock opens immediately and shows **Opening DevTools…**
@@ -435,7 +438,7 @@ use F12 or Ctrl+Shift+I to toggle DevTools. This is a manual Browser control and
 does not extend agent access.
 **Browser options** (the ••• at the top right) opens under it with **Reopen closed tab**, **Find on page**,
 page **Zoom** (− percent +), **Appearance** (System, Light or Dark: the page's
-`prefers-color-scheme`, kept per host; a Light or Dark badge by the address
+`prefers-color-scheme`, kept per host and set before a page loads; a Light or Dark badge by the address
 returns it to System), **Hard reload**, **Console** and **Network** snapshots
 and **Restart preview**, plus Device preview and DevTools in narrow panels. The
 Network snapshot shows metadata, not bodies or headers.
@@ -456,7 +459,8 @@ Cmd/Ctrl+Shift+R reloads without the cache, Cmd/Ctrl+T opens a tab,
 Cmd/Ctrl+W closes it and Cmd/Ctrl+Shift+T reopens it. Cmd/Ctrl+[ and Cmd/Ctrl+] go back and forward.
 Cmd/Ctrl+Shift+D enters Design mode. Cmd/Ctrl+= / - / 0 zoom the page (25% to
 500%) instead of Kavex; zoom is kept per host across restarts and shows beside
-the address when it isn't 100%. Device preview lays the page out at 100%; its
+the address when it isn't 100%. Zoom and Appearance of a page forwarded from
+another machine are kept by that machine and its address there. Device preview lays the page out at 100%; its
 Fit or percentage only scales the picture. Cmd/Ctrl+F opens a find bar with a
 match count: Enter / Shift+Enter step, Escape closes it. Not in Design mode.
 Page zoom and find are mod controls, not agent commands.
@@ -566,12 +570,15 @@ error saying the person turned it off and where to turn it on.
 `kavex browser resize 390 844` turns on Device preview at that CSS size (the
 Responsive touch profile); `resize mobile`, `tablet`, `laptop`, `desktop` or a
 toolbar preset id (`iphone-16e`, `pixel-10`, `ipad-mini`) uses that device,
-upright; `resize reset` leaves Device preview.
+upright; `resize reset` leaves Device preview. Give both width and height, each 50
+to 4096: other sizes are refused. Names can be in any case.
 `kavex browser appearance dark` (`light`, `system`) sets the page's color scheme
 for its host. Both change the person's own Device preview and Appearance
-settings, so the Browser shows them, and both answer with `viewport` (`width`,
-`height`, preset `device` or null) and `colorScheme`, as `state` does. Both are
-refused in Design Mode.
+settings, so the Browser shows them, and both answer with `viewport` and
+`colorScheme`, as `state` does. `viewport` is the `width` and `height` the page
+itself measures (null while a dialog or script holds it) and the preset `device`
+or null, plus `requested` (`width`, `height`) when the page should have another
+size. Both are refused in Design Mode.
 
 ## Layouts: `layouts/<name>.json`
 

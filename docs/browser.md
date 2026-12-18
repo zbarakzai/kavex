@@ -91,7 +91,8 @@ Kavex keeps each context's tabs across app restarts: their addresses, titles,
 order, the selected tab and Device preview, up to 20 tabs. After a restart
 only the selected tab loads; the others load when you pick them. Back and
 Forward history isn't restored, because not every browser engine can, so a
-restored tab starts with just its address. Tabs of a space you deleted are forgotten.
+restored tab starts with just its address. Tabs of a space you deleted are
+forgotten; those of a machine that isn't connected yet are kept.
 
 Cmd+Shift+T (Ctrl+Shift+T on Windows and Linux) reopens the last closed tab at
 its old place, while Browser has focus. **Reopen closed tab** in **Browser
@@ -136,7 +137,10 @@ the current dimensions. **Fit** scales the preview to the available space
 without changing the page's CSS layout size. Pick a fixed percentage when you
 need one. In wider panels, open the **DPR · Touch** readout to change either
 setting. **X-ray** and **Rulers** toggle separately and turn off when you leave
-device preview.
+device preview. On macOS the page gets the device's size and user agent (iPhone,
+iPad or Android), but not its touch screen or pixel ratio: WebKit can't emulate
+them, so `(pointer: coarse)` doesn't match, `navigator.maxTouchPoints` is 0 and
+`devicePixelRatio` follows the preview's scale.
 
 **DevTools** opens Chromium's inspector to the right of the selected live
 HTTP(S) preview. This is a manual Browser control. Agent commands still require
@@ -164,7 +168,9 @@ percentage only scales the picture. The host's zoom comes back when you leave.
 **Appearance** in **Browser options** sets the page's `prefers-color-scheme`
 to **System**, **Light** or **Dark**, without changing Kavex's own theme. Like
 zoom, it's remembered per host (and port) and applies to every tab on that
-host. While a page isn't following the system, a **Light** or **Dark** badge
+host, from the page's first paint, also after a link, a redirect or Back. A page
+forwarded from another machine keeps its zoom and appearance by that machine and
+its address there, not by the local port, which changes. While a page isn't following the system, a **Light** or **Dark** badge
 sits beside the address; click it to follow the system again. On macOS the
 page sees the web view's light or dark appearance. On Windows, Linux and with
 the `helper` backend, Kavex emulates the media feature for that page only, so
@@ -348,12 +354,18 @@ kavex browser appearance dark                 # or light, system
 **Responsive** (a touch phone profile), or picks a preset: `mobile` (iPhone 17),
 `tablet` (iPad Air 11"), `laptop`, `desktop` or any toolbar preset's id, such as
 `iphone-16e`, `pixel-10` or `ipad-mini`, always upright. `resize reset` returns
-to the panel's own size. `appearance` sets the page's color scheme for its host,
+to the panel's own size. Width and height go together, each from 50 to 4096;
+any other size is refused. Preset and color scheme names can be in any case.
+`appearance` sets the page's color scheme for its host,
 as **Appearance** does. Both change the same settings the person's controls
 show, so the Browser always shows what an agent chose, and the person can
-change it back. They answer with the page's `viewport` (`width`, `height` in
-CSS pixels and the preset in `device`, null outside Device preview) and its
-`colorScheme`, which `state` reports too.
+change it back. They answer with the page's `viewport` and its `colorScheme`,
+which `state` reports too. `viewport` has the `width` and `height` in CSS pixels
+that the page measures itself (`innerWidth`, `innerHeight`) and the preset in
+`device`, null outside Device preview. When the page has another size than it
+should, such as a phone page without a viewport tag that lays out wider,
+`requested` gives the size it was asked for. While a dialog or a script holds
+the page, `width` and `height` are null and only `requested` has a size.
 
 Each action returns the page's address, title and any console errors it
 caused, and `blocked` when Kavex kept the page from leaving localhost or from

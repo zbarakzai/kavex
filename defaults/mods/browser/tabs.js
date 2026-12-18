@@ -1,3 +1,4 @@
+import { machineOf } from "./remote.js";
 import { cleanText } from "./state.js";
 
 // Each owner's tabs and its last closed tabs, kept across restarts. Addresses only: no history.
@@ -42,10 +43,23 @@ export function putOwner(all, owner, entry) {
   return owners.length > MAX_OWNERS ? Object.fromEntries(owners.slice(-MAX_OWNERS).map(key => [key, rest[key]])) : rest;
 }
 
+// A machine's spaces load all at once, so a space is gone only when others of its machine are here without it.
+export const loadedMachines = spaces => new Set(spaces.map(space => machineOf(space.id, spaces)));
 export function keepSpaces(all, spaces) {
+  const ids = new Set(spaces.map(space => space.id)), loaded = loadedMachines(spaces);
   return Object.fromEntries(Object.entries(all).filter(([owner]) => {
-    try { return spaces.has(JSON.parse(owner)[0]); } catch { return false; }
+    try {
+      const [id] = JSON.parse(owner);
+      return ids.has(id) || !loaded.has(machineOf(id, spaces));
+    } catch { return false; }
   }));
+}
+
+// How far a strip of equal tabs is scrolled: `by` more, or just enough to show the one at `show`.
+export function stripScroll(scroll, { count, tab, gap, width, by = 0, show = -1 }) {
+  const left = show * (tab + gap), most = Math.max(0, count * (tab + gap) - gap - width);
+  const next = show < 0 ? scroll + by : Math.min(left, Math.max(scroll, left + tab - width));
+  return Math.max(0, Math.min(most, next));
 }
 
 export const pushClosed = (closed, tab, index) => [...closed, { ...liveRecord(tab), index }].slice(-MAX_CLOSED);

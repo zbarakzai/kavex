@@ -2124,7 +2124,7 @@ impl NativeWebView {
         unsafe {
             let responds: BOOL = msg_send![self.webview, respondsToSelector: sel!(setPageZoom:)];
             if responds == YES {
-                let _: () = msg_send![self.webview, setPageZoom: zoom.clamp(0.25, 5.0)];
+                let _: () = msg_send![self.webview, setPageZoom: zoom.clamp(0.05, 10.0)];
             }
         }
     }

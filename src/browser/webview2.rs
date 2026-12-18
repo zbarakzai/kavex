@@ -25,7 +25,7 @@ use super::native_common::{
     CURSOR_CROSSHAIR, CURSOR_DEFAULT, CURSOR_EW, CURSOR_HAND, CURSOR_IBEAM, CURSOR_MOVE,
     CURSOR_NESW, CURSOR_NOT_ALLOWED, CURSOR_NS, CURSOR_NWSE, CURSOR_WAIT, LOCAL_ERROR,
     MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, SELECT_ALL_JS, STYLE_FIELDS, crop_and_save_png,
-    cdp_modifier_mask, normalize_url, now_ms, origin_rect, rect_key,
+    cdp_modifier_mask, normalize_url, now_ms, origin_rect, rect_key, scheme_media,
 };
 pub(crate) use super::native_common::CapturedSurface;
 use super::webview2_com::{
@@ -184,6 +184,7 @@ struct WebViewTab {
     nav_waiters: Vec<async_channel::Sender<()>>,
     viewport: Viewport,
     emulation: EmulationConfig,
+    scheme: &'static str,
     inspecting: bool,
     space_held: bool,
     selection_namespace: String,
@@ -1322,6 +1323,7 @@ async fn ensure_tab(
         nav_waiters: Vec::new(),
         viewport: init_vp,
         emulation: EmulationConfig::default(),
+        scheme: "system",
         inspecting: false,
         space_held: false,
         selection_namespace: format!("wv{}", NEXT_UUID.fetch_add(1, Relaxed)),
@@ -1440,6 +1442,8 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
                 publish_state(&tab);
                 return;
             }
+            // Before the page commits, however the navigation started; redirects come here too.
+            use_scheme(&mut t, &uri);
             reset_document_locked(&mut t);
             t.loading = true;
             t.requested = Some(uri);
@@ -1488,6 +1492,8 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
                     t.error = None;
                 }
                 let url = tab_url_locked(&t);
+                // A cancelled load or a download leaves the old page its own scheme.
+                use_scheme(&mut t, &url);
                 let had_error = t.error.is_some();
                 if had_error && t.visible {
                     t.visible = false;
@@ -2040,6 +2046,18 @@ fn publish_state(tab: &Rc<RefCell<WebViewTab>>) -> Value {
 // ---------------------------------------------------------------------------
 // CDP & Page Helpers
 // ---------------------------------------------------------------------------
+
+/// Sets the color scheme chosen for the host of `url`. A chosen scheme is sent for every load,
+/// as a new page process can start without it.
+/// ICoreWebView2Profile::PreferredColorScheme would change every tab in the shared profile;
+/// the media override is this tab's alone.
+fn use_scheme(tab: &mut WebViewTab, url: &str) {
+    let scheme = tab.session.scheme_for(url);
+    if scheme != "system" || tab.scheme != scheme {
+        tab.scheme = scheme;
+        let _ = tab.webview.call_cdp("Emulation.setEmulatedMedia", &scheme_media(scheme).to_string(), |_| {});
+    }
+}
 
 async fn cdp_call(wv: &WebView2, method: &str, params: &Value) -> Result<Value, String> {
     let (tx, rx) = async_channel::bounded(1);
@@ -3646,21 +3664,14 @@ async fn handle_request(
             tab.borrow().controller.set_zoom_factor(factor)?;
             Ok(json!({ "factor": factor }))
         }
-        // ICoreWebView2Profile::PreferredColorScheme would change every tab
-        // in the shared profile; the media override is this tab's alone.
         "appearance" => {
-            let scheme = match params["scheme"].as_str() {
-                Some(scheme @ ("light" | "dark")) => scheme,
-                _ => "",
+            let (wv, scheme) = {
+                let mut t = tab.borrow_mut();
+                t.scheme = session.scheme_for(&tab_url_locked(&t));
+                (t.webview.clone(), t.scheme)
             };
-            let wv = tab.borrow().webview.clone();
-            cdp_call(
-                &wv,
-                "Emulation.setEmulatedMedia",
-                &json!({ "features": [{ "name": "prefers-color-scheme", "value": scheme }] }),
-            )
-            .await?;
-            Ok(json!({ "scheme": if scheme.is_empty() { "system" } else { scheme } }))
+            cdp_call(&wv, "Emulation.setEmulatedMedia", &scheme_media(scheme)).await?;
+            Ok(json!({ "scheme": scheme }))
         }
         "inspect" => {
             let enabled = params["enabled"].as_bool().unwrap_or(false);

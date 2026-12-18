@@ -23,6 +23,7 @@ const MAX_EXPRESSION: usize = 100_000;
 const SETTLE: Duration = Duration::from_secs(5);
 const ACTION_LIMIT: Duration = Duration::from_secs(10);
 const LOOKUP_LIMIT: Duration = Duration::from_secs(2);
+const SIZE_LIMIT: Duration = Duration::from_millis(500);
 const DESIGN_MODE: &str =
     "The person is annotating this page in Design Mode. Try again after they leave Design Mode.";
 
@@ -231,6 +232,34 @@ impl Page<'_> {
                 ));
             }
             self.pause(100).await;
+        }
+    }
+}
+
+/// The size the page lays out at, in CSS pixels, or None while a dialog or a script holds the
+/// page. After a resize it waits up to a second for the page to reach the device's size.
+pub(super) async fn page_size(
+    session: &Arc<Session>,
+    access: &Value,
+    resized: bool,
+    timer: &BackgroundExecutor,
+) -> Option<(u64, u64)> {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        if resized {
+            timer.timer(Duration::from_millis(100)).await;
+        }
+        if session.dialog.lock().unwrap().is_object() {
+            return None;
+        }
+        let mut params = access.clone();
+        params["expression"] = json!("JSON.stringify([innerWidth, innerHeight])");
+        params["timeout"] = json!(SIZE_LIMIT.as_millis() as u64);
+        let raw = session.request("script", params).with_timeout(SIZE_LIMIT, timer).await.ok()?.ok()?;
+        let (width, height): (f64, f64) = serde_json::from_str(raw.as_str()?).ok()?;
+        let size = (width.round() as u64, height.round() as u64);
+        if !resized || session.fits_device(size) || Instant::now() >= deadline {
+            return Some(size);
         }
     }
 }

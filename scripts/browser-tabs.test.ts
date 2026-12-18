@@ -15,6 +15,7 @@ let contextAgent: string | null, contextLayout: any, liveTerminals: string[], re
 let hostProps: Record<string, unknown>;
 type Opening = { serial: number; owner: [string, string]; url: string; localStartup: boolean; background: boolean; byTerminal?: boolean };
 let openings: Opening[];
+let otherSpaces: { id: string; machine: string }[];
 
 function element() {
   let id: string;
@@ -62,7 +63,7 @@ mock.module("herdr", () => ({
   browserNextEvent: (id: string) => new Promise<Event>(resolve => waiting.set(id, resolve)),
   agents: () => [], terminals: () => liveTerminals.map(address => ({ address })),
   panes: () => retainedTerminals.map(terminal => ({ terminal })),
-  focused: () => ({ terminal: contextTerminal, agent: contextAgent }), spaces: () => [{ active: true, id: contextSpace }],
+  focused: () => ({ terminal: contextTerminal, agent: contextAgent }), spaces: () => [{ active: true, id: contextSpace }, ...otherSpaces],
   window: () => ({ platform: "windows" }), layout: () => contextLayout, props: () => hostProps,
   shared: (key: string) => key === "browser.open" ? openings.shift() ?? null : null,
   setShared: () => {}, openOverlay: () => {}, nextCommand: () => new Promise(() => {}),
@@ -83,7 +84,7 @@ beforeEach(() => {
   contextAgent = null; contextLayout = null; liveTerminals = ["t1", "t2", "t3"];
   retainedTerminals = [];
   hostProps = {};
-  openings = [];
+  openings = []; otherSpaces = [];
   clicks = new Map(); actions = new Map(); texts = []; surfaces = [];
   active = ""; released = []; focused = []; addressFocus = 0;
   calls = []; commands = []; tasks = []; timers = []; waiting = new Map();
@@ -507,7 +508,7 @@ test("restarting the app restores the tabs unloaded, loads the selected one and 
   click(view, "browser-new-tab");
   await go(view, url("second"));
   const saved = JSON.parse(localStorage.getItem("browser.saved-tabs")!);
-  localStorage.setItem("browser.saved-tabs", JSON.stringify({ ...saved, '["gone","t9"]': saved[view.owner] }));
+  localStorage.setItem("browser.saved-tabs", JSON.stringify({ ...saved, '["gone","t9"]': saved[view.owner], '["mini/s1","t1"]': saved[view.owner] }));
   Object.defineProperty(globalThis, "sessionStorage", { configurable: true, value: { getItem: () => null, setItem() {} } });
   calls = [];
   request = ({ method, params }) => method === "state"
@@ -518,7 +519,12 @@ test("restarting the app restores the tabs unloaded, loads the selected one and 
   expect(reopened.addressInput.value()).toBe(url("second"));
   expect(reopened.tabs.map((tab: any) => [tab.lastAddress, tab.started])).toEqual([[url("first"), false], [url("second"), true]]);
   expect(calls).toEqual([{ id: reopened.tab.id, method: "navigate", params: { url: url("second") } }]);
-  expect(Object.keys(JSON.parse(localStorage.getItem("browser.saved-tabs")!))).toEqual([reopened.owner]);
+  // Another machine's space may still be loading: it goes only once that machine's spaces are here without it.
+  const savedOwners = () => Object.keys(JSON.parse(localStorage.getItem("browser.saved-tabs")!)).sort();
+  expect(savedOwners()).toEqual([reopened.owner, '["mini/s1","t1"]'].sort());
+  otherSpaces = [{ id: "mini/s2", machine: "mini" }];
+  render(reopened);
+  expect(savedOwners()).toEqual([reopened.owner]);
   click(reopened, tabButton(reopened.tabs[0].id));
   await tasks.at(-1);
   expect(calls.at(-1)).toEqual({ id: reopened.tabs[0].id, method: "navigate", params: { url: url("first") } });
