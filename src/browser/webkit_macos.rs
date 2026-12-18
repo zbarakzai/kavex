@@ -180,6 +180,36 @@ struct EmulationConfig {
     ua_profile: String,
 }
 
+/// Sites pick their phone or tablet layout from these. Every iPhone has the same one, and so
+/// has every iPad.
+fn device_user_agent(profile: &str) -> Option<&'static str> {
+    if profile.starts_with("iphone-") {
+        Some("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1")
+    } else if profile.starts_with("ipad-") {
+        Some("Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1")
+    } else if matches!(profile, "pixel-10" | "galaxy-s25-ultra" | "android-mobile") {
+        Some("Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36")
+    } else {
+        None
+    }
+}
+
+impl EmulationConfig {
+    fn from_value(params: &Value) -> Self {
+        Self {
+            enabled: params["enabled"] == true,
+            width: params["width"].as_u64().unwrap_or(0) as u32,
+            height: params["height"].as_u64().unwrap_or(0) as u32,
+            dpr: params["dpr"].as_f64().unwrap_or(0.0),
+            mobile: params["mobile"] == true,
+            touch: params["touch"] == true,
+            xray: params["xray"] == true,
+            rulers: params["rulers"] == true,
+            ua_profile: params["uaProfile"].as_str().unwrap_or("none").to_owned(),
+        }
+    }
+}
+
 impl Default for EmulationConfig {
     fn default() -> Self {
         Self {
@@ -210,6 +240,8 @@ struct WebKitTab {
     // The document on screen; `url` may already name the page it is leaving for.
     page_url: String,
     pending_url: Option<String>,
+    // The page on screen, also while another one is asked for.
+    committed_url: String,
     title: String,
     loading: bool,
     error: Option<String>,
@@ -221,10 +253,13 @@ struct WebKitTab {
     pointer: super::native_common::InspectorPointer,
     document_epoch: u64,
     viewport: Viewport,
-    desktop_viewport: Viewport,
     layout: Option<SurfaceLayout>,
+    // Where the page goes without a device preview.
+    panel_layout: Option<SurfaceLayout>,
     dock_layout: Option<SurfaceLayout>,
     emulation: EmulationConfig,
+    zoom: f64,
+    scheme: &'static str,
     console_records: VecDeque<Value>,
     network_records: VecDeque<Value>,
     last_dock_refresh: Option<Instant>,
@@ -262,6 +297,64 @@ impl WebKitTab {
         }
     }
 
+    /// A device preview lays out at the device's own CSS size: WebKit divides the view's size by
+    /// the page zoom, so the zoom follows the scale it's drawn at.
+    fn place(&mut self, layout: SurfaceLayout, show: bool) {
+        let (mut fit, mut zoom) = (layout.fit, self.zoom);
+        if self.emulation.enabled && self.emulation.width > 0 {
+            fit.2 = fit.2.round().max(1.);
+            fit.3 = fit.3.round().max(1.);
+            // Just under, or dividing back can truncate to one pixel less.
+            zoom = fit.2 / (self.emulation.width as f64 + 0.01);
+        }
+        self.webview.set_page_zoom(zoom);
+        self.webview.set_layout(fit, layout.clip, show);
+    }
+
+    /// A device preview changes the page's size at once, not with the next paint: a covered window
+    /// or another space's page isn't painted. The next paint sets the exact scale and place.
+    fn resize_for_emulation(&mut self) {
+        let show = self.should_show();
+        if !self.emulation.enabled || self.emulation.width == 0 || self.emulation.height == 0 {
+            if let Some(layout) = self.panel_layout {
+                self.viewport.width = layout.fit.2.round() as u32;
+                self.viewport.height = layout.fit.3.round() as u32;
+                self.place(layout, show);
+            } else {
+                self.webview.set_page_zoom(self.zoom);
+            }
+        } else {
+            self.viewport.width = self.emulation.width;
+            self.viewport.height = self.emulation.height;
+            let (width, height) = (self.emulation.width as f64, self.emulation.height as f64);
+            let panel = self.panel_layout.map_or((0., 0., width, height), |layout| layout.clip);
+            let scale = (panel.2 / width).min(panel.3 / height).clamp(0.1, 1.);
+            let fit = (panel.0, panel.1, width * scale, height * scale);
+            self.place(SurfaceLayout { fit, clip: fit, scale: 1. }, show);
+        }
+        self.last_visible = show;
+        self.layout = None;
+    }
+
+    fn set_emulation(&mut self, params: &Value) {
+        self.emulation = EmulationConfig::from_value(params);
+        let ua = self.emulation.enabled.then(|| device_user_agent(&self.emulation.ua_profile)).flatten();
+        self.webview.set_custom_user_agent(ua);
+    }
+
+    /// Sets the color scheme chosen for the host of `url`.
+    fn use_scheme(&mut self, url: &str) {
+        let scheme = self.session.scheme_for(url);
+        if self.scheme != scheme {
+            self.scheme = scheme;
+            self.webview.set_dark_appearance(match scheme {
+                "dark" => Some(true),
+                "light" => Some(false),
+                _ => None,
+            });
+        }
+    }
+
     fn should_show(&self) -> bool {
         self.visible && self.error.is_none() && !self.url.is_empty() && self.url != "about:blank"
     }
@@ -271,7 +364,7 @@ impl WebKitTab {
         if show != self.last_visible {
             self.last_visible = show;
             if let Some(layout) = self.layout {
-                self.webview.set_layout(layout.fit, layout.clip, show);
+                self.place(layout, show);
             } else {
                 self.webview.set_visible(show);
             }
@@ -388,6 +481,18 @@ pub(crate) fn attach_window(window: &Window, cx: &mut App) {
                 let _ = blocked_tx.try_send(UiMsg::Blocked { tab_id, url: url.to_owned() });
                 return false;
             }
+            // Every main-frame load asks here first (links, redirects, back, an agent's
+            // navigate), so the page never runs in the last host's scheme.
+            HOST.with(|slot| {
+                let Ok(slot) = slot.try_borrow() else { return };
+                if let Some(host) = slot.as_ref()
+                    && let Some(tab) = host.tab_by_id.get(&tab_id).and_then(|key| host.tabs.get(key))
+                    && let Ok(mut tab) = tab.try_borrow_mut()
+                    && tab.tab_id == tab_id
+                {
+                    tab.use_scheme(url);
+                }
+            });
             true
         },
     );
@@ -619,7 +724,7 @@ pub(super) fn sync_surface_layout(
     } else {
         tab.viewport = viewport;
         if !tab.emulation.enabled {
-            tab.desktop_viewport = viewport;
+            tab.panel_layout = Some(layout);
         }
         let show = tab.should_show();
         if tab.layout != Some(layout) || tab.last_visible != show {
@@ -627,7 +732,7 @@ pub(super) fn sync_surface_layout(
             tab.layout = Some(layout);
             tab.last_visible = show;
             if show || was_visible {
-                tab.webview.set_layout(layout.fit, layout.clip, show);
+                tab.place(layout, show);
             }
         }
     }
@@ -779,7 +884,7 @@ fn reset_tab(key: &str) -> (String, bool) {
                 if t.hung() {
                     t.webview.kill_content_process();
                 }
-                (t.url.clone(), t.local_only, t.layout, t.dock_layout)
+                (t.url.clone(), t.local_only, t.panel_layout.or(t.layout), t.dock_layout)
             }
             None => (String::new(), false, None, None),
         }
@@ -877,6 +982,8 @@ fn handle_web_event(ev: WebViewEvent) {
                 tab.can_forward = can_forward;
                 tab.error = None;
                 tab.region_evidence.clear();
+                tab.committed_url = tab.url.clone();
+                tab.use_scheme(&tab.url.clone());
                 tab.sync_native_visibility();
                 emit_tab_state(tab);
             });
@@ -940,6 +1047,11 @@ fn handle_web_event(ev: WebViewEvent) {
         }
         WebViewEvent::LoadingChange { tab_id, loading } => {
             with_tab_by_id(tab_id, |tab| {
+                if !loading {
+                    // A load that was stopped or became a download leaves the old page its own scheme.
+                    let url = tab.webview.url();
+                    tab.use_scheme(&url);
+                }
                 if tab.loading == loading {
                     return;
                 }
@@ -1181,6 +1293,7 @@ fn ensure_tab(session: &Arc<Session>) -> Result<Rc<RefCell<WebKitTab>>, String> 
             url: String::new(),
             page_url: String::new(),
             pending_url: None,
+            committed_url: String::new(),
             title: String::new(),
             loading: false,
             error: None,
@@ -1192,10 +1305,12 @@ fn ensure_tab(session: &Arc<Session>) -> Result<Rc<RefCell<WebKitTab>>, String> 
             pointer: Default::default(),
             document_epoch: 1,
             viewport: vp,
-            desktop_viewport: vp,
             layout: pending_layout,
+            panel_layout: pending_layout,
             dock_layout: pending_dock_layout,
             emulation: EmulationConfig::default(),
+            zoom: 1.,
+            scheme: "system",
             console_records: VecDeque::new(),
             network_records: VecDeque::new(),
             last_dock_refresh: None,
@@ -1207,6 +1322,13 @@ fn ensure_tab(session: &Arc<Session>) -> Result<Rc<RefCell<WebKitTab>>, String> 
             evals: Vec::new(),
             blocked: None,
         }));
+        // A restarted page keeps its device preview.
+        let emulation = session.emulation.lock().unwrap().clone();
+        if emulation["enabled"] == true {
+            let mut tab = tab.borrow_mut();
+            tab.set_emulation(&emulation);
+            tab.resize_for_emulation();
+        }
         host.tabs.insert(session.key.clone(), tab.clone());
         host.tab_by_id.insert(tab_id, session.key.clone());
         Ok(tab)
@@ -1623,6 +1745,12 @@ async fn dispatch_request(
         if !answered {
             return Err("The page isn't showing a dialog.".into());
         }
+        // Staying on a page that asked before leaving: it keeps its own scheme.
+        if params["accept"] != true && let Some(tab) = tab {
+            let mut t = tab.borrow_mut();
+            let url = t.committed_url.clone();
+            t.use_scheme(&url);
+        }
         session.event("dialog", Value::Null);
         if let Some((tab, url)) = tab.zip(params["stay"].as_str()) {
             tab.borrow_mut().stay(url);
@@ -1803,9 +1931,6 @@ async fn dispatch_request(
                 height: h,
                 scale,
             };
-            if !t.emulation.enabled {
-                t.desktop_viewport = t.viewport;
-            }
             Ok(json!({ "width": w, "height": h }))
         }
         "snapshot" => {
@@ -1914,18 +2039,19 @@ async fn dispatch_request(
         "emulation" => handle_emulation(&tab, params).await,
         "zoom" => {
             let factor = params["factor"].as_f64().filter(|f| f.is_finite()).ok_or("zoom needs a factor")?;
-            tab.borrow().webview.set_page_zoom(factor);
-            Ok(json!({ "factor": factor }))
+            let mut t = tab.borrow_mut();
+            t.zoom = factor.clamp(0.25, 5.);
+            if !t.emulation.enabled {
+                t.webview.set_page_zoom(t.zoom);
+            }
+            Ok(json!({ "factor": t.zoom }))
         }
         "find" => read_page(&tab, Value::Null, json!("find"), Value::Null, params).await,
         "appearance" => {
-            let scheme = params["scheme"].as_str().unwrap_or("system");
-            tab.borrow().webview.set_dark_appearance(match scheme {
-                "dark" => Some(true),
-                "light" => Some(false),
-                _ => None,
-            });
-            Ok(json!({ "scheme": scheme }))
+            let mut t = tab.borrow_mut();
+            let url = t.url.clone();
+            t.use_scheme(&url);
+            Ok(json!({ "scheme": t.scheme }))
         }
         "devtoolsOpen" => {
             open_dock(&tab)?;
@@ -2225,27 +2351,14 @@ async fn handle_clipboard(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result
 async fn handle_emulation(tab: &Rc<RefCell<WebKitTab>>, params: Value) -> Result<Value, String> {
     let enabled = params["enabled"].as_bool().unwrap_or(false);
     let xray = params["xray"].as_bool().unwrap_or(false);
-    let ua_profile = params["uaProfile"].as_str().unwrap_or("none").to_owned();
-    let ua = match ua_profile.as_str() {
-        "iphone-17" => Some("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"),
-        "ipad-mini" | "ipad-air-11" => Some("Mozilla/5.0 (iPad; CPU OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1"),
-        "pixel-10" | "galaxy-s25-ultra" | "android-mobile" => Some("Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36"),
-        _ => None,
-    };
     {
         let mut t = tab.borrow_mut();
-        t.emulation = EmulationConfig {
-            enabled,
-            width: params["width"].as_u64().unwrap_or(0) as u32,
-            height: params["height"].as_u64().unwrap_or(0) as u32,
-            dpr: params["dpr"].as_f64().unwrap_or(0.0),
-            mobile: params["mobile"].as_bool().unwrap_or(false),
-            touch: params["touch"].as_bool().unwrap_or(false),
-            xray,
-            rulers: params["rulers"].as_bool().unwrap_or(false),
-            ua_profile,
-        };
-        t.webview.set_custom_user_agent(if enabled { ua } else { None });
+        let before = (t.emulation.enabled, t.emulation.width, t.emulation.height);
+        t.set_emulation(&params);
+        if before != (t.emulation.enabled, t.emulation.width, t.emulation.height) {
+            t.resize_for_emulation();
+        }
+        t.session.event("emulation-state", params);
         emit_tab_state(&t);
     }
     let outline_mode = if enabled && xray { "on" } else { "off" };
@@ -2327,7 +2440,7 @@ fn refresh_dock_html(tab: &mut WebKitTab, force: bool) {
 
 #[cfg(test)]
 mod tests {
-    use super::rewrite_webkit_url;
+    use super::{device_user_agent, rewrite_webkit_url};
     use gpui_macos::webview::{
         is_browser_fallback_macos_shortcut, is_kavex_macos_shortcut,
         is_pre_webview_macos_shortcut, should_return_focus_on_macos_shortcut,
@@ -2449,5 +2562,23 @@ mod tests {
             rewrite_webkit_url("http://localhost:3000/?host=0.0.0.0"),
             "http://localhost:3000/?host=0.0.0.0"
         );
+    }
+
+    #[test]
+    fn every_phone_and_tablet_preset_has_its_user_agent() {
+        for (preset, part) in [
+            ("iphone-16e", "(iPhone;"),
+            ("iphone-17", "(iPhone;"),
+            ("iphone-17-pro-max", "(iPhone;"),
+            ("iphone-duo", "(iPhone;"),
+            ("ipad-mini", "(iPad;"),
+            ("ipad-air-11", "(iPad;"),
+            ("ipad-pro-13", "(iPad;"),
+            ("pixel-10", "Android"),
+            ("galaxy-s25-ultra", "Android"),
+        ] {
+            assert!(device_user_agent(preset).is_some_and(|ua| ua.contains(part)), "{preset}");
+        }
+        assert_eq!(device_user_agent("none"), None);
     }
 }

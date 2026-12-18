@@ -324,10 +324,13 @@ with the same two errors.
 To check a layout at another size or in dark mode, use `kavex browser resize 390 844`
 (Device preview with the Responsive touch profile), `resize mobile`, `tablet`, `laptop`,
 `desktop` or a toolbar preset id such as `pixel-10` (upright), and `resize reset` to leave
-it; `kavex browser appearance dark` (`light`, `system`) sets the page's color scheme for
+it. Width and height go together, each 50 to 4096. On macOS a preset has no touch or pixel
+ratio emulation, only its size and user agent. `kavex browser appearance dark` (`light`, `system`) sets the page's color scheme for
 its host. They change the person's own Device preview and Appearance settings, so the
-person sees and can undo them. Both answer with `viewport` (`width`, `height`, preset
-`device` or null) and `colorScheme`, which `state` also reports. Design Mode refuses them.
+person sees and can undo them. Both answer with `viewport` (the `width` and `height` the
+page measures, preset `device` or null) and `colorScheme`, which `state` also reports.
+`viewport.requested` appears only when the page has another size than it should, or
+couldn't be measured (`width` and `height` null). Design Mode refuses them.
 
 ## Customize layouts, keys, or mods
 

@@ -107,12 +107,21 @@ function popupUrl(url) {
   try { return Boolean(normalizeUrl(url)) } catch { return false }
 }
 
+// Playwright's null follows the system.
+function schemeFor(schemes, url) {
+  try {
+    const scheme = schemes?.[new URL(url).host]
+    return scheme === 'light' || scheme === 'dark' ? scheme : null
+  } catch { return null }
+}
+
 export class BrowserController {
   #profile
   #executable
   #emit
   #entries = new Map()
   #prepared = new Map()
+  #schemes = new Map()
   #visible = new Set()
   #popups = new Map()
   #downloads = new Map()
@@ -278,6 +287,11 @@ export class BrowserController {
     if (options.colorScheme) await view.colorScheme(options.colorScheme)
     view.visibility(this.#visible.has(id))
     if (options.localOnly) await this.#restrict(tab, true)
+    // A page loads in the color scheme chosen for its host, however the navigation started.
+    const useScheme = url => {
+      const scheme = schemeFor(this.#schemes.get(id), url)
+      if (scheme !== view.displayOptions().colorScheme) view.colorScheme(scheme).catch(() => {})
+    }
     const mainNavigation = request => {
       try { return request.isNavigationRequest() && request.frame() === page.mainFrame() }
       catch { return false }
@@ -286,6 +300,7 @@ export class BrowserController {
       if (!mainNavigation(request)) return
       const url = request.url()
       if (tab.localOnly && !localUrl(url)) return
+      useScheme(url)
       view.resetDocument()
       tab.loading = true
       tab.requested = url
@@ -297,11 +312,13 @@ export class BrowserController {
       const reason = request.failure()?.errorText
       if (reason && reason !== 'net::ERR_ABORTED') tab.error = tab.policyError ?? reason
       tab.loading = false
+      useScheme(page.url())
       this.#changed(tab)
     })
     page.on('framenavigated', frame => {
       if (frame !== page.mainFrame()) return
       const url = frame.url()
+      useScheme(url)
       if (url === 'about:blank' || /^https?:/i.test(url)) this.#save(id, url)
       this.#changed(tab)
     })
@@ -622,6 +639,7 @@ export class BrowserController {
       const display = local ? (existing?.view.displayOptions() ?? settings) : undefined
       if (existing) await this.#close(existing)
       if (!local) this.#visible.delete(id)
+      this.#schemes.delete(id)
       this.#save(id, null)
       this.#remember(id, { ...display, closed: true })
       return null
@@ -638,6 +656,7 @@ export class BrowserController {
       this.#emit(id, 'emulation-state', emulation)
       return emulation
     }
+    if (params.schemes) this.#schemes.set(id, params.schemes)
     if (method === 'appearance') {
       const colorScheme = ['light', 'dark'].includes(params.scheme) ? params.scheme : null
       if (existing && !existing.page.isClosed()) await existing.view.colorScheme(colorScheme)

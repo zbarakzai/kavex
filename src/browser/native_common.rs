@@ -654,6 +654,28 @@ pub(crate) fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
+/// The color scheme chosen for a page's host: `schemes` is `{host: "light" | "dark"}`, with
+/// each host as `new URL(url).host` writes it. Any other page follows the system.
+pub(super) fn scheme_for(schemes: &Value, url: &str) -> &'static str {
+    let host = url.split_once("://").and_then(|(scheme, rest)| {
+        let authority = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?.to_ascii_lowercase();
+        let port = if scheme == "https" { ":443" } else { ":80" };
+        Some(authority.strip_suffix(port).map(str::to_owned).unwrap_or(authority))
+    });
+    match host.and_then(|host| schemes[host].as_str()) {
+        Some("light") => "light",
+        Some("dark") => "dark",
+        _ => "system",
+    }
+}
+
+/// CDP `Emulation.setEmulatedMedia` parameters; an empty value follows the system again.
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+pub(super) fn scheme_media(scheme: &str) -> Value {
+    let value = if scheme == "system" { "" } else { scheme };
+    json!({ "features": [{ "name": "prefers-color-scheme", "value": value }] })
+}
+
 pub(crate) fn now_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

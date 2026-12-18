@@ -8,12 +8,12 @@ import { describeRuntimeError } from "./runtime-setup.js";
 import { noteAnchor } from "./note-anchor.js";
 import { insertChip, readComment, removeChip, seedComment } from "./note-runs.js";
 import { submitBrowserNotes } from "./delivery.js";
-import { clampDimension, cssDimension, DEVICE_DPRS, DEVICE_SCALES, DEVICES, deviceGrips, devicePreset, dockWidth, dprLabel, fitDevice, initialDevice, percent, RESPONSIVE } from "./device.js";
+import { clampDimension, cssDimension, DEVICE_DPRS, DEVICE_SCALES, DEVICES, deviceGrips, devicePreset, dockWidth, dprLabel, fitDevice, initialDevice, MAX_SIDE, MIN_SIDE, percent, RESPONSIVE } from "./device.js";
 import { kx, look, popoverOn, menuSeparator, MONO, soft, spinner } from "./look.js";
 import { findServers } from "./servers.js";
 import { Forwards, loopbackTarget, machineOf } from "./remote.js";
 import { readSchemes, readZooms, SCHEMES, setScheme, setZoom, stepZoom, ZOOM_LEVELS, zoomHost, zoomPercent } from "./zoom.js";
-import { keepSpaces, liveRecord, pushClosed, putOwner, readRestore, restoreEntry } from "./tabs.js";
+import { keepSpaces, liveRecord, loadedMachines, pushClosed, putOwner, readRestore, restoreEntry, stripScroll } from "./tabs.js";
 
 const EMPTY = { url: "", title: "", loading: false, canBack: false, canForward: false, error: null, inspecting: false };
 const ICONS = "mods/workspace-chrome/icons/heroicons/";
@@ -448,8 +448,7 @@ export default class Browser extends View {
         if (pending && command === "clear-" + pending.token) this.clearData(pending, cx);
       }
     });
-    const ids = new Set(spaces().map(item => item.id)), all = readRestore(savedValue(RESTORE)), kept = keepSpaces(all, ids);
-    if (ids.size && Object.keys(kept).length < Object.keys(all).length) saveValue(RESTORE, JSON.stringify(kept));
+    this.forgetClosedSpaces();
     const id = space(), selected = this.selectedOwner(id);
     if (this.owner !== selected) this.switchContext(selected, id, cx, true);
     else {
@@ -462,6 +461,15 @@ export default class Browser extends View {
     if (this.started) this.restore(cx);
     else if (this.lastAddress) this.restoreAddress(cx);
     else if (!open && !this.dockHidden()) this.focusAddress();
+  }
+
+  // Saved tabs of deleted spaces go, at start and as each machine's spaces load.
+  forgetClosedSpaces() {
+    const open = spaces(), loaded = JSON.stringify([...loadedMachines(open)]);
+    if (this.checkedMachines === loaded) return;
+    this.checkedMachines = loaded;
+    const all = readRestore(savedValue(RESTORE)), kept = keepSpaces(all, open);
+    if (Object.keys(kept).length < Object.keys(all).length) saveValue(RESTORE, JSON.stringify(kept));
   }
 
   dockHidden() {
@@ -609,7 +617,7 @@ export default class Browser extends View {
         this.showDialog(tab, state?.dialog);
         tab.agent = state?.agent ?? null;
         this.syncZoom(tab, cx);
-        this.syncScheme(tab, cx);
+        this.syncSchemes(tab, cx);
         if ((!state?.url || state.url === "about:blank") && tab.lastAddress) this.navigateTab(tab, tab.lastAddress, cx);
       } catch (error) {
         if (tab.closed || id !== tab.commandId) return;
@@ -668,18 +676,38 @@ export default class Browser extends View {
     if (open?.byTerminal) params.owner = open.owner;
     const machine = this.machineFor(tab), target = machine && loopbackTarget(url);
     if (target) return this.forwardTo(tab, machine, target, params, cx);
-    this.command("navigate", cx, this.withForwards(params, tab), tab);
-    // Before the page draws, so a remembered dark host doesn't flash light.
-    this.syncScheme(tab, cx, url);
+    this.command("navigate", cx, this.pageParams(params, tab), tab);
   }
 
   machineFor(tab) {
     return machineOf(tab.ownerSpace, spaces());
   }
 
-  withForwards(params, tab) {
-    const forwards = this.forwards.forwardsFor(tab);
-    return forwards.length ? { ...params, forwards } : params;
+  // What a page's engine needs before it loads: the forwards it may use, and the color schemes
+  // when they changed since it last got them.
+  pageParams(params, tab) {
+    const forwards = this.forwards.forwardsFor(tab), schemes = this.schemesFor(tab), key = JSON.stringify(schemes);
+    const changed = key !== (tab.schemes ?? "{}");
+    tab.schemes = key;
+    return { ...params, ...(forwards.length ? { forwards } : {}), ...(changed ? { schemes } : {}) };
+  }
+
+  // Zoom and appearance belong to the server: a forwarded page's are kept by its machine and
+  // address there, as the port here changes.
+  hostKey(tab, url = tab.page.url) {
+    const remote = this.forwards.remote(tab, url);
+    return remote ? `${remote.machine}/${zoomHost(remote.url)}` : zoomHost(url);
+  }
+
+  // The chosen color schemes by the host this tab loads them from, forwarded pages by their port here.
+  schemesFor(tab) {
+    const schemes = Object.fromEntries(Object.entries(this.schemes).filter(([host]) => !host.includes("/")));
+    for (const { machine, port, remote } of this.forwards.forwardsFor(tab)) {
+      const local = `localhost:${port}`, scheme = this.schemes[`${machine}/${remote}`];
+      delete schemes[local];
+      if (scheme) schemes[local] = scheme;
+    }
+    return schemes;
   }
 
   // In a space on another machine, localhost is that machine: load it through a forward, or
@@ -699,8 +727,7 @@ export default class Browser extends View {
       }
       if (tab.closed || id !== tab.commandId) return;
       const url = entry ? params.url.replace(target.authority, `localhost:${entry.port}`) : params.url;
-      this.command("navigate", cx, this.withForwards({ ...params, url }, tab), tab);
-      this.syncScheme(tab, cx, url);
+      this.command("navigate", cx, this.pageParams({ ...params, url }, tab), tab);
     });
   }
 
@@ -715,7 +742,6 @@ export default class Browser extends View {
     }
     // Some engines reset zoom when a page loads; zoomed pages get theirs again.
     if (tab.page.loading && !details.loading && (tab.zoom ?? 1) !== 1) tab.zoom = undefined;
-    if (tab.page.loading && !details.loading && (tab.scheme ?? "system") !== "system") tab.scheme = undefined;
     tab.page = { ...EMPTY, ...details };
     const shown = this.forwards.remote(tab, details.url)?.url ?? details.url;
     if (/^https?:\/\//i.test(details.url)) {
@@ -735,7 +761,7 @@ export default class Browser extends View {
         popup.started = true;
         this.selectTab(popup, cx);
       }
-      return this.command("adopt", cx, { token: event.data.token }, popup);
+      return this.command("adopt", cx, this.pageParams({ token: event.data.token }, popup), popup);
     }
     if (event?.event === "dialog") {
       this.showDialog(tab, event.data);
@@ -768,7 +794,6 @@ export default class Browser extends View {
     if (event?.event === "state") {
       this.applyPage(event.data, tab);
       this.syncZoom(tab, cx);
-      this.syncScheme(tab, cx);
       if (tab === this.tab) {
         this.restoreDesignAnchor(tab);
         this.syncAnnotations(cx, tab);
@@ -867,7 +892,6 @@ export default class Browser extends View {
         if (typeof next?.url === "string") {
           this.applyPage(next, tab);
           this.syncZoom(tab, cx);
-          this.syncScheme(tab, cx);
         } else if (method === "stop") tab.page.loading = false;
         if (tab === this.tab) {
           if (method === "inspect" && params.enabled && !this.draft) this.focusPreview();
@@ -912,7 +936,7 @@ export default class Browser extends View {
 
   // Device preview lays the page out at 100% so its CSS sizes stay exact.
   zoomFor(tab) {
-    return tab.devicePreview || this.unsupported.has("zoom") ? 1 : this.zooms[zoomHost(tab.page.url)] ?? 1;
+    return tab.devicePreview || this.unsupported.has("zoom") ? 1 : this.zooms[this.hostKey(tab)] ?? 1;
   }
 
   syncZoom(tab, cx) {
@@ -935,29 +959,30 @@ export default class Browser extends View {
   }
 
   changeZoom(step, cx) {
-    const host = zoomHost(this.page.url);
+    const host = this.hostKey(this.tab);
     if (!host || this.tab.devicePreview || this.unsupported.has("zoom")) return;
     this.zooms = setZoom(this.zooms, host, stepZoom(this.zooms[host] ?? 1, step));
     saveValue(ZOOM, JSON.stringify(this.zooms));
     for (const context of this.contexts.values()) {
-      for (const tab of context.tabs) if (zoomHost(tab.page.url) === host) this.syncZoom(tab, cx);
+      for (const tab of context.tabs) if (this.hostKey(tab) === host) this.syncZoom(tab, cx);
     }
     cx.notify();
   }
 
-  schemeFor(url) { return this.schemes[zoomHost(url)] ?? "system"; }
+  schemeFor(tab) { return this.schemes[this.hostKey(tab)] ?? "system"; }
 
-  // Resolves once the page has the scheme, for an agent waiting on it.
-  syncScheme(tab, cx, url = tab.page.url) {
-    const scheme = this.schemeFor(url);
-    if (!tab.started || (tab.scheme ?? "system") === scheme) return tab.schemeSync;
-    tab.scheme = scheme;
+  // The engine gets every host's scheme and sets the right one before a page loads, also after a
+  // link, a redirect or an agent's navigate. Resolves once the open page has its own.
+  syncSchemes(tab, cx) {
+    const schemes = this.schemesFor(tab), key = JSON.stringify(schemes);
+    if (!tab.started || (tab.schemes ?? "{}") === key) return tab.schemeSync;
+    tab.schemes = key;
     return tab.schemeSync = new Promise(resolve => cx.spawn(async (cx) => {
       try {
-        await browserRequest(tab.id, "appearance", { scheme });
+        await browserRequest(tab.id, "appearance", { schemes });
         tab.schemeError = null;
       } catch (error) {
-        if (tab.scheme === scheme) tab.scheme = undefined;
+        if (tab.schemes === key) tab.schemes = undefined;
         tab.schemeError = prettyError(error);
       }
       resolve();
@@ -970,7 +995,7 @@ export default class Browser extends View {
     this.schemes = setScheme(this.schemes, host, scheme);
     saveValue(APPEARANCE, JSON.stringify(this.schemes));
     for (const context of this.contexts.values()) {
-      for (const tab of context.tabs) if (zoomHost(tab.page.url) === host) this.syncScheme(tab, cx);
+      for (const tab of context.tabs) this.syncSchemes(tab, cx);
     }
     cx.notify();
   }
@@ -988,28 +1013,35 @@ export default class Browser extends View {
     });
   }
 
-  async agentScheme(tab, { scheme }, cx) {
+  async agentScheme(tab, args, cx) {
+    const scheme = String(args.scheme).toLowerCase();
     if (!SCHEMES.includes(scheme)) throw new Error("Use light, dark or system.");
-    this.changeScheme(zoomHost(tab.page.url), scheme, cx);
-    await this.syncScheme(tab, cx);
+    this.changeScheme(this.hostKey(tab), scheme, cx);
+    await this.syncSchemes(tab, cx);
     if (tab.schemeError) throw new Error(tab.schemeError);
   }
 
   async agentResize(tab, { preset, width, height }, cx) {
     let device = tab.device;
-    if (preset !== undefined && preset !== "reset") {
+    const reset = String(preset).toLowerCase() === "reset";
+    const oneSide = Number.isFinite(Number(preset ?? NaN)) || (preset === undefined && (width === undefined) !== (height === undefined));
+    if (oneSide) throw new Error("Give a width and a height, such as kavex browser resize 390 844.");
+    if (preset !== undefined && !reset) {
       const entry = devicePreset(preset);
       if (!entry) throw new Error(`Unknown size ${JSON.stringify(preset)}. Use a width and height, mobile, tablet, reset or one of ${DEVICES.map(item => item.id).join(", ")}.`);
       const { id, name: _name, width: presetWidth, height: presetHeight, ...profile } = entry;
       device = { ...device, ...profile, preset: id, ...(id === "responsive" ? {} : { width: presetWidth, height: presetHeight }) };
     } else if (preset === undefined) {
-      const [w, h] = [width, height].map(value => cssDimension(String(value ?? "")));
-      if (w === null || h === null) throw new Error("Give a width and height in CSS pixels, a preset, or reset.");
+      const [w, h] = [width, height].map(value => Math.round(Number(String(value ?? "").trim() || NaN)));
+      if (!Number.isFinite(w) || !Number.isFinite(h)) throw new Error("Give a width and height in CSS pixels, a preset, or reset.");
+      if (Math.min(w, h) < MIN_SIDE || Math.max(w, h) > MAX_SIDE) {
+        throw new Error(`${w} × ${h} is out of range. Width and height can each be ${MIN_SIDE} to ${MAX_SIDE} CSS pixels.`);
+      }
       const { width: _w, height: _h, ...responsive } = RESPONSIVE;
       device = { ...device, ...(device.preset === "responsive" ? {} : responsive), preset: "responsive", width: w, height: h };
     }
     if (tab === this.tab) this.deviceMenu = this.deviceDrag = null;
-    tab.devicePreview = preset !== "reset";
+    tab.devicePreview = !reset;
     tab.device = tab.devicePreview ? { ...device, rotated: false } : { ...device, xray: false, rulers: false };
     tab.deviceLayout = null;
     if (tab === this.tab) this.refreshDeviceInputs();
@@ -1796,7 +1828,13 @@ export default class Browser extends View {
     const panelMax = dock?.max ?? 1200;
     const panelWidth = dock?.size?.px ?? 680, expanded = panelWidth >= panelMax;
     const narrow = this.narrowChrome, design = this.page.inspecting;
-    const tabWidth = narrow ? 112 : 160;
+    const tabWidth = narrow ? 112 : 160, strip = { count: this.tabs.length, tab: tabWidth, gap: 2, width: this.stripWidth ?? Infinity };
+    // The selected tab comes into view when it changes (or the strip does); then the wheel is free.
+    const shown = [this.tab.id, strip.count, tabWidth, strip.width].join();
+    if (shown !== this.stripShown) {
+      this.stripShown = shown;
+      this.stripX = stripScroll(this.stripX ?? 0, { ...strip, show: this.tabs.indexOf(this.tab) });
+    }
     const expand = (cx) => {
       if (host?.pane) run("pane.zoom", { pane: host.pane });
       else if (dock) {
@@ -1810,9 +1848,14 @@ export default class Browser extends View {
     return h_flex().id("browser-tabs").h(43).flex_none().min_w(0).px(10).pt(9).pb(6).gap(2).items_center()
       .child(h_flex().h(28).flex_none().pl(10).pr(narrow ? 10 : 12).gap(8).items_center().text_color(k.text_secondary)
         .child(icon(hero("globe-alt"))).when(!narrow, el => el.child("Browser")))
-      .child(h_flex().id("browser-tab-scroll").w(this.tabs.length * (tabWidth + 2) - 2).min_w(0).h_full().gap(2)
-        .items_center().overflow_x_scroll()
-        .children(this.tabs.map((tab) => {
+      .child(h_flex().id("browser-tab-scroll").w(this.tabs.length * (tabWidth + 2) - 2).min_w(0).h_full()
+        .items_center().overflow_hidden()
+        .on_size_change(({ width }, cx) => { if (width !== this.stripWidth) { this.stripWidth = width; cx.notify(); } })
+        .on_scroll_wheel(({ delta }, cx) => {
+          const next = stripScroll(this.stripX, { ...strip, by: -(delta.x || delta.y) });
+          if (next !== this.stripX) { this.stripX = next; cx.notify(); }
+        })
+        .child(h_flex().h_full().flex_none().items_center().gap(2).ml(-this.stripX).children(this.tabs.map((tab) => {
           const loading = Boolean(tab.page.loading), remote = this.forwards.remote(tab, tab.page.url);
           const named = cleanText(tab.page.title, 120);
           const title = (remote && named ? `${named} · ${remote.machine}` : named)
@@ -1836,7 +1879,7 @@ export default class Browser extends View {
             // Always laid out, so the title doesn't shift; shown on the current tab and under the pointer.
             .child(iconControl(k, "browser-tab-close-" + tab.id, "Close " + title, hero("x-mark"), cx => this.closeTab(tab, cx), { size: 22 })
               .when(!selected && this.hoverTab !== tab.id, el => el.invisible()));
-        })))
+        }))))
       .child(iconControl(k, "browser-new-tab", "New tab", hero("plus"), cx => this.addTab(cx)))
       .child(div().flex_1().min_w(0))
       .when(!design && !narrow, row => row
@@ -2203,7 +2246,7 @@ export default class Browser extends View {
     const designDisabled = !page.url || page.url === "about:blank" || page.loading || Boolean(page.error);
     const send = page.inspecting ? null : this.sendSplit(k, false);
     const serverKey = key => (_e, cx) => { cx.stop_propagation(); this.serverKey(key, cx); };
-    const zoom = this.zoomFor(this.tab), remote = this.forwards.remote(this.tab, page.url), scheme = this.schemeFor(page.url);
+    const zoom = this.zoomFor(this.tab), remote = this.forwards.remote(this.tab, page.url), scheme = this.schemeFor(this.tab);
     return h_flex().id("browser-toolbar").flex_none().min_w(0).px(10).pb(8).items_start()
       .child(h_flex().h(30).gap(2).flex_none().items_center()
         .child(iconControl(k, "browser-back", "Back", hero("chevron-left"), cx => this.command("back", cx), { disabled: !page.canBack }))
@@ -2229,7 +2272,7 @@ export default class Browser extends View {
           .when(scheme !== "system", el => el.child(activateButton(h_flex().id("browser-appearance-badge").role("button")
             .accessibility_label(`Page appearance ${SCHEME_LABELS[scheme]}, follow the system`).tooltip("Follow the system appearance")
             .h(22).ml(4).px(7).flex_none().items_center().rounded(7).bg(k.pill).text_size(11.5).text_color(k.text_secondary)
-            .cursor_pointer().hover(s => s.text_color(k.foreground)), cx => this.changeScheme(zoomHost(page.url), "system", cx), k)
+            .cursor_pointer().hover(s => s.text_color(k.foreground)), cx => this.changeScheme(this.hostKey(this.tab), "system", cx), k)
             .child(SCHEME_LABELS[scheme]))))
         .when(Boolean(error), el => el.child(div().text_size(12).text_color(k.failed_text).child(error))))
       .child(h_flex().h(30).gap(6).flex_none().items_center()
@@ -2775,7 +2818,7 @@ export default class Browser extends View {
 
   // Appearance System Light Dark: the page's prefers-color-scheme for this host.
   appearanceRow(k, tab) {
-    const host = zoomHost(tab.page.url), current = this.schemeFor(tab.page.url), off = !this.started || !host;
+    const host = this.hostKey(tab), current = this.schemeFor(tab), off = !this.started || !host;
     return h_flex().id("browser-appearance").min_h(MENU_ROW).pl(9).pr(2).gap(2).flex_none().items_center()
       .text_color(off ? k.text_faint : k.foreground)
       .child(div().flex_1().min_w(0).truncate().child("Appearance"))
@@ -3218,6 +3261,7 @@ export default class Browser extends View {
         if (this.ownsSelection(tab) && !tab.started) this.restoreAddress(cx);
       });
     }
+    this.forgetClosedSpaces();
     if (this.forwards.size) this.releaseClosedSpaces();
     if (this.wantsServers() && (!this.serverPoll || (window()?.active !== false && !this.serverPoll.active))) {
       const run = this.serverPoll = { active: true };

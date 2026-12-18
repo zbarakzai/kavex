@@ -35,6 +35,7 @@ use super::cef_ffi::*;
 use super::native_common::{
     LOCAL_ERROR, MAX_ANNOTATIONS, MAX_RECORDS, READ_PAGE_JS, SELECT_ALL_JS, STYLE_FIELDS,
     cdp_modifier_mask, crop_bgra_to_css_rect, next_evidence_filename, normalize_url, now_ms, rect_key,
+    scheme_for, scheme_media,
 };
 use super::{EmulationState, FrameUpdate, Session, Viewport, find, local_address};
 
@@ -1264,6 +1265,9 @@ struct CefTab {
     annotations: AnnotationGeometry,
     region_evidence: HashMap<String, Value>,
     emulation: Value,
+    // Hosts with a chosen color scheme, and the one the page has now.
+    schemes: Value,
+    scheme: &'static str,
     devtools_reg: *mut c_void,
     next_cdp_id: i64,
     cdp_pending: HashMap<i64, CdpCallback>,
@@ -1315,6 +1319,17 @@ impl CefTab {
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
         unsafe { cef_add_ref(self.main.browser) };
         Some((id, self.main.browser, bytes))
+    }
+
+    /// Sets the color scheme chosen for the host of `url`. A chosen scheme is sent for every
+    /// load, as a new page process can start without it.
+    fn queue_scheme(&mut self, url: &str) -> Option<(i64, *mut c_void, Vec<u8>)> {
+        let scheme = scheme_for(&self.schemes, url);
+        if scheme == "system" && self.scheme == scheme {
+            return None;
+        }
+        self.scheme = scheme;
+        self.queue_cdp("Emulation.setEmulatedMedia", scheme_media(scheme), None)
     }
 
     // CEF 156's wheel API sends an end event at the old position 500 ms
@@ -2034,6 +2049,7 @@ unsafe extern "C" fn load_on_loading_state_change(
 ) {
     let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_LOAD_HANDLER, HandlerTag>)).state };
     if !tag.dock {
+        let mut scheme = None;
         with_host(|host| {
             if let Some(tab) = host.tabs.get_mut(&tag.session) {
                 tab.loading = is_loading != 0;
@@ -2046,8 +2062,14 @@ unsafe extern "C" fn load_on_loading_state_change(
                 {
                     reply_ok(&host.writer, nav.req_id, tab.state_json());
                 }
+                // A cancelled load or a download leaves the old page its own scheme.
+                if !tab.loading {
+                    let url = tab.url.clone();
+                    scheme = tab.queue_scheme(&url);
+                }
             }
         });
+        dispatch_cdp(&tag.session, scheme);
     }
     unsafe { cef_release(browser) };
 }
@@ -2259,6 +2281,7 @@ unsafe extern "C" fn request_on_before_browse(
     let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_REQUEST_HANDLER, HandlerTag>)).state };
     let main = !tag.dock && !frame.is_null() && unsafe { frame_is_main(frame) };
     let mut block = 0;
+    let mut scheme = None;
     if !request.is_null() {
         with_host(|host| {
             let url = host.lib.take_userfree_string(unsafe { request_get_url(request) });
@@ -2281,9 +2304,13 @@ unsafe extern "C" fn request_on_before_browse(
                 && !url.starts_with("blob:")
             {
                 block = 1;
+            } else if main && let Some(tab) = host.tabs.get_mut(&tag.session) {
+                // Before the page commits, however the navigation started; redirects come here too.
+                scheme = tab.queue_scheme(&url);
             }
         });
     }
+    dispatch_cdp(&tag.session, scheme);
     unsafe {
         cef_release(request);
         cef_release(frame);
@@ -2778,6 +2805,8 @@ fn ensure_tab_entry(
             annotations: AnnotationGeometry::default(),
             region_evidence: HashMap::new(),
             emulation: Value::Null,
+            schemes: Value::Null,
+            scheme: "system",
             devtools_reg: ptr::null_mut(),
             next_cdp_id: 1,
             cdp_pending: HashMap::new(),
@@ -3547,6 +3576,14 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
         }
     }
 
+    if params["schemes"].is_object() {
+        with_host(|host| {
+            if let Some(tab) = host.tabs.get_mut(session) {
+                tab.schemes = params["schemes"].clone();
+            }
+        });
+    }
+
     match method {
         "navigate" => {
             let Some(raw_url) = params["url"].as_str() else {
@@ -3967,20 +4004,14 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
             }
         }
         "appearance" => {
-            let scheme = match params["scheme"].as_str() {
-                Some(scheme @ ("light" | "dark")) => scheme,
-                _ => "",
-            };
             let pkt = with_host(|host| {
-                host.tabs.get_mut(session)?.queue_cdp(
-                    "Emulation.setEmulatedMedia",
-                    json!({ "features": [{ "name": "prefers-color-scheme", "value": scheme }] }),
-                    None,
-                )
+                let tab = host.tabs.get_mut(session)?;
+                let url = tab.url.clone();
+                tab.queue_scheme(&url)
             })
             .flatten();
             dispatch_cdp(session, pkt);
-            reply_ok(&writer, req_id, json!({ "scheme": if scheme.is_empty() { "system" } else { scheme } }));
+            reply_ok(&writer, req_id, json!({ "scheme": params["scheme"] }));
         }
         "clipboard" | "devtoolsClipboard" => {
             let action = params["action"].as_str().unwrap_or("copy").to_owned();

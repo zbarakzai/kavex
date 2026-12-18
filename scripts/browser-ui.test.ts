@@ -1552,6 +1552,15 @@ test("a space on another machine lists its servers and loads localhost through a
   render(view);
   expect(renderedLabels.get("browser-machine")).toBe("Runs on devbox");
   expect(renderedLabels.get("browser-tab-preview")).toBe("devbox · localhost:5173/app?x=1");
+  // Kept for the server on devbox, not for the port it has here; the engine gets that port.
+  withCallContext(cx => view.changeZoom(1, cx));
+  withCallContext(cx => view.changeScheme(view.hostKey(view.tab), "dark", cx));
+  await Promise.all(tasks.slice(-2));
+  expect([storage.get("browser.zoom"), storage.get("browser.appearance")]).toEqual(['{"devbox/localhost:5173":1.1}', '{"devbox/localhost:5173":"dark"}']);
+  expect(calls.slice(-2)).toEqual([{ method: "zoom", params: { factor: 1.1 } }, { method: "appearance", params: { schemes: { "localhost:53211": "dark" } } }]);
+  render(view);
+  expect(renderedLabels.get("browser-appearance-badge")).toBe("Page appearance Dark, follow the system");
+  withCallContext(cx => view.changeScheme(view.hostKey(view.tab), "system", cx));
   view.receive({ event: "state", data: { ...state, error: "Could not connect to the server." } }, cx);
   expect(render(view).has("Check that the server is running on devbox, then try again.")).toBe(true);
 
@@ -2384,7 +2393,7 @@ test("appearance is kept per host and shown beside the address, and agents resiz
   openMenu(view, "browser");
   click(view, "browser-appearance-dark");
   await Promise.all(tasks);
-  expect(calls.at(-1)).toEqual({ method: "appearance", params: { scheme: "dark" } });
+  expect(calls.at(-1)).toEqual({ method: "appearance", params: { schemes: { "localhost:5173": "dark" } } });
   expect(JSON.parse(storage.get("browser.appearance")!)).toEqual({ "localhost:5173": "dark" });
   render(view);
   expect(renderedSizing.get("browser-appearance-dark")?.bg).toBeDefined();
@@ -2392,16 +2401,15 @@ test("appearance is kept per host and shown beside the address, and agents resiz
   expect(renderedLabels.get("browser-appearance-badge")).toBe("Page appearance Dark, follow the system");
   calls.length = 0;
   const restarted = open();
-  restarted.addressInput.set_value("localhost:5173");
+  restarted.addressInput.set_value("localhost:4000");
   submitAddress(restarted);
   await Promise.all(tasks);
-  // Set before the page draws, and again once it has loaded, for engines that forget it on restart.
-  expect(calls.slice(0, 2).map(call => call.method)).toEqual(["navigate", "appearance"]);
-  expect(calls.filter(call => call.method === "appearance").map(call => call.params)).toEqual([{ scheme: "dark" }, { scheme: "dark" }]);
+  // A page on another host gets the map too: a link or a redirect can lead to a dark one.
+  expect(calls).toEqual([{ method: "navigate", params: { url: "http://localhost:4000/", schemes: { "localhost:5173": "dark" } } }]);
   click(view, "browser-appearance-badge");
   await Promise.all(tasks);
   expect(storage.get("browser.appearance")).toBe("{}");
-  expect(calls.at(-1)).toEqual({ method: "appearance", params: { scheme: "system" } });
+  expect(calls.at(-1)).toEqual({ method: "appearance", params: { schemes: {} } });
 
   const ask = async (id: number, method: string, args: object) => {
     view.receive({ event: "agentAsk", data: { id, method, args } }, cx);
@@ -2416,14 +2424,44 @@ test("appearance is kept per host and shown beside the address, and agents resiz
   expect(emulation()).toMatchObject({ preset: "responsive", width: 800, height: 600, uaProfile: "android-mobile" });
   expect(view.deviceInputs.width.value()).toBe("800");
   expect((await ask(9, "resize", { preset: "watch" }))?.error).toContain("Unknown size");
-  expect(await ask(10, "resize", { preset: "reset" })).toEqual({ id: 10 });
+  for (const [width, height] of [[0, 0], [-1, 500], [99999, 100]]) {
+    expect((await ask(13, "resize", { width, height }))?.error).toBe(`${width} × ${height} is out of range. Width and height can each be 50 to 4096 CSS pixels.`);
+  }
+  for (const args of [{ preset: 390 }, { height: 844 }]) expect((await ask(14, "resize", args))?.error).toStartWith("Give a width and a height");
+  expect((await ask(15, "resize", { width: "wide", height: 844 }))?.error).toContain("in CSS pixels");
+  expect(emulation()).toMatchObject({ width: 800, height: 600 });
+  expect(await ask(16, "resize", { preset: "Tablet" })).toEqual({ id: 16 });
+  expect(emulation()).toMatchObject({ preset: "ipad-air-11" });
+  expect(await ask(10, "resize", { preset: "RESET" })).toEqual({ id: 10 });
   expect(view.tab.devicePreview).toBe(false);
   expect(emulation()).toEqual({ enabled: false });
-  expect(await ask(11, "appearance", { scheme: "light" })).toEqual({ id: 11 });
+  expect(await ask(11, "appearance", { scheme: "LIGHT" })).toEqual({ id: 11 });
   expect((await ask(12, "appearance", { scheme: "sepia" }))?.error).toBe("Use light, dark or system.");
   expect(JSON.parse(storage.get("browser.appearance")!)).toEqual({ "localhost:5173": "light" });
   render(view);
   expect(renderedLabels.get("browser-appearance-badge")).toBe("Page appearance Light, follow the system");
+});
+
+test("a tab strip that overflows keeps the selected tab in view and scrolls with the wheel", () => {
+  const view = open();
+  withCallContext(cx => { for (let i = 0; i < 5; i++) view.addTab(cx, false); });
+  render(view);
+  expect(view.stripX).toBe(0);
+  // Six 160 px tabs, 2 px apart, in 400 px. A restored selection shows as soon as the strip is measured.
+  withCallContext(cx => view.selectTab(view.tabs[3], cx));
+  sizeHandlers.get("browser-tab-scroll")!({ width: 400, height: 28 }, cx);
+  render(view);
+  expect(view.stripX).toBe(246);
+  const wheel = (x: number, y = 0) => { overlayPointerHandlers.get("browser-tab-scroll:wheel")!({ delta: { x, y } }, cx); render(view); };
+  wheel(-1000);
+  expect(view.stripX).toBe(570);
+  wheel(0, 100);
+  expect(view.stripX).toBe(470);
+  wheel(1000);
+  expect(view.stripX).toBe(0);
+  withCallContext(cx => view.selectTab(view.tabs[5], cx));
+  render(view);
+  expect(view.stripX).toBe(570);
 });
 
 test("page zoom is kept per host across restarts, sits out Device preview, and hard reload skips the cache", async () => {

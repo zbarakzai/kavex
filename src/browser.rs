@@ -258,6 +258,9 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
                 .get(2)
                 .map(crate::mods::from_host)
                 .unwrap_or(Value::Null);
+            if let Some(schemes) = params.as_object_mut().and_then(|p| p.remove("schemes")) {
+                *session.schemes.lock().unwrap() = schemes;
+            }
             if method == "navigate" {
                 let forwards = params.as_object_mut().and_then(|p| p.remove("forwards"));
                 *session.forwards.lock().unwrap() = forwards
@@ -284,15 +287,15 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
                     session.answer(&params);
                     return Ok(HostValue::Null);
                 }
-                let noted = matches!(method.as_str(), "emulation" | "appearance").then(|| params.clone());
+                let device = (method == "emulation").then(|| params.clone());
                 let mut value = match method.as_str() {
                     "dialog" => session.answer_dialog(params["accept"] == true, params["text"].as_str()).await,
                     "control" => Ok(session.hand_over(params["paused"] == true)),
                     _ => session.request(&method, params).await,
                 }
                 .map_err(HostError::new)?;
-                if let Some(params) = noted {
-                    session.note_view(&method, &params);
+                if let Some(params) = device {
+                    session.note_device(&params);
                 }
                 if method == "state" && value.is_object() {
                     value["dialog"] = session.dialog.lock().unwrap().clone();
@@ -431,7 +434,8 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
         emulation: Mutex::new(Value::Null),
         emulation_state: Mutex::new(EmulationState::default()),
         emulation_layout: Mutex::new(None),
-        view: Mutex::new(Value::Null),
+        device: Mutex::new(Value::Null),
+        schemes: Mutex::new(Value::Null),
         asks: Mutex::default(),
         ruler_guides: Mutex::new(surface::RulerGuides::default()),
         events: async_channel::bounded(64),
@@ -714,20 +718,21 @@ pub async fn agent(
     }
     let mut params = params.as_object().cloned().unwrap_or_default();
     params.remove("session");
+    // Never trust a caller-provided override of backend visibility checks.
+    let access = json!({
+        "localOnly": true,
+        "_ownerOpen": owner.is_some() && session.agent_open.load(Relaxed),
+    });
     if matches!(method, "resize" | "appearance") {
         actions::refuse_during_design_mode(session)?;
-        return session.ask_mod(method, params, timer).await;
+        session.ask_mod(method, params, timer).await?;
+        return Ok(session.view(actions::page_size(session, &access, method == "resize", timer).await));
     }
     if let Some(url) = params.get("url").and_then(Value::as_str) {
         let url = session.local_url(url);
         params.insert("url".into(), json!(url));
     }
-    params.insert("localOnly".into(), Value::Bool(true));
-    // Never trust a caller-provided override of backend visibility checks.
-    params.insert(
-        "_ownerOpen".into(),
-        json!(owner.is_some() && session.agent_open.load(Relaxed)),
-    );
+    params.extend(access.as_object().cloned().unwrap_or_default());
     let reply = if actions::handles(method) {
         actions::run(session, method, params, timer).await
     } else if matches!(method, "navigate" | "back" | "forward" | "reload") {
@@ -735,15 +740,17 @@ pub async fn agent(
     } else if method == "screenshot" {
         actions::unless_dialog(session, session.request(method, Value::Object(params))).await
     } else {
-        session.request(method, Value::Object(params)).await.map(|mut reply| {
-            if method == "state" && reply.is_object() {
-                reply["dialog"] = session.dialog.lock().unwrap().clone();
-                let view = session.view();
-                reply["viewport"] = view["viewport"].clone();
-                reply["colorScheme"] = view["colorScheme"].clone();
-            }
-            reply
-        })
+        let mut reply = session.request(method, Value::Object(params)).await;
+        if method == "state"
+            && let Ok(reply) = &mut reply
+            && reply.is_object()
+        {
+            let view = session.view(actions::page_size(session, &access, false, timer).await);
+            reply["dialog"] = session.dialog.lock().unwrap().clone();
+            reply["viewport"] = view["viewport"].clone();
+            reply["colorScheme"] = view["colorScheme"].clone();
+        }
+        reply
     };
     reply.map(|value| session.remote_view(value))
 }
@@ -909,8 +916,11 @@ struct Session {
     emulation: Mutex<Value>,
     emulation_state: Mutex<EmulationState>,
     emulation_layout: Mutex<Option<(Viewport, Rect)>>,
-    // The device preview and color scheme the Browser mod last applied.
-    view: Mutex<Value>,
+    // The device preview the Browser mod last applied ({width, height, device}), or null.
+    device: Mutex<Value>,
+    // The color scheme of each host that doesn't follow the system, as this tab loads it: the
+    // engines set it before a page loads, however the navigation started.
+    schemes: Mutex<Value>,
     // Agent resize and appearance requests waiting for the Browser mod, in order.
     asks: Mutex<BTreeMap<u64, Ask>>,
     ruler_guides: Mutex<surface::RulerGuides>,
@@ -1085,7 +1095,7 @@ impl Session {
     }
 
     /// The Browser mod owns the device preview and color scheme, so its
-    /// controls show what an agent set: the mod applies the change and answers.
+    /// controls show what an agent set: the mod applies the change, then answers.
     async fn ask_mod(
         &self,
         method: &str,
@@ -1097,7 +1107,7 @@ impl Session {
         let answer = answer.recv().with_timeout(Duration::from_secs(10), timer).await;
         self.asks.lock().unwrap().remove(&id);
         match answer {
-            Ok(Ok(Ok(_))) => Ok(self.view()),
+            Ok(Ok(Ok(_))) => Ok(Value::Null),
             Ok(Ok(Err(error))) => Err(error),
             _ => Err("The Browser didn't answer. Is Kavex's Browser still open?".into()),
         }
@@ -1137,40 +1147,59 @@ impl Session {
         });
     }
 
-    fn note_view(&self, method: &str, params: &Value) {
-        let mut view = self.view.lock().unwrap();
-        view[if method == "appearance" { "colorScheme" } else { "device" }] = match method {
-            "appearance" => params["scheme"].clone(),
-            _ if params["enabled"] == true => json!({
-                "width": params["width"], "height": params["height"], "device": params["preset"],
-            }),
-            _ => Value::Null,
+    fn note_device(&self, params: &Value) {
+        *self.device.lock().unwrap() = match params["enabled"] == true {
+            true => json!({"width": params["width"], "height": params["height"], "device": params["preset"]}),
+            false => Value::Null,
         };
     }
 
-    /// The page's CSS viewport, its device preset when Device preview is on,
-    /// and the color scheme the page sees.
-    fn view(&self) -> Value {
-        let view = self.view.lock().unwrap();
-        let viewport = if view["device"].is_object() {
-            view["device"].clone()
-        } else {
-            let size = *self.viewport.lock().unwrap();
-            json!({
-                "width": size.map(|size| size.width),
-                "height": size.map(|size| size.height),
-                "device": null,
-            })
-        };
-        json!({
-            "viewport": viewport,
-            "colorScheme": view["colorScheme"].as_str().unwrap_or("system"),
-        })
+    fn scheme_for(&self, url: &str) -> &'static str {
+        native_common::scheme_for(&self.schemes.lock().unwrap(), url)
+    }
+
+    /// Whether the page lays out at the device preview's size. Scaling rounds to whole points.
+    fn fits_device(&self, size: (u64, u64)) -> bool {
+        let device = self.device.lock().unwrap();
+        let close = |key: &str, got: u64| device[key].as_u64().is_none_or(|asked| got.abs_diff(asked) * 100 <= asked.max(200));
+        close("width", size.0) && close("height", size.1)
+    }
+
+    /// The page's CSS viewport as the page measured it, its device preset when Device preview
+    /// is on, and its color scheme. `requested` names the size the page should have when it
+    /// has another, or when it couldn't be measured (`width` and `height` are null then).
+    fn view(&self, measured: Option<(u64, u64)>) -> Value {
+        let device = self.device.lock().unwrap().clone();
+        let mut viewport = json!({
+            "width": measured.map(|size| size.0),
+            "height": measured.map(|size| size.1),
+            "device": device["device"],
+        });
+        if !measured.is_some_and(|size| self.fits_device(size)) {
+            let panel = *self.viewport.lock().unwrap();
+            viewport["requested"] = match device.is_object() {
+                true => json!({"width": device["width"], "height": device["height"]}),
+                false => json!({"width": panel.map(|size| size.width), "height": panel.map(|size| size.height)}),
+            };
+        }
+        let scheme = self.scheme_for(self.state.lock().unwrap()["url"].as_str().unwrap_or_default());
+        json!({"viewport": viewport, "colorScheme": scheme})
     }
 
     async fn request(self: &Arc<Self>, method: &str, mut params: Value) -> Reply {
         if matches!(method, "navigate" | "back" | "forward" | "reload" | "restart") {
             Box::pin(self.leave_dialog()).await;
+        }
+        // CEF and the helper load pages in their own process, so they get the whole map.
+        if matches!(method, "navigate" | "adopt" | "restart" | "appearance") {
+            if !params.is_object() {
+                params = json!({});
+            }
+            params["schemes"] = self.schemes.lock().unwrap().clone();
+            if method == "appearance" {
+                let url = self.state.lock().unwrap()["url"].as_str().unwrap_or_default().to_owned();
+                params["scheme"] = json!(self.scheme_for(&url));
+            }
         }
         if params["localOnly"] == true
             && !self.shown.load(Relaxed)
@@ -2665,17 +2694,27 @@ mod tests {
         assert!(validate_agent_method("resize").is_ok() && validate_agent_method("appearance").is_ok());
         let session = get(78005, "view").unwrap();
         *session.viewport.lock().unwrap() = Some(Viewport { width: 680, height: 500, scale: 2.0 });
-        let panel = json!({"viewport": {"width": 680, "height": 500, "device": null}, "colorScheme": "system"});
-        assert_eq!(session.view(), panel);
-        session.note_view("emulation", &json!({"enabled": true, "width": 402, "height": 874, "preset": "iphone-17", "dpr": 3}));
-        session.note_view("appearance", &json!({"scheme": "dark"}));
+        // A page zoomed to 125% has fewer CSS pixels than its panel; one that can't be measured has none.
+        assert_eq!(session.view(Some((544, 400))), json!({"viewport": {"width": 544, "height": 400, "device": null}, "colorScheme": "system"}));
+        assert_eq!(session.view(None)["viewport"], json!({"width": null, "height": null, "device": null, "requested": {"width": 680, "height": 500}}));
+        session.note_device(&json!({"enabled": true, "width": 402, "height": 874, "preset": "iphone-17", "dpr": 3}));
+        *session.schemes.lock().unwrap() = json!({"localhost:3000": "dark", "example.com": "light"});
+        *session.state.lock().unwrap() = json!({"url": "http://localhost:3000/app"});
         assert_eq!(
-            session.view(),
-            json!({"viewport": {"width": 402, "height": 874, "device": "iphone-17"}, "colorScheme": "dark"})
+            session.view(Some((402, 873))),
+            json!({"viewport": {"width": 402, "height": 873, "device": "iphone-17"}, "colorScheme": "dark"})
         );
-        session.note_view("emulation", &json!({"enabled": false}));
-        session.note_view("appearance", &json!({"scheme": "system"}));
-        assert_eq!(session.view(), panel);
+        assert_eq!(session.view(Some((980, 2130)))["viewport"]["requested"], json!({"width": 402, "height": 874}));
+        for (url, scheme) in [
+            ("https://me@Example.com:443/a?b", "light"),
+            ("http://example.com:8080/", "system"),
+            ("http://localhost:3001/?to=http://localhost:3000/", "system"),
+            ("about:blank", "system"),
+        ] {
+            assert_eq!(session.scheme_for(url), scheme, "{url}");
+        }
+        session.note_device(&json!({"enabled": false}));
+        assert!(session.fits_device((1, 1)));
 
         let next = || {
             let mut context = std::task::Context::from_waker(std::task::Waker::noop());

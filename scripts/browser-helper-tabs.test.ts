@@ -16,6 +16,9 @@ class Page extends EventEmitter {
   title() { return Promise.resolve(this.address); }
   isClosed() { return this.closed; }
   viewportSize() { return { width: 1000, height: 700 }; }
+  schemes: (string | null)[] = [];
+  mainFrame() { return this; }
+  async emulateMedia({ colorScheme }: { colorScheme: string | null }) { this.schemes.push(colorScheme); }
   async close() { this.closed = true; this.emit("close"); }
   async screenshot() { this.captures++; throw new Error("no image in fake page"); }
 }
@@ -108,6 +111,14 @@ test("a human-opened popup is adopted once without reloading, and abandoned page
     opener.address = "http://localhost:5173/";
     await browser.request("opener", "visibility", { visible: true });
     await browser.request("opener", "state", {});
+    // A page the opener reaches by itself loads in its host's scheme; a stopped load gives the old one back.
+    await browser.request("opener", "appearance", { scheme: "system", schemes: { "localhost:4000": "dark" } });
+    const load = (url: string) => ({ url: () => url, method: () => "GET", resourceType: () => "document", isNavigationRequest: () => true, frame: () => opener, failure: () => ({ errorText: "net::ERR_ABORTED" }) });
+    opener.emit("request", load("http://localhost:4000/next"));
+    expect(opener.schemes.at(-1)).toBe("dark");
+    opener.emit("requestfailed", load("http://localhost:4000/next"));
+    expect(opener.schemes.at(-1)).toBe(null);
+
     const unprompted = new Page();
     opener.emit("popup", unprompted);
     expect(unprompted.closed).toBe(true);
