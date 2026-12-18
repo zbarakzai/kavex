@@ -149,7 +149,7 @@ const RECIPIENT_ROW = 32, RECIPIENT_GAP = 2, RECIPIENT_PADDING = 4, RECIPIENT_MA
 const PIN_ROW = 34, PIN_MAX = 140, LOG_ROW = 22, LOG_MAX = 132, DRAFT_LINE = 18, DRAFT_MAX = 108;
 // Menus: 6 px padding, 30 px rows 2 px apart, an 11 px separator.
 const MENU_ROW = 30, MENU_GAP = 2, MENU_SEPARATOR = 11, FEEDBACK = 20;
-const SERVER_ROW = 34, SERVER_POLL = 3000, SERVER_RETRY = 15000;
+const SERVER_ROW = 34, SERVER_POLL = 3000, SERVER_SLOW = 15000;
 
 const icon = path => svg(path).size(16).flex_none();
 const separator = (k, color = k.border) => div().w(1).h(18).flex_none().bg(color);
@@ -2685,15 +2685,18 @@ export default class Browser extends View {
   }
 
   wantsServers() {
-    if (typeof herdr.exec !== "function" || !this.serverView() || window()?.active === false || this.dockHidden()) return false;
+    if (typeof herdr.exec !== "function" || !this.serverView() || this.dockHidden()) return false;
     const host = props();
     if (!host?.browserTab && !host?.pane) return true;
     const tab = focused()?.tab;
     return panes().some(pane => pane.mod === "browser" && pane.tab === tab);
   }
 
-  pollServers(cx) {
-    if (!this.wantsServers()) { this.serverPoll = false; return; }
+  // Every 3 s while the window is focused and every 15 s while it isn't; render starts a new
+  // run when focus comes back, and the old run's timer then ends it.
+  pollServers(cx, run) {
+    if (run !== this.serverPoll) return;
+    if (!this.wantsServers()) { this.serverPoll = null; return; }
     cx.spawn(async cx => {
       let found = null;
       try { found = await findServers(window()?.platform, herdr.exec, herdr.systemSnapshot, terminals()); } catch {}
@@ -2701,7 +2704,8 @@ export default class Browser extends View {
         this.servers = found;
         cx.notify();
       }
-      cx.timer.after(found ? SERVER_POLL : SERVER_RETRY, cx => this.pollServers(cx));
+      run.active = window()?.active !== false;
+      cx.timer.after(found && run.active ? SERVER_POLL : SERVER_SLOW, cx => this.pollServers(cx, run));
     });
   }
 
@@ -2715,7 +2719,7 @@ export default class Browser extends View {
     return this.servers.map(server => {
       const chain = server.chain ?? [], place = chain.map(address => tabs.get(paneTabs.get(address))).find(Boolean);
       const rank = chain.includes(owner[1]) ? 0 : place?.space.id === owner[0] ? 1 : chain.length ? 2 : 3;
-      const where = place ? [place.space.name, place.tab.named ? place.tab.name : ""].filter(Boolean).join(" · ") : "";
+      const where = place ? [place.space.name, place.tab.named ? place.tab.name : ""].filter(Boolean).join(" · ") : server.via ?? "";
       return { ...server, rank, where };
     }).sort((a, b) => a.rank - b.rank || a.port - b.port);
   }
@@ -2810,9 +2814,9 @@ export default class Browser extends View {
         if (this.ownsSelection(tab) && !tab.started) this.restoreAddress(cx);
       });
     }
-    if (!this.serverPoll && this.wantsServers()) {
-      this.serverPoll = true;
-      cx.timer.after(0, cx => this.pollServers(cx));
+    if (this.wantsServers() && (!this.serverPoll || (window()?.active !== false && !this.serverPoll.active))) {
+      const run = this.serverPoll = { active: true };
+      cx.timer.after(0, cx => this.pollServers(cx, run));
     }
     this._frame = { id, tab: this.tab, recipients: null, pins: null };
     try {

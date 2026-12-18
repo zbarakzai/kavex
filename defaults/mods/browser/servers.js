@@ -4,6 +4,14 @@ const OWN = /^(kavex|hc|herdr-core)(\.exe)?$/i;
 const DATABASES = /^(postgres|postmaster|mysqld|mariadbd|mongod|mongos|redis-server|valkey-server|memcached|sqlservr|clickhouse-server)(\.exe)?$/i;
 const DATABASE_PORTS = new Set([1433, 1521, 3306, 5432, 6379, 11211, 27017]);
 const MCP = /(^|[^a-z0-9])mcp([^a-z0-9]|$)|modelcontextprotocol|fastmcp/i;
+// The system's, sync apps' and desktop apps' own listeners (AirPlay Receiver is ControlCenter).
+const SYSTEM = new RegExp(`^(${["ControlCenter", "AirPlayXPCHelper", "rapportd", "sharingd", "Google ?Drive(FS)?",
+  "OneDrive( Sync Service)?", "Dropbox", "MEGAsync", "nextcloud", "owncloud", "syncthing", "kdeconnectd", "Spotify", "Discord",
+  "steam(webhelper)?", "zoom(\\.us)?", "Figma Agent", "figma_agent", "logioptionsplus_agent", "lghub_agent", "AdobeIPCBroker",
+  "Adobe Desktop Service", "Core Sync", "TeamViewer", "AnyDesk", "Plex Media Serv(er)?", "NVIDIA Web Helper", "nvcontainer"].join("|")})(\\.exe)?$`, "i");
+// Programs that listen for container ports, and the command that names the containers.
+const FORWARDERS = /^(com\.docker\.(backend|vpnkit|proxy)|vpnkit(-bridge)?|docker-proxy|rootlesskit|OrbStack Helper|limactl|gvproxy|rootlessport)(\.exe)?$/i;
+const DATABASE_IMAGES = /^(postgres(ql)?|postgis|pgvector|timescaledb(-ha)?|mysql(-server)?|mariadb|percona(-server)?|mongo(db)?|redis(-stack-server)?|valkey|keydb|dragonfly|memcached|clickhouse(-server)?|cassandra|scylla|couchdb|cockroach|surrealdb)$/i;
 const LIMIT = 512 * 1024;
 
 const lines = text => String(text ?? "").slice(0, LIMIT).split(/\r?\n/);
@@ -72,10 +80,48 @@ export function fromPs(text) {
 
 export function webServers(found) {
   const seen = new Set();
-  return found.filter(({ port, pid, name }) => pid > 0 && !OWN.test(name) && !DATABASES.test(name)
+  return found.filter(({ port, pid, name }) => pid > 0 && !OWN.test(name) && !DATABASES.test(name) && !SYSTEM.test(name)
     && !DATABASE_PORTS.has(port) && !seen.has(port) && seen.add(port))
     .map(server => ({ ...server, name: server.name || `pid ${server.pid}` }))
     .sort((a, b) => a.port - b.port);
+}
+
+// `docker ps` rows: each published TCP port, its container, and whether it's a database's.
+function fromContainers(text) {
+  const forwards = new Map();
+  for (const line of lines(text)) {
+    const [name, image = "", ports = ""] = line.split("\t");
+    const database = DATABASE_IMAGES.test(image.split("/").at(-1).split(/[:@]/)[0]);
+    for (const [, from, to, inner] of ports.matchAll(/(\d+)(?:-(\d+))?->(\d+)(?:-\d+)?\/tcp/g)) {
+      for (let host = Number(from), end = Math.min(Number(to || from), host + 255); host <= end; host++) {
+        forwards.set(host, { name, database: database || DATABASE_PORTS.has(Number(inner) + host - Number(from)) });
+      }
+    }
+  }
+  return forwards;
+}
+
+const asked = new Map();
+async function containers(cli, ports, exec) {
+  const key = ports.join(","), last = asked.get(cli);
+  if (last?.key === key && (last.answered || Date.now() - last.at < 60000)) return last.forwards;
+  const ps = await exec(cli, ["ps", "--format", "{{.Names}}\\t{{.Image}}\\t{{.Ports}}"]).catch(() => null);
+  const forwards = ps?.code === 0 ? fromContainers(ps.stdout) : new Map();
+  asked.set(cli, { key, forwards, answered: ps?.code === 0, at: Date.now() });
+  return forwards;
+}
+
+// A container runtime's port shows as its container, asked again only when its ports change;
+// databases, and every port when the runtime's command doesn't answer, are left out.
+export async function nameContainers(servers, exec) {
+  const runtime = name => !FORWARDERS.test(name) ? null : /^(gvproxy|rootlessport)/i.test(name) ? "Podman" : "Docker";
+  const ports = new Map(), named = new Map();
+  for (const { name, port } of servers) if (runtime(name)) ports.set(runtime(name), [...ports.get(runtime(name)) ?? [], port]);
+  for (const [via, list] of ports) named.set(via, await containers(via.toLowerCase(), list, exec));
+  return servers.flatMap(server => {
+    const via = runtime(server.name), container = via && named.get(via).get(server.port);
+    return !via ? [server] : container && !container.database ? [{ ...server, name: container.name, via }] : [];
+  });
 }
 
 export function placeServers(servers, parents, terminals) {
@@ -103,12 +149,12 @@ export async function findServers(platform, exec, snapshot, terminals) {
     const [list, snap] = await Promise.all([exec("tasklist", ["/fo", "csv", "/nh"]),
       typeof snapshot === "function" ? snapshot().catch(() => null) : null]);
     const tasks = fromTasklist(list.stdout);
-    found = webServers(fromNetstat(net.stdout, tasks, tasks.get(snap?.appPid)?.session));
+    found = await nameContainers(webServers(fromNetstat(net.stdout, tasks, tasks.get(snap?.appPid)?.session)), exec);
     for (const item of snap?.processes ?? []) parents.set(item.pid, item.parent);
   } else {
     const ss = platform === "linux" ? await exec("ss", ["-ltnp"]).catch(() => null) : null;
-    found = webServers(ss?.code === 0 ? fromSs(ss.stdout)
-      : fromLsof((await exec(platform === "macos" ? "/usr/sbin/lsof" : "lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "+c", "0", "-Fpcn"])).stdout));
+    found = await nameContainers(webServers(ss?.code === 0 ? fromSs(ss.stdout)
+      : fromLsof((await exec(platform === "macos" ? "/usr/sbin/lsof" : "lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "+c", "0", "-Fpcn"])).stdout)), exec);
     if (found.length) parents = fromPs((await exec("ps", ["-A", "-o", "pid=", "-o", "ppid="]).catch(() => null))?.stdout);
   }
   // Ports the system hands to programs that ask for any free one are where agents' and apps'

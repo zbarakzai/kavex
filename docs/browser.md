@@ -57,14 +57,21 @@ in a background tab. On a page, focusing the address shows the same list under
 it, narrowed as you type. Use Up and Down to highlight a server and Enter to
 open it; with nothing highlighted, Enter opens the typed address. Escape closes
 the list, and a second Escape leaves the address. Kavex leaves out its own and
-herdr-core's ports and well-known database ports and programs. Ports the system
+herdr-core's ports, well-known database ports and programs, and the listeners of
+the system and of well-known sync and desktop apps (such as the AirPlay
+Receiver, Google Drive, OneDrive and Dropbox). A port that Docker (or Podman)
+forwards to a container shows the container's name and "Docker": Kavex runs
+`docker ps` (or `podman ps`) when those ports change, and leaves out database
+containers (by image or by the container's port), and every forwarded port when
+the command doesn't answer. Ports the system
 assigns on request (49152 and up, or 32768 and up on Linux), where agents' and
 apps' helpers listen, are listed only when a Kavex terminal started the program,
 and never for the terminal's own program (the agent itself) or, on macOS and
 Linux, a process whose command line names MCP.
-Kavex checks every 3 seconds, only while the list is on screen, with
-`lsof` on macOS, `ss` (or `lsof`) on Linux, and `netstat` and `tasklist` on
-Windows, where "owned by you" means processes in Kavex's Windows session.
+Kavex checks only while the list is on screen: every 3 seconds while Kavex is
+the focused window, every 15 seconds while it isn't, and again as soon as it's
+focused. It uses `lsof` on macOS, `ss` (or `lsof`) on Linux, and `netstat` and
+`tasklist` on Windows, where "owned by you" means processes in Kavex's Windows session.
 Servers on other machines are not listed.
 
 Closing a Browser tab closes its page. If it was selected, the next tab to the

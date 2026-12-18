@@ -392,9 +392,12 @@ started each), the selected terminal's and space's first. Click one to open
 `http://localhost:<port>`; middle-click or Cmd/Ctrl-click opens a background
 tab. Focusing the address on a page shows the same list, narrowed as you type:
 Up/Down highlight, Enter opens (the typed address if nothing is highlighted),
-Escape closes it. Kavex's own ports and databases are left out, and so are
+Escape closes it. Kavex's own ports, databases, and system, sync and desktop app
+listeners (AirPlay Receiver, Google Drive, OneDrive, Dropbox, …) are left out, and so are
 system-assigned ports (49152+, or 32768+ on Linux) unless a Kavex terminal
 started them, never the agent itself or an MCP server; remote machines are not listed.
+A Docker or Podman port shows its container (from `docker ps`/`podman ps`), not database
+containers. The list refreshes every 3 s, or every 15 s while Kavex isn't focused.
 The docked Browser's tabs and visibility belong to the selected space and
 agent/terminal. Switching back restores its live pages without reloading; an
 unopened context keeps Browser hidden. A page's popups stay with its owner.
