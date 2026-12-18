@@ -791,6 +791,20 @@ test('agent mode requires a visible loopback tab and stops a non-loopback redire
   assert.equal((await child.send('snapshot', { localOnly: true })).ok, false)
   await child.call('visibility', { visible: true })
   assert.match((await child.call('snapshot', { localOnly: true })).url, /127\.0\.0\.1/)
+  const agent = await readFile(new URL('../src/browser/agent.js', import.meta.url), 'utf8')
+  const readPage = await readFile(new URL('../src/browser/read_page.js', import.meta.url), 'utf8')
+  const act = async args => JSON.parse(await child.call('script', {
+    localOnly: true, restrict: true,
+    expression: `(${agent})(${args.op === 'snapshot' ? readPage : 'null'}, ${JSON.stringify(args)}, null)`,
+  }))
+  const { elements } = await act({ op: 'snapshot' })
+  const ref = selector => elements.find(element => element.selector === selector).ref
+  assert.deepEqual(await act({ op: 'type', ref: ref('#editor'), text: 'typed' }), {})
+  assert.deepEqual(await act({ op: 'click', ref: ref('#inspect-me') }), {})
+  assert.deepEqual(await act({ op: 'probe', selector: '#inspect-me', text: 'Clicked' }), { done: true })
+  assert.equal((await child.call('script', { localOnly: true, expression: 'document.getElementById("editor").value' })), 'typed')
+  assert.match((await act({ op: 'click', ref: 'e999' })).error, /Unknown ref e999/)
+  assert.match((await child.send('script', { localOnly: true, expression: '1 +' })).error, /SyntaxError/)
   const history = await child.call('history', { localOnly: true })
   assert.ok(history.entries.every(entry => entry.url.startsWith(url + '/')))
   assert.equal(history.entries[history.currentIndex].url, url + '/')

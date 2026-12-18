@@ -1,4 +1,4 @@
-function readPage({ point, action, direction, entries, styleFields, documentEpoch, namespace, emulated }) {
+function readPage({ point, action, direction, entries, styleFields, documentEpoch, namespace, emulated, refs }) {
   if (action === 'device-dpr') return devicePixelRatio
   if (action === 'device-outline') {
     let sheet = globalThis.kavexDeviceOutline
@@ -216,13 +216,14 @@ function readPage({ point, action, direction, entries, styleFields, documentEpoc
     const ident = el.id ? '#' + CSS.escape(el.id.slice(0, 80)) : [...el.classList].slice(0, 2).map(c => '.' + CSS.escape(c.slice(0, 80))).join('')
     return { element, label: (el.localName + ident).slice(0, 80), ...(id ? { id } : {}) }
   }
-  const nodes = document.querySelectorAll('a[href],button,input:not([type=hidden]),textarea,select,[role],[contenteditable],h1,h2,h3,h4,iframe,summary')
+  const nodes = document.querySelectorAll('a[href],button,input:not([type=hidden]),textarea,select,[role],[contenteditable],[draggable=true],[tabindex]:not([tabindex="-1"]),h1,h2,h3,h4,iframe,summary')
   const elements = []
   for (const node of nodes) {
     const rect = node.getBoundingClientRect()
     if (rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility === 'visible') {
-      const item = describe(node)
-      elements.push({ ref: 'e' + (elements.length + 1), ...item })
+      const ref = 'e' + (elements.length + 1)
+      elements.push({ ref, ...describe(node) })
+      refs?.set(ref, node)
       if (elements.length === 180) break
     }
   }

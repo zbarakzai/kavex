@@ -52,6 +52,7 @@ page. The Kavex Browser mod uses a new ID when a person opens a new tab.
 | `screenshot` | optional `{rect:{x,y,width,height}}` | `{path,width,height,mimeType:"image/png"}` |
 | `snapshot` | none | `{url,title,text,elements}`, bounded top-level document context. |
 | `console`, `network` | none | Bounded array of records for this page. |
+| `script` | `{expression}` | The expression's value from the page's own world. Kavex sends it only for agent actions. |
 
 Pointer kinds are `move`, `down`, `up`, `click`, and `wheel`. Buttons are
 `left`, `middle`, and `right`. Modifiers are `alt`, `control`, `meta`, and
@@ -117,9 +118,10 @@ commands cannot open or drive the dock and keep their loopback-only scope.
 
 - Chromium's sandbox is enabled. Device permissions, downloads and external
   protocols are not bridged through this helper.
-- The agent snapshot and Design Mode picker cover the top-level document using
-  fixed code in a Chromium isolated world. They do not run caller-supplied
+- The Design Mode picker and the `snapshot` method cover the top-level document
+  using fixed code in a Chromium isolated world. They do not run caller-supplied
   JavaScript or inject an API into the website. A nested frame is represented
-  by its iframe element.
+  by its iframe element. Agent actions, their snapshot refs and `evaluate` use
+  `script` in the page's own world, so page code can observe them.
 - The browser service is not a replacement for an OS browser. OS file dialogs,
   browser extensions and a separate native Chromium window are not provided.

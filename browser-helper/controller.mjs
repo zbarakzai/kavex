@@ -16,7 +16,7 @@ const knownMethods = new Set([
   ...devToolsMethods,
   'state', 'navigate', 'back', 'forward', 'reload', 'stop', 'restart', 'close', 'history', 'adopt',
   'resize', 'visibility', 'pointer', 'key', 'text', 'clipboard', 'inspect', 'pick', 'screenshot', 'snapshot', 'console', 'network', 'annotations',
-  'emulation',
+  'emulation', 'script',
 ])
 const localMethods = new Set([...knownMethods].filter(method =>
   !devToolsMethods.has(method) && !['resize', 'visibility', 'adopt', 'annotations', 'emulation', 'clipboard'].includes(method)))
@@ -667,6 +667,11 @@ export class BrowserController {
       case 'pick': return tab.view.pick(params.x, params.y)
       case 'screenshot': return tab.view.screenshot(params.rect)
       case 'snapshot': return tab.view.snapshot()
+      case 'script': {
+        const { result, exceptionDetails } = await tab.cdp.send('Runtime.evaluate', { expression: String(params.expression ?? ''), returnByValue: true })
+        if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text ?? 'The page script failed.')
+        return result.value
+      }
       case 'console': return tab.view.console().filter(entry => !local || localUrl(entry.url))
       case 'network': return tab.view.network().filter(entry => !local || localUrl(entry.url))
     }

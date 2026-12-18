@@ -1603,6 +1603,27 @@ async fn dispatch_request(
             let data = read_page(&tab, Value::Null, Value::Null, Value::Null, Value::Null).await?;
             Ok(data)
         }
+        "script" => {
+            let expression = params["expression"].as_str().ok_or("A page script is required.")?;
+            let (tx, rx) = async_channel::bounded(1);
+            {
+                let mut t = tab.borrow_mut();
+                if local_only && params["restrict"] == true {
+                    t.local_only = true;
+                    if let Some(map) = LOCAL_ONLY_TABS.lock().unwrap().as_mut() {
+                        map.insert(t.tab_id, true);
+                    }
+                }
+                t.webview.eval_js_string(expression, move |res| {
+                    let _ = tx.try_send(res);
+                });
+            }
+            let raw = rx
+                .recv()
+                .await
+                .map_err(|_| "WKWebView JS evaluation cancelled".to_owned())??;
+            Ok(Value::String(raw))
+        }
         "console" => {
             let clear = params["clear"].as_bool().unwrap_or(false);
             let mut t = tab.borrow_mut();

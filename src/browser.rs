@@ -1,6 +1,7 @@
 //! The app's Browser surface and its private helper transport. Browser policy,
 //! navigation chrome, notes and agent handoff stay in the Browser mod.
 
+mod actions;
 mod local_files;
 mod native_common;
 mod surface;
@@ -583,7 +584,12 @@ fn terminate_helper_process(child: &mut Child, timeout: Duration) {
     let _ = child.wait();
 }
 
-pub async fn agent(method: &str, params: Value, owner: Option<&Owner>) -> Reply {
+pub async fn agent(
+    method: &str,
+    params: Value,
+    owner: Option<&Owner>,
+    timer: &gpui::BackgroundExecutor,
+) -> Reply {
     let sessions = all_sessions();
     if method == "list" {
         return Ok(Value::Array(
@@ -598,7 +604,9 @@ pub async fn agent(method: &str, params: Value, owner: Option<&Owner>) -> Reply 
                 .collect(),
         ));
     }
-    validate_method(method)?;
+    if !actions::handles(method) {
+        validate_method(method)?;
+    }
     let session = agent_target(&sessions, params["session"].as_str(), owner)
         .ok_or("no active Browser preview; open a local page in Kavex first")?;
     if method == "navigate" && !params["url"].as_str().is_some_and(local_address) {
@@ -612,6 +620,9 @@ pub async fn agent(method: &str, params: Value, owner: Option<&Owner>) -> Reply 
         "_ownerOpen".into(),
         json!(owner.is_some() && session.agent_open.load(Relaxed)),
     );
+    if actions::handles(method) {
+        return actions::run(session, method, params, timer).await;
+    }
     session.request(method, Value::Object(params)).await
 }
 

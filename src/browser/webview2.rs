@@ -3508,6 +3508,23 @@ async fn handle_request(
             Ok(Value::Array(items))
         }
         "snapshot" => read_page(&tab, Value::Null, Value::Null, Value::Null, Value::Null, None).await,
+        "script" => {
+            if local_only && params["restrict"] == true {
+                tab.borrow_mut().local_only = true;
+            }
+            let wv = tab.borrow().webview.clone();
+            let resp = cdp_call(
+                &wv,
+                "Runtime.evaluate",
+                &json!({ "expression": params["expression"], "returnByValue": true }),
+            )
+            .await?;
+            if let Some(details) = resp.get("exceptionDetails") {
+                let message = details["exception"]["description"].as_str().or_else(|| details["text"].as_str());
+                return Err(message.unwrap_or("The page script failed.").to_owned());
+            }
+            Ok(resp["result"]["value"].clone())
+        }
         "inspect" => {
             let enabled = params["enabled"].as_bool().unwrap_or(false);
             {

@@ -1248,6 +1248,8 @@ struct CefTab {
     pending_create: Vec<(u64, String, Value)>,
     pending_nav: Option<PendingNav>,
     inspector: InspectorInput,
+    // Set while an agent drives the page: main-frame navigation stays on loopback.
+    local_only: bool,
 }
 
 impl CefTab {
@@ -2092,18 +2094,29 @@ unsafe extern "C" fn display_on_cursor_change(
 }
 
 unsafe extern "C" fn request_on_before_browse(
-    _self: *mut c_void,
+    self_ptr: *mut c_void,
     browser: *mut c_void,
     frame: *mut c_void,
     request: *mut c_void,
     _user_gesture: c_int,
     _is_redirect: c_int,
 ) -> c_int {
+    let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_REQUEST_HANDLER, HandlerTag>)).state };
+    let main = !tag.dock && !frame.is_null() && unsafe { frame_is_main(frame) };
     let mut block = 0;
     if !request.is_null() {
         with_host(|host| {
             let url = host.lib.take_userfree_string(unsafe { request_get_url(request) });
-            if !url.is_empty()
+            if main
+                && (url.starts_with("http://") || url.starts_with("https://"))
+                && !local_address(&url)
+                && let Some(tab) = host.tabs.get_mut(&tag.session).filter(|tab| tab.local_only)
+            {
+                block = 1;
+                tab.error = Some(LOCAL_ERROR.to_owned());
+                tab.loading = false;
+                emit_state(&host.writer, tab);
+            } else if !url.is_empty()
                 && !url.starts_with("http://")
                 && !url.starts_with("https://")
                 && !url.starts_with("about:")
@@ -2467,6 +2480,7 @@ fn ensure_tab_entry(
             pending_create: Vec::new(),
             pending_nav: None,
             inspector: Default::default(),
+            local_only: false,
         },
     );
     Some((host.lib, main_geom))
@@ -3218,6 +3232,7 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
                     reply_ok(&host.writer, prev.req_id, tab.state_json());
                 }
                 tab.url = url.clone();
+                tab.local_only = local_only;
                 tab.inspector.reset();
                 tab.loading = true;
                 tab.error = None;
@@ -3390,6 +3405,22 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
                         Err(e) => reply_err(&w, req_id, e),
                     },
                 )
+            })
+            .flatten();
+            dispatch_cdp(session, pkt);
+        }
+        "script" => {
+            let w = writer.clone();
+            let expression = params["expression"].as_str().unwrap_or_default().to_owned();
+            let pkt = with_host(|host| {
+                let tab = host.tabs.get_mut(session)?;
+                if local_only && params["restrict"] == true {
+                    tab.local_only = true;
+                }
+                tab.queue_eval_js(expression, move |res| match res {
+                    Ok(v) => reply_ok(&w, req_id, v),
+                    Err(e) => reply_err(&w, req_id, e),
+                })
             })
             .flatten();
             dispatch_cdp(session, pkt);
