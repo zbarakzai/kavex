@@ -377,6 +377,9 @@ pub(crate) fn attach_window(window: &Window, cx: &mut App) {
             true
         },
     );
+    webview::set_download_target(|name| {
+        super::downloads::target(name).map(|path| path.to_string_lossy().into_owned())
+    });
 
     HOST.with(|slot| {
         *slot.borrow_mut() = Some(HostState {
@@ -1004,6 +1007,22 @@ fn handle_web_event(ev: WebViewEvent) {
                 }
                 emit_tab_state(tab);
             });
+        }
+        WebViewEvent::DownloadStarted { tab_id, id, url, path, total } => {
+            let session = HOST.with(|slot| {
+                let borrow = slot.borrow();
+                let host = borrow.as_ref()?;
+                let tab = host.tabs.get(host.tab_by_id.get(&tab_id)?)?;
+                let session = tab.try_borrow().ok()?.session.clone();
+                Some(session)
+            });
+            super::downloads::begin(session.as_deref(), format!("wk:{id}"), PathBuf::from(path), &url, total);
+        }
+        WebViewEvent::DownloadProgress { id, received, total } => {
+            super::downloads::progress(&format!("wk:{id}"), received, total);
+        }
+        WebViewEvent::DownloadFinished { id, error } => {
+            super::downloads::finish(&format!("wk:{id}"), error.map_or(Ok(()), Err));
         }
         WebViewEvent::Shortcut { tab_id, key } => {
             with_tab_by_id(tab_id, |tab| tab.session.event("shortcut", json!({ "key": key })));

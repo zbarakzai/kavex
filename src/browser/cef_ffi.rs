@@ -397,6 +397,7 @@ pub const OFF_APP_ON_BEFORE_CMDLINE: usize = 40;
 pub const SIZE_CLIENT: usize = 192;
 pub const OFF_CLIENT_GET_DISPLAY: usize = 72;
 pub const OFF_CLIENT_GET_JSDIALOG: usize = 128;
+pub const OFF_CLIENT_GET_DOWNLOAD: usize = 80;
 pub const OFF_CLIENT_GET_LIFE_SPAN: usize = 144;
 pub const OFF_CLIENT_GET_LOAD: usize = 152;
 pub const OFF_CLIENT_GET_RENDER: usize = 168;
@@ -435,6 +436,10 @@ pub const OFF_JSDIALOG_ON_JSDIALOG: usize = 40;
 pub const OFF_JSDIALOG_ON_BEFORE_UNLOAD: usize = 48;
 pub const OFF_JSDIALOG_ON_RESET: usize = 56;
 pub const OFF_JSDIALOG_ON_CLOSED: usize = 64;
+// cef_download_handler_t: can_download, on_before_download, on_download_updated.
+pub const SIZE_DOWNLOAD_HANDLER: usize = 64;
+pub const OFF_DOWNLOAD_ON_BEFORE: usize = 48;
+pub const OFF_DOWNLOAD_ON_UPDATED: usize = 56;
 
 pub const SIZE_DEVTOOLS_OBSERVER: usize = 80;
 pub const OFF_DEVTOOLS_ON_MESSAGE: usize = 40;
@@ -688,6 +693,62 @@ pub unsafe fn request_get_url(req: *mut c_void) -> *mut CefString {
     let f: unsafe extern "C" fn(*mut c_void) -> *mut CefString =
         unsafe { read_at(req as *const u8, 48) };
     unsafe { f(req) }
+}
+
+// DownloadItem methods (size 200; `is_paused` at 80 since API 14400)
+pub unsafe fn download_is_complete(item: *mut c_void) -> bool {
+    let f: unsafe extern "C" fn(*mut c_void) -> c_int = unsafe { read_at(item as *const u8, 56) };
+    unsafe { f(item) != 0 }
+}
+
+pub unsafe fn download_is_canceled(item: *mut c_void) -> bool {
+    let f: unsafe extern "C" fn(*mut c_void) -> c_int = unsafe { read_at(item as *const u8, 64) };
+    unsafe { f(item) != 0 }
+}
+
+pub unsafe fn download_is_interrupted(item: *mut c_void) -> bool {
+    let f: unsafe extern "C" fn(*mut c_void) -> c_int = unsafe { read_at(item as *const u8, 72) };
+    unsafe { f(item) != 0 }
+}
+
+/// `cef_download_interrupt_reason_t`, Chromium's own numbers.
+pub unsafe fn download_interrupt_reason(item: *mut c_void) -> c_int {
+    let f: unsafe extern "C" fn(*mut c_void) -> c_int = unsafe { read_at(item as *const u8, 88) };
+    unsafe { f(item) }
+}
+
+pub unsafe fn download_total_bytes(item: *mut c_void) -> i64 {
+    let f: unsafe extern "C" fn(*mut c_void) -> i64 = unsafe { read_at(item as *const u8, 112) };
+    unsafe { f(item) }
+}
+
+pub unsafe fn download_received_bytes(item: *mut c_void) -> i64 {
+    let f: unsafe extern "C" fn(*mut c_void) -> i64 = unsafe { read_at(item as *const u8, 120) };
+    unsafe { f(item) }
+}
+
+pub unsafe fn download_full_path(item: *mut c_void) -> *mut CefString {
+    let f: unsafe extern "C" fn(*mut c_void) -> *mut CefString =
+        unsafe { read_at(item as *const u8, 144) };
+    unsafe { f(item) }
+}
+
+pub unsafe fn download_id(item: *mut c_void) -> u32 {
+    let f: unsafe extern "C" fn(*mut c_void) -> u32 = unsafe { read_at(item as *const u8, 152) };
+    unsafe { f(item) }
+}
+
+pub unsafe fn download_url(item: *mut c_void) -> *mut CefString {
+    let f: unsafe extern "C" fn(*mut c_void) -> *mut CefString =
+        unsafe { read_at(item as *const u8, 160) };
+    unsafe { f(item) }
+}
+
+// BeforeDownloadCallback methods (size 48)
+pub unsafe fn before_download_continue(callback: *mut c_void, path: *const CefString) {
+    let f: unsafe extern "C" fn(*mut c_void, *const CefString, c_int) =
+        unsafe { read_at(callback as *const u8, 40) };
+    unsafe { f(callback, path, 0) };
 }
 
 // ---------- Dynamically Loaded `libcef.so` Entry Points ----------

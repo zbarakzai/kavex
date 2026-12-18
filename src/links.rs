@@ -431,9 +431,35 @@ fn as_written<'a>(command: &'a mut Command, arg: &OsStr) -> &'a mut Command {
 /// in its folder instead.
 pub fn open(target: &Target) {
     let pathext = std::env::var("PATHEXT").ok();
-    let Some(mut command) = command(target, |path| shown_in_folder(path, pathext.as_deref(), opens_with)) else {
+    let Some(command) = command(target, |path| shown_in_folder(path, pathext.as_deref(), opens_with)) else {
         return tracing::warn!("not opening {target:?}: explorer can't be asked to show it");
     };
+    spawn(command);
+}
+
+/// Shows the file at `path` selected in Finder or Explorer. Linux has no
+/// common way to select a file, so its folder opens.
+pub fn reveal(path: &Path) {
+    let command = if cfg!(target_os = "macos") {
+        let mut command = Command::new("open");
+        command.arg("-R").arg(path);
+        command
+    } else if cfg!(windows) {
+        let Some(select) = explorer_select(path) else {
+            return tracing::warn!("not showing {path:?}: explorer can't be asked to show it");
+        };
+        let mut command = Command::new("explorer.exe");
+        as_written(&mut command, &select);
+        command
+    } else {
+        let mut command = Command::new("xdg-open");
+        command.arg(path.parent().unwrap_or(path));
+        command
+    };
+    spawn(command);
+}
+
+fn spawn(mut command: Command) {
     let opener = command.get_program().to_string_lossy().into_owned();
     let spawned = command
         .stdin(std::process::Stdio::null())

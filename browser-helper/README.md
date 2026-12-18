@@ -55,6 +55,7 @@ page. The Kavex Browser mod uses a new ID when a person opens a new tab.
 | `console`, `network` | none | Bounded array of records for this page. |
 | `script` | `{expression, timeout?}` | The expression's value from the page's own world; V8 stops it after `timeout` ms. Kavex sends it only for agent actions, outside the tab's queue. |
 | `appearance` | `{scheme:"light"\|"dark"\|"system"}` | `{scheme}`. Emulates `prefers-color-scheme` for this page; `system` clears it. Kept across restart. Browser UI only. |
+| `saveDownload` | `{key,path}` | Null. Saves the `download` event's file at `path`, which Kavex picks; no `path` cancels it. Browser UI only. |
 | `clearData` | `{data:"site"\|"cache"}` | `{ok:true,openPagesOnly?}`. Clears the whole profile's cookies or HTTP cache. Site storage is cleared per origin, so only for open pages. Browser UI only. |
 | `dialog` | `{accept, text?}` | `{ok:true}`. Answers the page's open dialog (`text` for a prompt), outside the tab's queue; fails when none is open. |
 
@@ -65,7 +66,9 @@ desktop. Input is directed only to the requested tab.
 
 Events are `state`, `frame` (`{png,width,height}`), `selection`
 (`{kind:"hover"|"pick"|"clear",element?,screenshot?}`), `console`, and
-`network`, `popup` (`{token,activate}`), and `dialog`
+`network`, `popup` (`{token,activate}`), `download`
+(`{phase:"start",key,url,name}`, then `{phase:"done"|"failed",key,error?}`;
+there is no progress), and `dialog`
 (`{kind:"alert"|"confirm"|"prompt"|"beforeunload",message,defaultText,url}`, or
 `null` once answered or gone). A dialog waits for `dialog`; a second one while
 it waits is dismissed. A visible page can emit a `popup`
@@ -123,8 +126,8 @@ commands cannot open or drive the dock and keep their loopback-only scope.
   `node node_modules/playwright-core/cli.js install-deps --dry-run chromium`.
   See [Playwright supported systems](https://playwright.dev/docs/intro#system-requirements).
 
-- Chromium's sandbox is enabled. Device permissions, downloads and external
-  protocols are not bridged through this helper.
+- Chromium's sandbox is enabled. Device permissions and external protocols
+  are not bridged through this helper.
 - The Design Mode picker and the `snapshot` method cover the top-level document
   using fixed code in a Chromium isolated world. They do not run caller-supplied
   JavaScript or inject an API into the website. A nested frame is represented

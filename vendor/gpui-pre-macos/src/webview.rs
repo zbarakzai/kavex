@@ -23,7 +23,10 @@ use std::{
     collections::HashMap,
     ffi::{CStr, c_char, c_void},
     ptr,
-    sync::{Once, OnceLock},
+    sync::{
+        Once, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 #[cfg(feature = "test-support")]
@@ -41,6 +44,8 @@ const ALLOWS_FOCUS_IVAR: &str = "kavexAllowsFocus";
 const ALLOWS_GESTURES_IVAR: &str = "kavexAllowsGestures";
 const KEYS_TO_HOST_IVAR: &str = "kavexKeysToHost";
 const MOD_SHORTCUTS_IVAR: &str = "kavexModShortcuts";
+const DOWNLOAD_ID_IVAR: &str = "kavexDownloadId";
+const DOWNLOAD_IVAR: &str = "kavexDownload";
 const NS_EVENT_TYPE_SMART_MAGNIFY: u64 = 32;
 const PAGE_ZOOM_LEVELS: &[f64] = &[
     0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
@@ -49,6 +54,11 @@ const NS_BITMAP_IMAGE_FILE_TYPE_PNG: NSUInteger = 4;
 const WK_USER_SCRIPT_INJECTION_TIME_AT_DOCUMENT_START: NSInteger = 0;
 const WK_NAVIGATION_ACTION_POLICY_CANCEL: NSInteger = 0;
 const WK_NAVIGATION_ACTION_POLICY_ALLOW: NSInteger = 1;
+const WK_NAVIGATION_ACTION_POLICY_DOWNLOAD: NSInteger = 2;
+const WK_NAVIGATION_RESPONSE_POLICY_CANCEL: NSInteger = 0;
+const WK_NAVIGATION_RESPONSE_POLICY_ALLOW: NSInteger = 1;
+const WK_NAVIGATION_RESPONSE_POLICY_DOWNLOAD: NSInteger = 2;
+const NS_URL_ERROR_CANCELLED: NSInteger = -999;
 const NS_URL_SESSION_AUTH_CHALLENGE_USE_CREDENTIAL: NSInteger = 0;
 const NS_URL_SESSION_AUTH_CHALLENGE_PERFORM_DEFAULT_HANDLING: NSInteger = 1;
 const NS_MODAL_RESPONSE_OK: NSInteger = 1;
@@ -57,6 +67,8 @@ const SAFARI_APPLICATION_UA: &str = "Version/18.3 Safari/605.1.15";
 static CLASSES_INIT: Once = Once::new();
 static mut WK_WEBVIEW_SUBCLASS: *const Class = ptr::null();
 static mut WK_DELEGATE_CLASS: *const Class = ptr::null();
+static mut WK_DOWNLOAD_DELEGATE_CLASS: *const Class = ptr::null();
+static NEXT_DOWNLOAD: AtomicU64 = AtomicU64::new(1);
 
 thread_local! {
     static SHARED_PROCESS_POOL: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -154,14 +166,19 @@ pub enum WebViewEvent {
     ScriptMessage { tab_id: u64, body: String },
     Shortcut { tab_id: u64, key: &'static str },
     Dialog { tab_id: u64, kind: &'static str, message: String, default_text: Option<String> },
+    DownloadStarted { tab_id: u64, id: u64, url: String, path: String, total: Option<u64> },
+    DownloadProgress { id: u64, received: u64, total: Option<u64> },
+    DownloadFinished { id: u64, error: Option<String> },
 }
 
 type EventSink = Box<dyn Fn(WebViewEvent) + Send + Sync>;
 type PolicyCheck = Box<dyn Fn(u64, &str) -> bool + Send + Sync>;
+type DownloadTarget = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 static EVENT_SINK: OnceLock<Mutex<Option<EventSink>>> = OnceLock::new();
 static POLICY_CHECK: OnceLock<Mutex<Option<PolicyCheck>>> = OnceLock::new();
 static WEBVIEW_BY_TAB: OnceLock<Mutex<HashMap<u64, usize>>> = OnceLock::new();
+static DOWNLOAD_TARGET: OnceLock<Mutex<Option<DownloadTarget>>> = OnceLock::new();
 
 fn event_sink() -> &'static Mutex<Option<EventSink>> {
     EVENT_SINK.get_or_init(|| Mutex::new(None))
@@ -187,6 +204,16 @@ pub fn set_callbacks(
 ) {
     *event_sink().lock() = Some(Box::new(on_event));
     *policy_check().lock() = Some(Box::new(allow_nav));
+}
+
+/// `target` names the new file a download with this suggested name is saved
+/// to, or None to cancel it. Needs WKDownload (macOS 11.3).
+pub fn set_download_target(target: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
+    *DOWNLOAD_TARGET.get_or_init(|| Mutex::new(None)).lock() = Some(Box::new(target));
+}
+
+fn downloads_supported() -> bool {
+    Class::get("WKDownload").is_some()
 }
 
 pub fn host_ns_view(window: &gpui::Window) -> Option<usize> {
@@ -899,22 +926,230 @@ extern "C" fn delegate_decide_policy(
             let main: BOOL = msg_send![target_frame, isMainFrame];
             main == YES
         };
-        let allow = if !is_main {
+        let responds: BOOL =
+            msg_send![navigation_action, respondsToSelector: sel!(shouldPerformDownload)];
+        let download = responds == YES && downloads_supported() && {
+            let wanted: BOOL = msg_send![navigation_action, shouldPerformDownload];
+            wanted == YES
+        };
+        // A download isn't a navigation: it's allowed while an agent drives the page, as on the
+        // other engines, but only from the web.
+        let allow = if download {
+            ["http:", "https:", "blob:", "data:"].iter().any(|scheme| url.starts_with(scheme))
+        } else if !is_main {
             true
         } else if let Some(check) = policy_check().lock().as_ref() {
             check(tab_id, &url)
         } else {
             true
         };
-        let policy = if allow {
-            WK_NAVIGATION_ACTION_POLICY_ALLOW
-        } else {
+        let policy = if !allow {
             WK_NAVIGATION_ACTION_POLICY_CANCEL
+        } else if download {
+            WK_NAVIGATION_ACTION_POLICY_DOWNLOAD
+        } else {
+            WK_NAVIGATION_ACTION_POLICY_ALLOW
         };
         if !decision_handler.is_null() {
             let block = &*(decision_handler as *const Block<dyn Fn(NSInteger)>);
             block.call((policy,));
         }
+    }
+}
+
+/// A response the page can't show, or one the server sends as an attachment, downloads.
+extern "C" fn delegate_decide_response(
+    _this: &Object,
+    _sel: Sel,
+    _webview: id,
+    navigation_response: id,
+    decision_handler: *const c_void,
+) {
+    unsafe {
+        if decision_handler.is_null() {
+            return;
+        }
+        let can_show: BOOL = msg_send![navigation_response, canShowMIMEType];
+        let response: id = msg_send![navigation_response, response];
+        let policy = if downloads_supported() && (can_show == NO || is_attachment(response)) {
+            WK_NAVIGATION_RESPONSE_POLICY_DOWNLOAD
+        } else if can_show == YES {
+            WK_NAVIGATION_RESPONSE_POLICY_ALLOW
+        } else {
+            WK_NAVIGATION_RESPONSE_POLICY_CANCEL
+        };
+        let block = &*(decision_handler as *const Block<dyn Fn(NSInteger)>);
+        block.call((policy,));
+    }
+}
+
+unsafe fn is_attachment(response: id) -> bool {
+    unsafe {
+        if response.is_null() {
+            return false;
+        }
+        let http: BOOL = msg_send![response, isKindOfClass: class!(NSHTTPURLResponse)];
+        if http != YES {
+            return false;
+        }
+        let key = nsstring("Content-Disposition");
+        let value: id = msg_send![response, valueForHTTPHeaderField: key];
+        let _: () = msg_send![key, release];
+        from_nsstring(value)
+            .split(';')
+            .next()
+            .is_some_and(|kind| kind.trim().eq_ignore_ascii_case("attachment"))
+    }
+}
+
+/// WKDownload holds its delegate weakly: each download's own delegate keeps
+/// itself and the download until it ends.
+extern "C" fn delegate_did_become_download(
+    this: &Object,
+    _sel: Sel,
+    _webview: id,
+    _source: id,
+    download: id,
+) {
+    unsafe {
+        let class = WK_DOWNLOAD_DELEGATE_CLASS;
+        if download.is_null() || class.is_null() {
+            return;
+        }
+        let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
+        let delegate: id = msg_send![class, new];
+        let download: id = msg_send![download, retain];
+        (*delegate).set_ivar(TAB_ID_IVAR, tab_id);
+        (*delegate).set_ivar(DOWNLOAD_ID_IVAR, 0u64);
+        (*delegate).set_ivar(DOWNLOAD_IVAR, download as usize);
+        let _: () = msg_send![download, setDelegate: delegate];
+    }
+}
+
+extern "C" fn download_decide_destination(
+    this: &Object,
+    _sel: Sel,
+    download: id,
+    response: id,
+    suggested: id,
+    completion_handler: *const c_void,
+) {
+    unsafe {
+        if completion_handler.is_null() {
+            return;
+        }
+        let block = &*(completion_handler as *const Block<dyn Fn(*mut AnyObject)>);
+        let name = from_nsstring(suggested);
+        let path = DOWNLOAD_TARGET
+            .get()
+            .and_then(|target| target.lock().as_ref().and_then(|target| target(&name)));
+        let Some(path) = path else {
+            block.call((nil as *mut AnyObject,));
+            return;
+        };
+        let number = NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed);
+        let this_mut = this as *const Object as *mut Object;
+        (*this_mut).set_ivar(DOWNLOAD_ID_IVAR, number);
+        let request: id = msg_send![download, originalRequest];
+        let url_obj: id = if request.is_null() { nil } else { msg_send![request, URL] };
+        let url = if url_obj.is_null() {
+            String::new()
+        } else {
+            let abs: id = msg_send![url_obj, absoluteString];
+            from_nsstring(abs)
+        };
+        let expected: i64 = if response.is_null() { -1 } else { msg_send![response, expectedContentLength] };
+        let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
+        emit_event(WebViewEvent::DownloadStarted {
+            tab_id,
+            id: number,
+            url,
+            path: path.clone(),
+            total: u64::try_from(expected).ok(),
+        });
+        let progress: id = msg_send![download, progress];
+        if !progress.is_null() {
+            let key = nsstring("completedUnitCount");
+            let observer = this as *const Object as id;
+            let _: () = msg_send![progress, addObserver: observer forKeyPath: key options: NS_KEY_VALUE_OBSERVING_OPTION_NEW context: ptr::null_mut::<c_void>()];
+            let _: () = msg_send![key, release];
+        }
+        let path_obj = nsstring(&path);
+        let file_url: id = msg_send![class!(NSURL), fileURLWithPath: path_obj];
+        let _: () = msg_send![path_obj, release];
+        block.call((file_url as *mut AnyObject,));
+    }
+}
+
+extern "C" fn download_observe_progress(
+    this: &Object,
+    _sel: Sel,
+    _key_path: id,
+    object: id,
+    _change: id,
+    _context: *mut c_void,
+) {
+    unsafe {
+        let number: u64 = *this.get_ivar(DOWNLOAD_ID_IVAR);
+        if number == 0 || object.is_null() {
+            return;
+        }
+        let received: i64 = msg_send![object, completedUnitCount];
+        let total: i64 = msg_send![object, totalUnitCount];
+        emit_event(WebViewEvent::DownloadProgress {
+            id: number,
+            received: received.max(0) as u64,
+            total: u64::try_from(total).ok().filter(|&total| total > 0),
+        });
+    }
+}
+
+extern "C" fn download_did_finish(this: &Object, _sel: Sel, _download: id) {
+    unsafe { end_download(this, None) };
+}
+
+extern "C" fn download_did_fail(this: &Object, _sel: Sel, _download: id, error: id, _resume: id) {
+    unsafe {
+        let message = if error.is_null() {
+            "Download failed".to_owned()
+        } else {
+            let code: NSInteger = msg_send![error, code];
+            let desc: id = msg_send![error, localizedDescription];
+            let text = from_nsstring(desc);
+            if code == NS_URL_ERROR_CANCELLED {
+                "Canceled".to_owned()
+            } else if text.is_empty() {
+                "Download failed".to_owned()
+            } else {
+                text
+            }
+        };
+        end_download(this, Some(message));
+    }
+}
+
+unsafe fn end_download(this: &Object, error: Option<String>) {
+    unsafe {
+        let download = *this.get_ivar::<usize>(DOWNLOAD_IVAR) as id;
+        if download.is_null() {
+            return;
+        }
+        let this_mut = this as *const Object as *mut Object;
+        (*this_mut).set_ivar(DOWNLOAD_IVAR, 0usize);
+        let number: u64 = *this.get_ivar(DOWNLOAD_ID_IVAR);
+        if number != 0 {
+            let progress: id = msg_send![download, progress];
+            if !progress.is_null() {
+                let key = nsstring("completedUnitCount");
+                let observer = this_mut as id;
+                let _: () = msg_send![progress, removeObserver: observer forKeyPath: key];
+                let _: () = msg_send![key, release];
+            }
+            emit_event(WebViewEvent::DownloadFinished { id: number, error });
+        }
+        let _: () = msg_send![download, setDelegate: nil];
+        let _: () = msg_send![download, release];
+        let _: id = msg_send![this, autorelease];
     }
 }
 
@@ -1320,6 +1555,18 @@ fn ensure_classes() {
             delegate_decide_policy as extern "C" fn(&Object, Sel, id, id, *const c_void),
         );
         del_decl.add_method(
+            sel!(webView:decidePolicyForNavigationResponse:decisionHandler:),
+            delegate_decide_response as extern "C" fn(&Object, Sel, id, id, *const c_void),
+        );
+        del_decl.add_method(
+            sel!(webView:navigationAction:didBecomeDownload:),
+            delegate_did_become_download as extern "C" fn(&Object, Sel, id, id, id),
+        );
+        del_decl.add_method(
+            sel!(webView:navigationResponse:didBecomeDownload:),
+            delegate_did_become_download as extern "C" fn(&Object, Sel, id, id, id),
+        );
+        del_decl.add_method(
             sel!(webView:didReceiveAuthenticationChallenge:completionHandler:),
             delegate_auth_challenge as extern "C" fn(&Object, Sel, id, id, *const c_void),
         );
@@ -1380,6 +1627,34 @@ fn ensure_classes() {
             delegate_observe_value as extern "C" fn(&Object, Sel, id, id, id, *mut c_void),
         );
         WK_DELEGATE_CLASS = del_decl.register();
+
+        if downloads_supported() {
+            let mut dl_decl = ClassDecl::new("KavexWKDownloadDelegate", class!(NSObject))
+                .expect("register KavexWKDownloadDelegate");
+            dl_decl.add_ivar::<u64>(TAB_ID_IVAR);
+            dl_decl.add_ivar::<u64>(DOWNLOAD_ID_IVAR);
+            dl_decl.add_ivar::<usize>(DOWNLOAD_IVAR);
+            if let Some(proto) = Protocol::get("WKDownloadDelegate") {
+                dl_decl.add_protocol(proto);
+            }
+            dl_decl.add_method(
+                sel!(download:decideDestinationUsingResponse:suggestedFilename:completionHandler:),
+                download_decide_destination as extern "C" fn(&Object, Sel, id, id, id, *const c_void),
+            );
+            dl_decl.add_method(
+                sel!(downloadDidFinish:),
+                download_did_finish as extern "C" fn(&Object, Sel, id),
+            );
+            dl_decl.add_method(
+                sel!(download:didFailWithError:resumeData:),
+                download_did_fail as extern "C" fn(&Object, Sel, id, id, id),
+            );
+            dl_decl.add_method(
+                sel!(observeValueForKeyPath:ofObject:change:context:),
+                download_observe_progress as extern "C" fn(&Object, Sel, id, id, id, *mut c_void),
+            );
+            WK_DOWNLOAD_DELEGATE_CLASS = dl_decl.register();
+        }
     });
 }
 

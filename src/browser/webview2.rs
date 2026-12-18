@@ -1671,7 +1671,42 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
         });
     }
 
-    // 9. CDP Console & Network event receivers
+    // 9. DownloadStarting -> the person's Downloads folder, without Edge's download flyout
+    {
+        let session = session.clone();
+        let _ = webview.add_download_starting(move |ev| {
+            ev.set_handled(true);
+            let Some(operation) = ev.operation() else { return };
+            let suggested = ev.result_file_path();
+            let name = suggested.rsplit(['\\', '/']).next().unwrap_or_default();
+            let Some(path) = super::downloads::target(name) else {
+                ev.set_cancel(true);
+                return;
+            };
+            if ev.set_result_file_path(&path.to_string_lossy()).is_err() {
+                super::downloads::release(&path);
+                ev.set_cancel(true);
+                return;
+            }
+            let native = format!("wv2:{}", NEXT_UUID.fetch_add(1, Relaxed));
+            let total = u64::try_from(operation.total_bytes()).ok();
+            super::downloads::begin(Some(&session), native.clone(), path, &operation.uri(), total);
+            let progress = native.clone();
+            let _ = operation.on_bytes_received(move |op| {
+                let received = u64::try_from(op.bytes_received()).unwrap_or(0);
+                super::downloads::progress(&progress, received, u64::try_from(op.total_bytes()).ok());
+            });
+            let _ = operation.on_state_changed(move |op| match op.state() {
+                webview2_com::DOWNLOAD_STATE_COMPLETED => super::downloads::finish(&native, Ok(())),
+                webview2_com::DOWNLOAD_STATE_INTERRUPTED => {
+                    super::downloads::finish(&native, Err(interrupted(op.interrupt_reason()).into()));
+                }
+                _ => {}
+            });
+        });
+    }
+
+    // 10. CDP Console & Network event receivers
     let mut receivers = Vec::new();
     {
         let weak = Rc::downgrade(tab);
@@ -1818,6 +1853,16 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
 
 // WebView2 owns the keyboard after a click. Match the Browser surface's
 // commands here too, leaving clipboard, AltGr and page shortcuts to Chromium.
+/// COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON, in the person's words.
+fn interrupted(reason: i32) -> &'static str {
+    match reason {
+        3 => "Not enough disk space",
+        12..=16 => "Network error",
+        26 | 27 => "Canceled",
+        _ => "Download failed",
+    }
+}
+
 fn browser_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool, dock: bool) -> Option<&'static str> {
     if alt { return None }
     match (u8::try_from(vk).ok()?, ctrl, shift, dock) {

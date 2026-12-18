@@ -88,6 +88,7 @@ const IID_CONTROLLER: Guid = Guid::from_u128(0x4d00c0d1_9434_4eb6_8078_8697a5603
 const IID_CONTROLLER2: Guid = Guid::from_u128(0xc979903e_d4ca_4228_92eb_47ee3fa96eab);
 const IID_CONTROLLER3: Guid = Guid::from_u128(0xf9614724_5d2b_41dc_aef7_73d62b51543b);
 const IID_WEBVIEW2_2: Guid = Guid::from_u128(0x9e8f0cf8_e670_4b5e_b2bc_73e061e3184c);
+const IID_WEBVIEW2_4: Guid = Guid::from_u128(0x20d02d59_6df2_42dc_bd06_f98a694b1302);
 const IID_WEBVIEW2_11: Guid = Guid::from_u128(0x0be78e56_c193_4051_b943_23b460c08bdb);
 const IID_WEBVIEW2_13: Guid = Guid::from_u128(0xf75f09a8_667e_4983_88d6_c8773f315e84);
 const IID_PROFILE2: Guid = Guid::from_u128(0xfa740d4b_5eae_4344_a8ad_74be31925397);
@@ -112,6 +113,11 @@ const IID_ACCEL_KEY_HANDLER: Guid = Guid::from_u128(0xb29c7e28_fa79_41a8_8e44_65
 const IID_CURSOR_CHANGED_HANDLER: Guid = Guid::from_u128(0x9da43ccc_26e1_4dad_b56c_d8961c94c571);
 const IID_CDP_EVENT_HANDLER: Guid = Guid::from_u128(0xe2fda4be_5456_406c_a261_3d452138362c);
 const IID_WEB_MESSAGE_HANDLER: Guid = Guid::from_u128(0x57213f19_00e6_49fa_8e07_898ea01ecbd2);
+const IID_DOWNLOAD_STARTING_HANDLER: Guid = Guid::from_u128(0xefedc989_c396_41ca_83f7_07f845a55724);
+const IID_BYTES_RECEIVED_CHANGED_HANDLER: Guid =
+    Guid::from_u128(0x828e8ab6_d94c_4264_9cef_5217170d6251);
+const IID_DOWNLOAD_STATE_CHANGED_HANDLER: Guid =
+    Guid::from_u128(0x81336594_7ede_4ba9_bf71_acf0a95b58dd);
 const IID_PROCESS_FAILED_HANDLER: Guid = Guid::from_u128(0x79e0aea4_990b_42d9_aa1d_0fcc2e5bc7f1);
 const IID_SCRIPT_DIALOG_HANDLER: Guid = Guid::from_u128(0xef381bf9_afa8_4e37_91c4_8ac48524bdfb);
 
@@ -1498,6 +1504,33 @@ impl WebView2 {
         Ok(token)
     }
 
+    /// ICoreWebView2_4::add_DownloadStarting is slot 75.
+    pub(crate) fn add_download_starting(
+        &self,
+        mut on_event: impl FnMut(DownloadStartingEvent) + 'static,
+    ) -> Result<EventRegistrationToken, String> {
+        let wv4 = self.wv.query_interface(&IID_WEBVIEW2_4)?;
+        let handler = Handler2Box::<*mut c_void, *mut c_void>::new(
+            IID_DOWNLOAD_STARTING_HANDLER,
+            move |_, raw_args| {
+                if let Some(ptr) = unsafe { ComPtr::from_borrowed(raw_args) } {
+                    on_event(DownloadStartingEvent { ptr });
+                }
+            },
+        );
+        let mut token = EventRegistrationToken::default();
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut EventRegistrationToken,
+            ) -> HResult = wv4.vtable_fn(75);
+            f(wv4.as_raw(), handler.as_raw(), &mut token)
+        };
+        hr_ok(hr, "add_DownloadStarting")?;
+        Ok(token)
+    }
+
     pub(crate) fn add_web_message_received(
         &self,
         mut on_event: impl FnMut(String) + 'static,
@@ -1835,6 +1868,160 @@ impl ScriptDialogEvent {
             f(self.ptr.as_raw(), &mut out)
         };
         if hr >= 0 { unsafe { ComPtr::from_raw(out) }.map(|ptr| Deferral { ptr }) } else { None }
+    }
+}
+
+/// ICoreWebView2DownloadStartingEventArgs.
+pub(crate) struct DownloadStartingEvent {
+    ptr: ComPtr,
+}
+
+impl DownloadStartingEvent {
+    pub(crate) fn operation(&self) -> Option<DownloadOperation> {
+        let mut out: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult =
+                self.ptr.vtable_fn(3);
+            f(self.ptr.as_raw(), &mut out)
+        };
+        if hr >= 0 {
+            unsafe { ComPtr::from_raw(out) }.map(|ptr| DownloadOperation { ptr })
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn set_cancel(&self, cancel: bool) {
+        unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, i32) -> HResult = self.ptr.vtable_fn(5);
+            let _ = f(self.ptr.as_raw(), i32::from(cancel));
+        }
+    }
+
+    /// The path WebView2 would use, whose file name is the one it suggests.
+    pub(crate) fn result_file_path(&self) -> String {
+        let mut out: *mut u16 = ptr::null_mut();
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> HResult =
+                self.ptr.vtable_fn(6);
+            f(self.ptr.as_raw(), &mut out)
+        };
+        if hr >= 0 {
+            unsafe { take_co_string(out) }
+        } else {
+            String::new()
+        }
+    }
+
+    pub(crate) fn set_result_file_path(&self, path: &str) -> Result<(), String> {
+        let path_w = wide(path);
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *const u16) -> HResult = self.ptr.vtable_fn(7);
+            f(self.ptr.as_raw(), path_w.as_ptr())
+        };
+        hr_ok(hr, "put_ResultFilePath")
+    }
+
+    /// Handled hides Edge's own download flyout.
+    pub(crate) fn set_handled(&self, handled: bool) {
+        unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, i32) -> HResult = self.ptr.vtable_fn(9);
+            let _ = f(self.ptr.as_raw(), i32::from(handled));
+        }
+    }
+}
+
+/// ICoreWebView2DownloadOperation.
+pub(crate) struct DownloadOperation {
+    ptr: ComPtr,
+}
+
+pub(crate) const DOWNLOAD_STATE_INTERRUPTED: i32 = 1;
+pub(crate) const DOWNLOAD_STATE_COMPLETED: i32 = 2;
+
+impl DownloadOperation {
+    fn add_handler(
+        &self,
+        slot: usize,
+        iid: Guid,
+        label: &str,
+        mut on_event: impl FnMut(&DownloadOperation) + 'static,
+    ) -> Result<(), String> {
+        // The sender is the operation itself: holding it here would keep it alive forever.
+        let handler = Handler2Box::<*mut c_void, *mut c_void>::new(iid, move |sender, _| {
+            if let Some(ptr) = unsafe { ComPtr::from_borrowed(sender) } {
+                on_event(&DownloadOperation { ptr });
+            }
+        });
+        let mut token = EventRegistrationToken::default();
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut EventRegistrationToken,
+            ) -> HResult = self.ptr.vtable_fn(slot);
+            f(self.ptr.as_raw(), handler.as_raw(), &mut token)
+        };
+        hr_ok(hr, label)
+    }
+
+    pub(crate) fn on_bytes_received(&self, on_event: impl FnMut(&DownloadOperation) + 'static) -> Result<(), String> {
+        self.add_handler(3, IID_BYTES_RECEIVED_CHANGED_HANDLER, "add_BytesReceivedChanged", on_event)
+    }
+
+    pub(crate) fn on_state_changed(&self, on_event: impl FnMut(&DownloadOperation) + 'static) -> Result<(), String> {
+        self.add_handler(7, IID_DOWNLOAD_STATE_CHANGED_HANDLER, "add_StateChanged", on_event)
+    }
+
+    pub(crate) fn uri(&self) -> String {
+        let mut out: *mut u16 = ptr::null_mut();
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> HResult =
+                self.ptr.vtable_fn(9);
+            f(self.ptr.as_raw(), &mut out)
+        };
+        if hr >= 0 {
+            unsafe { take_co_string(out) }
+        } else {
+            String::new()
+        }
+    }
+
+    fn read_i64(&self, slot: usize) -> i64 {
+        let mut out: i64 = -1;
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut i64) -> HResult = self.ptr.vtable_fn(slot);
+            f(self.ptr.as_raw(), &mut out)
+        };
+        if hr >= 0 { out } else { -1 }
+    }
+
+    /// Negative while the size isn't known.
+    pub(crate) fn total_bytes(&self) -> i64 {
+        self.read_i64(12)
+    }
+
+    pub(crate) fn bytes_received(&self) -> i64 {
+        self.read_i64(13)
+    }
+
+    fn read_i32(&self, slot: usize) -> i32 {
+        let mut out: i32 = 0;
+        unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HResult = self.ptr.vtable_fn(slot);
+            let _ = f(self.ptr.as_raw(), &mut out);
+        }
+        out
+    }
+
+    /// COREWEBVIEW2_DOWNLOAD_STATE.
+    pub(crate) fn state(&self) -> i32 {
+        self.read_i32(16)
+    }
+
+    /// COREWEBVIEW2_DOWNLOAD_INTERRUPT_REASON.
+    pub(crate) fn interrupt_reason(&self) -> i32 {
+        self.read_i32(17)
     }
 }
 
