@@ -8,10 +8,10 @@ import { describeRuntimeError } from "./runtime-setup.js";
 import { noteAnchor } from "./note-anchor.js";
 import { insertChip, readComment, removeChip, seedComment } from "./note-runs.js";
 import { submitBrowserNotes } from "./delivery.js";
-import { clampDimension, cssDimension, DEVICE_DPRS, DEVICE_SCALES, DEVICES, deviceGrips, dockWidth, dprLabel, fitDevice, initialDevice, percent } from "./device.js";
+import { clampDimension, cssDimension, DEVICE_DPRS, DEVICE_SCALES, DEVICES, deviceGrips, devicePreset, dockWidth, dprLabel, fitDevice, initialDevice, percent, RESPONSIVE } from "./device.js";
 import { kx, look, popoverOn, menuSeparator, MONO, soft, spinner } from "./look.js";
 import { findServers } from "./servers.js";
-import { readZooms, setZoom, stepZoom, ZOOM_LEVELS, zoomHost, zoomPercent } from "./zoom.js";
+import { readSchemes, readZooms, SCHEMES, setScheme, setZoom, stepZoom, ZOOM_LEVELS, zoomHost, zoomPercent } from "./zoom.js";
 
 const EMPTY = { url: "", title: "", loading: false, canBack: false, canForward: false, error: null, inspecting: false };
 const ICONS = "mods/workspace-chrome/icons/heroicons/";
@@ -20,6 +20,8 @@ const QUEUE = "browser.notes";
 const BATCH_MODE = "browser.batch-edits";
 const DEVTOOLS_WIDTH = "browser.devtools-width";
 const ZOOM = "browser.zoom";
+const APPEARANCE = "browser.appearance";
+const SCHEME_LABELS = { system: "System", light: "Light", dark: "Dark" };
 const CLEARED = "browser.cleared";
 const BROWSER_ICONS = "mods/browser/icons/";
 const hero = name => ICONS + name + ".svg";
@@ -272,6 +274,7 @@ export default class Browser extends View {
     this.addressInput.on("focus", (_e, cx) => { this.addressFocused = true; this.serverPick = this.serverMenuClosed = null; cx.notify(); });
     this.addressInput.on("blur", (_e, cx) => { this.addressFocused = false; this.serverPick = this.serverMenuClosed = null; cx.notify(); });
     this.zooms = readZooms(savedValue(ZOOM));
+    this.schemes = readSchemes(savedValue(APPEARANCE));
     this.unsupported = new Set();
     this.find = null;
     this.findSeq = 0;
@@ -557,6 +560,7 @@ export default class Browser extends View {
         if (tab.closed || id !== tab.commandId) return;
         this.applyPage(state, tab);
         this.syncZoom(tab, cx);
+        this.syncScheme(tab, cx);
         if ((!state?.url || state.url === "about:blank") && tab.lastAddress) this.navigateTab(tab, tab.lastAddress, cx);
       } catch (error) {
         if (tab.closed || id !== tab.commandId) return;
@@ -614,6 +618,8 @@ export default class Browser extends View {
     if (open?.localStartup) params.localStartup = true;
     if (open?.byTerminal) params.owner = open.owner;
     this.command("navigate", cx, params, tab);
+    // Before the page draws, so a remembered dark host doesn't flash light.
+    this.syncScheme(tab, cx, url);
   }
 
   applyPage(details, tab = this.tab) {
@@ -627,6 +633,7 @@ export default class Browser extends View {
     }
     // Some engines reset zoom when a page loads; zoomed pages get theirs again.
     if (tab.page.loading && !details.loading && (tab.zoom ?? 1) !== 1) tab.zoom = undefined;
+    if (tab.page.loading && !details.loading && (tab.scheme ?? "system") !== "system") tab.scheme = undefined;
     tab.page = { ...EMPTY, ...details };
     if (/^https?:\/\//i.test(details.url)) {
       tab.lastAddress = details.url;
@@ -638,6 +645,7 @@ export default class Browser extends View {
 
   receive(event, cx, tab = this.tab) {
     if (event?.event === "open") return this.readOpen(cx);
+    if (event?.event === "agent") return this.answerAgent(event.data ?? {}, tab, cx);
     if (event?.event === "popup" && typeof event.data?.token === "string") {
       const popup = this.addTab(cx, false, tab);
       if (event.data.activate === true && tab === this.tab) {
@@ -666,6 +674,7 @@ export default class Browser extends View {
     if (event?.event === "state") {
       this.applyPage(event.data, tab);
       this.syncZoom(tab, cx);
+      this.syncScheme(tab, cx);
       if (tab === this.tab) {
         this.restoreDesignAnchor(tab);
         this.syncAnnotations(cx, tab);
@@ -764,6 +773,7 @@ export default class Browser extends View {
         if (typeof next?.url === "string") {
           this.applyPage(next, tab);
           this.syncZoom(tab, cx);
+          this.syncScheme(tab, cx);
         } else if (method === "stop") tab.page.loading = false;
         if (tab === this.tab) {
           if (method === "inspect" && params.enabled && !this.draft) this.focusPreview();
@@ -835,6 +845,79 @@ export default class Browser extends View {
       for (const tab of context.tabs) if (zoomHost(tab.page.url) === host) this.syncZoom(tab, cx);
     }
     cx.notify();
+  }
+
+  schemeFor(url) { return this.schemes[zoomHost(url)] ?? "system"; }
+
+  // Resolves once the page has the scheme, for an agent waiting on it.
+  syncScheme(tab, cx, url = tab.page.url) {
+    const scheme = this.schemeFor(url);
+    if (!tab.started || (tab.scheme ?? "system") === scheme) return tab.schemeSync;
+    tab.scheme = scheme;
+    return tab.schemeSync = new Promise(resolve => cx.spawn(async (cx) => {
+      try {
+        await browserRequest(tab.id, "appearance", { scheme });
+        tab.schemeError = null;
+      } catch (error) {
+        if (tab.scheme === scheme) tab.scheme = undefined;
+        tab.schemeError = prettyError(error);
+      }
+      resolve();
+      if (tab === this.tab) cx.notify();
+    }));
+  }
+
+  changeScheme(host, scheme, cx) {
+    if (!host) return;
+    this.schemes = setScheme(this.schemes, host, scheme);
+    saveValue(APPEARANCE, JSON.stringify(this.schemes));
+    for (const context of this.contexts.values()) {
+      for (const tab of context.tabs) if (zoomHost(tab.page.url) === host) this.syncScheme(tab, cx);
+    }
+    cx.notify();
+  }
+
+  // An agent's resize or appearance goes through the person's own controls, so they show it.
+  answerAgent({ id, method, args }, tab, cx) {
+    const answer = reply => browserRequest(tab.id, "agentReply", { id, ...reply }).catch(() => {});
+    cx.spawn(async (cx) => {
+      try {
+        await (method === "appearance" ? this.agentScheme(tab, args ?? {}, cx) : this.agentResize(tab, args ?? {}, cx));
+        answer({});
+      } catch (error) {
+        answer({ error: prettyError(error) });
+      }
+    });
+  }
+
+  async agentScheme(tab, { scheme }, cx) {
+    if (!SCHEMES.includes(scheme)) throw new Error("Use light, dark or system.");
+    this.changeScheme(zoomHost(tab.page.url), scheme, cx);
+    await this.syncScheme(tab, cx);
+    if (tab.schemeError) throw new Error(tab.schemeError);
+  }
+
+  async agentResize(tab, { preset, width, height }, cx) {
+    let device = tab.device;
+    if (preset !== undefined && preset !== "reset") {
+      const entry = devicePreset(preset);
+      if (!entry) throw new Error(`Unknown size ${JSON.stringify(preset)}. Use a width and height, mobile, tablet, reset or one of ${DEVICES.map(item => item.id).join(", ")}.`);
+      const { id, name: _name, width: presetWidth, height: presetHeight, ...profile } = entry;
+      device = { ...device, ...profile, preset: id, ...(id === "responsive" ? {} : { width: presetWidth, height: presetHeight }) };
+    } else if (preset === undefined) {
+      const [w, h] = [width, height].map(value => cssDimension(String(value ?? "")));
+      if (w === null || h === null) throw new Error("Give a width and height in CSS pixels, a preset, or reset.");
+      const { width: _w, height: _h, ...responsive } = RESPONSIVE;
+      device = { ...device, ...(device.preset === "responsive" ? {} : responsive), preset: "responsive", width: w, height: h };
+    }
+    if (tab === this.tab) this.deviceMenu = this.deviceDrag = null;
+    tab.devicePreview = preset !== "reset";
+    tab.device = tab.devicePreview ? { ...device, rotated: false } : { ...device, xray: false, rulers: false };
+    tab.deviceLayout = null;
+    if (tab === this.tab) this.refreshDeviceInputs();
+    this.syncZoom(tab, cx);
+    await this.syncDevice(tab, cx);
+    if (tab.deviceError) throw new Error(tab.deviceError);
   }
 
   get canFind() {
@@ -1675,16 +1758,16 @@ export default class Browser extends View {
     tab.deviceRequested = true;
     tab.deviceDirty = true;
     tab.deviceError = null;
-    this.saveTabs();
+    this.saveTabs(tab.owner);
     cx.notify();
-    if (tab.devicePending) return;
+    if (tab.devicePending) return tab.deviceSync;
     tab.devicePending = true;
-    cx.spawn(async cx => {
+    return tab.deviceSync = new Promise(resolve => cx.spawn(async cx => {
       // Repeated edits send the latest complete settings in order. A slow
       // enable cannot land after a later disable or reapply an older preset.
       while (tab.deviceDirty && !tab.closed) {
         tab.deviceDirty = false;
-        const { preset, rotated, ...options } = tab.device;
+        const { rotated, ...options } = tab.device;
         try {
           await browserRequest(tab.id, "emulation", tab.devicePreview ? { enabled: true, ...options } : { enabled: false });
         } catch (error) {
@@ -1692,8 +1775,9 @@ export default class Browser extends View {
         }
       }
       tab.devicePending = false;
+      resolve();
       if (tab === this.tab) cx.notify();
-    });
+    }));
   }
 
   refreshDeviceInputs() {
@@ -1884,7 +1968,7 @@ export default class Browser extends View {
     const designDisabled = !page.url || page.url === "about:blank" || page.loading || Boolean(page.error);
     const send = page.inspecting ? null : this.sendSplit(k, false);
     const serverKey = key => (_e, cx) => { cx.stop_propagation(); this.serverKey(key, cx); };
-    const zoom = this.zoomFor(this.tab);
+    const zoom = this.zoomFor(this.tab), scheme = this.schemeFor(page.url);
     return h_flex().id("browser-toolbar").flex_none().min_w(0).px(10).pb(8).items_start()
       .child(h_flex().h(30).gap(2).flex_none().items_center()
         .child(iconControl(k, "browser-back", "Back", hero("chevron-left"), cx => this.command("back", cx), { disabled: !page.canBack }))
@@ -1903,7 +1987,12 @@ export default class Browser extends View {
           .when(zoom !== 1, el => el.child(activateButton(h_flex().id("browser-zoom-badge").role("button")
             .accessibility_label(`Page zoom ${zoomPercent(zoom)}, reset to 100%`).tooltip("Reset zoom to 100%")
             .h(22).px(7).flex_none().items_center().rounded(7).bg(k.pill).text_size(11.5).text_color(k.text_secondary)
-            .cursor_pointer().hover(s => s.text_color(k.foreground)), cx => this.changeZoom(0, cx), k).child(zoomPercent(zoom)))))
+            .cursor_pointer().hover(s => s.text_color(k.foreground)), cx => this.changeZoom(0, cx), k).child(zoomPercent(zoom))))
+          .when(scheme !== "system", el => el.child(activateButton(h_flex().id("browser-appearance-badge").role("button")
+            .accessibility_label(`Page appearance ${SCHEME_LABELS[scheme]}, follow the system`).tooltip("Follow the system appearance")
+            .h(22).ml(4).px(7).flex_none().items_center().rounded(7).bg(k.pill).text_size(11.5).text_color(k.text_secondary)
+            .cursor_pointer().hover(s => s.text_color(k.foreground)), cx => this.changeScheme(zoomHost(page.url), "system", cx), k)
+            .child(SCHEME_LABELS[scheme]))))
         .when(Boolean(error), el => el.child(div().text_size(12).text_color(k.failed_text).child(error))))
       .child(h_flex().h(30).gap(6).flex_none().items_center()
         .when(Boolean(send), el => el.child(send))
@@ -2346,6 +2435,7 @@ export default class Browser extends View {
         row("browser-find-open", "Find on page", cx => { this.dismissChromeMenu(cx); this.openFind(cx); }, { disabled: !this.canFind });
       }
       if (!this.unsupported.has("zoom")) parts.push([this.zoomRow(k, tab), MENU_ROW]);
+      parts.push([this.appearanceRow(k, tab), MENU_ROW]);
       row("browser-hard-reload", "Hard reload", cx => { this.dismissChromeMenu(cx); this.hardReload(cx); }, { disabled: !this.started });
       row("browser-console", "Console", cx => this.toggleConsole(cx), { disabled: !this.started });
       row("browser-network", "Network", cx => { this.dismissChromeMenu(cx); this.diagnose("network", cx); }, { disabled: !this.started });
@@ -2400,6 +2490,16 @@ export default class Browser extends View {
         .child(zoomPercent(factor)))
       .child(iconControl(k, "browser-zoom-in", "Zoom in", kx("plus"), cx => this.changeZoom(1, cx),
         { size: 26, disabled: off || factor >= ZOOM_LEVELS.at(-1) }));
+  }
+
+  // Appearance System Light Dark: the page's prefers-color-scheme for this host.
+  appearanceRow(k, tab) {
+    const host = zoomHost(tab.page.url), current = this.schemeFor(tab.page.url), off = !this.started || !host;
+    return h_flex().id("browser-appearance").min_h(MENU_ROW).pl(9).pr(2).gap(2).flex_none().items_center()
+      .text_color(off ? k.text_faint : k.foreground)
+      .child(div().flex_1().min_w(0).truncate().child("Appearance"))
+      .children(SCHEMES.map(scheme => textButton(k, "browser-appearance-" + scheme, SCHEME_LABELS[scheme],
+        cx => this.changeScheme(host, scheme, cx), { kind: "ghost", active: scheme === current, disabled: off })));
   }
 
   // Find on page: the field, "2 of 9", previous and next, and close. Enter and Shift+Enter step too.

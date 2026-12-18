@@ -210,8 +210,10 @@ Cmd/Ctrl+W closes it. Cmd/Ctrl+[ and Cmd/Ctrl+] go back and forward.
 Cmd/Ctrl+Shift+D enters Design mode. Cmd/Ctrl+= / - / 0 zoom the page per host
 (25% to 500%) instead of Kavex; Device preview lays the page out at 100%.
 Cmd/Ctrl+F opens a find bar with a match count (not in Design mode). Browser
-options also has **Find on page**, **Zoom** and **Hard reload**. Page zoom and
-find are the person's controls, not agent commands.
+options also has **Find on page**, **Zoom**, **Appearance** and **Hard reload**.
+Page zoom and find are the person's controls, not agent commands. Appearance
+sets the page's `prefers-color-scheme` (System, Light or Dark) per host, with a
+Light or Dark badge by the address while it isn't System.
 
 The **Design** button at the end of the address row turns on **Design mode**
 with an accent frame and a design bar. Click an element to write a comment
@@ -283,6 +285,14 @@ and fails with a hint if a date or number field rejects it. Snapshots mark
 `:hover` doesn't change, new windows don't open, and iframes and shadow roots
 aren't reached. They fail while the person is in Design Mode, which only the
 person can toggle; wait and retry instead of fighting them.
+
+To check a layout at another size or in dark mode, use `kavex browser resize 390 844`
+(Device preview with the Responsive touch profile), `resize mobile`, `tablet`, `laptop`,
+`desktop` or a toolbar preset id such as `pixel-10` (upright), and `resize reset` to leave
+it; `kavex browser appearance dark` (`light`, `system`) sets the page's color scheme for
+its host. They change the person's own Device preview and Appearance settings, so the
+person sees and can undo them. Both answer with `viewport` (`width`, `height`, preset
+`device` or null) and `colorScheme`, which `state` also reports. Design Mode refuses them.
 
 ## Customize layouts, keys, or mods
 

@@ -421,7 +421,9 @@ resize it. Switching tabs hides the inspector without closing it. On Windows
 use F12 or Ctrl+Shift+I to toggle DevTools. This is a manual Browser control and
 does not extend agent access.
 **Browser options** (the ••• at the top right) opens under it with **Find on page**,
-page **Zoom** (− percent +), **Hard reload**, **Console** and **Network** snapshots
+page **Zoom** (− percent +), **Appearance** (System, Light or Dark: the page's
+`prefers-color-scheme`, kept per host; a Light or Dark badge by the address
+returns it to System), **Hard reload**, **Console** and **Network** snapshots
 and **Restart preview**, plus Device preview and DevTools in narrow panels. The
 Network snapshot shows metadata, not bodies or headers.
 **Clear cookies and site data** (cookies, local and session storage, IndexedDB,
@@ -519,6 +521,16 @@ with a hint when a typed field (date, number) rejects it. Snapshots mark
 engine: no CSS `:hover`, no new windows, no iframes or shadow roots. Kavex
 refuses them while the person is in Design Mode (agents can't toggle it) and
 keeps the page on localhost until the person enters an address.
+
+`kavex browser resize 390 844` turns on Device preview at that CSS size (the
+Responsive touch profile); `resize mobile`, `tablet`, `laptop`, `desktop` or a
+toolbar preset id (`iphone-16e`, `pixel-10`, `ipad-mini`) uses that device,
+upright; `resize reset` leaves Device preview.
+`kavex browser appearance dark` (`light`, `system`) sets the page's color scheme
+for its host. Both change the person's own Device preview and Appearance
+settings, so the Browser shows them, and both answer with `viewport` (`width`,
+`height`, preset `device` or null) and `colorScheme`, as `state` does. Both are
+refused in Design Mode.
 
 ## Layouts: `layouts/<name>.json`
 

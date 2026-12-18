@@ -249,7 +249,7 @@ fn blocked(state: &Value, since: u64) -> Option<String> {
     }
 }
 
-fn refuse_during_design_mode(session: &Session) -> Result<(), String> {
+pub(super) fn refuse_during_design_mode(session: &Session) -> Result<(), String> {
     if session.state.lock().unwrap()["inspecting"] == true {
         return Err(DESIGN_MODE.into());
     }

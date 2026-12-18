@@ -3553,6 +3553,22 @@ async fn handle_request(
             tab.borrow().controller.set_zoom_factor(factor)?;
             Ok(json!({ "factor": factor }))
         }
+        // ICoreWebView2Profile::PreferredColorScheme would change every tab
+        // in the shared profile; the media override is this tab's alone.
+        "appearance" => {
+            let scheme = match params["scheme"].as_str() {
+                Some(scheme @ ("light" | "dark")) => scheme,
+                _ => "",
+            };
+            let wv = tab.borrow().webview.clone();
+            cdp_call(
+                &wv,
+                "Emulation.setEmulatedMedia",
+                &json!({ "features": [{ "name": "prefers-color-scheme", "value": scheme }] }),
+            )
+            .await?;
+            Ok(json!({ "scheme": if scheme.is_empty() { "system" } else { scheme } }))
+        }
         "inspect" => {
             let enabled = params["enabled"].as_bool().unwrap_or(false);
             {

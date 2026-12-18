@@ -90,10 +90,13 @@ pub fn client(args: &[String]) -> i32 {
         },
         [verb] if verb == "status" => json!({ "status": true }),
         [verb] if verb == "ls" => json!({ "ls": true }),
-        [verb, method, rest @ ..] if verb == "browser" => match parse_args(rest) {
-            Ok(args) => json!({"browser":method,"args":keep_page_text(args, rest)}),
-            Err(e) => return fail(&e),
-        },
+        [verb, method, rest @ ..] if verb == "browser" => {
+            let rest = named_words(method, rest);
+            match parse_args(&rest) {
+                Ok(args) => json!({"browser":method,"args":keep_page_text(args, &rest)}),
+                Err(e) => return fail(&e),
+            }
+        }
         [verb, command, rest @ ..] if verb == "do" => match parse_args(rest) {
             Ok(a) => json!({ "do": command, "args": from_here(command, a) }),
             Err(e) => return fail(&e),
@@ -155,6 +158,19 @@ fn keep_page_text(mut args: Value, rest: &[String]) -> Value {
         }
     }
     args
+}
+
+/// `resize 390 844`, `resize mobile` and `appearance dark` name their setting without a flag.
+fn named_words(method: &str, rest: &[String]) -> Vec<String> {
+    let words = rest.iter().take_while(|word| !word.starts_with("--") && !word.trim_start().starts_with('{')).count();
+    let keys: &[&str] = match (method, words) {
+        ("resize", 2) => &["width", "height"],
+        ("resize", 1) => &["preset"],
+        ("appearance", 1) => &["scheme"],
+        _ => &[],
+    };
+    let named = keys.iter().zip(rest).flat_map(|(key, word)| [format!("--{key}"), word.clone()]);
+    named.chain(rest[keys.len()..].iter().cloned()).collect()
 }
 
 /// `--name api --argv '["pi"]'` (values that parse as JSON are JSON), or one JSON object.
@@ -234,6 +250,12 @@ mod tests {
             .into();
         let args = keep_page_text(parse_args(&typed).unwrap(), &typed);
         assert_eq!(args, json!({ "text": "{\"a\":1}", "value": "null", "expression": "[1,2]", "timeout": 500 }));
+        let words = |method: &str, rest: &[&str]| parse_args(&named_words(method, &rest.iter().map(|w| w.to_string()).collect::<Vec<_>>())).unwrap();
+        assert_eq!(words("resize", &["390", "844", "--session", "1-tab"]), json!({ "width": 390, "height": 844, "session": "1-tab" }));
+        assert_eq!(words("resize", &["mobile"]), json!({ "preset": "mobile" }));
+        assert_eq!(words("appearance", &["dark"]), json!({ "scheme": "dark" }));
+        assert_eq!(words("resize", &["{\"preset\":\"reset\"}"]), json!({ "preset": "reset" }));
+        assert!(parse_args(&named_words("click", &["e1".to_owned()])).is_err());
     }
 
     #[test]

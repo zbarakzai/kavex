@@ -73,6 +73,7 @@ static SESSIONS: Mutex<Vec<Arc<Session>>> = Mutex::new(Vec::new());
 static RECENCY: AtomicU64 = AtomicU64::new(1);
 static OPEN_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static SERVICE_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+static ASK_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 static DISPLAY_SCALE_BITS: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
 
 pub(super) fn note_display_scale(scale: f32) {
@@ -237,7 +238,7 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
             let id = args.string(0)?.to_owned();
             let session = get(copy, &id).map_err(HostError::new)?;
             let method = args.string(1)?.to_owned();
-            if !matches!(method.as_str(), "adopt" | "annotations" | "emulation" | "zoom" | "find" | "clearData")
+            if !matches!(method.as_str(), "adopt" | "annotations" | "emulation" | "zoom" | "find" | "clearData" | "appearance" | "agentReply")
                 && !DEVTOOLS_MOD_METHODS.contains(&method.as_str())
             {
                 validate_method(&method).map_err(HostError::new)?;
@@ -260,7 +261,15 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
                 }
             }
             Ok(async move {
+                if method == "agentReply" {
+                    session.answer(&params);
+                    return Ok(HostValue::Null);
+                }
+                let noted = matches!(method.as_str(), "emulation" | "appearance").then(|| params.clone());
                 let value = session.request(&method, params).await.map_err(HostError::new)?;
+                if let Some(params) = noted {
+                    session.note_view(&method, &params);
+                }
                 if method == "devtoolsOpen" {
                     let surface_id = format!("{id}{DEVTOOLS_SUFFIX}");
                     return Ok(crate::mods::to_host(&json!({"surfaceId":surface_id})));
@@ -395,6 +404,8 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
         emulation: Mutex::new(Value::Null),
         emulation_state: Mutex::new(EmulationState::default()),
         emulation_layout: Mutex::new(None),
+        view: Mutex::new(Value::Null),
+        asks: Mutex::default(),
         ruler_guides: Mutex::new(surface::RulerGuides::default()),
         events: async_channel::bounded(64),
         frames: async_channel::bounded(1),
@@ -612,6 +623,10 @@ pub async fn agent(
     }
     let mut params = params.as_object().cloned().unwrap_or_default();
     params.remove("session");
+    if matches!(method, "resize" | "appearance") {
+        actions::refuse_during_design_mode(session)?;
+        return session.ask_mod(method, params, timer).await;
+    }
     params.insert("localOnly".into(), Value::Bool(true));
     // Never trust a caller-provided override of backend visibility checks.
     params.insert(
@@ -621,7 +636,13 @@ pub async fn agent(
     if actions::handles(method) {
         return actions::run(session, method, params, timer).await;
     }
-    session.request(method, Value::Object(params)).await
+    let mut reply = session.request(method, Value::Object(params)).await?;
+    if method == "state" && reply.is_object() {
+        let view = session.view();
+        reply["viewport"] = view["viewport"].clone();
+        reply["colorScheme"] = view["colorScheme"].clone();
+    }
+    Ok(reply)
 }
 
 fn agent_target<'a>(
@@ -670,6 +691,7 @@ pub fn local_address(url: &str) -> bool {
 fn validate_agent_method(method: &str) -> Result<(), String> {
     match method {
         "inspect" => Err("Design Mode is the person's to turn on and off.".into()),
+        "resize" | "appearance" => Ok(()),
         _ if actions::handles(method) => Ok(()),
         _ => validate_method(method),
     }
@@ -760,6 +782,10 @@ struct Session {
     emulation: Mutex<Value>,
     emulation_state: Mutex<EmulationState>,
     emulation_layout: Mutex<Option<(Viewport, Rect)>>,
+    // The device preview and color scheme the Browser mod last applied.
+    view: Mutex<Value>,
+    // Agent resize and appearance requests waiting for the Browser mod.
+    asks: Mutex<HashMap<u64, Sender>>,
     ruler_guides: Mutex<surface::RulerGuides>,
     events: (async_channel::Sender<Value>, async_channel::Receiver<Value>),
     frames: (
@@ -810,6 +836,71 @@ impl Session {
 
     fn touched(&self) {
         self.recent.store(RECENCY.fetch_add(1, Relaxed), Relaxed);
+    }
+
+    /// The Browser mod owns the device preview and color scheme, so its
+    /// controls show what an agent set: the mod applies the change and answers.
+    async fn ask_mod(
+        &self,
+        method: &str,
+        args: serde_json::Map<String, Value>,
+        timer: &gpui::BackgroundExecutor,
+    ) -> Reply {
+        use gpui::FutureExt as _;
+        let id = ASK_SEQUENCE.fetch_add(1, Relaxed);
+        let (sender, answer) = async_channel::bounded(1);
+        self.asks.lock().unwrap().insert(id, sender);
+        let _ = self.events.0.force_send(
+            json!({"event":"agent","data":{"id":id,"method":method,"args":args}}),
+        );
+        let answer = answer.recv().with_timeout(Duration::from_secs(10), timer).await;
+        self.asks.lock().unwrap().remove(&id);
+        match answer {
+            Ok(Ok(Ok(_))) => Ok(self.view()),
+            Ok(Ok(Err(error))) => Err(error),
+            _ => Err("The Browser didn't answer. Is Kavex's Browser still open?".into()),
+        }
+    }
+
+    fn answer(&self, reply: &Value) {
+        let Some(sender) = reply["id"].as_u64().and_then(|id| self.asks.lock().unwrap().remove(&id)) else {
+            return;
+        };
+        let _ = sender.try_send(match reply["error"].as_str() {
+            Some(error) => Err(error.to_owned()),
+            None => Ok(Value::Null),
+        });
+    }
+
+    fn note_view(&self, method: &str, params: &Value) {
+        let mut view = self.view.lock().unwrap();
+        view[if method == "appearance" { "colorScheme" } else { "device" }] = match method {
+            "appearance" => params["scheme"].clone(),
+            _ if params["enabled"] == true => json!({
+                "width": params["width"], "height": params["height"], "device": params["preset"],
+            }),
+            _ => Value::Null,
+        };
+    }
+
+    /// The page's CSS viewport, its device preset when Device preview is on,
+    /// and the color scheme the page sees.
+    fn view(&self) -> Value {
+        let view = self.view.lock().unwrap();
+        let viewport = if view["device"].is_object() {
+            view["device"].clone()
+        } else {
+            let size = *self.viewport.lock().unwrap();
+            json!({
+                "width": size.map(|size| size.width),
+                "height": size.map(|size| size.height),
+                "device": null,
+            })
+        };
+        json!({
+            "viewport": viewport,
+            "colorScheme": view["colorScheme"].as_str().unwrap_or("system"),
+        })
     }
 
     async fn request(self: &Arc<Self>, method: &str, mut params: Value) -> Reply {
@@ -2258,6 +2349,31 @@ mod tests {
         release(&session);
         assert!(!session.dock.open.load(Relaxed));
         assert!(session.dock.frames.0.is_closed());
+    }
+
+    #[test]
+    fn agent_resize_and_appearance_are_answered_by_the_mod_and_state_reports_what_it_applied() {
+        assert!(validate_agent_method("resize").is_ok() && validate_agent_method("appearance").is_ok());
+        let session = get(78005, "view").unwrap();
+        *session.viewport.lock().unwrap() = Some(Viewport { width: 680, height: 500, scale: 2.0 });
+        let panel = json!({"viewport": {"width": 680, "height": 500, "device": null}, "colorScheme": "system"});
+        assert_eq!(session.view(), panel);
+        session.note_view("emulation", &json!({"enabled": true, "width": 402, "height": 874, "preset": "iphone-17", "dpr": 3}));
+        session.note_view("appearance", &json!({"scheme": "dark"}));
+        assert_eq!(
+            session.view(),
+            json!({"viewport": {"width": 402, "height": 874, "device": "iphone-17"}, "colorScheme": "dark"})
+        );
+        session.note_view("emulation", &json!({"enabled": false}));
+        session.note_view("appearance", &json!({"scheme": "system"}));
+        assert_eq!(session.view(), panel);
+        let (sender, answer) = async_channel::bounded(1);
+        session.asks.lock().unwrap().insert(5, sender);
+        session.answer(&json!({"id": 5, "error": "Unknown size"}));
+        session.answer(&json!({"id": 5}));
+        assert_eq!(answer.try_recv().unwrap(), Err("Unknown size".to_owned()));
+        assert!(session.asks.lock().unwrap().is_empty());
+        release(&session);
     }
 
     #[test]
