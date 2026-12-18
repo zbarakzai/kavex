@@ -3,7 +3,7 @@ import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui
 import { randomUUID } from "crypto";
 import * as herdr from "herdr";
 import { BrowserSurface, browserActivate, browserRelease, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, terminals, panes, focused, spaces, window, layout, props, shared, setShared, run, theme, notify, openOverlay, nextCommand } from "herdr";
-import { addressFor, cleanText, eligibleRecipients, errorHint, evidenceRect, filingScreenshot, localPaths, makePin, makeRegionPin, MAX_PINS, noteMessage, withFilingScreenshot } from "./state.js";
+import { addressFor, cleanNote, cleanText, eligibleRecipients, errorHint, evidenceRect, filingScreenshot, localPaths, makePin, makeRegionPin, MAX_PINS, noteMessage, withFilingScreenshot } from "./state.js";
 import { describeRuntimeError } from "./runtime-setup.js";
 import { noteAnchor } from "./note-anchor.js";
 import { insertChip, readComment, removeChip, seedComment } from "./note-runs.js";
@@ -25,6 +25,9 @@ const ZOOM = "browser.zoom";
 const CLEARED = "browser.cleared";
 const RESTORE = "browser.saved-tabs";
 const REOPEN = "browser.reopen-tab";
+// Spaces whose Browser agents may not use, `{ [space id]: false }`; Kavex refuses their `kavex browser` commands.
+const AGENT_ACCESS = "browser.agent-access";
+const AGENT_ICON = "mods/workspace-chrome/icons/agent.svg";
 const BROWSER_ICONS = "mods/browser/icons/";
 const hero = name => ICONS + name + ".svg";
 const deviceLabel = tab => tab.devicePreview ? "Return to desktop preview" : "Device preview";
@@ -592,6 +595,8 @@ export default class Browser extends View {
         const state = await browserRequest(tab.id, "state");
         if (tab.closed || id !== tab.commandId) return;
         this.applyPage(state, tab);
+        this.showDialog(tab, state?.dialog);
+        tab.agent = state?.agent ?? null;
         this.syncZoom(tab, cx);
         if ((!state?.url || state.url === "about:blank") && tab.lastAddress) this.navigateTab(tab, tab.lastAddress, cx);
       } catch (error) {
@@ -714,6 +719,16 @@ export default class Browser extends View {
         this.selectTab(popup, cx);
       }
       return this.command("adopt", cx, { token: event.data.token }, popup);
+    }
+    if (event?.event === "dialog") {
+      this.showDialog(tab, event.data);
+      if (tab === this.tab) cx.notify();
+      return;
+    }
+    if (event?.event === "agent") {
+      tab.agent = event.data ?? null;
+      if (tab === this.tab) cx.notify();
+      return;
     }
     if (event?.event === "devtools") {
       if (event.data?.open === false && tab.devtoolsSurface && tab.devtoolsPending !== "close") {
@@ -1956,6 +1971,51 @@ export default class Browser extends View {
     }
   }
 
+  // The page's alert, confirm, prompt or "leave?" waits for this card (or an agent) to answer.
+  showDialog(tab, data) {
+    tab.dialog = data?.kind ? { ...data, input: data.kind === "prompt" ? InputState.new({ value: data.defaultText ?? "" }) : null } : null;
+    tab.dialog?.input?.on("submit", (_e, cx) => this.answerDialog(tab, true, cx));
+  }
+
+  answerDialog(tab, accept, cx) {
+    const dialog = tab.dialog;
+    if (!dialog || dialog.answering) return;
+    dialog.answering = true;
+    const text = accept && dialog.input ? { text: dialog.input.value() } : {};
+    cx.spawn(async (cx) => {
+      // A dialog that is already gone (the page moved on) has nothing left to answer.
+      await browserRequest(tab.id, "dialog", { accept, ...text }).catch(() => {});
+      if (tab.dialog === dialog) tab.dialog = null;
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  agentsAllowed(tab = this.tab) {
+    return shared(AGENT_ACCESS)?.[tab.ownerSpace ?? space()] !== false;
+  }
+
+  toggleAgentAccess(cx) {
+    const id = this.tab.ownerSpace ?? space(), { [id]: _old, ...rest } = shared(AGENT_ACCESS) ?? {};
+    setShared(AGENT_ACCESS, this.agentsAllowed() ? { ...rest, [id]: false } : rest);
+    cx.notify();
+  }
+
+  // Take control pauses the agent's actions on this tab; Let agent continue hands it back.
+  handOver(paused, cx) {
+    const tab = this.tab;
+    cx.spawn(async (cx) => {
+      try { tab.agent = await browserRequest(tab.id, "control", { paused }); } catch {}
+      if (tab === this.tab) cx.notify();
+    });
+  }
+
+  agentLabel(agent) {
+    const found = agent?.terminal ? agents().find(item => item.address === agent.terminal) : null;
+    const name = found ? cleanText(found.program?.name, 44) || agentName(found) : "An agent";
+    return name[0].toUpperCase() + name.slice(1);
+  }
+
   dismissChromeMenu(cx) {
     const context = this.noteContext();
     const returnFocus = context.menu === "browser";
@@ -2447,6 +2507,8 @@ export default class Browser extends View {
       parts.push([menuSeparator(k), MENU_SEPARATOR]);
       row("browser-clear-site-data", "Clear cookies and site data", cx => this.askClear("site", cx), { disabled: !this.started });
       row("browser-clear-cache", "Clear cache", cx => this.askClear("cache", cx), { disabled: !this.started });
+      parts.push([menuSeparator(k), MENU_SEPARATOR]);
+      row("browser-agent-access", "Let agents use this browser", cx => this.toggleAgentAccess(cx), { checked: this.agentsAllowed() });
     }
     if (mode === "settings") {
       row("browser-annotation-open-queue", "Show pending annotations", cx => this.annotationMenu("queue", cx));
@@ -2494,6 +2556,37 @@ export default class Browser extends View {
         .child(zoomPercent(factor)))
       .child(iconControl(k, "browser-zoom-in", "Zoom in", kx("plus"), cx => this.changeZoom(1, cx),
         { size: 26, disabled: off || factor >= ZOOM_LEVELS.at(-1) }));
+  }
+
+  // While an agent acts on the page: who it is, with Take control (or Let agent continue).
+  agentBar(k) {
+    const paused = this.tab.agent?.paused === true, who = this.agentLabel(this.tab.agent);
+    return h_flex().id("browser-agent-bar").flex_none().min_w(0).mx(10).mb(8).h(34).pl(12).pr(4).gap(8).items_center()
+      .rounded(10).bg(k.well).text_size(12).text_color(k.text_secondary)
+      .child(icon(AGENT_ICON).text_color(paused ? k.muted : k.accent))
+      .child(div().flex_1().min_w(0).truncate().child(paused ? `You have control. ${who} waits for you.` : `${who} is using this page`))
+      .child(paused
+        ? textButton(k, "browser-agent-continue", "Let agent continue", cx => this.handOver(false, cx), { kind: "primary" })
+        : textButton(k, "browser-take-control", "Take control", cx => this.handOver(true, cx)));
+  }
+
+  // The page's dialog in the Browser's own card, over the top of the page.
+  dialogCard(k, dialog) {
+    const leave = dialog.kind === "beforeunload", busy = Boolean(dialog.answering);
+    const title = leave ? "Leave this page?" : `${zoomHost(dialog.url) || "This page"} says`;
+    const message = cleanNote(dialog.message, 600) || (leave ? "Changes you made may not be saved." : "");
+    return h_flex().absolute().top(12).left(0).right(0).justify_center()
+      .child(pageOverlay(v_flex().id("browser-page-dialog")).accessibility_label(title).w(380).max_w("92%").p(14).gap(10)
+        .rounded(14).bg(k.popover).border_1().border_color(k.border).shadow_lg()
+        .child(div().font_semibold().child(title))
+        .when(Boolean(message), el => el.child(div().text_color(k.text_secondary).child(message)))
+        .when(Boolean(dialog.input), el => el.child(h_flex().h(30).px(10).items_center().rounded(8).bg(k.well).border_1()
+          .border_color(k.border).child(Input.new(dialog.input).accessibility_label("Answer").w_full().h(28).text_size(13))))
+        .child(h_flex().gap(8).justify_end()
+          .when(dialog.kind !== "alert", el => el.child(textButton(k, "browser-dialog-dismiss", leave ? "Stay" : "Cancel",
+            cx => this.answerDialog(this.tab, false, cx), { disabled: busy })))
+          .child(textButton(k, "browser-dialog-accept", leave ? "Leave" : "OK",
+            cx => this.answerDialog(this.tab, true, cx), { kind: "primary", disabled: busy }))));
   }
 
   // Find on page: the field, "2 of 9", previous and next, and close. Enter and Shift+Enter step too.
@@ -2970,6 +3063,7 @@ export default class Browser extends View {
         .child(error ? this.pageError(k, error) : this.started ? BrowserSurface.new(this.tab.id).size_full() : this.emptyState(k, servers))
         .when(resizeDevice, el => el.children(this.gripElements(k)))
         .when(this.find?.tab === this.tab && !design && !error && this.started, el => el.child(this.findBar(k)))
+        .when(Boolean(this.tab.dialog) && this.started && !error, el => el.child(this.dialogCard(k, this.tab.dialog)))
         .when(Boolean(draft && (design || draft.editing)), el => el.child(pageOverlay(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock")).absolute()
           .flex_none()
           .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width)
@@ -3053,6 +3147,7 @@ export default class Browser extends View {
             svg(BROWSER_ICONS + `corner-${side}.svg`).size(12).absolute().bottom(-2)[side](-2).text_color(k.panel),
           ]))))
         .when(!design, el => el
+          .when(Boolean(this.tab.agent) && this.started && this.agentsAllowed(), panel => panel.child(this.agentBar(k)))
           .when(responsive, panel => panel.child(this.deviceToolbar(k)))
           .child(viewport)
           .when(Boolean(this.diagnostic), panel => panel.child(this.diagnostics(k))));

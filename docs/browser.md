@@ -132,8 +132,8 @@ loopback. Use the divider to resize it. With the divider focused, use Left/Right
 Home/End. Switching Browser tabs hides the current inspector and brings it
 back when you return. On Windows, F12 or Ctrl+Shift+I also toggles DevTools.
 **Reopen closed tab**, **Console** and **Network** snapshots, **Restart preview**,
-**Find on page**, page **Zoom**, **Hard reload**, **Clear cookies and site data** and **Clear cache**
-remain in **Browser options**. **Refresh** updates the selected tab's diagnostic list.
+**Find on page**, page **Zoom**, **Hard reload**, **Clear cookies and site data**, **Clear cache**
+and **Let agents use this browser** remain in **Browser options**. **Refresh** updates the selected tab's diagnostic list.
 In a narrow panel, Device preview and DevTools move into Browser options.
 
 Click the page to focus it. Use Ctrl+L to select the address, Ctrl+R to
@@ -336,6 +336,45 @@ top-level page, not the inside of iframes or shadow roots. Kavex refuses
 actions while you are in Design Mode, and agents can't turn it on or off.
 After an agent acts, the page can only navigate to localhost until you enter
 an address yourself.
+
+### Page dialogs
+
+A page's alert, confirm, prompt or "Leave this page?" never opens a system
+window that freezes Kavex. The Browser shows it in its own card over the page
+(**OK**, **Cancel**, a field for a prompt, **Leave** or **Stay**), and the
+page waits until someone answers. Agents see it too:
+
+```sh
+kavex browser dialog                  # {"dialog":{"kind":"confirm","message":"…","defaultText":null,"url":"…"}}
+kavex browser dialog accept           # OK, Leave; a prompt gets its default text
+kavex browser dialog accept "Ada"     # a prompt's answer
+kavex browser dialog dismiss          # Cancel, Stay
+```
+
+`state` and `list` include the open `dialog`. An action that runs into a dialog
+fails at once with an error naming it instead of waiting out its timeout.
+`navigate`, `back`, `forward`, `reload` and `restart` answer it as a browser
+does: they leave a page that asks and dismiss anything else. A second dialog
+while one waits is dismissed. Every engine does this; on macOS the "Leave this
+page?" question goes through a WebKit delegate Apple doesn't document, so if a
+WebKit update drops it, the page leaves without asking.
+
+### Take control
+
+While an agent acts on a tab, a bar above the page says "<agent> is using this
+page". **Take control** pauses the agent on that tab: its actions fail with
+"The person took control of this page" until you click **Let agent continue**.
+Reading commands (`state`, `snapshot`, `screenshot`, `console`, `network`)
+still work. The bar goes away when you enter an address yourself.
+
+### Agent access
+
+**Browser options → Let agents use this browser** is on by default and is kept
+per space, the same space a Browser's tabs belong to (a space's folder can change
+as its terminals move, its id doesn't). Turned off, every `kavex browser`
+command for that space's previews fails with "The person turned off agent access
+to Kavex's Browser for this space" and says where to turn it back on, and
+`list` leaves those previews out.
 
 ## Native browser runtimes and source builds
 

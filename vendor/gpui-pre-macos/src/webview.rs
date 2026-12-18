@@ -51,7 +51,6 @@ const WK_NAVIGATION_ACTION_POLICY_CANCEL: NSInteger = 0;
 const WK_NAVIGATION_ACTION_POLICY_ALLOW: NSInteger = 1;
 const NS_URL_SESSION_AUTH_CHALLENGE_USE_CREDENTIAL: NSInteger = 0;
 const NS_URL_SESSION_AUTH_CHALLENGE_PERFORM_DEFAULT_HANDLING: NSInteger = 1;
-const NS_ALERT_FIRST_BUTTON_RETURN: NSInteger = 1000;
 const NS_MODAL_RESPONSE_OK: NSInteger = 1;
 const SAFARI_APPLICATION_UA: &str = "Version/18.3 Safari/605.1.15";
 
@@ -154,6 +153,7 @@ pub enum WebViewEvent {
     ProcessTerminated { tab_id: u64 },
     ScriptMessage { tab_id: u64, body: String },
     Shortcut { tab_id: u64, key: &'static str },
+    Dialog { tab_id: u64, kind: &'static str, message: String, default_text: Option<String> },
 }
 
 type EventSink = Box<dyn Fn(WebViewEvent) + Send + Sync>;
@@ -1071,8 +1071,48 @@ extern "C" fn delegate_create_webview(
     }
 }
 
+// HERDR: page dialogs wait for Kavex's own UI or an agent instead of a modal
+// NSAlert, which froze the whole app (and any agent action) until answered.
+enum PendingDialog {
+    Alert(RcBlock<dyn Fn()>),
+    Confirm(RcBlock<dyn Fn(objc2::runtime::Bool)>),
+    Prompt(RcBlock<dyn Fn(*mut AnyObject)>),
+}
+
+impl PendingDialog {
+    fn answer(self, accept: bool, text: Option<&str>) {
+        match self {
+            Self::Alert(block) => block.call(()),
+            Self::Confirm(block) => block.call((objc2::runtime::Bool::new(accept),)),
+            Self::Prompt(block) => unsafe {
+                let result = if accept { nsstring(text.unwrap_or_default()) } else { nil };
+                block.call((result as *mut AnyObject,));
+                if !result.is_null() {
+                    let _: () = msg_send![result, release];
+                }
+            },
+        }
+    }
+}
+
+thread_local! {
+    static DIALOGS: std::cell::RefCell<HashMap<u64, PendingDialog>> = Default::default();
+}
+
+unsafe fn hold_dialog(this: &Object, kind: &'static str, message: id, default_text: id, pending: Option<PendingDialog>) {
+    let Some(pending) = pending else { return };
+    let tab_id: u64 = unsafe { *this.get_ivar(TAB_ID_IVAR) };
+    // A page waits on one dialog at a time; a second one (another frame) is dismissed.
+    if DIALOGS.with_borrow(|dialogs| dialogs.contains_key(&tab_id)) {
+        return pending.answer(false, None);
+    }
+    DIALOGS.with_borrow_mut(|dialogs| dialogs.insert(tab_id, pending));
+    let default_text = (kind == "prompt").then(|| unsafe { from_nsstring(default_text) });
+    emit_event(WebViewEvent::Dialog { tab_id, kind, message: unsafe { from_nsstring(message) }, default_text });
+}
+
 extern "C" fn delegate_js_alert(
-    _this: &Object,
+    this: &Object,
     _sel: Sel,
     _webview: id,
     message: id,
@@ -1080,30 +1120,13 @@ extern "C" fn delegate_js_alert(
     completion_handler: *const c_void,
 ) {
     unsafe {
-        let pool = NSAutoreleasePool::new(nil);
-        let alert: id = msg_send![class!(NSAlert), alloc];
-        let alert: id = msg_send![alert, init];
-        let title = nsstring("Page Alert");
-        let _: () = msg_send![alert, setMessageText: title];
-        let _: () = msg_send![title, release];
-        if !message.is_null() {
-            let _: () = msg_send![alert, setInformativeText: message];
-        }
-        let ok = nsstring("OK");
-        let _: id = msg_send![alert, addButtonWithTitle: ok];
-        let _: () = msg_send![ok, release];
-        let _: NSInteger = msg_send![alert, runModal];
-        let _: () = msg_send![alert, release];
-        pool.drain();
-        if !completion_handler.is_null() {
-            let block = &*(completion_handler as *const Block<dyn Fn()>);
-            block.call(());
-        }
+        let block = RcBlock::copy(completion_handler as *mut Block<dyn Fn()>);
+        hold_dialog(this, "alert", message, nil, block.map(PendingDialog::Alert));
     }
 }
 
 extern "C" fn delegate_js_confirm(
-    _this: &Object,
+    this: &Object,
     _sel: Sel,
     _webview: id,
     message: id,
@@ -1111,33 +1134,28 @@ extern "C" fn delegate_js_confirm(
     completion_handler: *const c_void,
 ) {
     unsafe {
-        let pool = NSAutoreleasePool::new(nil);
-        let alert: id = msg_send![class!(NSAlert), alloc];
-        let alert: id = msg_send![alert, init];
-        let title = nsstring("Confirm");
-        let _: () = msg_send![alert, setMessageText: title];
-        let _: () = msg_send![title, release];
-        if !message.is_null() {
-            let _: () = msg_send![alert, setInformativeText: message];
-        }
-        let ok = nsstring("OK");
-        let _: id = msg_send![alert, addButtonWithTitle: ok];
-        let _: () = msg_send![ok, release];
-        let cancel = nsstring("Cancel");
-        let _: id = msg_send![alert, addButtonWithTitle: cancel];
-        let _: () = msg_send![cancel, release];
-        let resp: NSInteger = msg_send![alert, runModal];
-        let _: () = msg_send![alert, release];
-        pool.drain();
-        if !completion_handler.is_null() {
-            let block = &*(completion_handler as *const Block<dyn Fn(objc2::runtime::Bool)>);
-            block.call((objc2::runtime::Bool::new(resp == NS_ALERT_FIRST_BUTTON_RETURN),));
-        }
+        let block = RcBlock::copy(completion_handler as *mut Block<dyn Fn(objc2::runtime::Bool)>);
+        hold_dialog(this, "confirm", message, nil, block.map(PendingDialog::Confirm));
+    }
+}
+
+// The private WKUIDelegate method for "Leave this page?"; without it WebKit leaves silently.
+extern "C" fn delegate_before_unload(
+    this: &Object,
+    _sel: Sel,
+    _webview: id,
+    message: id,
+    _frame: id,
+    completion_handler: *const c_void,
+) {
+    unsafe {
+        let block = RcBlock::copy(completion_handler as *mut Block<dyn Fn(objc2::runtime::Bool)>);
+        hold_dialog(this, "beforeunload", message, nil, block.map(PendingDialog::Confirm));
     }
 }
 
 extern "C" fn delegate_js_prompt(
-    _this: &Object,
+    this: &Object,
     _sel: Sel,
     _webview: id,
     prompt: id,
@@ -1146,47 +1164,8 @@ extern "C" fn delegate_js_prompt(
     completion_handler: *const c_void,
 ) {
     unsafe {
-        let pool = NSAutoreleasePool::new(nil);
-        let alert: id = msg_send![class!(NSAlert), alloc];
-        let alert: id = msg_send![alert, init];
-        let title = nsstring("Prompt");
-        let _: () = msg_send![alert, setMessageText: title];
-        let _: () = msg_send![title, release];
-        if !prompt.is_null() {
-            let _: () = msg_send![alert, setInformativeText: prompt];
-        }
-        let field: id = msg_send![class!(NSTextField), alloc];
-        let field: id = NSView::initWithFrame_(
-            field,
-            NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(280.0, 24.0)),
-        );
-        if !default_text.is_null() {
-            let _: () = msg_send![field, setStringValue: default_text];
-        }
-        let _: () = msg_send![alert, setAccessoryView: field];
-        let ok = nsstring("OK");
-        let _: id = msg_send![alert, addButtonWithTitle: ok];
-        let _: () = msg_send![ok, release];
-        let cancel = nsstring("Cancel");
-        let _: id = msg_send![alert, addButtonWithTitle: cancel];
-        let _: () = msg_send![cancel, release];
-        let resp: NSInteger = msg_send![alert, runModal];
-        let result: id = if resp == NS_ALERT_FIRST_BUTTON_RETURN {
-            let val: id = msg_send![field, stringValue];
-            msg_send![val, retain]
-        } else {
-            nil
-        };
-        let _: () = msg_send![field, release];
-        let _: () = msg_send![alert, release];
-        pool.drain();
-        if !completion_handler.is_null() {
-            let block = &*(completion_handler as *const Block<dyn Fn(*mut AnyObject)>);
-            block.call((result as *mut AnyObject,));
-        }
-        if !result.is_null() {
-            let _: () = msg_send![result, release];
-        }
+        let block = RcBlock::copy(completion_handler as *mut Block<dyn Fn(*mut AnyObject)>);
+        hold_dialog(this, "prompt", prompt, default_text, block.map(PendingDialog::Prompt));
     }
 }
 
@@ -1383,6 +1362,10 @@ fn ensure_classes() {
         del_decl.add_method(
             sel!(webView:runJavaScriptTextInputPanelWithPrompt:defaultText:initiatedByFrame:completionHandler:),
             delegate_js_prompt as extern "C" fn(&Object, Sel, id, id, id, id, *const c_void),
+        );
+        del_decl.add_method(
+            sel!(_webView:runBeforeUnloadConfirmPanelWithMessage:initiatedByFrame:completionHandler:),
+            delegate_before_unload as extern "C" fn(&Object, Sel, id, id, id, *const c_void),
         );
         del_decl.add_method(
             sel!(webView:runOpenPanelWithParameters:initiatedByFrame:completionHandler:),
@@ -1976,6 +1959,12 @@ impl NativeWebView {
         }
     }
 
+    /// Answers the page's open dialog; false when it shows none.
+    pub fn answer_dialog(&self, accept: bool, text: Option<&str>) -> bool {
+        let pending = DIALOGS.with_borrow_mut(|dialogs| dialogs.remove(&self.tab_id));
+        pending.map(|pending| pending.answer(accept, text)).is_some()
+    }
+
     pub fn eval_js_string(&self, script: &str, done: impl FnOnce(Result<String, String>) + 'static) {
         let done_cell = std::cell::RefCell::new(Some(done));
         let block = RcBlock::new(move |result: *mut AnyObject, error: *mut AnyObject| {
@@ -2120,6 +2109,8 @@ impl NativeWebView {
 
 impl Drop for NativeWebView {
     fn drop(&mut self) {
+        // WebKit raises if a dialog's completion handler is released uncalled.
+        self.answer_dialog(false, None);
         self.unfocus();
         webview_map().lock().remove(&self.tab_id);
         unsafe {

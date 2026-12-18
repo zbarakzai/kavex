@@ -536,6 +536,21 @@ engine: no CSS `:hover`, no new windows, no iframes or shadow roots. Kavex
 refuses them while the person is in Design Mode (agents can't toggle it) and
 keeps the page on localhost until the person enters an address.
 
+Page dialogs (alert, confirm, prompt, "leave this page?") never block Kavex: the
+Browser shows them in its own card and agents see them in `state`, `list` and
+`kavex browser dialog` (kind, message, default text). Answer with
+`kavex browser dialog accept ["text"]` or `kavex browser dialog dismiss`. An
+action that runs into a dialog fails at once with an error naming it;
+`navigate`, `back`, `forward`, `reload` and `restart` answer it as a browser
+would (leave a page that asks, dismiss the rest).
+While an agent acts on a page the Browser shows "<agent> is using this page".
+**Take control** pauses agent actions on that tab: they fail with "The person took
+control of this page" until the person clicks **Let agent continue**; reading
+commands (`state`, `snapshot`, `screenshot`, `console`, `network`) still work.
+**Browser options → Let agents use this browser** is on by default and kept per
+space: off, every `kavex browser` command for that space's previews fails with an
+error saying the person turned it off and where to turn it on.
+
 ## Layouts: `layouts/<name>.json`
 
 Each file is one whole window. `layout.switch` (`ctrl-shift-l`) cycles

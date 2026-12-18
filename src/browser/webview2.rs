@@ -208,6 +208,8 @@ struct WebViewTab {
     popup_gesture: Option<(Instant, bool)>,
     touching: bool,
     dock: Option<DockInstance>,
+    // The page's open alert, confirm, prompt or beforeunload, held until answered.
+    dialog: Option<(webview2_com::ScriptDialogEvent, webview2_com::Deferral)>,
 }
 
 struct QueuedRequest {
@@ -556,7 +558,7 @@ fn enqueue_request(
 ) {
     // Stop and close bypass the per-tab queue so they can interrupt a long navigation immediately.
     // A page script can run until its timeout, so it never holds the queue either.
-    if matches!(method.as_str(), "stop" | "close" | "script") {
+    if matches!(method.as_str(), "stop" | "close" | "script" | "dialog") {
         cx.spawn(async move |_| {
             let res = handle_request(session, &method, params).await;
             let _ = reply.try_send(res);
@@ -1038,6 +1040,9 @@ fn close_session_ui(key: &str) {
             if let Some(d) = t.dock.take() {
                 let _ = d.controller.close();
             }
+            if let Some((_, deferral)) = t.dialog.take() {
+                deferral.complete();
+            }
             let _ = t.controller.close();
             drop(t);
             host.recount_visible();
@@ -1270,7 +1275,8 @@ async fn ensure_tab(
     });
     if let Ok(settings) = webview.settings() {
         settings.set_is_status_bar_enabled(false);
-        settings.set_are_default_script_dialogs_enabled(true);
+        // Page dialogs go to the Browser's own UI and agents, never a native modal.
+        settings.set_are_default_script_dialogs_enabled(false);
         settings.set_are_default_context_menus_enabled(true);
         settings.set_are_devtools_enabled(true);
         settings.set_is_zoom_control_enabled(true);
@@ -1340,6 +1346,7 @@ async fn ensure_tab(
         popup_gesture: None,
         touching: false,
         dock: None,
+        dialog: None,
     }));
 
     wire_tab_events(&tab);
@@ -1570,6 +1577,10 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
                 t.visible = false;
                 let _ = t.controller.set_is_visible(false);
                 let _ = t.surface.set_visible(false);
+                if let Some((_, deferral)) = t.dialog.take() {
+                    deferral.complete();
+                    t.session.event("dialog", Value::Null);
+                }
             }
             HOST.with(|s| {
                 if let Some(h) = s.borrow().as_ref() {
@@ -1577,6 +1588,29 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
                 }
             });
             publish_state(&tab);
+        });
+    }
+
+    // Page dialogs wait on a deferral until the person or an agent answers.
+    {
+        let weak = Rc::downgrade(tab);
+        let _ = webview.add_script_dialog_opening(move |ev| {
+            let Some(tab) = weak.upgrade() else { return };
+            let mut t = tab.borrow_mut();
+            // Returning without a deferral or Accept dismisses: a second dialog while one waits.
+            if t.dialog.is_some() {
+                return;
+            }
+            let Some(deferral) = ev.deferral() else { return };
+            let kind = ev.kind();
+            let dialog = json!({
+                "kind": kind, "message": ev.message(), "url": tab_url_locked(&t),
+                "defaultText": (kind == "prompt").then(|| ev.default_text()),
+            });
+            t.dialog = Some((ev, deferral));
+            let session = t.session.clone();
+            drop(t);
+            session.event("dialog", dialog);
         });
     }
 
@@ -3350,6 +3384,20 @@ async fn handle_request(
             }
         }
         return Ok(Value::Null);
+    }
+
+    if method == "dialog" {
+        let tab = HOST.with(|s| s.borrow().as_ref().and_then(|h| h.tabs.get(&session.key).cloned()));
+        let (ev, deferral) = tab.and_then(|tab| tab.borrow_mut().dialog.take()).ok_or("The page isn't showing a dialog.")?;
+        if params["accept"] == true {
+            if let Some(text) = params["text"].as_str() {
+                ev.set_result_text(text);
+            }
+            ev.accept();
+        }
+        deferral.complete();
+        session.event("dialog", Value::Null);
+        return Ok(json!({ "ok": true }));
     }
 
     let local_only = params["localOnly"] == true;

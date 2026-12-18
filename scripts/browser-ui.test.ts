@@ -2962,3 +2962,50 @@ test("sent notes and copied drafts include the active tab's Kavex Browser sessio
   expect(copies.at(-1)).toContain(`Kavex Browser session: 1-${view.tab.id}.`);
   expect(copies.at(-1)).toContain(`--session 1-${view.tab.id}`);
 });
+
+test("page dialogs answer from the Browser's own card, Take control pauses the agent, and agent access is kept per space", async () => {
+  const view = open();
+  view.addressInput.set_value("localhost:5173");
+  submitAddress(view);
+  await Promise.all(tasks);
+  view.receive({ event: "dialog", data: { kind: "prompt", message: "Your name?", defaultText: "Ada", url: "http://localhost:5173/" } }, cx);
+  render(view);
+  expect(renderedText.has("localhost:5173 says") && renderedText.has("Your name?")).toBe(true);
+  expect(view.tab.dialog.input.value()).toBe("Ada");
+  view.tab.dialog.input.set_value("Grace");
+  click(view, "browser-dialog-accept");
+  await Promise.all(tasks);
+  view.receive({ event: "dialog", data: { kind: "beforeunload", message: "", url: "http://localhost:5173/" } }, cx);
+  render(view);
+  expect(renderedText.has("Leave this page?")).toBe(true);
+  click(view, "browser-dialog-dismiss");
+  await Promise.all(tasks);
+  expect(calls.filter(call => call.method === "dialog")).toEqual([
+    { method: "dialog", params: { accept: true, text: "Grace" } }, { method: "dialog", params: { accept: false } },
+  ]);
+  expect(view.tab.dialog).toBeNull();
+  expect(render(view).has("Leave this page?")).toBe(false);
+
+  view.receive({ event: "agent", data: { terminal: "t1", paused: false } }, cx);
+  expect(render(view).has("T1 is using this page")).toBe(true);
+  click(view, "browser-take-control");
+  await Promise.all(tasks);
+  view.receive({ event: "agent", data: { terminal: "t1", paused: true } }, cx);
+  expect(render(view).has("You have control. T1 waits for you.")).toBe(true);
+  click(view, "browser-agent-continue");
+  await Promise.all(tasks);
+  expect(calls.filter(call => call.method === "control")).toEqual([
+    { method: "control", params: { paused: true } }, { method: "control", params: { paused: false } },
+  ]);
+
+  view.receive({ event: "agent", data: { terminal: "t1", paused: false } }, cx);
+  openMenu(view, "browser");
+  click(view, "browser-agent-access");
+  expect(sharedValues.get("browser.agent-access")).toEqual({ project: false });
+  render(view);
+  expect(renderedIds.has("browser-agent-bar")).toBe(false);
+  click(view, "browser-agent-access");
+  expect(sharedValues.get("browser.agent-access")).toEqual({});
+  render(view);
+  expect(renderedIds.has("browser-agent-bar")).toBe(true);
+});

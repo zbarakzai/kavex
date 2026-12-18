@@ -293,6 +293,21 @@ and fails with a hint if a date or number field rejects it. Snapshots mark
 aren't reached. They fail while the person is in Design Mode, which only the
 person can toggle; wait and retry instead of fighting them.
 
+A page's alert, confirm, prompt or "leave this page?" shows in the Browser's own
+card and never hangs Kavex. `state` and `list` include it as `dialog`, and
+`kavex browser dialog` shows its kind, message and default text. Answer it with
+`kavex browser dialog accept ["text"]` or `kavex browser dialog dismiss`. Actions
+that run into a dialog fail at once with an error naming it; `navigate`, `back`,
+`forward`, `reload` and `restart` answer it as a browser would (leave a page that
+asks, dismiss the rest).
+When you act on a page the person sees "<agent> is using this page" with
+**Take control**. While they have control, actions fail with "The person took
+control of this page"; reading commands (`state`, `snapshot`, `screenshot`,
+`console`, `network`) still work. Wait until they click **Let agent continue**.
+If every command fails with "The person turned off agent access", they switched off
+**Browser options → Let agents use this browser** for this space: ask them, don't
+work around it with another browser.
+
 ## Customize layouts, keys, or mods
 
 The built-in layouts are `main` (Kavex) and `terminals` (Terminals).
