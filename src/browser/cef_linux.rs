@@ -2613,6 +2613,9 @@ fn create_client(
         (*jsdialog).set_fn(
             OFF_JSDIALOG_ON_RESET,
             jsdialog_on_reset as unsafe extern "C" fn(*mut c_void, *mut c_void),
+        );
+    }
+
     let download = CefObj::<SIZE_DOWNLOAD_HANDLER, HandlerTag>::alloc(tag.clone());
     unsafe {
         (*download).set_fn(
@@ -2656,9 +2659,6 @@ fn create_client(
         display: display as *mut c_void,
         request: request as *mut c_void,
         jsdialog: jsdialog as *mut c_void,
-        );
-    }
-
         download: download as *mut c_void,
     });
     unsafe {
@@ -2685,6 +2685,8 @@ fn create_client(
         (*client).set_fn(
             OFF_CLIENT_GET_JSDIALOG,
             client_get_jsdialog as unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        );
+        (*client).set_fn(
             OFF_CLIENT_GET_DOWNLOAD,
             client_get_download as unsafe extern "C" fn(*mut c_void) -> *mut c_void,
         );
