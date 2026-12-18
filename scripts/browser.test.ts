@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
 import { addressFor, eligibleRecipients, errorHint, makePin, noteMessage } from "../defaults/mods/browser/state.js";
 import { noteAnchor } from "../defaults/mods/browser/note-anchor.js";
+import { findServers, fromLsof, fromSs, webServers } from "../defaults/mods/browser/servers.js";
 
 test("the page note avoids the label and stays inside the fitted viewport", () => {
   const surface = { width: 800, height: 600 }, viewport = { width: 800, height: 400 };
@@ -204,4 +205,52 @@ test("notes identify Kavex Browser and include the exact CLI session only for lo
     { ...localPin, id: "b2", number: 2, note: "Second" },
   ], { session: "3-preview" });
   expect(batch.match(/Kavex Browser session: 3-preview\./g)).toHaveLength(1);
+});
+
+test("server scans keep this user's web ports on loopback or any address and skip databases and Kavex", () => {
+  const lsof = ["p10", "cnode", "f20", "n*:5173", "f21", "n[::1]:5173", "p11", "cpostgres", "f5", "n127.0.0.1:5433",
+    "p12", "ccom.docker.backend", "f6", "n*:6379", "f7", "n*:8081", "p13", "ckavex", "f8", "n127.0.0.1:4100",
+    "p14", "cclaude", "f9", "n127.0.0.1:63086", "p15", "cnode", "f9", "n192.168.1.4:4000", "f10", "n[fe80::1%lo0]:4001",
+    "p16", "cGoogle Drive", "f3", "n[::1]:7679", "p17", "chc", "f4", "n127.0.0.1:4200"].join("\n");
+  expect(webServers(fromLsof(lsof))).toEqual([
+    { port: 5173, pid: 10, name: "node" }, { port: 7679, pid: 16, name: "Google Drive" }, { port: 8081, pid: 12, name: "com.docker.backend" },
+    { port: 63086, pid: 14, name: "claude" }]);
+  const ss = [
+    "State  Recv-Q Send-Q Local Address:Port  Peer Address:Port Process",
+    'LISTEN 0      511        127.0.0.1:3000       0.0.0.0:*    users:(("next-server (v",pid=41,fd=21))',
+    "LISTEN 0      128          0.0.0.0:22         0.0.0.0:*",
+    'LISTEN 0      4096       127.0.0.1%lo:8000    0.0.0.0:*    users:(("python3",pid=42,fd=3),("python3",pid=43,fd=3))',
+    'LISTEN 0      511                *:41234            *:*    users:(("node",pid=44,fd=19))',
+  ].join("\n");
+  expect(webServers(fromSs(ss))).toEqual([
+    { port: 3000, pid: 41, name: "next-server (v" }, { port: 8000, pid: 42, name: "python3" }, { port: 41234, pid: 44, name: "node" }]);
+});
+
+test("Windows servers come from netstat in Kavex's session, map to their terminal, and keep system-assigned ports only when linked", async () => {
+  const netstat = [
+    "  Proto  Local Address          Foreign Address        State           PID",
+    "  TCP    0.0.0.0:135            0.0.0.0:0              ABHÖREN         900",
+    "  TCP    127.0.0.1:5173         0.0.0.0:0              ABHÖREN         30",
+    "  TCP    127.0.0.1:5173         127.0.0.1:52011        HERGESTELLT     30",
+    "  TCP    [::1]:8080             [::]:0                 ABHÖREN         31",
+    "  TCP    [::]:3000              [::]:0                 ABHÖREN         32",
+    "  TCP    127.0.0.1:4555         0.0.0.0:0              ABHÖREN         5",
+    "  TCP    127.0.0.1:61000        0.0.0.0:0              ABHÖREN         30",
+    "  TCP    127.0.0.1:50000        0.0.0.0:0              ABHÖREN         31",
+    "  TCP    127.0.0.1:62000        0.0.0.0:0              ABHÖREN         7",
+    "  UDP    0.0.0.0:5353           *:*                                    30",
+  ].join("\r\n");
+  const tasklist = ['"svchost.exe","900","Services","0","9,000 K"', '"node.exe","30","Console","1","45,000 K"',
+    '"python.exe","31","Console","1","20,000 K"', '"codex.exe","7","Console","1","80,000 K"', '"node.exe","32","RDP-Tcp#1","2","30,000 K"', '"kavex.exe","5","Console","1","90,000 K"'].join("\r\n");
+  const calls: string[] = [];
+  const exec = async (cmd: string) => {
+    calls.push(cmd);
+    return { code: 0, stdout: cmd === "netstat" ? netstat : tasklist, stderr: "" };
+  };
+  const snapshot = async () => ({ appPid: 5, processes: [{ pid: 30, parent: 20 }, { pid: 20, parent: 7 }, { pid: 31, parent: 4 }] });
+  const terminals = [{ address: "t3", pid: 7, parent: "t1" }, { address: "t1", pid: 2 }, { address: "vps/t4", pid: 4 }];
+  expect(await findServers("windows", exec, snapshot, terminals)).toEqual([
+    { port: 5173, pid: 30, name: "node", chain: ["t3", "t1"] }, { port: 8080, pid: 31, name: "python" },
+    { port: 61000, pid: 30, name: "node", chain: ["t3", "t1"] }]);
+  expect(calls).toEqual(["netstat", "tasklist"]);
 });

@@ -21,13 +21,15 @@ type GroupImage = { path: string; width: number; height: number; mimeType: strin
 let groupRequests: { tab: string; params: GroupRequest }[];
 let groupCapture: (params: GroupRequest) => Promise<GroupImage>;
 const crop = (name = "filed", width = 216): GroupImage => ({ path: `C:/scratch/${name}.png`, width, height: 85, mimeType: "image/png" });
-let entries: {address: string; space: string; tab_name: string; program: {name: string}}[];
+let entries: {address: string; space: string; tab_name: string; program: {name: string}; tab?: string; pid?: number}[];
 let focusedAddress: string;
 let state: Record<string, unknown>, storage: Map<string, string>, bridgeError: Error | null, sendCode: number, stopped: boolean;
 let sendWait: Promise<void> | null;
 let opening: {url: string; serial: number; localStartup?: boolean} | undefined, activeSpace: string, panelProps: Record<string, unknown>;
 let focusCount: number, timers: (() => void)[];
-let hostPanel: { id: string; size: { px: number }; max?: number; min?: number };
+let hostPanel: { id: string; size: { px: number }; max?: number; min?: number; hidden?: boolean; children?: { id: string; active: string }[] };
+type SpaceMock = { active: boolean; id: string; name?: string; tabs?: { id: string; name: string; named: boolean }[] };
+let spaceList: SpaceMock[] | null, execReply: ((cmd: string, args: string[]) => { code: number; stdout: string; stderr: string } | undefined) | null;
 let regionMode: boolean[], copies: string[], execCalls: { cmd: string; args: string[] }[];
 type ClickHandler = (event: unknown, context: typeof cx) => void;
 type SizeHandler = (size: { width: number; height: number }, context: typeof cx) => void;
@@ -84,7 +86,7 @@ function element(initialId?: string) {
       };
       if (key === "on_key_down") return (handler: ClickHandler) => { keyHandlers.set(id, handler); return node; };
       if (key === "on_action") return (action: string, handler: ClickHandler) => { actionHandlers.set(action, handler); return node; };
-      if (key === "key_context") return (context: string) => { noteKeyContext = context; return node; };
+      if (key === "key_context") return (context: string) => { if (context !== "KavexBrowserAddress") noteKeyContext = context; return node; };
       if (key === "child") return (value: unknown) => { if (typeof value === "string") renderedText.add(value); return node; };
       if (typeof key === "string" && ["absolute", "bg", "border_1", "w", "h", "top", "bottom", "max_w", "max_h", "size_full", "flex_none", "tab_index", "text_color", "overflow_y_scrollbar"].includes(key)) {
         return (value: unknown = true) => {
@@ -184,17 +186,20 @@ mock.module("herdr", () => ({
     return method === "console" || method === "network" ? [] : state;
   },
   browserNextEvent: async () => new Promise(() => {}),
-  spaces: () => [{ active: true, id: activeSpace }],
+  spaces: () => spaceList ?? [{ active: true, id: activeSpace }],
   focused: () => ({ terminal: focusedAddress }),
   agents: () => entries,
   terminals: () => entries,
-  panes: () => entries.map(entry => ({ terminal: entry.address })),
+  panes: () => entries.map(entry => ({ terminal: entry.address, tab: entry.tab })),
   window: () => ({ platform: mockPlatform }),
   layout: () => ({ id: "root", children: [hostPanel] }),
   props: () => panelProps,
   shared: () => opening,
   run: (name: string, args: unknown) => { commands.push({ name, args }); },
-  exec: async (cmd: string, args: string[] = []) => { execCalls.push({ cmd, args }); return { code: 0, stdout: "", stderr: "" }; },
+  exec: async (cmd: string, args: string[] = []) => {
+    execCalls.push({ cmd, args });
+    return execReply?.(cmd, args) ?? { code: 0, stdout: "", stderr: "" };
+  },
   notify: () => {},
 }));
 mock.module("../defaults/mods/browser/delivery.js", () => ({
@@ -339,7 +344,7 @@ beforeEach(() => {
   focusedAddress = "t2";
   focusCount = 0; timers = [];
   hostPanel = { id: "panel", size: { px: 680 } };
-  regionMode = []; copies = []; execCalls = [];
+  regionMode = []; copies = []; execCalls = []; spaceList = null; execReply = null;
   clickHandlers = new Map();
   sizeHandlers = new Map();
   dropHandlers = new Map();
@@ -1320,6 +1325,85 @@ test("clicking + with Batch on queues the note using a live event context after 
   expect(view.pins()).toEqual([expect.objectContaining({ selector: "#action", note: "Use less padding." })]);
   expect(view.draft).toBeNull();
   expect(sends).toEqual([]);
+});
+
+test("a blank tab and the focused address list running servers, nearest first, and poll only while shown", async () => {
+  mockPlatform = "macos";
+  try {
+    hostPanel.children = [{ id: "panel-body", active: "browser" }];
+    spaceList = [{ active: true, id: "project", name: "web", tabs: [{ id: "tab-a", name: "1", named: false }] },
+      { active: false, id: "api", name: "api", tabs: [{ id: "tab-b", name: "Server", named: true }] }];
+    entries = [{ address: "t2", space: "project", tab: "tab-a", tab_name: "web", program: { name: "zsh" }, pid: 100 },
+      { address: "t7", space: "api", tab: "tab-b", tab_name: "Server", program: { name: "zsh" }, pid: 200 }];
+    const lsof = ["p300", "cnode", "f20", "n127.0.0.1:8080", "p301", "cnode", "f21", "n*:5173", "f22", "n[::1]:5173",
+      "p302", "cPython", "f3", "n*:3000", "p303", "cclaude", "f9", "n127.0.0.1:63086",
+      "p305", "cpython3.11", "f3", "n127.0.0.1:63097", "p306", "cnode", "f4", "n*:51000"].join("\n");
+    const args = "  305 /home/me/.claude/plugins/ida-pro-mcp/.venv/bin/python -m server\n  306 node /work/web/node_modules/.bin/vite --port 51000\n";
+    execReply = (cmd, argv) => cmd === "/usr/sbin/lsof" ? { code: 0, stdout: lsof, stderr: "" }
+      : cmd === "ps" && argv[0] === "-o" ? { code: 0, stdout: args, stderr: "" }
+      : cmd === "ps" ? { code: 0, stdout: "  300   200\n  301   150\n  150   100\n  302     1\n  305   100\n  306   150\n", stderr: "" } : undefined;
+    const view = open();
+    timers.shift()!();
+    render(view);
+    expect(timers).toHaveLength(1);
+    timers.shift()!();
+    await tasks.at(-1);
+    expect(execCalls.map(call => call.cmd)).toEqual(["/usr/sbin/lsof", "ps", "ps"]);
+    expect(execCalls[2].args).toEqual(["-o", "pid=,args=", "-p", "306,305"]);
+    render(view);
+    expect([...renderedIds].filter(id => id.startsWith("browser-server-start-")))
+      .toEqual(["browser-server-start-5173", "browser-server-start-51000", "browser-server-start-8080", "browser-server-start-3000"]);
+    expect(renderedLabels.get("browser-server-start-8080")).toBe("Open localhost:8080, node, api · Server");
+    expect(renderedLabels.get("browser-server-start-5173")).toBe("Open localhost:5173, node, web");
+
+    hostPanel.hidden = true;
+    timers.shift()!();
+    expect(execCalls).toHaveLength(3);
+    expect(timers).toHaveLength(0);
+    hostPanel.hidden = false;
+    render(view);
+    expect(timers).toHaveLength(1);
+    timers.length = 0;
+
+    withCallContext(cx => overlayPointerHandlers.get("browser-server-start-8080:on_mouse_up:middle")!({}, cx));
+    withCallContext(cx => clickHandlers.get("browser-server-start-3000")!({ modifiers: { platform: true } }, cx));
+    expect(view.tabs.map((tab: { lastAddress: string }) => tab.lastAddress)).toEqual(["", "http://localhost:8080/", "http://localhost:3000/"]);
+    expect(view.tab).toBe(view.tabs[0]);
+    click(view, "browser-server-start-5173");
+    expect(view.tab.lastAddress).toBe("http://localhost:5173/");
+    expect(calls.filter(call => call.method === "navigate").map(call => call.params))
+      .toEqual(["8080", "3000", "5173"].map(port => ({ url: `http://localhost:${port}/` })));
+
+    const addressKey = (keystroke: string) => {
+      render(view);
+      const binding = keyBindings.find(row => row.keystroke === keystroke && row.context === "KavexBrowserAddress > Input")!;
+      withCallContext(cx => actionHandlers.get(binding.action)!({}, cx));
+    };
+    withCallContext(cx => view.addressInput.listeners.get("focus")({}, cx));
+    render(view);
+    expect(renderedIds.has("browser-server-menu-5173")).toBe(true);
+    addressKey("up"); addressKey("down"); addressKey("down"); addressKey("down");
+    render(view);
+    expect(renderedSizing.get("browser-server-menu-8080")?.bg).toBe(view.themeLook().pill);
+    expect(renderedSizing.get("browser-server-menu-5173")?.bg).toBeUndefined();
+    addressKey("enter");
+    expect(view.tab.lastAddress).toBe("http://localhost:8080/");
+    addressKey("escape");
+    render(view);
+    expect(renderedIds.has("browser-server-menu")).toBe(false);
+    const focusesBefore = focusCount;
+    addressKey("escape");
+    expect(focusCount).toBe(focusesBefore + 1);
+    view.addressInput.set_value("300");
+    withCallContext(cx => view.addressInput.listeners.get("change")({}, cx));
+    render(view);
+    expect([...renderedIds].filter(id => id.startsWith("browser-server-menu-"))).toEqual(["browser-server-menu-list", "browser-server-menu-3000"]);
+    withCallContext(cx => overlayPointerHandlers.get("browser-server-menu-3000:on_mouse_down:left")!({ modifiers: {} }, cx));
+    expect(view.tab.lastAddress).toBe("http://localhost:3000/");
+    expect(view.tabs).toHaveLength(3);
+  } finally {
+    mockPlatform = "windows";
+  }
 });
 
 test("a blank panel does not start Chromium; navigation buttons use the retained session", async () => {
