@@ -22,7 +22,7 @@ mod cef_ffi;
 mod cef_linux;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -310,9 +310,7 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
             let session = get(copy, args.string(0)?).map_err(HostError::new)?;
             Ok(async move {
                 session
-                    .events
-                    .1
-                    .recv()
+                    .next_event()
                     .await
                     .map(|v| crate::mods::to_host(&v))
                     .map_err(|_| HostError::new("the browser preview closed"))
@@ -420,6 +418,7 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
         owner: OnceLock::new(),
         agent_open: AtomicBool::new(false),
         selected: AtomicBool::new(false),
+        front: AtomicBool::new(false),
         shown: AtomicBool::new(false),
         retired: Mutex::new(false),
         generation: AtomicU64::new(0),
@@ -462,12 +461,14 @@ fn select(session: &Session, copy_shown: bool) {
     {
         if previous.owner.get() == session.owner.get() {
             previous.agent_open.store(false, Relaxed);
+            previous.front.store(false, Relaxed);
         }
         if previous.selected.swap(false, Relaxed) {
             previous.update_visibility(false);
         }
     }
     session.selected.store(true, Relaxed);
+    session.front.store(true, Relaxed);
     session.update_visibility(copy_shown);
     session.touched();
 }
@@ -585,6 +586,7 @@ fn shutdown_inner(sync_timeout: Option<Duration>) {
             cef_linux::shutdown();
         }
     }
+    downloads::abandon();
     if let Some(service) = SERVICE.lock().unwrap().take() {
         service.write.close();
         service.decoder.close();
@@ -624,40 +626,57 @@ fn terminate_helper_process(child: &mut Child, timeout: Duration) {
     let _ = child.wait();
 }
 
+fn agents_allowed(owner: &Owner) -> bool {
+    crate::mods::shared(AGENT_ACCESS).is_none_or(|access| access[&owner.0] != false)
+}
+
+/// `browser.open` from a Kavex terminal moves its Browser as an agent's
+/// `navigate` does, so the person's access and Take control choices hold too.
+pub fn agent_may_open(owner: &Owner) -> Result<(), String> {
+    if !agents_allowed(owner) {
+        return Err(ACCESS_OFF.into());
+    }
+    let taken = all_sessions().iter().any(|session| {
+        session.front.load(Relaxed)
+            && session.owner.get() == Some(owner)
+            && session.agent.lock().unwrap()["paused"] == true
+    });
+    if taken { Err(TAKEN.into()) } else { Ok(()) }
+}
+
 pub async fn agent(
     method: &str,
     params: Value,
     owner: Option<&Owner>,
     timer: &gpui::BackgroundExecutor,
 ) -> Reply {
-    let access = crate::mods::shared(AGENT_ACCESS).unwrap_or_default();
-    let allowed = |space: &str| access[space] != false;
-    if owner.is_some_and(|owner| !allowed(&owner.0)) {
+    if owner.is_some_and(|owner| !agents_allowed(owner)) {
         return Err(ACCESS_OFF.into());
     }
     let sessions = all_sessions();
-    if method == "list" {
-        return Ok(Value::Array(
-            sessions
-                .iter()
-                .filter(|s| s.available_to(owner) && s.owner.get().is_none_or(|owner| allowed(&owner.0)))
-                .filter_map(|s| {
-                    let state = s.state.lock().unwrap().clone();
-                    local_address(state["url"].as_str()?)
-                        .then(|| json!({"session":s.key,"state":s.remote_view(state),"dialog":s.dialog.lock().unwrap().clone()}))
-                })
-                .collect(),
-        ));
-    }
-    if method == "downloads" {
-        return Ok(downloads::for_agent(owner, params["session"].as_str()));
+    if matches!(method, "list" | "downloads") {
+        let listed = sessions.iter().filter(|s| {
+            s.available_to(owner)
+                && s.owner.get().is_none_or(agents_allowed)
+                && s.state.lock().unwrap()["url"].as_str().is_some_and(local_address)
+        });
+        if method == "downloads" {
+            let visible: Vec<&str> = listed.map(|s| s.key.as_str()).collect();
+            return Ok(downloads::for_agent(owner, &visible, params["session"].as_str()));
+        }
+        return Ok(listed
+            .map(|s| {
+                let state = s.remote_view(s.state.lock().unwrap().clone());
+                json!({"session":s.key,"state":state,"dialog":s.dialog.lock().unwrap().clone()})
+            })
+            .collect());
     }
     if method != "dialog" {
         validate_agent_method(method)?;
     }
     let session = agent_target(&sessions, params["session"].as_str(), owner)
         .ok_or("no active Browser preview; open a local page in Kavex first")?;
-    if session.owner.get().is_some_and(|owner| !allowed(&owner.0)) {
+    if session.owner.get().is_some_and(|owner| !agents_allowed(owner)) {
         return Err(ACCESS_OFF.into());
     }
     if method == "navigate" && !params["url"].as_str().is_some_and(local_address) {
@@ -867,6 +886,8 @@ struct Session {
     agent_open: AtomicBool,
     recent: AtomicU64,
     selected: AtomicBool,
+    // Its owner's chosen tab, kept while the mod shows another owner.
+    front: AtomicBool,
     shown: AtomicBool,
     retired: Mutex<bool>,
     generation: AtomicU64,
@@ -876,8 +897,8 @@ struct Session {
     emulation_layout: Mutex<Option<(Viewport, Rect)>>,
     // The device preview and color scheme the Browser mod last applied.
     view: Mutex<Value>,
-    // Agent resize and appearance requests waiting for the Browser mod.
-    asks: Mutex<HashMap<u64, Sender>>,
+    // Agent resize and appearance requests waiting for the Browser mod, in order.
+    asks: Mutex<BTreeMap<u64, Ask>>,
     ruler_guides: Mutex<surface::RulerGuides>,
     events: (async_channel::Sender<Value>, async_channel::Receiver<Value>),
     frames: (
@@ -896,6 +917,12 @@ struct Session {
     region: AtomicBool,
     #[cfg(any(target_os = "windows", target_os = "linux"))]
     native_cursor: AtomicU8,
+}
+
+struct Ask {
+    // What the Browser mod is told, until it takes it.
+    event: Option<Value>,
+    sender: Sender,
 }
 
 struct Dock {
@@ -1029,12 +1056,7 @@ impl Session {
         timer: &gpui::BackgroundExecutor,
     ) -> Reply {
         use gpui::FutureExt as _;
-        let id = ASK_SEQUENCE.fetch_add(1, Relaxed);
-        let (sender, answer) = async_channel::bounded(1);
-        self.asks.lock().unwrap().insert(id, sender);
-        let _ = self.events.0.force_send(
-            json!({"event":"agentAsk","data":{"id":id,"method":method,"args":args}}),
-        );
+        let (id, answer) = self.ask(method, args);
         let answer = answer.recv().with_timeout(Duration::from_secs(10), timer).await;
         self.asks.lock().unwrap().remove(&id);
         match answer {
@@ -1044,11 +1066,35 @@ impl Session {
         }
     }
 
+    /// The event queue drops its oldest when full, so a request waits in `asks`
+    /// and the queue only wakes the mod: a full one is about to anyway.
+    fn ask(&self, method: &str, args: serde_json::Map<String, Value>) -> (u64, async_channel::Receiver<Reply>) {
+        let id = ASK_SEQUENCE.fetch_add(1, Relaxed);
+        let (sender, answer) = async_channel::bounded(1);
+        let event = json!({"event":"agentAsk","data":{"id":id,"method":method,"args":args}});
+        self.asks.lock().unwrap().insert(id, Ask { event: Some(event), sender });
+        let _ = self.events.0.try_send(json!({"event":"agentAsk"}));
+        (id, answer)
+    }
+
+    async fn next_event(&self) -> Result<Value, async_channel::RecvError> {
+        loop {
+            let ask = self.asks.lock().unwrap().values_mut().find_map(|ask| ask.event.take());
+            if let Some(ask) = ask {
+                return Ok(ask);
+            }
+            let event = self.events.1.recv().await?;
+            if event["event"] != "agentAsk" {
+                return Ok(event);
+            }
+        }
+    }
+
     fn answer(&self, reply: &Value) {
-        let Some(sender) = reply["id"].as_u64().and_then(|id| self.asks.lock().unwrap().remove(&id)) else {
+        let Some(ask) = reply["id"].as_u64().and_then(|id| self.asks.lock().unwrap().remove(&id)) else {
             return;
         };
-        let _ = sender.try_send(match reply["error"].as_str() {
+        let _ = ask.sender.try_send(match reply["error"].as_str() {
             Some(error) => Err(error.to_owned()),
             None => Ok(Value::Null),
         });
@@ -2128,9 +2174,9 @@ impl Service {
         let native = format!("helper:{}:{}", self.generation, data["key"].as_str().unwrap_or_default());
         match data["phase"].as_str() {
             Some("start") => {
-                let path = downloads::target(data["name"].as_str().unwrap_or_default());
+                let url = data["url"].as_str().unwrap_or_default();
+                let path = downloads::target(data["name"].as_str().unwrap_or_default(), url);
                 if let Some(path) = &path {
-                    let url = data["url"].as_str().unwrap_or_default();
                     downloads::begin(find(key).as_deref(), native, path.clone(), url, None);
                 }
                 let _ = self.send(key, "saveDownload", json!({"key": data["key"], "path": path.as_deref().map(Path::to_string_lossy)}), None);
@@ -2581,10 +2627,28 @@ mod tests {
         session.note_view("emulation", &json!({"enabled": false}));
         session.note_view("appearance", &json!({"scheme": "system"}));
         assert_eq!(session.view(), panel);
-        let (sender, answer) = async_channel::bounded(1);
-        session.asks.lock().unwrap().insert(5, sender);
-        session.answer(&json!({"id": 5, "error": "Unknown size"}));
-        session.answer(&json!({"id": 5}));
+
+        let next = || {
+            let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+            match std::future::Future::poll(std::pin::pin!(session.next_event()), &mut context) {
+                std::task::Poll::Ready(event) => Some(event.unwrap()),
+                std::task::Poll::Pending => None,
+            }
+        };
+        let (first, answer) = session.ask("resize", Default::default());
+        let (second, _) = session.ask("appearance", Default::default());
+        let (gone, _) = session.ask("resize", Default::default());
+        session.asks.lock().unwrap().remove(&gone);
+        for title in 0..100 {
+            session.event("state", json!({"title": title}));
+        }
+        assert_eq!(next().unwrap()["data"], json!({"id": first, "method": "resize", "args": {}}));
+        assert_eq!(next().unwrap()["data"]["id"], second);
+        let rest: Vec<_> = std::iter::from_fn(next).collect();
+        assert!(rest.len() == 64 && rest.iter().all(|event| event["event"] == "state"));
+        session.answer(&json!({"id": first, "error": "Unknown size"}));
+        session.answer(&json!({"id": first}));
+        session.answer(&json!({"id": second}));
         assert_eq!(answer.try_recv().unwrap(), Err("Unknown size".to_owned()));
         assert!(session.asks.lock().unwrap().is_empty());
         release(&session);
@@ -2787,15 +2851,31 @@ mod tests {
         session.event("dialog", Value::Null);
         assert!(session.dialog.lock().unwrap().is_null());
 
-        let owner = ("1".to_owned(), Some("t1".to_owned()));
+        let owner = ("take-control-test".to_owned(), Some("t1".to_owned()));
+        session.owner.set(owner.clone()).unwrap();
+        select(&session, true);
         assert!(session.hand_over(true).is_null());
         assert!(session.take_turn(Some(&owner)).is_ok());
         assert_eq!(*session.agent.lock().unwrap(), json!({"terminal": "t1", "paused": false}));
         assert_eq!(session.hand_over(true)["paused"], true);
         assert_eq!(session.take_turn(Some(&owner)), Err(TAKEN.to_owned()));
+        let elsewhere = get(78140, "other-owner").unwrap();
+        elsewhere.owner.set(("take-control-test".into(), Some("t2".into()))).unwrap();
+        select(&elsewhere, true);
+        assert_eq!(agent_may_open(&owner), Err(TAKEN.to_owned()));
+        assert!(agent_may_open(elsewhere.owner.get().unwrap()).is_ok());
+        let sibling = get(78140, "same-owner").unwrap();
+        sibling.owner.set(owner.clone()).unwrap();
+        select(&sibling, true);
+        assert!(agent_may_open(&owner).is_ok());
+        select(&session, true);
+        assert!(agent_may_open(&owner).is_err());
+        release(&elsewhere);
+        release(&sibling);
         session.release_agent();
         assert_eq!(session.agent.lock().unwrap()["paused"], true);
         assert_eq!(session.hand_over(false)["paused"], false);
+        assert!(agent_may_open(&owner).is_ok());
         assert!(session.take_turn(Some(&owner)).is_ok());
         session.release_agent();
         assert!(session.agent.lock().unwrap().is_null());

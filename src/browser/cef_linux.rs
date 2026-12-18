@@ -2294,8 +2294,8 @@ unsafe extern "C" fn download_on_before(
         .then(|| {
             with_host(|host| {
                 let name = host.lib.from_cef_string(suggested);
-                let path = super::downloads::target(&name)?.to_string_lossy().into_owned();
                 let url = host.lib.take_userfree_string(unsafe { download_url(item) });
+                let path = super::downloads::target(&name, &url)?.to_string_lossy().into_owned();
                 let total = u64::try_from(unsafe { download_total_bytes(item) }).ok().filter(|&n| n > 0);
                 host.writer.send_json(&json!({
                     "op": "download", "session": tag.session, "key": download_key(item),

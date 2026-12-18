@@ -1,8 +1,8 @@
 //! Files that Browser pages download. Every engine saves them in the person's
-//! Downloads folder under a safe name that's never taken, and reports them
-//! here: the list for this run of Kavex that Browser options and
-//! `kavex browser downloads` show, and the `download` events the Browser mod
-//! turns into its download card.
+//! Downloads folder under a safe name that's never taken, with `.download`
+//! after it until the whole file is there, and reports them here: the list for
+//! this run of Kavex that Browser options and `kavex browser downloads` show,
+//! and the `download` events the Browser mod turns into its download card.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -66,27 +66,64 @@ impl Download {
     }
 }
 
-/// Where a download suggested as `suggested` goes: a new file in the Downloads
-/// folder, held for it until it finishes.
-pub(super) fn target(suggested: &str) -> Option<PathBuf> {
+/// The partial file an engine writes the download suggested as `suggested` to:
+/// a new one in the Downloads folder, held for it until it finishes.
+pub(super) fn target(suggested: &str, url: &str) -> Option<PathBuf> {
     let dir = folder()?;
     std::fs::create_dir_all(&dir).ok()?;
     let mut taken = TAKEN.lock().unwrap();
-    let path = free_path(&dir, &safe_name(suggested), |path| {
-        taken.iter().any(|held| held == path) || path.symlink_metadata().is_ok()
-    })?;
-    taken.push(path.clone());
-    Some(path)
+    let path = free_path(&dir, &file_name(suggested, url), |path| is_taken(path, &taken))?;
+    let partial = partial(&path);
+    taken.push(partial.clone());
+    Some(partial)
 }
 
-/// Gives back a name `target` held, once its download has ended.
-pub(super) fn release(path: &Path) {
-    TAKEN.lock().unwrap().retain(|held| held != path);
+/// Gives back a partial file `target` held, once its download has ended.
+pub(super) fn release(partial: &Path) {
+    TAKEN.lock().unwrap().retain(|held| held != partial);
 }
 
-/// A download an engine started saving at `path`. `native` is the engine's own
-/// name for it, which its later reports use.
-pub(super) fn begin(session: Option<&Session>, native: String, path: PathBuf, url: &str, total: Option<u64>) {
+fn partial(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".download");
+    name.into()
+}
+
+/// Looks for the partial file first: a download that ends in between has its own name by then.
+fn is_taken(path: &Path, held: &[PathBuf]) -> bool {
+    let partial = partial(path);
+    partial.symlink_metadata().is_ok()
+        || path.symlink_metadata().is_ok()
+        || held.iter().any(|held| {
+            [held, &held.with_extension("")]
+                .iter()
+                .any(|held| same(held, path) || same(held, &partial))
+        })
+}
+
+fn same(a: &Path, b: &Path) -> bool {
+    a == b
+        || cfg!(any(windows, target_os = "macos"))
+            && a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+}
+
+/// Gives a finished download its name, or the next free one if a file took it meanwhile.
+fn settle(partial: &Path, path: &Path) -> Result<PathBuf, String> {
+    let (dir, name) = path.parent().zip(path.file_name()).ok_or("Download failed")?;
+    let path = if path.symlink_metadata().is_err() {
+        path.to_owned()
+    } else {
+        free_path(dir, &name.to_string_lossy(), |path| is_taken(path, &TAKEN.lock().unwrap()))
+            .ok_or("No free name is left in the Downloads folder")?
+    };
+    std::fs::rename(partial, &path)
+        .map_err(|error| format!("Couldn't rename {}: {error}", partial.display()))?;
+    Ok(path)
+}
+
+/// A download an engine started saving at `partial`, from `target`. `native` is
+/// the engine's own name for it, which its later reports use.
+pub(super) fn begin(session: Option<&Session>, native: String, partial: PathBuf, url: &str, total: Option<u64>) {
     let download = Download {
         id: NEXT.fetch_add(1, Relaxed),
         native,
@@ -95,7 +132,7 @@ pub(super) fn begin(session: Option<&Session>, native: String, path: PathBuf, ur
         page: session
             .and_then(|session| session.state.lock().unwrap()["url"].as_str().map(str::to_owned))
             .unwrap_or_default(),
-        path,
+        path: partial.with_extension(""),
         url: source(url),
         received: 0,
         total,
@@ -141,9 +178,18 @@ pub(super) fn finish(native: &str, result: Result<(), String>) {
         let Some(download) = list.iter_mut().find(|d| d.native == native && d.state == DOWNLOADING) else {
             return;
         };
-        release(&download.path);
-        match result {
-            Ok(()) => {
+        let partial = partial(&download.path);
+        let saved = match result {
+            Ok(()) => settle(&partial, &download.path),
+            Err(error) => {
+                let _ = std::fs::remove_file(&partial);
+                Err(error)
+            }
+        };
+        release(&partial);
+        match saved {
+            Ok(path) => {
+                download.path = path;
                 download.state = "done";
                 if let Ok(meta) = std::fs::metadata(&download.path) {
                     download.received = meta.len();
@@ -158,6 +204,13 @@ pub(super) fn finish(native: &str, result: Result<(), String>) {
         (download.session.clone(), download.json())
     };
     tell(told);
+}
+
+/// Downloads still running end with Kavex, so their partial files go too.
+pub(super) fn abandon() {
+    for download in LIST.lock().unwrap().iter().filter(|d| d.state == DOWNLOADING) {
+        let _ = std::fs::remove_file(partial(&download.path));
+    }
 }
 
 fn tell((session, data): (Option<String>, Value)) {
@@ -175,12 +228,17 @@ pub(super) fn request(method: &str, params: &Value) -> Option<Result<Value, Stri
     }
 }
 
-/// `kavex browser downloads`: what the caller's localhost previews downloaded.
-pub(super) fn for_agent(owner: Option<&Owner>, session: Option<&str>) -> Value {
+/// `kavex browser downloads`: what the caller's localhost previews downloaded,
+/// or outside Kavex terminals, what the `visible` ones did.
+pub(super) fn for_agent(owner: Option<&Owner>, visible: &[&str], session: Option<&str>) -> Value {
     listed(|d| {
+        let from = d.session.as_deref();
         local_address(&d.page)
-            && owner.is_none_or(|owner| d.owner.as_ref() == Some(owner))
-            && session.is_none_or(|session| d.session.as_deref() == Some(session))
+            && match owner {
+                Some(_) => d.owner.as_ref() == owner,
+                None => from.is_some_and(|from| visible.contains(&from)),
+            }
+            && session.is_none_or(|session| from == Some(session))
     })
 }
 
@@ -226,8 +284,51 @@ fn source(url: &str) -> String {
     }
 }
 
+/// A safe name for `suggested`. A `data:` URL's type gives the extension a name lacks.
+fn file_name(suggested: &str, url: &str) -> String {
+    let name = safe_name(suggested);
+    match data_extension(url) {
+        Some(ext) if split_extension(&name).1.is_empty() => format!("{name}.{ext}"),
+        _ => name,
+    }
+}
+
+fn data_extension(url: &str) -> Option<&'static str> {
+    let kind = url.strip_prefix("data:")?.split([';', ',']).next()?.trim().to_ascii_lowercase();
+    Some(match kind.as_str() {
+        "" | "text/plain" => "txt",
+        "text/html" => "html",
+        "text/css" => "css",
+        "text/csv" => "csv",
+        "text/markdown" => "md",
+        "text/javascript" | "application/javascript" => "js",
+        "text/xml" | "application/xml" => "xml",
+        "application/json" => "json",
+        "application/pdf" => "pdf",
+        "application/zip" => "zip",
+        "image/png" => "png",
+        "image/jpeg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "audio/mpeg" => "mp3",
+        "audio/wav" => "wav",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        _ => return None,
+    })
+}
+
+/// Unicode's format characters (Cf) that don't show, such as a zero-width
+/// space or a right-to-left override, and its line separators.
+fn invisible(c: char) -> bool {
+    matches!(c, '\u{AD}' | '\u{61C}' | '\u{180E}' | '\u{200B}'..='\u{200F}' | '\u{2028}'..='\u{202E}'
+        | '\u{2060}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF9}'..='\u{FFFB}' | '\u{1BCA0}'..='\u{1BCA3}'
+        | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E007F}')
+}
+
 /// What a page's suggested name becomes on disk: its last path part, without
-/// control, direction-changing or Windows-forbidden characters, nothing
+/// control, invisible or Windows-forbidden characters, nothing
 /// hidden, and nothing Windows treats as a device or acts on from a folder.
 fn safe_name(suggested: &str) -> String {
     let last = suggested.rsplit(['/', '\\']).next().unwrap_or_default();
@@ -235,8 +336,7 @@ fn safe_name(suggested: &str) -> String {
         .chars()
         .map(|c| match c {
             '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
-            '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' => '_',
-            c if c.is_control() => '_',
+            c if c.is_control() || invisible(c) => '_',
             c => c,
         })
         .collect();
@@ -336,11 +436,18 @@ mod tests {
         assert_eq!(safe_name(r"C:\Users\x\.bashrc"), "bashrc");
         assert_eq!(safe_name("a<b>:c?.txt"), "a_b__c_.txt");
         assert_eq!(safe_name("invoice\u{202E}fdp.exe"), "invoice_fdp.exe");
+        assert_eq!(safe_name("report\u{61C}fdp.exe"), "report_fdp.exe");
+        assert_eq!(safe_name("safe\u{200B}.txt\u{FEFF}.exe"), "safe_.txt_.exe");
         assert_eq!(safe_name("CON.txt"), "_CON.txt");
         assert_eq!(safe_name("desktop.ini"), "_desktop.ini");
         assert_eq!(safe_name("evil.lnk"), "evil.lnk.download");
         assert_eq!(safe_name(" . "), "download");
         assert_eq!(safe_name(&format!("{}.csv", "é".repeat(150))).len(), 200);
+        assert_eq!(file_name("Unknown", "data:text/csv;charset=utf-8,a"), "Unknown.csv");
+        assert_eq!(file_name("", "data:,hi"), "download.txt");
+        assert_eq!(file_name("notes.md", "data:text/plain,hi"), "notes.md");
+        assert_eq!(file_name("Unknown", "data:application/x-odd,hi"), "Unknown");
+        assert_eq!(file_name("README", "http://localhost/README"), "README");
 
         let dir = std::env::temp_dir().join(format!("kavex-downloads-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -352,6 +459,13 @@ mod tests {
             Some(dir.join("site (2).tar.gz")));
         assert_eq!(free_path(&dir, "README", exists), Some(dir.join("README")));
         assert_eq!(std::fs::read_to_string(dir.join("report.csv")).unwrap(), "old");
+
+        std::fs::write(dir.join("slow.bin.download"), "half").unwrap();
+        assert!(is_taken(&dir.join("slow.bin"), &[]));
+        let held = [partial(&dir.join("Plan.txt"))];
+        assert!(is_taken(&dir.join("Plan.txt"), &held) && is_taken(&held[0], &held));
+        assert_eq!(is_taken(&dir.join("plan.TXT"), &held), cfg!(any(windows, target_os = "macos")));
+        assert!(!is_taken(&dir.join("plan.csv"), &held));
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(runs(Path::new("/x/setup.PKG")) && runs(Path::new("/x/run.command")));
@@ -360,14 +474,16 @@ mod tests {
     }
 
     #[test]
-    fn agents_list_only_their_own_localhost_downloads() {
+    fn agents_list_only_their_own_localhost_downloads_and_only_whole_files_get_their_name() {
+        let dir = std::env::temp_dir().join(format!("kavex-partial-downloads-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
         let entry = |native: &str, page: &str, owner: &str| Download {
             id: NEXT.fetch_add(1, Relaxed),
             native: native.into(),
             session: Some(format!("session-{owner}")),
             owner: Some((owner.into(), None)),
             page: page.into(),
-            path: PathBuf::from(format!("/downloads/{native}.csv")),
+            path: dir.join(format!("{native}.csv")),
             url: page.into(),
             received: 0,
             total: None,
@@ -376,23 +492,36 @@ mod tests {
             told: None,
         };
         LIST.lock().unwrap().extend([
-            entry("test:local", "http://localhost:3000/", "a"),
-            entry("test:web", "https://example.com/", "a"),
-            entry("test:other", "http://127.0.0.1:5173/", "b"),
+            entry("test-local", "http://localhost:3000/", "a"),
+            entry("test-web", "https://example.com/", "a"),
+            entry("test-other", "http://127.0.0.1:5173/", "b"),
         ]);
-        finish("test:local", Ok(()));
-        finish("test:other", Err("Network error".into()));
+        for name in ["test-local.csv.download", "test-other.csv.download", "test-web.csv.download"] {
+            std::fs::write(dir.join(name), "data").unwrap();
+        }
+        std::fs::write(dir.join("test-local.csv"), "someone else's").unwrap();
+        finish("test-local", Ok(()));
+        finish("test-other", Err("Network error".into()));
+        let mut files: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|file| file.unwrap().file_name()).collect();
+        files.sort();
+        assert_eq!(files, ["test-local (1).csv", "test-local.csv", "test-web.csv.download"]);
+        assert_eq!(std::fs::read_to_string(dir.join("test-local.csv")).unwrap(), "someone else's");
         let names = |listed: Value| -> Vec<String> {
             listed.as_array().unwrap().iter().filter_map(|d| d["name"].as_str())
-                .filter(|name| name.starts_with("test:")).map(str::to_owned).collect()
+                .filter(|name| name.starts_with("test-")).map(str::to_owned).collect()
         };
         let mine = ("a".to_owned(), None);
-        assert_eq!(names(for_agent(Some(&mine), None)), ["test:local.csv"]);
-        assert_eq!(names(for_agent(None, None)), ["test:other.csv", "test:local.csv"]);
-        assert_eq!(names(for_agent(None, Some("session-b"))), ["test:other.csv"]);
+        let both = ["session-a", "session-b"];
+        assert_eq!(names(for_agent(Some(&mine), &[], None)), ["test-local (1).csv"]);
+        assert_eq!(names(for_agent(Some(&mine), &both, Some("session-b"))).len(), 0);
+        assert_eq!(names(for_agent(None, &both, None)), ["test-other.csv", "test-local (1).csv"]);
+        assert_eq!(names(for_agent(None, &both, Some("session-b"))), ["test-other.csv"]);
+        assert_eq!(names(for_agent(None, &["session-b"], None)), ["test-other.csv"]);
+        assert_eq!(names(for_agent(None, &["session-b"], Some("session-a"))).len(), 0);
         assert_eq!(names(request("downloads", &Value::Null).unwrap().unwrap()).len(), 3);
-        let local = &for_agent(Some(&mine), None)[0];
+        let local = &for_agent(Some(&mine), &[], None)[0];
         assert_eq!((local["state"].as_str(), local["url"].as_str()), (Some("done"), Some("http://localhost:3000/")));
         assert!(act(local["id"].as_u64(), Some("delete")).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

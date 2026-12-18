@@ -173,7 +173,7 @@ pub enum WebViewEvent {
 
 type EventSink = Box<dyn Fn(WebViewEvent) + Send + Sync>;
 type PolicyCheck = Box<dyn Fn(u64, &str) -> bool + Send + Sync>;
-type DownloadTarget = Box<dyn Fn(&str) -> Option<String> + Send + Sync>;
+type DownloadTarget = Box<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 
 static EVENT_SINK: OnceLock<Mutex<Option<EventSink>>> = OnceLock::new();
 static POLICY_CHECK: OnceLock<Mutex<Option<PolicyCheck>>> = OnceLock::new();
@@ -206,9 +206,9 @@ pub fn set_callbacks(
     *policy_check().lock() = Some(Box::new(allow_nav));
 }
 
-/// `target` names the new file a download with this suggested name is saved
-/// to, or None to cancel it. Needs WKDownload (macOS 11.3).
-pub fn set_download_target(target: impl Fn(&str) -> Option<String> + Send + Sync + 'static) {
+/// `target` names the new file a download with this suggested name and URL is
+/// written to, or None to cancel it. Needs WKDownload (macOS 11.3).
+pub fn set_download_target(target: impl Fn(&str, &str) -> Option<String> + Send + Sync + 'static) {
     *DOWNLOAD_TARGET.get_or_init(|| Mutex::new(None)).lock() = Some(Box::new(target));
 }
 
@@ -1040,16 +1040,6 @@ extern "C" fn download_decide_destination(
         }
         let block = &*(completion_handler as *const Block<dyn Fn(*mut AnyObject)>);
         let name = from_nsstring(suggested);
-        let path = DOWNLOAD_TARGET
-            .get()
-            .and_then(|target| target.lock().as_ref().and_then(|target| target(&name)));
-        let Some(path) = path else {
-            block.call((nil as *mut AnyObject,));
-            return;
-        };
-        let number = NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed);
-        let this_mut = this as *const Object as *mut Object;
-        (*this_mut).set_ivar(DOWNLOAD_ID_IVAR, number);
         let request: id = msg_send![download, originalRequest];
         let url_obj: id = if request.is_null() { nil } else { msg_send![request, URL] };
         let url = if url_obj.is_null() {
@@ -1058,6 +1048,16 @@ extern "C" fn download_decide_destination(
             let abs: id = msg_send![url_obj, absoluteString];
             from_nsstring(abs)
         };
+        let path = DOWNLOAD_TARGET
+            .get()
+            .and_then(|target| target.lock().as_ref().and_then(|target| target(&name, &url)));
+        let Some(path) = path else {
+            block.call((nil as *mut AnyObject,));
+            return;
+        };
+        let number = NEXT_DOWNLOAD.fetch_add(1, Ordering::Relaxed);
+        let this_mut = this as *const Object as *mut Object;
+        (*this_mut).set_ivar(DOWNLOAD_ID_IVAR, number);
         let expected: i64 = if response.is_null() { -1 } else { msg_send![response, expectedContentLength] };
         let tab_id: u64 = *this.get_ivar(TAB_ID_IVAR);
         emit_event(WebViewEvent::DownloadStarted {

@@ -3955,6 +3955,11 @@ impl AppWindow {
                     Ok(owner) => owner.unwrap_or_else(|| selected.clone()),
                     Err(error) => return self.fail(error),
                 };
+                if matches!(source, OpenSource::Terminal)
+                    && let Err(error) = crate::browser::agent_may_open(&owner)
+                {
+                    return self.fail(error);
+                }
                 let background = owner != selected;
                 let file = Self::arg(a, "file").unwrap_or_default().trim().to_owned();
                 let url = if !file.is_empty() {
