@@ -1,7 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
 import * as herdr from "herdr";
-import { BrowserSurface, browserActivate, browserRelease, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, terminals, panes, focused, spaces, window, layout, props, shared, run, theme, notify } from "herdr";
+import { BrowserSurface, browserActivate, browserRelease, browserRequest, browserNextEvent, browserFocus, browserRegion, agents, terminals, panes, focused, spaces, window, layout, props, shared, setShared, run, theme, notify, openOverlay, nextCommand } from "herdr";
 import { addressFor, cleanText, eligibleRecipients, errorHint, evidenceRect, filingScreenshot, localPaths, makePin, makeRegionPin, MAX_PINS, noteMessage, withFilingScreenshot } from "./state.js";
 import { describeRuntimeError } from "./runtime-setup.js";
 import { noteAnchor } from "./note-anchor.js";
@@ -19,6 +19,7 @@ const QUEUE = "browser.notes";
 const BATCH_MODE = "browser.batch-edits";
 const DEVTOOLS_WIDTH = "browser.devtools-width";
 const ZOOM = "browser.zoom";
+const CLEARED = "browser.cleared";
 const BROWSER_ICONS = "mods/browser/icons/";
 const hero = name => ICONS + name + ".svg";
 const deviceLabel = tab => tab.devicePreview ? "Return to desktop preview" : "Device preview";
@@ -245,6 +246,7 @@ export default class Browser extends View {
       return [axis, input];
     }));
     this.queue = readQueue();
+    this.cleared = shared(CLEARED);
     this.pendingPins = new Set();
     this.claimLegacyPins(context.space);
     this.adoptNotes(context);
@@ -407,6 +409,13 @@ export default class Browser extends View {
   start(cx) {
     if (this.watching) return;
     this.watching = true;
+    cx.spawn(async (cx) => {
+      for (;;) {
+        const command = await nextCommand(), pending = this.pendingClear;
+        this.pendingClear = null;
+        if (command === "clear" && pending) this.clearData(pending, cx);
+      }
+    });
     const id = space(), selected = this.selectedOwner(id);
     if (this.owner !== selected) this.switchContext(selected, id, cx, true);
     else {
@@ -1821,6 +1830,40 @@ export default class Browser extends View {
     });
   }
 
+  // The confirm dialog runs `browser.clear`, which nextCommand delivers here.
+  askClear(data, cx) {
+    this.dismissChromeMenu(cx);
+    this.pendingClear = { data, tab: this.tab };
+    const site = data === "site";
+    openOverlay({ mod: "confirm", kind: "dialog", width: 400, height: 200, props: {
+      title: site ? "Clear cookies and site data?" : "Clear cache?",
+      detail: (site ? "Signs you out of sites in Kavex's Browser and removes their local storage, IndexedDB and service workers."
+        : "Removes cached images and files from Kavex's Browser.") + " Your usual browser isn't affected. Open pages reload.",
+      yes: "Clear", danger: true, command: { name: "browser.clear" } } });
+  }
+
+  clearData({ data, tab }, cx) {
+    if (tab.closed) tab = this.tab;
+    cx.spawn(async () => {
+      try {
+        const done = await browserRequest(tab.id, "clearData", { data });
+        setShared(CLEARED, Date.now());
+        notify({ title: data === "site" ? "Cookies and site data cleared" : "Cache cleared", level: "success",
+          ...(done?.openPagesOnly ? { body: "Site storage was cleared for open pages." } : {}) });
+      } catch (error) {
+        notify({ title: "Couldn't clear Browser data", body: prettyError(error), level: "error" });
+      }
+    });
+  }
+
+  reloadPages(cx) {
+    for (const context of this.contexts.values()) {
+      for (const tab of context.tabs) {
+        if (tab.started && !tab.closed && /^https?:\/\//i.test(tab.page.url)) this.command("reload", cx, undefined, tab);
+      }
+    }
+  }
+
   dismissChromeMenu(cx) {
     const context = this.noteContext();
     const returnFocus = context.menu === "browser";
@@ -2304,6 +2347,9 @@ export default class Browser extends View {
       row("browser-console", "Console", cx => this.toggleConsole(cx), { disabled: !this.started });
       row("browser-network", "Network", cx => { this.dismissChromeMenu(cx); this.diagnose("network", cx); }, { disabled: !this.started });
       row("browser-restart", "Restart preview", cx => { this.dismissChromeMenu(cx); this.command("restart", cx); }, { disabled: !this.started });
+      parts.push([menuSeparator(k), MENU_SEPARATOR]);
+      row("browser-clear-site-data", "Clear cookies and site data", cx => this.askClear("site", cx), { disabled: !this.started });
+      row("browser-clear-cache", "Clear cache", cx => this.askClear("cache", cx), { disabled: !this.started });
     }
     if (mode === "settings") {
       row("browser-annotation-open-queue", "Show pending annotations", cx => this.annotationMenu("queue", cx));
@@ -2737,6 +2783,12 @@ export default class Browser extends View {
   }
 
   render(cx) {
+    // Every copy, this one included, reloads its pages after the shared profile is cleared.
+    const cleared = shared(CLEARED);
+    if (cleared !== this.cleared) {
+      this.cleared = cleared;
+      cx.timer.after(0, cx => this.reloadPages(cx));
+    }
     const id = space();
     const owner = this.selectedOwner(id);
     if (owner !== this.owner) {

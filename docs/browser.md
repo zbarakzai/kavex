@@ -79,6 +79,15 @@ preview capture while retaining their DOM; their scripts can still run. Contexts
 share Kavex's browser profile, including cookies. This is tab ownership, not a
 separate login profile for every agent.
 
+To test a sign-in flow from scratch, choose **Clear cookies and site data** in
+**Browser options**. It removes cookies, local and session storage, IndexedDB
+and service workers from Kavex's browser profile, never your usual browser.
+**Clear cache** removes cached images and files. Both ask first, then reload
+the open pages and confirm with a notification. On Linux and with the
+`helper` backend, Chromium can only clear storage one site at a time: cookies
+are cleared for every site, but local storage, IndexedDB and service workers
+only for the sites open in Browser tabs.
+
 An upgrade assigns the previously shared browser to the first selected context.
 Existing annotation evidence is retained. Notes from a closed terminal can be
 recovered in the same space, but require explicit reassignment before sending.
@@ -99,9 +108,9 @@ HTTP(S) preview. This is a manual Browser control. Agent commands still require
 loopback. Use the divider to resize it. With the divider focused, use Left/Right or
 Home/End. Switching Browser tabs hides the current inspector and brings it
 back when you return. On Windows, F12 or Ctrl+Shift+I also toggles DevTools.
-**Console** and **Network** snapshots and **Restart preview** remain in
-**Browser options**, with **Find on page**, page **Zoom** and **Hard reload**.
-**Refresh** updates the selected tab's diagnostic list.
+**Console** and **Network** snapshots, **Restart preview**, **Find on page**,
+page **Zoom**, **Hard reload**, **Clear cookies and site data** and **Clear cache**
+remain in **Browser options**. **Refresh** updates the selected tab's diagnostic list.
 In a narrow panel, Device preview and DevTools move into Browser options.
 
 Click the page to focus it. Use Ctrl+L to select the address, Ctrl+R to

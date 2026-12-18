@@ -189,6 +189,9 @@ the Kavex window. Expand uses the same limit and Restore returns to the previous
 width. The sidebar temporarily narrows on small windows. Hiding the panel
 keeps its pages open. Edit the address and press Enter.
 **Browser options** contains **Console** and **Network** snapshots and **Restart preview**.
+To test sign-in from scratch, the person can choose **Clear cookies and site data** or
+**Clear cache** there; both ask first, reload open pages and touch only Kavex's browser profile.
+There is no command for it.
 **Device preview** adds device presets, rotation, and Fit or fixed zoom.
 Choose **Responsive** to edit dimensions or drag a preview edge or corner.
 **X-ray** outlines elements and **Rulers** show CSS pixels. In wide panels,

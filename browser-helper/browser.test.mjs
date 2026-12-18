@@ -111,6 +111,9 @@ async function fixture(t, observe = () => {}) {
       const saved = /(?:^|; )kavex_browser_smoke=1(?:;|$)/.test(req.headers.cookie ?? '')
       return res.end(saved ? '<title>Cookie present</title>' : '<title>No cookie</title>')
     }
+    if (req.url === '/storage') {
+      return res.end(`<script>document.title = localStorage.getItem('saved') ?? 'Empty'; localStorage.setItem('saved', 'Stored')</script>`)
+    }
     if (req.url === '/redirect') {
       res.writeHead(302, { Location: `http://0.0.0.0:${server.address().port}/unexpected` })
       return res.end()
@@ -485,7 +488,7 @@ test('navigates local addresses, returns usable history, and isolates tab naviga
   assert.equal(journal.entries[journal.currentIndex].url, url + '/second')
 })
 
-test('restores private cookies and the committed URL after restart, not a closed tab', async t => {
+test('restores private cookies and the committed URL after restart, not a closed tab, until data is cleared', async t => {
   const url = await fixture(t)
   const dir = await profile(t)
   const first = launch(dir)
@@ -498,6 +501,12 @@ test('restores private cookies and the committed URL after restart, not a closed
   assert.equal((await second.call('state')).url, url + '/second')
   assert.equal((await second.call('state', {}, 'closed-tab')).url, 'about:blank')
   assert.equal((await second.call('navigate', { url: url + '/cookie' })).title, 'Cookie present')
+  await second.call('navigate', { url: url + '/storage' })
+  assert.equal((await second.call('navigate', { url: url + '/storage' })).title, 'Stored')
+  assert.deepEqual(await second.call('clearData', { data: 'site' }), { ok: true, openPagesOnly: true })
+  assert.equal((await second.call('navigate', { url: url + '/cookie' })).title, 'No cookie')
+  assert.equal((await second.call('navigate', { url: url + '/storage' })).title, 'Empty')
+  assert.deepEqual(await second.call('clearData', { data: 'cache' }), { ok: true })
   const separate = launch(await profile(t))
   assert.equal((await separate.call('navigate', { url: url + '/cookie' })).title, 'No cookie')
 })

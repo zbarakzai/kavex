@@ -22,6 +22,7 @@ use std::ffi::{CString, c_char, c_int, c_void};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::ptr;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
@@ -1420,6 +1421,13 @@ fn emit_state(writer: &HostWrite, tab: &CefTab) {
         "session": tab.session,
         "state": tab.state_json(),
     }));
+}
+
+fn web_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?.rsplit('@').next()?;
+    (["http", "https"].iter().any(|web| scheme.eq_ignore_ascii_case(web)) && !authority.is_empty())
+        .then(|| format!("{scheme}://{authority}").to_ascii_lowercase())
 }
 
 fn reply_ok(writer: &HostWrite, id: u64, ok: Value) {
@@ -3763,6 +3771,48 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
                 reply_ok(&writer, req_id, json!({ "open": false }));
             }
         }
+        "clearData" => {
+            let site = params["data"] != "cache";
+            let first = if site { "Network.clearBrowserCookies" } else { "Network.clearBrowserCache" };
+            let mut calls = vec![(first, json!({}))];
+            if site {
+                // CDP clears storage one origin at a time and can't list them: clear the open pages'.
+                let mut origins = with_host(|host| host.tabs.values().filter_map(|t| web_origin(&t.url)).collect::<Vec<_>>())
+                    .unwrap_or_default();
+                origins.sort();
+                origins.dedup();
+                calls.extend(origins.into_iter().map(|origin| {
+                    ("Storage.clearDataForOrigin", json!({ "origin": origin, "storageTypes": "all" }))
+                }));
+            }
+            let left = Rc::new(RefCell::new((calls.len(), None::<String>)));
+            let packets = with_host(|host| {
+                let tab = host.tabs.get_mut(session)?;
+                Some(calls.into_iter().map(|(method, params)| {
+                    let (writer, left) = (writer.clone(), left.clone());
+                    tab.queue_cdp(method, params, Some(Box::new(move |result: Result<Value, String>| {
+                        let mut state = left.borrow_mut();
+                        state.0 -= 1;
+                        if let Err(error) = result {
+                            state.1.get_or_insert(error);
+                        }
+                        if state.0 == 0 {
+                            match state.1.take() {
+                                Some(error) => reply_err(&writer, req_id, error),
+                                None => reply_ok(&writer, req_id, json!({ "ok": true, "openPagesOnly": site })),
+                            }
+                        }
+                    })))
+                }).collect::<Vec<_>>())
+            })
+            .flatten();
+            let Some(packets) = packets else {
+                return reply_err(&writer, req_id, "the browser preview closed");
+            };
+            for packet in packets {
+                dispatch_cdp(session, packet);
+            }
+        }
         "pointer" | "key" | "text" | "devtoolsPointer" | "devtoolsKey" | "devtoolsText" => {
             handle_host_fire(session, method, params);
             reply_ok(&writer, req_id, json!({ "ok": true }));
@@ -4080,6 +4130,15 @@ fn run_cef_browser_host(args: &[String]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clearing_site_data_reaches_the_origins_of_open_web_pages_only() {
+        assert_eq!(web_origin("HTTP://user@LocalHost:5173/a?b#c").as_deref(), Some("http://localhost:5173"));
+        assert_eq!(web_origin("https://example.com").as_deref(), Some("https://example.com"));
+        for other in ["about:blank", "data:text/html,x", "chrome-error://chromewebdata/", "file:///tmp/a.html"] {
+            assert_eq!(web_origin(other), None, "{other}");
+        }
+    }
 
     #[test]
     fn native_menu_pixels_are_scaled_and_clipped_to_the_view() {

@@ -30,7 +30,10 @@ use std::{
 mod test_support;
 
 #[link(name = "WebKit", kind = "framework")]
-unsafe extern "C" {}
+unsafe extern "C" {
+    static WKWebsiteDataTypeDiskCache: id;
+    static WKWebsiteDataTypeMemoryCache: id;
+}
 
 const TAB_ID_IVAR: &str = "kavexTabId";
 const HOST_VIEW_IVAR: &str = "kavexHostView";
@@ -1428,6 +1431,40 @@ unsafe fn shared_data_store(non_persistent: bool) -> id {
             store
         }
     })
+}
+
+/// HERDR: Removes website data from the store the previews use: the disk and memory
+/// caches, or every other type (cookies, storage, service workers). Main thread only.
+pub fn clear_website_data(non_persistent: bool, cache: bool, done: impl FnOnce() + 'static) {
+    let done = std::cell::RefCell::new(Some(done));
+    let block = RcBlock::new(move || {
+        if let Some(done) = done.borrow_mut().take() {
+            done();
+        }
+    });
+    unsafe {
+        let pool = NSAutoreleasePool::new(nil);
+        let caches: id = msg_send![class!(NSMutableSet), set];
+        let _: () = msg_send![caches, addObject: WKWebsiteDataTypeDiskCache];
+        let _: () = msg_send![caches, addObject: WKWebsiteDataTypeMemoryCache];
+        let types: id = if cache {
+            caches
+        } else {
+            let all: id = msg_send![class!(WKWebsiteDataStore), allWebsiteDataTypes];
+            let rest: id = msg_send![all, mutableCopy];
+            let _: () = msg_send![rest, minusSet: caches];
+            msg_send![rest, autorelease]
+        };
+        let since: id = msg_send![class!(NSDate), distantPast];
+        let block_ptr = RcBlock::as_ptr(&block) as *const c_void;
+        let _: () = msg_send![
+            shared_data_store(non_persistent),
+            removeDataOfTypes: types
+            modifiedSince: since
+            completionHandler: block_ptr
+        ];
+        pool.drain();
+    }
 }
 
 unsafe fn configure_webview_config(config: id, non_persistent: bool) {

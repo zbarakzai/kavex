@@ -421,6 +421,11 @@ does not extend agent access.
 page **Zoom** (− percent +), **Hard reload**, **Console** and **Network** snapshots
 and **Restart preview**, plus Device preview and DevTools in narrow panels. The
 Network snapshot shows metadata, not bodies or headers.
+**Clear cookies and site data** (cookies, local and session storage, IndexedDB,
+service workers) and **Clear cache** reset Kavex's browser profile, not the person's
+usual browser. Both ask first and reload the open pages. On Linux and with the
+`helper` backend, storage is cleared only for sites open in Browser tabs; cookies
+and cache for every site.
 
 With the page focused, Cmd/Ctrl+L selects the address, Cmd/Ctrl+R reloads,
 Cmd/Ctrl+Shift+R reloads without the cache, Cmd/Ctrl+T opens a tab and

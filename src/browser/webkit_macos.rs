@@ -1430,6 +1430,16 @@ async fn dispatch_request(
         }));
     }
 
+    if method == "clearData" {
+        let (tx, rx) = async_channel::bounded(1);
+        let non_persistent = std::env::var_os("HERDR_APP_HOME").is_some();
+        webview::clear_website_data(non_persistent, params["data"] == "cache", move || {
+            let _ = tx.try_send(());
+        });
+        rx.recv().await.map_err(|_| "WebKit didn't finish clearing data".to_owned())?;
+        return Ok(json!({ "ok": true }));
+    }
+
     let local_only = params["localOnly"] == true;
     let local_startup = params["localStartup"] == true;
 

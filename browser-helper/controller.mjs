@@ -16,10 +16,10 @@ const knownMethods = new Set([
   ...devToolsMethods,
   'state', 'navigate', 'back', 'forward', 'reload', 'stop', 'restart', 'close', 'history', 'adopt',
   'resize', 'visibility', 'pointer', 'key', 'text', 'clipboard', 'inspect', 'pick', 'screenshot', 'snapshot', 'console', 'network', 'annotations',
-  'emulation', 'script',
+  'emulation', 'script', 'clearData',
 ])
 const localMethods = new Set([...knownMethods].filter(method =>
-  !devToolsMethods.has(method) && !['resize', 'visibility', 'adopt', 'annotations', 'emulation', 'clipboard'].includes(method)))
+  !devToolsMethods.has(method) && !['resize', 'visibility', 'adopt', 'annotations', 'emulation', 'clipboard', 'clearData'].includes(method)))
 const manualNetworkActions = new Set(['navigate', 'back', 'forward', 'reload', 'restart', 'pointer', 'key', 'clipboard'])
 const previewInput = new Set(['pointer', 'key', 'text', 'clipboard'])
 const dockInput = new Set(['devtoolsPointer', 'devtoolsKey', 'devtoolsText', 'devtoolsClipboard'])
@@ -741,6 +741,10 @@ export class BrowserController {
       return Promise.resolve(null)
     }
     if (method === 'stop' && this.#entries.has(id)) return this.#run(id, method, params)
+    if (method === 'clearData') {
+      if (params.localOnly === true) return Promise.reject(new Error(localError))
+      return this.#clearData(params.data === 'cache')
+    }
     const dock = devToolsMethods.has(method)
     const queues = dock ? this.#dockQueues : this.#queues
     const tab = this.#entries.get(id)
@@ -767,6 +771,25 @@ export class BrowserController {
       })
     }
     return promise
+  }
+
+  // The profile is shared by every tab. Chromium clears storage one origin at a time and can't
+  // list them, so site storage is cleared for the open pages; cookies and cache for every site.
+  async #clearData(cache) {
+    const context = await this.#start()
+    const tabs = [...this.#entries.values()].filter(tab => !tab.page.isClosed())
+    const cdp = tabs[0]?.cdp
+    if (!cdp) throw new Error('Open a page in Browser first.')
+    if (cache) {
+      await cdp.send('Network.clearBrowserCache')
+      return { ok: true }
+    }
+    await context.clearCookies()
+    const origins = new Set(tabs.map(tab => {
+      try { return new URL(this.#tabUrl(tab)).origin } catch { return 'null' }
+    }).filter(origin => /^https?:/.test(origin)))
+    for (const origin of origins) await cdp.send('Storage.clearDataForOrigin', { origin, storageTypes: 'all' })
+    return { ok: true, openPagesOnly: true }
   }
 
   async dispose() {
