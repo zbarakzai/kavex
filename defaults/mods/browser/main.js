@@ -728,7 +728,7 @@ export default class Browser extends View {
 
   receive(event, cx, tab = this.tab) {
     if (event?.event === "open") return this.readOpen(cx);
-    if (event?.event === "agent") return this.answerAgent(event.data ?? {}, tab, cx);
+    if (event?.event === "agentAsk") return this.answerAgent(event.data ?? {}, tab, cx);
     if (event?.event === "popup" && typeof event.data?.token === "string") {
       const popup = this.addTab(cx, false, tab);
       if (event.data.activate === true && tab === this.tab) {

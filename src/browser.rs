@@ -1033,7 +1033,7 @@ impl Session {
         let (sender, answer) = async_channel::bounded(1);
         self.asks.lock().unwrap().insert(id, sender);
         let _ = self.events.0.force_send(
-            json!({"event":"agent","data":{"id":id,"method":method,"args":args}}),
+            json!({"event":"agentAsk","data":{"id":id,"method":method,"args":args}}),
         );
         let answer = answer.recv().with_timeout(Duration::from_secs(10), timer).await;
         self.asks.lock().unwrap().remove(&id);

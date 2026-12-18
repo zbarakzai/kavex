@@ -2404,7 +2404,7 @@ test("appearance is kept per host and shown beside the address, and agents resiz
   expect(calls.at(-1)).toEqual({ method: "appearance", params: { scheme: "system" } });
 
   const ask = async (id: number, method: string, args: object) => {
-    view.receive({ event: "agent", data: { id, method, args } }, cx);
+    view.receive({ event: "agentAsk", data: { id, method, args } }, cx);
     await Promise.all(tasks);
     return calls.filter(call => call.method === "agentReply").at(-1)?.params;
   };
