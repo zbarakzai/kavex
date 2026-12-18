@@ -1686,7 +1686,8 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
             let Some(operation) = ev.operation() else { return };
             let suggested = ev.result_file_path();
             let name = suggested.rsplit(['\\', '/']).next().unwrap_or_default();
-            let Some(path) = super::downloads::target(name) else {
+            let url = operation.uri();
+            let Some(path) = super::downloads::target(name, &url) else {
                 ev.set_cancel(true);
                 return;
             };
@@ -1697,7 +1698,7 @@ fn wire_tab_events(tab: &Rc<RefCell<WebViewTab>>) {
             }
             let native = format!("wv2:{}", NEXT_UUID.fetch_add(1, Relaxed));
             let total = u64::try_from(operation.total_bytes()).ok();
-            super::downloads::begin(Some(&session), native.clone(), path, &operation.uri(), total);
+            super::downloads::begin(Some(&session), native.clone(), path, &url, total);
             let progress = native.clone();
             let _ = operation.on_bytes_received(move |op| {
                 let received = u64::try_from(op.bytes_received()).unwrap_or(0);

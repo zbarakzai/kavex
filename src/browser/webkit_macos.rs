@@ -391,8 +391,8 @@ pub(crate) fn attach_window(window: &Window, cx: &mut App) {
             true
         },
     );
-    webview::set_download_target(|name| {
-        super::downloads::target(name).map(|path| path.to_string_lossy().into_owned())
+    webview::set_download_target(|name, url| {
+        super::downloads::target(name, url).map(|path| path.to_string_lossy().into_owned())
     });
 
     HOST.with(|slot| {

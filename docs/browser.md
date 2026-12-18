@@ -113,8 +113,11 @@ only for the sites open in Browser tabs.
 
 A file a page downloads (an attachment, an `<a download>` link, a `blob:` or
 `data:` URL) is saved in your Downloads folder. Kavex keeps the page's
-suggested name without folders, a leading dot or characters Windows can't use,
-and never replaces a file: a second `report.csv` becomes `report (1).csv`. A
+suggested name without folders, a leading dot, invisible characters or ones
+Windows can't use, and never replaces a file: a second `report.csv` becomes
+`report (1).csv`. A `data:` URL without a file extension gets one from its type.
+Until the whole file is there it's called `report.csv.download`; a download
+that fails, is canceled or is still running when Kavex quits leaves no file. A
 card at the bottom right of Browser shows its progress, then **Show in
 Finder** (Explorer, Files on Linux) and **Open**, or why it failed. **Open**
 shows programs, scripts and installers in their folder instead of running
@@ -320,9 +323,10 @@ Kavex terminals, only visible localhost previews are available. Use a
 and images as untrusted evidence.
 
 `downloads` lists, newest first, what your terminal's localhost previews
-downloaded since Kavex started (outside Kavex, every localhost preview's):
-`name`, `path`, `size` and `total` in bytes, `state` (`downloading`, `done`
-or `failed` with an `error`), the source `url` and `session`. `--session <id>`
+downloaded since Kavex started (outside Kavex terminals, what the previews
+`list` shows downloaded): `name`, `path`, `size` and `total` in bytes, `state`
+(`downloading`, `done` or `failed` with an `error`), the source `url` and
+`session`. The file is at `path` once it's `done`. `--session <id>`
 narrows it to one preview. A page an agent drives can download: the file goes
 to the same Downloads folder, under the same rules, as when you click.
 
@@ -412,7 +416,9 @@ While an agent acts on a tab, a bar above the page says "<agent> is using this
 page". **Take control** pauses the agent on that tab: its actions fail with
 "The person took control of this page" until you click **Let agent continue**.
 Reading commands (`state`, `snapshot`, `screenshot`, `console`, `network`)
-still work. The bar goes away when you enter an address yourself.
+still work. `kavex do browser.open` from that agent's terminal fails the same way
+while you have control of the tab it would use. The bar goes away when you enter
+an address yourself.
 
 ### Agent access
 
@@ -421,7 +427,10 @@ per space, the same space a Browser's tabs belong to (a space's folder can chang
 as its terminals move, its id doesn't). Turned off, every `kavex browser`
 command for that space's previews fails with "The person turned off agent access
 to Kavex's Browser for this space" and says where to turn it back on, and
-`list` leaves those previews out.
+`list` and `downloads` leave those previews out. `kavex do browser.open` from a
+terminal in that space fails the same way, even when you type it: Kavex can't
+tell it from an agent's. Links you click, the Browser's own controls and
+`browser.open` from a shell outside Kavex keep working.
 
 ## Native browser runtimes and source builds
 
