@@ -671,7 +671,8 @@ export class BrowserController {
       case 'screenshot': return tab.view.screenshot(params.rect)
       case 'snapshot': return tab.view.snapshot()
       case 'script': {
-        const { result, exceptionDetails } = await tab.cdp.send('Runtime.evaluate', { expression: String(params.expression ?? ''), returnByValue: true })
+        const timeout = Number.isFinite(params.timeout) ? params.timeout : undefined
+        const { result, exceptionDetails } = await tab.cdp.send('Runtime.evaluate', { expression: String(params.expression ?? ''), returnByValue: true, timeout })
         if (exceptionDetails) throw new Error(exceptionDetails.exception?.description ?? exceptionDetails.text ?? 'The page script failed.')
         return result.value
       }
@@ -740,7 +741,8 @@ export class BrowserController {
       this.#entries.get(id)?.dock?.view.visibility(shown)
       return Promise.resolve(null)
     }
-    if (method === 'stop' && this.#entries.has(id)) return this.#run(id, method, params)
+    // A page script can run until its timeout, so like stop it never waits in or holds the queue.
+    if ((method === 'stop' || method === 'script') && this.#entries.has(id)) return this.#run(id, method, params)
     if (method === 'clearData') {
       if (params.localOnly === true) return Promise.reject(new Error(localError))
       return this.#clearData(params.data === 'cache')

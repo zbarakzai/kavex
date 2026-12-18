@@ -21,6 +21,8 @@ pub(crate) use super::native_common::CapturedSurface;
 use super::{FrameUpdate, Session, Viewport, local_address};
 
 const NAV_TIMEOUT: Duration = Duration::from_secs(12);
+/// A page script that hasn't answered for this long has the page stuck.
+const HUNG_AFTER: Duration = Duration::from_secs(1);
 
 const INIT_BRIDGE_JS: &str = r#"(function(){
 if(window.__kavexBridge) return;
@@ -150,6 +152,10 @@ enum UiMsg {
         reply: async_channel::Sender<Vec<CapturedSurface>>,
     },
     WebEvent(WebViewEvent),
+    Blocked {
+        tab_id: u64,
+        url: String,
+    },
     Shutdown,
 }
 
@@ -224,9 +230,24 @@ struct WebKitTab {
     last_anchor: Value,
     region_evidence: HashMap<String, Value>,
     nav_waiters: Vec<async_channel::Sender<Result<(), String>>>,
+    // Page scripts still waiting for an answer, oldest first.
+    evals: Vec<(Instant, async_channel::Sender<Result<String, String>>)>,
+    // What the agent lock last kept from opening: (address, when, as a new window).
+    blocked: Option<(String, u64, bool)>,
 }
 
 impl WebKitTab {
+    fn hung(&self) -> bool {
+        self.evals.first().is_some_and(|(at, _)| at.elapsed() >= HUNG_AFTER)
+    }
+
+    fn keep_local(&mut self) {
+        self.local_only = true;
+        if let Some(map) = LOCAL_ONLY_TABS.lock().unwrap().as_mut() {
+            map.insert(self.tab_id, true);
+        }
+    }
+
     fn should_show(&self) -> bool {
         self.visible && self.error.is_none() && !self.url.is_empty() && self.url != "about:blank"
     }
@@ -275,7 +296,9 @@ struct HostState {
     tabs: HashMap<String, Rc<RefCell<WebKitTab>>>,
     tab_by_id: HashMap<u64, String>,
     queues: HashMap<String, VecDeque<QueuedRequest>>,
-    busy: HashMap<String, bool>,
+    // The request loop draining each tab's queue; a replaced tab's old loop stops.
+    busy: HashMap<String, u64>,
+    next_loop: u64,
     pending_layouts: HashMap<(String, bool), SurfaceLayout>,
     pending_popups: HashMap<String, String>,
     next_popup_id: u64,
@@ -324,6 +347,7 @@ pub(crate) fn attach_window(window: &Window, cx: &mut App) {
     *LOCAL_ONLY_TABS.lock().unwrap() = Some(HashMap::new());
 
     let event_tx = tx.clone();
+    let blocked_tx = tx.clone();
     webview::set_callbacks(
         move |ev| {
             let _ = event_tx.try_send(UiMsg::WebEvent(ev));
@@ -347,6 +371,7 @@ pub(crate) fn attach_window(window: &Window, cx: &mut App) {
                 .and_then(|m| m.get(&tab_id).copied())
                 .unwrap_or(false);
             if local_only && !local_address(url) {
+                let _ = blocked_tx.try_send(UiMsg::Blocked { tab_id, url: url.to_owned() });
                 return false;
             }
             true
@@ -361,6 +386,7 @@ pub(crate) fn attach_window(window: &Window, cx: &mut App) {
             tab_by_id: HashMap::new(),
             queues: HashMap::new(),
             busy: HashMap::new(),
+            next_loop: 0,
             pending_layouts: HashMap::new(),
             pending_popups: HashMap::new(),
             next_popup_id: 0,
@@ -405,6 +431,12 @@ pub(crate) fn attach_window(window: &Window, cx: &mut App) {
                 }
                 UiMsg::WebEvent(ev) => {
                     handle_web_event(ev);
+                }
+                UiMsg::Blocked { tab_id, url } => {
+                    with_tab_by_id(tab_id, |tab| {
+                        tab.blocked = Some((url, now_ms(), false));
+                        emit_tab_state(tab);
+                    });
                 }
                 UiMsg::Request {
                     session,
@@ -713,7 +745,51 @@ fn close_tab(key: &str) {
         for w in std::mem::take(&mut tab.nav_waiters) {
             let _ = w.try_send(Err("Browser tab closed".into()));
         }
+        for (_, w) in std::mem::take(&mut tab.evals) {
+            let _ = w.try_send(Err("The page was closed or restarted.".into()));
+        }
     }
+}
+
+/// Close a tab but keep where it was drawn, so the next web view for the same
+/// session takes its place. Returns the address it showed and its agent lock.
+fn reset_tab(key: &str) -> (String, bool) {
+    let (url, local_only, layout, dock_layout) = HOST.with(|slot| {
+        let borrow = slot.borrow();
+        match borrow.as_ref().and_then(|host| host.tabs.get(key)) {
+            Some(tab_rc) => {
+                let t = tab_rc.borrow();
+                if t.hung() {
+                    t.webview.kill_content_process();
+                }
+                (t.url.clone(), t.local_only, t.layout, t.dock_layout)
+            }
+            None => (String::new(), false, None, None),
+        }
+    });
+    close_tab(key);
+    HOST.with(|slot| {
+        if let Some(host) = slot.borrow_mut().as_mut() {
+            if let Some(layout) = layout {
+                host.pending_layouts.insert((key.to_owned(), false), layout);
+            }
+            if let Some(layout) = dock_layout {
+                host.pending_layouts.insert((key.to_owned(), true), layout);
+            }
+        }
+    });
+    (url, local_only)
+}
+
+/// A page stuck in a script never answers a load or a reload, and WebKit can't
+/// stop the script: a fresh web view (and content process) replaces it.
+fn reset_if_hung(key: &str) -> Option<(String, bool)> {
+    let hung = HOST.with(|slot| {
+        let borrow = slot.borrow();
+        let tab = borrow.as_ref().and_then(|host| host.tabs.get(key))?.borrow();
+        Some(tab.hung())
+    });
+    hung.unwrap_or(false).then(|| reset_tab(key))
 }
 
 fn emit_tab_state(tab: &WebKitTab) {
@@ -722,6 +798,7 @@ fn emit_tab_state(tab: &WebKitTab) {
         "title": tab.title,
         "loading": tab.loading,
         "error": tab.error,
+        "blocked": tab.blocked.as_ref().map(|(url, at, window)| json!({"url": url, "at": at, "window": window})),
         "canBack": tab.can_back,
         "canForward": tab.can_forward,
         "canGoBack": tab.can_back,
@@ -771,6 +848,7 @@ fn handle_web_event(ev: WebViewEvent) {
                 tab.selected.clear();
                 tab.session.clear_highlight();
                 tab.pending_url = None;
+                tab.blocked = None;
                 if !url.is_empty() {
                     tab.url = url;
                 }
@@ -852,6 +930,17 @@ fn handle_web_event(ev: WebViewEvent) {
                     tab.error = None;
                     tab.sync_native_visibility();
                 } else {
+                    // A load that never committed (a blocked redirect, a cancel) leaves the
+                    // document where it was.
+                    if tab.pending_url.take().is_some() {
+                        let url = tab.webview.url();
+                        if !url.is_empty() {
+                            tab.url = url;
+                        }
+                        for w in std::mem::take(&mut tab.nav_waiters) {
+                            let _ = w.try_send(Ok(()));
+                        }
+                    }
                     tab.can_back = tab.webview.can_go_back();
                     tab.can_forward = tab.webview.can_go_forward();
                     if tab.title.is_empty() {
@@ -880,6 +969,13 @@ fn handle_web_event(ev: WebViewEvent) {
                 let Some(tab_rc) = host.tabs.get(&key).cloned() else {
                     return;
                 };
+                // While an agent drives the page, new windows stay closed.
+                if tab_rc.borrow().local_only {
+                    let mut tab = tab_rc.borrow_mut();
+                    tab.blocked = Some((url, now_ms(), true));
+                    emit_tab_state(&tab);
+                    return;
+                }
                 host.next_popup_id = host.next_popup_id.wrapping_add(1);
                 let token = format!("wk-popup-{}", host.next_popup_id);
                 if host.pending_popups.len() >= 64 {
@@ -1057,6 +1153,8 @@ fn ensure_tab(session: &Arc<Session>) -> Result<Rc<RefCell<WebKitTab>>, String> 
             last_anchor: Value::Null,
             region_evidence: HashMap::new(),
             nav_waiters: Vec::new(),
+            evals: Vec::new(),
+            blocked: None,
         }));
         host.tabs.insert(session.key.clone(), tab.clone());
         host.tab_by_id.insert(tab_id, session.key.clone());
@@ -1093,11 +1191,31 @@ fn enqueue_request(
         let _ = reply.try_send(Ok(json!({ "ok": true })));
         return;
     }
+    // A page script can run forever, and restart must always win: neither waits
+    // behind (or holds) the tab's queue.
+    if matches!(method.as_str(), "script" | "restart") {
+        cx.spawn(async move |_| {
+            let res = dispatch_request(session, &method, params).await;
+            let _ = reply.send(res).await;
+        })
+        .detach();
+        return;
+    }
+    let reset = matches!(method.as_str(), "navigate" | "reload").then(|| reset_if_hung(&key));
+    let (method, params) = match reset.flatten() {
+        Some((url, local)) if method == "reload" && !url.is_empty() && url != "about:blank" => {
+            let mut params = params;
+            params["url"] = json!(url);
+            params["keepLocal"] = json!(local);
+            ("navigate".to_owned(), params)
+        }
+        _ => (method, params),
+    };
 
     let should_start = HOST.with(|slot| {
         let mut borrow = slot.borrow_mut();
         let Some(host) = borrow.as_mut() else {
-            return false;
+            return None;
         };
         if matches!(method.as_str(), "navigate" | "adopt" | "reload" | "restart")
             && let Some(tab_rc) = host.tabs.get(&key)
@@ -1118,7 +1236,7 @@ fn enqueue_request(
             && params["localOnly"] != true
         {
             last.params = params;
-            return false;
+            return None;
         }
         q.push_back(QueuedRequest {
             session,
@@ -1126,23 +1244,25 @@ fn enqueue_request(
             params,
             reply,
         });
-        let busy = host.busy.entry(key.clone()).or_insert(false);
-        if *busy {
-            false
-        } else {
-            *busy = true;
-            true
+        if host.busy.contains_key(&key) {
+            return None;
         }
+        host.next_loop += 1;
+        host.busy.insert(key.clone(), host.next_loop);
+        Some(host.next_loop)
     });
-    if should_start {
+    if let Some(id) = should_start {
         cx.spawn(async move |_| {
             loop {
                 let next = HOST.with(|slot| {
                     let mut borrow = slot.borrow_mut();
                     let host = borrow.as_mut()?;
-                    let item = host.queues.get_mut(&key)?.pop_front();
+                    if host.busy.get(&key) != Some(&id) {
+                        return None;
+                    }
+                    let item = host.queues.get_mut(&key).and_then(VecDeque::pop_front);
                     if item.is_none() {
-                        host.busy.insert(key.clone(), false);
+                        host.busy.remove(&key);
                     }
                     item
                 });
@@ -1157,18 +1277,26 @@ fn enqueue_request(
     }
 }
 
-async fn eval_json(tab: &Rc<RefCell<WebKitTab>>, js: &str) -> Result<Value, String> {
+async fn eval_raw(tab: &Rc<RefCell<WebKitTab>>, js: &str) -> Result<String, String> {
     let (tx, rx) = async_channel::bounded(1);
+    let waiter = tx.clone();
     {
-        let t = tab.borrow();
+        let mut t = tab.borrow_mut();
+        t.evals.push((Instant::now(), waiter.clone()));
         t.webview.eval_js_string(js, move |res| {
             let _ = tx.try_send(res);
         });
     }
-    let raw = rx
+    let res = rx
         .recv()
         .await
-        .map_err(|_| "WKWebView JS evaluation cancelled".to_owned())??;
+        .map_err(|_| "WKWebView JS evaluation cancelled".to_owned())?;
+    tab.borrow_mut().evals.retain(|(_, w)| !w.same_channel(&waiter));
+    res
+}
+
+async fn eval_json(tab: &Rc<RefCell<WebKitTab>>, js: &str) -> Result<Value, String> {
+    let raw = eval_raw(tab, js).await?;
     if raw.is_empty() {
         Ok(Value::Null)
     } else {
@@ -1318,6 +1446,7 @@ async fn navigate_tab(
     if (local_only || local_startup) && url != "about:blank" && !local_address(&url) {
         return Err(LOCAL_ERROR.into());
     }
+    let started = now_ms();
     let effective_url = rewrite_webkit_url(&url);
     {
         let mut t = tab.borrow_mut();
@@ -1378,6 +1507,11 @@ async fn navigate_tab(
     let t = tab.borrow();
     if local_only && !t.url.is_empty() && !local_address(&t.url) {
         return Err(LOCAL_ERROR.into());
+    }
+    if let Some((blocked, at, _)) = &t.blocked
+        && *at >= started
+    {
+        return Err(format!("Kept the page on localhost: blocked {blocked}."));
     }
     Ok(json!({
         "url": t.url,
@@ -1444,31 +1578,7 @@ async fn dispatch_request(
     let local_startup = params["localStartup"] == true;
 
     if method == "restart" {
-        let (prev_url, prev_layout, prev_dock_layout) = HOST.with(|slot| {
-            let borrow = slot.borrow();
-            let Some(host) = borrow.as_ref() else {
-                return (String::new(), None, None);
-            };
-            if let Some(tab_rc) = host.tabs.get(&session.key) {
-                let t = tab_rc.borrow();
-                (t.url.clone(), t.layout, t.dock_layout)
-            } else {
-                (String::new(), None, None)
-            }
-        });
-        close_tab(&session.key);
-        HOST.with(|slot| {
-            if let Some(host) = slot.borrow_mut().as_mut() {
-                if let Some(layout) = prev_layout {
-                    host.pending_layouts
-                        .insert((session.key.clone(), false), layout);
-                }
-                if let Some(layout) = prev_dock_layout {
-                    host.pending_layouts
-                        .insert((session.key.clone(), true), layout);
-                }
-            }
-        });
+        let (prev_url, _) = reset_tab(&session.key);
         let tab = ensure_tab(&session)?;
         if local_only && !prev_url.is_empty() && prev_url != "about:blank" {
             return navigate_tab(&tab, &prev_url, true, false).await;
@@ -1499,7 +1609,11 @@ async fn dispatch_request(
             let raw_url = params["url"]
                 .as_str()
                 .ok_or_else(|| "A URL is required.".to_owned())?;
-            navigate_tab(&tab, raw_url, local_only, local_startup).await
+            let result = navigate_tab(&tab, raw_url, local_only, local_startup).await;
+            if params["keepLocal"] == true {
+                tab.borrow_mut().keep_local();
+            }
+            result
         }
         "adopt" => {
             let token = params["token"]
@@ -1621,24 +1735,10 @@ async fn dispatch_request(
         }
         "script" => {
             let expression = params["expression"].as_str().ok_or("A page script is required.")?;
-            let (tx, rx) = async_channel::bounded(1);
-            {
-                let mut t = tab.borrow_mut();
-                if local_only && params["restrict"] == true {
-                    t.local_only = true;
-                    if let Some(map) = LOCAL_ONLY_TABS.lock().unwrap().as_mut() {
-                        map.insert(t.tab_id, true);
-                    }
-                }
-                t.webview.eval_js_string(expression, move |res| {
-                    let _ = tx.try_send(res);
-                });
+            if local_only && params["restrict"] == true {
+                tab.borrow_mut().keep_local();
             }
-            let raw = rx
-                .recv()
-                .await
-                .map_err(|_| "WKWebView JS evaluation cancelled".to_owned())??;
-            Ok(Value::String(raw))
+            Ok(Value::String(eval_raw(&tab, expression).await?))
         }
         "console" => {
             let clear = params["clear"].as_bool().unwrap_or(false);

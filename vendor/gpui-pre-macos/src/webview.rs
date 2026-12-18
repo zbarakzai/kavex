@@ -1919,6 +1919,19 @@ impl NativeWebView {
         forward_event_for_tab(self.tab_id, kind, button, false)
     }
 
+    /// HERDR: WebKit can't stop a page script that never returns, and a closed
+    /// view leaves its content process spinning. This ends that process (the
+    /// plain `_killWebContentProcess` doesn't end a spinning one).
+    pub fn kill_content_process(&self) {
+        unsafe {
+            let sel = sel!(_killWebContentProcessAndResetState);
+            let can: BOOL = msg_send![self.webview, respondsToSelector: sel];
+            if can == YES {
+                let _: () = msg_send![self.webview, _killWebContentProcessAndResetState];
+            }
+        }
+    }
+
     pub fn eval_js_string(&self, script: &str, done: impl FnOnce(Result<String, String>) + 'static) {
         let done_cell = std::cell::RefCell::new(Some(done));
         let block = RcBlock::new(move |result: *mut AnyObject, error: *mut AnyObject| {
@@ -1929,8 +1942,18 @@ impl NativeWebView {
                 let result = result as id;
                 let error = error as id;
                 if !error.is_null() {
-                    let desc: id = msg_send![error, localizedDescription];
-                    cb(Err(from_nsstring(desc)));
+                    // HERDR: the page's own message ("SyntaxError: ...") beats WebKit's generic one.
+                    let info: id = msg_send![error, userInfo];
+                    let key = nsstring("WKJavaScriptExceptionMessage");
+                    let message: id = if info.is_null() { nil } else { msg_send![info, objectForKey: key] };
+                    let _: () = msg_send![key, release];
+                    let text = if message.is_null() { String::new() } else { from_nsstring(message) };
+                    if text.is_empty() {
+                        let desc: id = msg_send![error, localizedDescription];
+                        cb(Err(from_nsstring(desc)));
+                    } else {
+                        cb(Err(text));
+                    }
                 } else if result.is_null() {
                     cb(Ok(String::new()));
                 } else {

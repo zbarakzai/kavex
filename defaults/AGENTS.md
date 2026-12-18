@@ -503,13 +503,19 @@ until the next snapshot or navigation): `kavex browser click --ref e12`
 (`--append true` keeps the old text), `select --ref e7 --value Beta`,
 `check`/`uncheck --ref e8`, `press --key Enter` (`--keys '["Shift+Tab","Enter"]'`,
 `--ref` focuses first), `scroll --dy 600` (`--ref` scrolls an element),
-`drag --ref e1 --to e2`, `evaluate --expression "document.title"` (JSON value,
-promises awaited, 64 KiB) and `wait --selector .toast` (or `--ref`, `--text`,
-`--url`, `--load true`; `--gone true`; `--timeout` up to 20000 ms). Actions
-return the URL, title and new `consoleErrors`. They are scripted DOM events on
-every engine: no CSS `:hover`, no new windows, top-level document only. Kavex
-refuses them while the person is in Design Mode and keeps the page on localhost
-until the person enters an address.
+`drag --ref e1 --to e2`, `evaluate --expression "document.title"` (one
+expression, JSON value, promises awaited, 64 KiB) and `wait --selector .toast`
+(or `--ref`, `--text`, `--url`, `--load true`; `--gone true`). `evaluate` and
+`wait` take `--timeout` up to 20000 ms; other actions give up after 10 s on a
+page stuck in a script (`reload` or `restart` it). Actions return the URL, title,
+new `consoleErrors` and `blocked` when the page tried to leave localhost or open
+a window (refused while an agent drives it); a page
+that navigates later needs `wait --url`. `type` enters the exact text and fails
+with a hint when a typed field (date, number) rejects it. Snapshots mark
+`scrollable` panes and `dropTarget`s. Actions are scripted DOM events on every
+engine: no CSS `:hover`, no new windows, no iframes or shadow roots. Kavex
+refuses them while the person is in Design Mode (agents can't toggle it) and
+keeps the page on localhost until the person enters an address.
 
 ## Layouts: `layouts/<name>.json`
 

@@ -5,10 +5,10 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::BackgroundExecutor;
+use gpui::{BackgroundExecutor, FutureExt as _};
 use serde_json::{Map, Value, json};
 
-use super::native_common::{READ_PAGE_JS, now_ms};
+use super::native_common::{LOCAL_ERROR, READ_PAGE_JS, now_ms};
 use super::{Reply, Session};
 
 const AGENT_JS: &str = include_str!("agent.js");
@@ -19,6 +19,8 @@ const MAX_WAIT_MS: u64 = 20_000;
 const MAX_RESULT: usize = 64 * 1024;
 const MAX_EXPRESSION: usize = 100_000;
 const SETTLE: Duration = Duration::from_secs(5);
+const ACTION_LIMIT: Duration = Duration::from_secs(10);
+const LOOKUP_LIMIT: Duration = Duration::from_secs(2);
 const DESIGN_MODE: &str =
     "The person is annotating this page in Design Mode. Try again after they leave Design Mode.";
 
@@ -42,7 +44,7 @@ pub(super) async fn run(
     args.insert("op".into(), json!(method));
     let page = Page { session, access, timer };
     match method {
-        "snapshot" => page.call(json!({"op": "snapshot"}), false).await,
+        "snapshot" => page.call(json!({"op": "snapshot"}), false, Instant::now() + ACTION_LIMIT).await,
         "wait" => page.wait(Value::Object(args)).await,
         _ => page.act(method, Value::Object(args)).await,
     }
@@ -55,24 +57,32 @@ struct Page<'a> {
 }
 
 impl Page<'_> {
-    async fn script(&self, args: Value, restrict: bool, run: Option<&str>) -> Reply {
+    /// Every page call has a deadline: a page script that never returns must
+    /// not hold the agent. Chromium engines also stop the script at `timeout`.
+    async fn script(&self, args: Value, restrict: bool, run: Option<&str>, deadline: Instant) -> Reply {
+        let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
         let read_page = if args["op"] == "snapshot" { READ_PAGE_JS } else { "null" };
-        let run = run.map_or_else(|| "null".to_owned(), |expression| format!("async () => (\n{expression}\n)"));
+        // Both copies must parse, so the expression can't close the parentheses around it.
+        let run = run.map_or_else(
+            || "null".to_owned(),
+            |expression| format!("(async () => [\n{expression}\n], async () => (\n{expression}\n))"),
+        );
         let mut params = self.access.clone();
         params["expression"] = json!(format!("({AGENT_JS})({read_page}, {args}, {run})"));
         params["restrict"] = json!(restrict);
-        let raw = self.session.request("script", params).await?;
+        params["timeout"] = json!(left.as_millis() as u64);
+        let raw = match self.session.request("script", params).with_timeout(left, self.timer).await {
+            Ok(Ok(raw)) => raw,
+            Ok(Err(error)) if !error.contains("terminated") => return Err(error),
+            _ => return Err(busy(left)),
+        };
         raw.as_str()
             .and_then(|raw| serde_json::from_str(raw).ok())
             .ok_or_else(|| "The page did not answer.".to_owned())
     }
 
-    async fn call(&self, args: Value, restrict: bool) -> Reply {
-        let value = self.script(args, restrict, None).await?;
-        match value["error"].as_str() {
-            Some(error) => Err(error.to_owned()),
-            None => Ok(value),
-        }
+    async fn call(&self, args: Value, restrict: bool, deadline: Instant) -> Reply {
+        self.script(args, restrict, None, deadline).await.and_then(answer)
     }
 
     async fn pause(&self, ms: u64) {
@@ -81,24 +91,35 @@ impl Page<'_> {
 
     async fn here(&self) -> Value {
         let state = self.session.state.lock().unwrap().clone();
-        let page = self.call(json!({"op": "location"}), false).await.unwrap_or_default();
+        let page = self
+            .call(json!({"op": "location"}), false, Instant::now() + LOOKUP_LIMIT)
+            .await
+            .unwrap_or_default();
         json!({
             "url": page.get("url").unwrap_or(&state["url"]),
             "title": page.get("title").unwrap_or(&state["title"]),
         })
     }
 
+    /// Only a navigation the action started is worth waiting for, not a page
+    /// that was already loading slow images.
+    fn navigating(&self, before: &Value) -> bool {
+        let now = self.session.state.lock().unwrap();
+        now["loading"] == true && (before["loading"] != true || now["url"] != before["url"])
+    }
+
     async fn act(&self, method: &str, args: Value) -> Reply {
         refuse_during_design_mode(self.session)?;
         let started = now_ms();
+        let before = self.session.state.lock().unwrap().clone();
         let mut result = if method == "evaluate" {
             self.evaluate(&args).await?
         } else {
-            self.call(args, true).await?
+            self.call(args, true, Instant::now() + ACTION_LIMIT).await?
         };
         self.pause(150).await;
         let deadline = Instant::now() + SETTLE;
-        while self.session.state.lock().unwrap()["loading"] == true && Instant::now() < deadline {
+        while self.navigating(&before) && Instant::now() < deadline {
             self.pause(100).await;
         }
         let here = self.here().await;
@@ -108,7 +129,9 @@ impl Page<'_> {
         if state["loading"] == true {
             result["loading"] = json!(true);
         }
-        if let Some(error) = state["error"].as_str() {
+        if let Some(blocked) = blocked(&state, started) {
+            result["blocked"] = json!(blocked);
+        } else if let Some(error) = state["error"].as_str() {
             result["pageError"] = json!(error);
         }
         let console = self.session.request("console", self.access.clone()).await.unwrap_or_default();
@@ -125,19 +148,30 @@ impl Page<'_> {
             return Err(format!("--expression is limited to {MAX_EXPRESSION} bytes."));
         }
         let timeout = wait_limit(&args["timeout"], 10_000);
-        let started = Instant::now();
-        let pending = self
-            .script(json!({"op": "evaluate", "limit": MAX_RESULT}), true, Some(expression))
-            .await
-            .and_then(|value| value["error"].as_str().map_or(Ok(value.clone()), |error| Err(error.to_owned())))
-            .map_err(|error| format!("The page could not run the expression: {error}"))?;
+        let deadline = Instant::now() + timeout;
+        let start = |inline: bool| async move {
+            let args = json!({"op": "evaluate", "limit": MAX_RESULT, "expression": (!inline).then_some(expression)});
+            self.script(args, true, inline.then_some(expression), deadline)
+                .await
+                .and_then(answer)
+                .map_err(|error| format!("The page could not run the expression: {error}"))
+        };
+        let mut pending = start(false).await?;
+        // A page whose CSP forbids compiling strings gets the expression inline.
+        if pending["evalBlocked"] == true {
+            pending = start(true).await?;
+        }
         loop {
-            let value = self.call(json!({"op": "result", "id": pending["pending"]}), false).await?;
+            if Instant::now() >= deadline {
+                return Err(format!(
+                    "The expression did not settle within {} ms.{}",
+                    timeout.as_millis(),
+                    capped(&args["timeout"])
+                ));
+            }
+            let value = self.call(json!({"op": "result", "id": pending["pending"]}), false, deadline).await?;
             if value.get("pending").is_none() {
                 return Ok(value);
-            }
-            if started.elapsed() >= timeout {
-                return Err(format!("The expression did not settle within {} ms.", timeout.as_millis()));
             }
             self.pause(50).await;
         }
@@ -156,11 +190,16 @@ impl Page<'_> {
         let load = args["load"] == true;
         args["op"] = json!("probe");
         let started = Instant::now();
+        let deadline = started + timeout;
         let mut last = None;
         loop {
-            match self.script(args.clone(), false, None).await {
+            match self.script(args.clone(), false, None, deadline).await {
                 Ok(value) if value["error"].is_string() => return Err(value["error"].as_str().unwrap_or_default().to_owned()),
-                Ok(value) if value["done"] == true && !(load && self.session.state.lock().unwrap()["loading"] == true) => {
+                Ok(value)
+                    if value["done"] == true
+                        && Instant::now() <= deadline
+                        && !(load && self.session.state.lock().unwrap()["loading"] == true) =>
+                {
                     let mut here = self.here().await;
                     here["waited"] = json!(started.elapsed().as_millis() as u64);
                     return Ok(here);
@@ -168,13 +207,45 @@ impl Page<'_> {
                 Ok(_) => {}
                 Err(error) => last = Some(error),
             }
-            if started.elapsed() >= timeout {
+            if Instant::now() >= deadline {
                 let gone = if args["gone"] == true { " to disappear" } else { "" };
                 let last = last.map(|error| format!(" Last error: {error}")).unwrap_or_default();
-                return Err(format!("Timed out after {} ms waiting for {}{gone}.{last}", timeout.as_millis(), what.join(", ")));
+                return Err(format!(
+                    "Timed out after {} ms waiting for {}{gone}.{}{last}",
+                    timeout.as_millis(),
+                    what.join(", "),
+                    capped(&args["timeout"])
+                ));
             }
             self.pause(100).await;
         }
+    }
+}
+
+fn answer(value: Value) -> Reply {
+    match value["error"].as_str() {
+        Some(error) => Err(error.to_owned()),
+        None => Ok(value),
+    }
+}
+
+fn busy(waited: Duration) -> String {
+    format!(
+        "The page was still running a script after {} ms. If it stays stuck, run kavex browser reload or kavex browser restart.",
+        waited.as_millis()
+    )
+}
+
+/// What the page tried to open while the agent lock kept it on localhost.
+fn blocked(state: &Value, since: u64) -> Option<String> {
+    let recent = state["blocked"]["at"].as_u64().is_some_and(|at| at + 50 >= since);
+    match state["blocked"]["url"].as_str() {
+        Some(url) if recent && state["blocked"]["window"] == true => {
+            Some(format!("Kept a new window for {url} closed: none open while an agent acts."))
+        }
+        Some(url) if recent => Some(format!("Kept the page on localhost: blocked {url}.")),
+        _ if state["error"] == LOCAL_ERROR => Some("Kept the page on localhost: blocked a page outside it.".into()),
+        _ => None,
     }
 }
 
@@ -188,6 +259,13 @@ fn refuse_during_design_mode(session: &Session) -> Result<(), String> {
 fn wait_limit(value: &Value, default: u64) -> Duration {
     let ms = value.as_f64().filter(|ms| ms.is_finite() && *ms >= 0.).map_or(default, |ms| ms as u64);
     Duration::from_millis(ms.min(MAX_WAIT_MS))
+}
+
+fn capped(value: &Value) -> String {
+    match value.as_f64() {
+        Some(ms) if ms > MAX_WAIT_MS as f64 => format!(" (--timeout is capped at {MAX_WAIT_MS} ms.)"),
+        _ => String::new(),
+    }
 }
 
 /// The engines keep differently shaped console records; this keeps the errors
@@ -216,6 +294,9 @@ mod tests {
         assert!(handles("click") && handles("evaluate") && handles("wait") && handles("snapshot"));
         assert!(!handles("navigate") && !handles("script"));
         assert!(super::super::validate_method("script").is_err());
+        assert!(super::super::validate_agent_method("script").is_err());
+        assert!(super::super::validate_agent_method("inspect").is_err());
+        assert!(super::super::validate_agent_method("click").is_ok() && super::super::validate_agent_method("reload").is_ok());
 
         let session = super::super::get(78123, "agent-actions").unwrap();
         *session.state.lock().unwrap() = json!({"url": "http://localhost:3000/", "inspecting": true});
@@ -228,6 +309,13 @@ mod tests {
         assert_eq!(wait_limit(&json!(250), 5_000), Duration::from_millis(250));
         assert_eq!(wait_limit(&json!(600_000), 5_000), Duration::from_millis(MAX_WAIT_MS));
         assert_eq!(wait_limit(&json!(-1), 5_000), Duration::from_secs(5));
+        assert!(capped(&json!(25_000)).contains("capped") && capped(&json!(20_000)).is_empty());
+
+        let state = json!({"blocked": {"url": "http://10.0.0.2/", "at": 10_000}, "error": null});
+        assert_eq!(blocked(&state, 9_000).as_deref(), Some("Kept the page on localhost: blocked http://10.0.0.2/."));
+        assert_eq!(blocked(&state, 20_000), None);
+        assert!(blocked(&json!({"error": LOCAL_ERROR}), 20_000).is_some());
+        assert!(busy(Duration::from_millis(1_000)).contains("1000 ms"));
 
         let since = 10_000;
         let webkit = json!({"entries": [
