@@ -197,8 +197,13 @@ Browser control and does not extend the loopback-only agent commands.
 In narrow panels, Device preview and DevTools move into Browser options.
 
 With the page focused, Cmd/Ctrl+L selects the address, Cmd/Ctrl+R reloads,
-Cmd/Ctrl+T opens a tab and Cmd/Ctrl+W closes it. Cmd/Ctrl+[ and Cmd/Ctrl+]
-go back and forward. Cmd/Ctrl+Shift+D enters Design mode.
+Cmd/Ctrl+Shift+R reloads without the cache, Cmd/Ctrl+T opens a tab and
+Cmd/Ctrl+W closes it. Cmd/Ctrl+[ and Cmd/Ctrl+] go back and forward.
+Cmd/Ctrl+Shift+D enters Design mode. Cmd/Ctrl+= / - / 0 zoom the page per host
+(25% to 500%) instead of Kavex; Device preview lays the page out at 100%.
+Cmd/Ctrl+F opens a find bar with a match count (not in Design mode). Browser
+options also has **Find on page**, **Zoom** and **Hard reload**. Page zoom and
+find are the person's controls, not agent commands.
 
 The **Design** button at the end of the address row turns on **Design mode**
 with an accent frame and a design bar. Click an element to write a comment

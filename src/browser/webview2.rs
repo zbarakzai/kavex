@@ -1790,6 +1790,11 @@ fn browser_shortcut(vk: u32, ctrl: bool, shift: bool, alt: bool, dock: bool) -> 
         (b'D', true, true, false) => Some("design"),
         (b'L', true, false, false) => Some("l"),
         (b'R', true, false, false) => Some("r"),
+        (b'R', true, true, false) => Some("hard-reload"),
+        (b'F', true, false, false) => Some("find"),
+        (0xBB | 0x6B, true, _, false) => Some("zoom-in"),
+        (0xBD | 0x6D, true, false, false) => Some("zoom-out"),
+        (0x30 | 0x60, true, false, false) => Some("zoom-reset"),
         (b'T', true, false, false) => Some("t"),
         (b'W', true, false, false) => Some("w"),
         (0xDB, true, false, false) => Some("back"),
@@ -1813,9 +1818,9 @@ fn handle_accelerator(tab: &Rc<RefCell<WebViewTab>>, dock: bool, hwnd: isize, ev
 
     if let Some(key) = browser_shortcut(vk, ctrl, shift, alt, dock) {
         ev.set_handled(true);
-        // Bit 30 is set on autorepeat. Holding Ctrl+W must not close the next tab.
-        if is_down && lparam & (1 << 30) == 0 {
-            if matches!(key, "l" | "design" | "t" | "w") {
+        // Bit 30 is set on autorepeat. Holding Ctrl+W must not close the next tab; held zoom keys repeat.
+        if is_down && (lparam & (1 << 30) == 0 || key.starts_with("zoom")) {
+            if matches!(key, "l" | "design" | "t" | "w" | "find") {
                 return_focus_to_host(hwnd);
             }
             tab.borrow().session.event("shortcut", json!({ "key": key }));
@@ -3463,7 +3468,11 @@ async fn handle_request(
                 (t.webview.clone(), rx)
             };
             publish_state(&tab);
-            let _ = wv.reload();
+            if params["ignoreCache"] == true {
+                let _ = cdp_call(&wv, "Page.reload", &json!({ "ignoreCache": true })).await;
+            } else {
+                let _ = wv.reload();
+            }
             wait_nav_or_timeout(rx, NAV_TIMEOUT).await;
             tab.borrow_mut().loading = false;
             Ok(publish_state(&tab))
@@ -3508,6 +3517,12 @@ async fn handle_request(
             Ok(Value::Array(items))
         }
         "snapshot" => read_page(&tab, Value::Null, Value::Null, Value::Null, Value::Null, None).await,
+        "find" => read_page(&tab, Value::Null, json!("find"), Value::Null, params, None).await,
+        "zoom" => {
+            let factor = params["factor"].as_f64().filter(|f| f.is_finite()).ok_or("zoom needs a factor")?.clamp(0.25, 5.0);
+            tab.borrow().controller.set_zoom_factor(factor)?;
+            Ok(json!({ "factor": factor }))
+        }
         "inspect" => {
             let enabled = params["enabled"].as_bool().unwrap_or(false);
             {
@@ -3831,19 +3846,23 @@ mod tests {
     #[test]
     fn browser_shortcuts_survive_a_click_inside_webview2() {
         for (vk, expected) in [
-            (b'T', "t"), (b'W', "w"), (b'L', "l"), (b'R', "r"),
-            (0xDB, "back"), (0xDD, "forward"),
+            (b'T', "t"), (b'W', "w"), (b'L', "l"), (b'R', "r"), (b'F', "find"),
+            (0xDB, "back"), (0xDD, "forward"), (0xBB, "zoom-in"), (0x6B, "zoom-in"),
+            (0xBD, "zoom-out"), (0x6D, "zoom-out"), (b'0', "zoom-reset"), (0x60, "zoom-reset"),
         ] {
             assert_eq!(browser_shortcut(vk.into(), true, false, false, false), Some(expected));
             assert_eq!(browser_shortcut(vk.into(), true, false, false, true), None);
             assert_eq!(browser_shortcut(vk.into(), true, false, true, false), None);
             assert_eq!(browser_shortcut(vk.into(), false, false, false, false), None);
         }
-        for vk in b"ACDFKVXYZ" {
+        for vk in b"ACDKVXYZ" {
             assert_eq!(browser_shortcut((*vk).into(), true, false, false, false), None);
         }
         assert_eq!(browser_shortcut(0x7B, false, false, false, true), Some("devtools"));
         assert_eq!(browser_shortcut(b'D'.into(), true, true, false, false), Some("design"));
+        assert_eq!(browser_shortcut(b'R'.into(), true, true, false, false), Some("hard-reload"));
+        assert_eq!(browser_shortcut(0xBB, true, true, false, false), Some("zoom-in"));
+        assert_eq!(browser_shortcut(b'F'.into(), true, true, false, false), None);
     }
 
     #[test]

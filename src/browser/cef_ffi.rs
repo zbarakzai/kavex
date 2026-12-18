@@ -509,6 +509,11 @@ pub unsafe fn browser_reload(browser: *mut c_void) {
     unsafe { f(browser) };
 }
 
+pub unsafe fn browser_reload_ignore_cache(browser: *mut c_void) {
+    let f: unsafe extern "C" fn(*mut c_void) = unsafe { read_at(browser as *const u8, 104) };
+    unsafe { f(browser) };
+}
+
 pub unsafe fn browser_stop_load(browser: *mut c_void) {
     let f: unsafe extern "C" fn(*mut c_void) = unsafe { read_at(browser as *const u8, 112) };
     unsafe { f(browser) };
@@ -546,6 +551,11 @@ pub unsafe fn host_show_dev_tools(
         *const CefPoint,
     ) = unsafe { read_at(host as *const u8, 224) };
     unsafe { f(host, window_info, client, settings, inspect_at) };
+}
+
+pub unsafe fn host_set_zoom_level(host: *mut c_void, level: f64) {
+    let f: unsafe extern "C" fn(*mut c_void, f64) = unsafe { read_at(host as *const u8, 160) };
+    unsafe { f(host, level) };
 }
 
 pub unsafe fn host_close_dev_tools(host: *mut c_void) {

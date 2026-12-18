@@ -3301,7 +3301,11 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
             if let Some((b, state)) = info {
                 if !b.is_null() {
                     unsafe {
-                        browser_reload(b);
+                        if method == "reload" && params["ignoreCache"] == true {
+                            browser_reload_ignore_cache(b);
+                        } else {
+                            browser_reload(b);
+                        }
                         cef_release(b);
                     }
                 }
@@ -3363,6 +3367,39 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
                     reply_ok(&host.writer, req_id, tab.state_json());
                 }
             });
+        }
+        "zoom" => {
+            let factor = params["factor"].as_f64().filter(|f| f.is_finite()).unwrap_or(1.0).clamp(0.25, 5.0);
+            let b = with_host(|host| take_browser_ref(host, session, false)).unwrap_or(ptr::null_mut());
+            if !b.is_null() {
+                unsafe {
+                    let h = browser_get_host(b);
+                    if !h.is_null() {
+                        // CEF zoom levels are logarithmic: each step is 20%.
+                        host_set_zoom_level(h, factor.ln() / 1.2f64.ln());
+                        cef_release(h);
+                    }
+                    cef_release(b);
+                }
+            }
+            reply_ok(&writer, req_id, json!({ "factor": factor }));
+        }
+        "find" => {
+            let w = writer.clone();
+            let pkt = with_host(|host| {
+                host.tabs.get_mut(session)?.queue_read_page(
+                    Value::Null,
+                    json!("find"),
+                    Value::Null,
+                    params.clone(),
+                    move |res| match res {
+                        Ok(v) => reply_ok(&w, req_id, v),
+                        Err(e) => reply_err(&w, req_id, e),
+                    },
+                )
+            })
+            .flatten();
+            dispatch_cdp(session, pkt);
         }
         "snapshot" => {
             let w = writer.clone();

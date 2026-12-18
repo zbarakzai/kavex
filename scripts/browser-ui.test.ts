@@ -2,6 +2,7 @@ import { beforeEach, expect, mock, test } from "bun:test";
 import { noteMessage, screenshotPaths } from "../defaults/mods/browser/state.js";
 import { describeRuntimeError } from "../defaults/mods/browser/runtime-setup.js";
 import { deviceGrips } from "../defaults/mods/browser/device.js";
+import { readZooms, setZoom, stepZoom } from "../defaults/mods/browser/zoom.js";
 
 test("responsive grips use the clipped native projection for the matching viewport", () => {
   const stage = { width: 600, height: 400 }, device = { width: 412, height: 915 };
@@ -25,6 +26,7 @@ let entries: {address: string; space: string; tab_name: string; program: {name: 
 let focusedAddress: string;
 let state: Record<string, unknown>, storage: Map<string, string>, bridgeError: Error | null, sendCode: number, stopped: boolean;
 let sendWait: Promise<void> | null;
+let findReply: (params: any) => unknown;
 let opening: {url: string; serial: number; localStartup?: boolean} | undefined, activeSpace: string, panelProps: Record<string, unknown>;
 let focusCount: number, timers: (() => void)[];
 let hostPanel: { id: string; size: { px: number }; max?: number; min?: number };
@@ -180,6 +182,7 @@ mock.module("herdr", () => ({
     calls.push({ method, params });
     if (bridgeError) throw bridgeError;
     if (method === "emulation") return setEmulation(params);
+    if (method === "find") return findReply(params);
     if (method === "screenshot") return {path: "C:/scratch/region.png"};
     return method === "console" || method === "network" ? [] : state;
   },
@@ -349,6 +352,7 @@ beforeEach(() => {
   dockRequests = [];
   openDevTools = async tab => ({ surfaceId: `${tab}:devtools` });
   setEmulation = async () => null;
+  findReply = () => ({ matches: 0, active: 0 });
   overlayPointerHandlers = new Map();
   keyHandlers = new Map(); focusedHandle = undefined; renderedSvg = new Set();
   actionHandlers = new Map(); keyBindings = [];
@@ -2089,6 +2093,103 @@ test("diagnostic buttons load, refresh and close logs, and restart the preview",
   click(view, "browser-restart");
   await tasks.at(-1);
   expect(calls.map((call) => call.method)).toEqual(["navigate", "console", "network", "network", "restart"]);
+});
+
+test("zoom steps like a browser, keeps to 25-500% and forgets 100% and broken saved values", () => {
+  expect(stepZoom(1, 1)).toBe(1.1);
+  expect(stepZoom(1, -1)).toBe(0.9);
+  expect(stepZoom(1.25, 0)).toBe(1);
+  expect(stepZoom(0.25, -1)).toBe(0.25);
+  expect(stepZoom(5, 1)).toBe(5);
+  expect(readZooms("not json")).toEqual({});
+  expect(readZooms(JSON.stringify({ "a.test": 1.5, "b.test": 1, "c.test": 9, "d.test": "2" }))).toEqual({ "a.test": 1.5 });
+  let zooms = {};
+  for (let i = 0; i < 205; i++) zooms = setZoom(zooms, `site${i}.test`, 1.5);
+  expect(Object.keys(zooms)).toHaveLength(200);
+  expect(zooms).not.toHaveProperty("site0.test");
+  expect(setZoom(zooms, "site204.test", 1)).not.toHaveProperty("site204.test");
+});
+
+test("page zoom is kept per host across restarts, sits out Device preview, and hard reload skips the cache", async () => {
+  const view = open();
+  view.addressInput.set_value("localhost:5173");
+  submitAddress(view);
+  await tasks.at(-1);
+  view.receive({ event: "shortcut", data: { key: "zoom-in" } }, cx);
+  openMenu(view, "browser");
+  click(view, "browser-zoom-in");
+  await Promise.all(tasks);
+  render(view);
+  expect(renderedText.has("125%")).toBe(true);
+  expect(JSON.parse(storage.get("browser.zoom")!)).toEqual({ "localhost:5173": 1.25 });
+  view.toggleDevice(cx);
+  view.toggleDevice(cx);
+  click(view, "browser-zoom-badge");
+  await Promise.all(tasks);
+  expect(storage.get("browser.zoom")).toBe("{}");
+  view.receive({ event: "shortcut", data: { key: "zoom-out" } }, cx);
+  openMenu(view, "browser");
+  click(view, "browser-hard-reload");
+  view.receive({ event: "shortcut", data: { key: "hard-reload" } }, cx);
+  await Promise.all(tasks);
+  expect(calls.filter(call => call.method !== "navigate" && call.method !== "emulation")).toEqual([
+    { method: "zoom", params: { factor: 1.1 } }, { method: "zoom", params: { factor: 1.25 } },
+    { method: "zoom", params: { factor: 1 } }, { method: "zoom", params: { factor: 1.25 } },
+    { method: "zoom", params: { factor: 1 } }, { method: "zoom", params: { factor: 0.9 } },
+    { method: "reload", params: { ignoreCache: true } }, { method: "reload", params: { ignoreCache: true } },
+    { method: "zoom", params: { factor: 0.9 } },
+  ]);
+  calls.length = 0;
+  const restarted = open();
+  restarted.addressInput.set_value("localhost:5173");
+  submitAddress(restarted);
+  await Promise.all(tasks);
+  expect(calls.filter(call => call.method === "zoom")).toEqual([{ method: "zoom", params: { factor: 0.9 } }]);
+});
+
+test("find on page searches as you type, steps with Enter and Shift+Enter, clears on Escape, and stays out of Design Mode", async () => {
+  findReply = params => params.clear ? null : { matches: 3, active: params.step < 0 ? 3 : params.step > 0 ? 2 : 1 };
+  const view = open();
+  view.addressInput.set_value("localhost:5173");
+  submitAddress(view);
+  await tasks.at(-1);
+  view.receive({ event: "shortcut", data: { key: "find" } }, cx);
+  render(view);
+  expect(renderedIds.has("browser-find")).toBe(true);
+  const typed = timers.length;
+  view.findInput.set_value("save");
+  view.findInput.listeners.get("change")({}, cx);
+  timers.slice(typed).forEach(run => run());
+  await tasks.at(-1);
+  expect(render(view).has("1 of 3")).toBe(true);
+  view.findInput.listeners.get("submit")({ shift: false }, cx);
+  await tasks.at(-1);
+  expect(render(view).has("2 of 3")).toBe(true);
+  view.findInput.listeners.get("submit")({ shift: true }, cx);
+  await tasks.at(-1);
+  view.key({ key: "escape", modifiers: {} }, cx);
+  render(view);
+  expect(renderedIds.has("browser-find")).toBe(false);
+  expect(calls.filter(call => call.method === "find").map(call => call.params)).toEqual([
+    { query: "save", step: 0 }, { query: "save", step: 1 }, { query: "save", step: -1 }, { clear: true },
+  ]);
+  view.receive({ event: "state", data: { ...state, inspecting: true } }, cx);
+  view.receive({ event: "shortcut", data: { key: "find" } }, cx);
+  render(view);
+  expect(renderedIds.has("browser-find")).toBe(false);
+  view.receive({ event: "state", data: state }, cx);
+  openMenu(view, "browser");
+  render(view);
+  expect(renderedIds.has("browser-find-open")).toBe(true);
+  openMenuClose(view);
+  bridgeError = new Error("find isn't available with the legacy browser helper");
+  view.openFind(cx);
+  view.runFind(1, cx);
+  await tasks.at(-1);
+  openMenu(view, "browser");
+  render(view);
+  expect(["browser-find", "browser-find-open"].some(id => renderedIds.has(id))).toBe(false);
+  expect(renderedIds.has("browser-hard-reload")).toBe(true);
 });
 
 test("typing in an annotation draft skips redundant annotation syncs until chips change", async () => {

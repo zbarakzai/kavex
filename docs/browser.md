@@ -80,13 +80,29 @@ loopback. Use the divider to resize it. With the divider focused, use Left/Right
 Home/End. Switching Browser tabs hides the current inspector and brings it
 back when you return. On Windows, F12 or Ctrl+Shift+I also toggles DevTools.
 **Console** and **Network** snapshots and **Restart preview** remain in
-**Browser options**. **Refresh** updates the selected tab's diagnostic list.
+**Browser options**, with **Find on page**, page **Zoom** and **Hard reload**.
+**Refresh** updates the selected tab's diagnostic list.
 In a narrow panel, Device preview and DevTools move into Browser options.
 
 Click the page to focus it. Use Ctrl+L to select the address, Ctrl+R to
-reload, Ctrl+T to open a tab and Ctrl+W to close it. Ctrl+[ and Ctrl+]
-go back and forward. Use Cmd on macOS. Escape backs out of an address edit
-or Design mode before returning focus to the agent.
+reload, Ctrl+Shift+R to reload without the cache, Ctrl+T to open a tab and
+Ctrl+W to close it. Ctrl+[ and Ctrl+] go back and forward. Use Cmd on macOS.
+Escape backs out of an address edit or Design mode before returning focus to
+the agent.
+
+Ctrl+= and Ctrl+- zoom the page in steps from 25% to 500%, and Ctrl+0 resets
+it. While the page is focused these keys zoom the page instead of Kavex. Zoom
+is remembered per host (and port) across restarts. A percentage beside the
+address shows when it isn't 100%; click it to reset. Device preview always
+lays the page out at 100% so its CSS sizes stay exact; its Fit or fixed
+percentage only scales the picture. The host's zoom comes back when you leave.
+
+Ctrl+F opens **Find on page** at the top right of the page. Enter and
+Shift+Enter go to the next and previous match, and the bar counts them.
+Escape closes it and clears the highlights. Find isn't available in Design
+mode. On macOS a page that handles Cmd+F, Cmd+= or Cmd+- itself keeps them.
+The legacy browser helper has neither find nor page zoom, so they're hidden
+there.
 
 ## Annotate the page
 

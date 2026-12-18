@@ -9,6 +9,7 @@ import { insertChip, readComment, removeChip, seedComment } from "./note-runs.js
 import { submitBrowserNotes } from "./delivery.js";
 import { clampDimension, cssDimension, DEVICE_DPRS, DEVICE_SCALES, DEVICES, deviceGrips, dockWidth, dprLabel, fitDevice, initialDevice, percent } from "./device.js";
 import { kx, look, popoverOn, menuSeparator, MONO, soft, spinner } from "./look.js";
+import { readZooms, setZoom, stepZoom, ZOOM_LEVELS, zoomHost, zoomPercent } from "./zoom.js";
 
 const EMPTY = { url: "", title: "", loading: false, canBack: false, canForward: false, error: null, inspecting: false };
 const ICONS = "mods/workspace-chrome/icons/heroicons/";
@@ -16,6 +17,7 @@ const ADDRESS = "browser.last-address";
 const QUEUE = "browser.notes";
 const BATCH_MODE = "browser.batch-edits";
 const DEVTOOLS_WIDTH = "browser.devtools-width";
+const ZOOM = "browser.zoom";
 const BROWSER_ICONS = "mods/browser/icons/";
 const hero = name => ICONS + name + ".svg";
 const deviceLabel = tab => tab.devicePreview ? "Return to desktop preview" : "Device preview";
@@ -260,6 +262,13 @@ export default class Browser extends View {
     this.addressInput.on("submit", (_e, cx) => this.go(cx));
     this.addressInput.on("focus", (_e, cx) => { this.addressFocused = true; cx.notify(); });
     this.addressInput.on("blur", (_e, cx) => { this.addressFocused = false; cx.notify(); });
+    this.zooms = readZooms(savedValue(ZOOM));
+    this.unsupported = new Set();
+    this.find = null;
+    this.findSeq = 0;
+    this.findInput = InputState.new({ placeholder: "Find on page" });
+    this.findInput.on("change", (_e, cx) => this.searchSoon(cx));
+    this.findInput.on("submit", (e, cx) => this.runFind(e?.shift ? -1 : 1, cx));
     // Match at the native textarea's Input depth. Shift+Enter stays native.
     cx.bind_keys?.([
       { keystroke: "enter", action: SEND_NOTE, context: NOTE_CONTEXT + " > Input" },
@@ -354,6 +363,7 @@ export default class Browser extends View {
     this.claimLegacyPins(spaceId);
     this.adoptNotes(context);
     this.designAnchor = this.captureError = this.deviceMenu = this.deviceDrag = this.dockDrag = null;
+    this.closeFind(cx, false);
     this.addressInput.set_value(this.tab.address);
     this.refreshDeviceInputs();
     this.activateTab(this.tab);
@@ -455,6 +465,7 @@ export default class Browser extends View {
     this.designAnchor = null;
     this.captureError = null;
     this.deviceMenu = this.deviceDrag = this.dockDrag = null;
+    this.closeFind(cx, false);
     this.tab = tab;
     this.activateTab(tab);
     this.refreshDeviceInputs();
@@ -528,6 +539,7 @@ export default class Browser extends View {
         const state = await browserRequest(tab.id, "state");
         if (tab.closed || id !== tab.commandId) return;
         this.applyPage(state, tab);
+        this.syncZoom(tab, cx);
         if ((!state?.url || state.url === "about:blank") && tab.lastAddress) this.navigateTab(tab, tab.lastAddress, cx);
       } catch (error) {
         if (tab.closed || id !== tab.commandId) return;
@@ -592,7 +604,12 @@ export default class Browser extends View {
     if (details.url !== tab.page.url || (details.loading && !tab.page.loading)
       || (!details.inspecting && tab.page.inspecting) || (details.error && !tab.page.error)) tab.filingRevision++;
     if (tab === this.tab && (details.url !== tab.page.url || !details.inspecting || details.loading)) this.cancelRegion();
-    if (details.loading || details.url !== tab.page.url) tab.annotations = undefined;
+    if (details.loading || details.url !== tab.page.url) {
+      tab.annotations = undefined;
+      if (this.find?.tab === tab) Object.assign(this.find, { matches: null, searched: false });
+    }
+    // Some engines reset zoom when a page loads; zoomed pages get theirs again.
+    if (tab.page.loading && !details.loading && (tab.zoom ?? 1) !== 1) tab.zoom = undefined;
     tab.page = { ...EMPTY, ...details };
     if (/^https?:\/\//i.test(details.url)) {
       tab.lastAddress = details.url;
@@ -631,6 +648,7 @@ export default class Browser extends View {
     }
     if (event?.event === "state") {
       this.applyPage(event.data, tab);
+      this.syncZoom(tab, cx);
       if (tab === this.tab) {
         this.restoreDesignAnchor(tab);
         this.syncAnnotations(cx, tab);
@@ -649,6 +667,11 @@ export default class Browser extends View {
       else if (event.data?.key === "forward") { if (this.page.canForward) this.command("forward", cx); }
       else if (event.data?.key === "design") this.toggleDesign(cx);
       else if (event.data?.key === "devtools") return this.toggleDevtools(cx, true);
+      else if (event.data?.key === "zoom-in") this.changeZoom(1, cx);
+      else if (event.data?.key === "zoom-out") this.changeZoom(-1, cx);
+      else if (event.data?.key === "zoom-reset") this.changeZoom(0, cx);
+      else if (event.data?.key === "find") return this.openFind(cx);
+      else if (event.data?.key === "hard-reload" && this.started) this.hardReload(cx);
       else return;
     } else if (event?.event === "region") return this.captureRegion(event.data?.rect, cx, event.data?.implicit);
     else if (event?.event === "annotation-open" && this.page.inspecting) return this.editPin(event.data?.id, cx, true);
@@ -721,8 +744,10 @@ export default class Browser extends View {
       try {
         const next = await browserRequest(tab.id, method, params);
         if (tab.closed || id !== tab.commandId) return;
-        if (typeof next?.url === "string") this.applyPage(next, tab);
-        else if (method === "stop") tab.page.loading = false;
+        if (typeof next?.url === "string") {
+          this.applyPage(next, tab);
+          this.syncZoom(tab, cx);
+        } else if (method === "stop") tab.page.loading = false;
         if (tab === this.tab) {
           if (method === "inspect" && params.enabled && !this.draft) this.focusPreview();
           else if (method === "inspect" || method === "reload") this.focusDraft();
@@ -744,6 +769,7 @@ export default class Browser extends View {
     if (this.page.url && !this.page.loading && !this.page.error) {
       const context = this.noteContext();
       if (context.menu === "browser") { context.menu = null; context.picker = false; }
+      this.closeFind(cx, false);
       this.command("inspect", cx, { enabled: !this.page.inspecting });
     }
   }
@@ -752,6 +778,105 @@ export default class Browser extends View {
     if (this.editingAddress) this.go(cx, this.addressInput.value(), false);
     else if (!this.page.url || this.page.url === "about:blank") this.go(cx, this.lastAddress, false);
     else this.command("reload", cx);
+  }
+
+  hardReload(cx) {
+    if (this.editingAddress || !this.page.url || this.page.url === "about:blank") this.retry(cx);
+    else this.command("reload", cx, { ignoreCache: true });
+  }
+
+  // Device preview lays the page out at 100% so its CSS sizes stay exact.
+  zoomFor(tab) {
+    return tab.devicePreview || this.unsupported.has("zoom") ? 1 : this.zooms[zoomHost(tab.page.url)] ?? 1;
+  }
+
+  syncZoom(tab, cx) {
+    const factor = this.zoomFor(tab);
+    if (this.unsupported.has("zoom") || !tab.started || (tab.zoom ?? 1) === factor) return;
+    tab.zoom = factor;
+    cx.spawn(async (cx) => {
+      try {
+        await browserRequest(tab.id, "zoom", { factor });
+        if (tab === this.tab && tab.page.inspecting) {
+          tab.annotations = undefined;
+          this.syncAnnotations(cx, tab);
+        }
+      } catch (error) {
+        if (tab.zoom === factor) tab.zoom = undefined;
+        if (/legacy browser helper/.test(prettyError(error))) this.unsupported.add("zoom");
+      }
+      if (tab === this.tab) cx.notify();
+    });
+  }
+
+  changeZoom(step, cx) {
+    const host = zoomHost(this.page.url);
+    if (!host || this.tab.devicePreview || this.unsupported.has("zoom")) return;
+    this.zooms = setZoom(this.zooms, host, stepZoom(this.zooms[host] ?? 1, step));
+    saveValue(ZOOM, JSON.stringify(this.zooms));
+    for (const context of this.contexts.values()) {
+      for (const tab of context.tabs) if (zoomHost(tab.page.url) === host) this.syncZoom(tab, cx);
+    }
+    cx.notify();
+  }
+
+  get canFind() {
+    return this.started && !this.page.inspecting && !this.page.error && Boolean(zoomHost(this.page.url)) && !this.unsupported.has("find");
+  }
+
+  openFind(cx) {
+    if (!this.canFind) return;
+    if (this.find?.tab !== this.tab) this.find = { tab: this.tab, matches: null, active: 0, searched: false };
+    const select = () => {
+      this.findInput.focus();
+      this.findInput.set_selected_range({ start: 0, end: this.findInput.value().length });
+    };
+    select();
+    cx.timer.after(0, () => { if (this.find?.tab === this.tab) select(); });
+    if (this.findInput.value() && !this.find.searched) this.runFind(0, cx);
+    cx.notify();
+  }
+
+  closeFind(cx, focus = true) {
+    const find = this.find;
+    if (!find) return;
+    this.find = null;
+    this.findSeq++;
+    if (find.searched && !find.tab.closed) browserRequest(find.tab.id, "find", { clear: true }).catch(() => {});
+    if (focus && find.tab === this.tab) this.focusPreview();
+    cx.notify();
+  }
+
+  searchSoon(cx) {
+    if (!this.find) return;
+    const token = ++this.findSeq;
+    cx.timer.after(120, (cx) => { if (token === this.findSeq) this.runFind(0, cx); });
+  }
+
+  runFind(step, cx) {
+    const find = this.find, query = this.findInput.value();
+    if (!find || find.tab !== this.tab) return;
+    const token = ++this.findSeq;
+    if (!query && !find.searched) {
+      find.matches = null;
+      return cx.notify();
+    }
+    find.searched = Boolean(query);
+    cx.spawn(async (cx) => {
+      try {
+        const result = await browserRequest(find.tab.id, "find", query ? { query, step } : { clear: true });
+        if (token !== this.findSeq || this.find !== find) return;
+        Object.assign(find, { matches: query ? Number(result?.matches) || 0 : null, active: Number(result?.active) || 0,
+          capped: result?.capped === true, error: null });
+      } catch (error) {
+        if (token !== this.findSeq || this.find !== find) return;
+        if (/legacy browser helper/.test(prettyError(error))) {
+          this.unsupported.add("find");
+          this.find = null;
+        } else find.error = prettyError(error);
+      }
+      cx.notify();
+    });
   }
 
   close(cx) {
@@ -1412,6 +1537,11 @@ export default class Browser extends View {
     else if (shortcut && key === "w") this.closeTab(this.tab, cx);
     else if (shortcut && key === "[") { if (this.page.canBack) this.command("back", cx); }
     else if (shortcut && key === "]") { if (this.page.canForward) this.command("forward", cx); }
+    else if (cmd && !e.modifiers?.alt && (key === "=" || key === "+")) this.changeZoom(1, cx);
+    else if (shortcut && key === "-") this.changeZoom(-1, cx);
+    else if (shortcut && key === "0") this.changeZoom(0, cx);
+    else if (shortcut && key === "f") this.openFind(cx);
+    else if (cmd && e.modifiers?.shift && !e.modifiers?.alt && key === "r" && this.started) this.hardReload(cx);
     else if (e.key === "escape") {
       const context = this.noteContext();
       if (this.deviceDrag || this.dockDrag) this.deviceDrag = this.dockDrag = null;
@@ -1426,6 +1556,7 @@ export default class Browser extends View {
         return this.annotationMenu(context.menu, cx);
       }
       else if (this.addressFocused && !this.page.inspecting) { this.displayAddress(this.tab.displayedAddress); this.focusPreview(); }
+      else if (this.find) this.closeFind(cx);
       else if (this.draft) {
         cx.stop_propagation?.();
         return this.cancelNote(cx);
@@ -1516,6 +1647,7 @@ export default class Browser extends View {
     this.deviceMenu = this.deviceDrag = null;
     this.dismissChromeMenu(cx);
     this.syncDevice(tab, cx);
+    this.syncZoom(tab, cx);
   }
 
   restoreDevice(tab, cx) {
@@ -1698,6 +1830,7 @@ export default class Browser extends View {
     const narrow = this.narrowChrome, page = this.page, error = this.tab.addressError;
     const designDisabled = !page.url || page.url === "about:blank" || page.loading || Boolean(page.error);
     const send = page.inspecting ? null : this.sendSplit(k, false);
+    const zoom = this.zoomFor(this.tab);
     return h_flex().id("browser-toolbar").flex_none().min_w(0).px(10).pb(8).items_start()
       .child(h_flex().h(30).gap(2).flex_none().items_center()
         .child(iconControl(k, "browser-back", "Back", hero("chevron-left"), cx => this.command("back", cx), { disabled: !page.canBack }))
@@ -1710,7 +1843,11 @@ export default class Browser extends View {
           .border_color(error ? k.failed : this.addressFocused ? k.accent : k.border)
           // The address reads quieter until it's being edited.
           .child(Input.new(this.addressInput).accessibility_label("Web address").w_full().h(28).min_w(0)
-            .font_family(MONO).text_size(12).text_color(this.addressFocused ? k.foreground : k.text_secondary)))
+            .font_family(MONO).text_size(12).text_color(this.addressFocused ? k.foreground : k.text_secondary))
+          .when(zoom !== 1, el => el.child(activateButton(h_flex().id("browser-zoom-badge").role("button")
+            .accessibility_label(`Page zoom ${zoomPercent(zoom)}, reset to 100%`).tooltip("Reset zoom to 100%")
+            .h(22).px(7).flex_none().items_center().rounded(7).bg(k.pill).text_size(11.5).text_color(k.text_secondary)
+            .cursor_pointer().hover(s => s.text_color(k.foreground)), cx => this.changeZoom(0, cx), k).child(zoomPercent(zoom)))))
         .when(Boolean(error), el => el.child(div().text_size(12).text_color(k.failed_text).child(error))))
       .child(h_flex().h(30).gap(6).flex_none().items_center()
         .when(Boolean(send), el => el.child(send))
@@ -2149,6 +2286,11 @@ export default class Browser extends View {
         row("browser-device", deviceLabel(tab), cx => this.toggleDevice(cx), { disabled: !this.started });
         row("browser-devtools", devtoolsLabel(tab), cx => this.toggleDevtools(cx), { disabled: this.devtoolsDisabled });
       }
+      if (!this.unsupported.has("find")) {
+        row("browser-find-open", "Find on page", cx => { this.dismissChromeMenu(cx); this.openFind(cx); }, { disabled: !this.canFind });
+      }
+      if (!this.unsupported.has("zoom")) parts.push([this.zoomRow(k, tab), MENU_ROW]);
+      row("browser-hard-reload", "Hard reload", cx => { this.dismissChromeMenu(cx); this.hardReload(cx); }, { disabled: !this.started });
       row("browser-console", "Console", cx => this.toggleConsole(cx), { disabled: !this.started });
       row("browser-network", "Network", cx => { this.dismissChromeMenu(cx); this.diagnose("network", cx); }, { disabled: !this.started });
       row("browser-restart", "Restart preview", cx => { this.dismissChromeMenu(cx); this.command("restart", cx); }, { disabled: !this.started });
@@ -2182,6 +2324,38 @@ export default class Browser extends View {
         .focus(style => style.border_color(k.accent)))
       .child(v_flex().id("browser-annotation-menu-rows").size_full().p(6).gap(MENU_GAP).overflow_y_scrollbar()
         .children(parts.map(([el]) => el)));
+  }
+
+  // Zoom − 110% +: the percent resets to 100%. Device preview always shows 100%.
+  zoomRow(k, tab) {
+    const factor = this.zoomFor(tab), off = !this.started || !zoomHost(tab.page.url) || tab.devicePreview;
+    const reset = !off && factor !== 1;
+    return h_flex().id("browser-zoom").min_h(MENU_ROW).pl(9).pr(2).gap(2).flex_none().items_center()
+      .text_color(off ? k.text_faint : k.foreground)
+      .child(div().flex_1().min_w(0).truncate().child(tab.devicePreview ? "Zoom (100% in Device preview)" : "Zoom"))
+      .child(iconControl(k, "browser-zoom-out", "Zoom out", kx("minus"), cx => this.changeZoom(-1, cx),
+        { size: 26, disabled: off || factor <= ZOOM_LEVELS[0] }))
+      .child(h_flex().id("browser-zoom-percent").role("button").accessibility_label(reset ? "Reset zoom to 100%" : "Zoom level")
+        .when(reset, el => activateButton(el.tooltip("Reset to 100%").cursor_pointer().hover(s => s.bg(k.hover)), cx => this.changeZoom(0, cx), k))
+        .w(48).h(26).flex_none().items_center().justify_center().rounded(8).text_size(12).font_family(MONO)
+        .child(zoomPercent(factor)))
+      .child(iconControl(k, "browser-zoom-in", "Zoom in", kx("plus"), cx => this.changeZoom(1, cx),
+        { size: 26, disabled: off || factor >= ZOOM_LEVELS.at(-1) }));
+  }
+
+  // Find on page: the field, "2 of 9", previous and next, and close. Enter and Shift+Enter step too.
+  findBar(k) {
+    const find = this.find, query = this.findInput.value();
+    const status = find.error ? "Search failed" : !query || find.matches == null ? ""
+      : find.matches ? `${find.active} of ${find.matches}${find.capped ? "+" : ""}` : "No results";
+    return pageOverlay(h_flex().id("browser-find")).absolute().top(8).right(8).w(320).max_w("95%").h(40).pl(12).pr(5).gap(4)
+      .items_center().rounded(12).bg(k.popover).border_1().border_color(k.border).shadow_md()
+      .child(Input.new(this.findInput).accessibility_label("Find on page").flex_1().min_w(0).h(28).text_size(13))
+      .when(Boolean(status), el => el.child(div().flex_none().text_size(12)
+        .text_color(find.error || find.matches === 0 ? k.failed_text : k.muted).when(Boolean(find.error), el => el.tooltip(find.error)).child(status)))
+      .child(iconControl(k, "browser-find-previous", "Previous match", kx("up"), cx => this.runFind(-1, cx), { size: 26, disabled: !find.matches }))
+      .child(iconControl(k, "browser-find-next", "Next match", kx("down"), cx => this.runFind(1, cx), { size: 26, disabled: !find.matches }))
+      .child(iconControl(k, "browser-find-close", "Close find", hero("x-mark"), cx => this.closeFind(cx), { size: 26 }));
   }
 
   // "To {agent}", the way to change it, and the list of local agents to choose from.
@@ -2497,6 +2671,7 @@ export default class Browser extends View {
         })
         .child(error ? this.pageError(k, error) : this.started ? BrowserSurface.new(this.tab.id).size_full() : this.emptyState(k))
         .when(resizeDevice, el => el.children(this.gripElements(k)))
+        .when(this.find?.tab === this.tab && !design && !error && this.started, el => el.child(this.findBar(k)))
         .when(Boolean(draft && (design || draft.editing)), el => el.child(pageOverlay(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock")).absolute()
           .flex_none()
           .when(Boolean(anchor), el => el.left(anchor.left).w(anchor.width)

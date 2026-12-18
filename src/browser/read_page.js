@@ -17,6 +17,112 @@ function readPage({ point, action, direction, entries, styleFields, documentEpoc
     }
     return true
   }
+  if (action === 'find') {
+    const { query = '', step = 0, clear = false } = entries ?? {}
+    const state = globalThis.__kavexFind ??= { query: '', ranges: [], active: -1 }
+    const highlights = typeof Highlight === 'function' ? globalThis.CSS?.highlights : null
+    const fold = ch => { const lower = ch.toLowerCase(); return lower.length === 1 ? lower : ch }
+    const blank = code => code === 32 || code === 160 || (code >= 9 && code <= 13)
+    if (clear || !query) {
+      highlights?.delete('kavex-find')
+      highlights?.delete('kavex-find-active')
+      if (state.sheet) document.adoptedStyleSheets = document.adoptedStyleSheets.filter(item => item !== state.sheet)
+      if (!highlights && state.ranges.length) getSelection()?.removeAllRanges()
+      Object.assign(state, { query: '', ranges: [], active: -1 })
+      return { matches: 0, active: 0 }
+    }
+    if (state.query !== query || !step || state.ranges.some(range => !range.startContainer.isConnected)) {
+      // Search the rendered text: whitespace runs collapse to one space and a
+      // block boundary breaks a match. `owners`/`offsets` map each searchable
+      // character back to its text node so a match can become a DOM Range.
+      const nodes = [], owners = [], offsets = [], blocks = new Map(), shown = new Map()
+      const blockOf = el => {
+        const path = []
+        let node = el
+        while (node && !blocks.has(node)) {
+          const display = getComputedStyle(node).display
+          if (!display.startsWith('inline') && display !== 'contents') { blocks.set(node, node); break }
+          path.push(node)
+          node = node.parentElement
+        }
+        const block = node ? blocks.get(node) : null
+        for (const item of path) blocks.set(item, block)
+        return block
+      }
+      const visible = el => el.checkVisibility
+        ? el.checkVisibility({ visibilityProperty: true, checkVisibilityCSS: true })
+        : el.getClientRects().length > 0
+      const walker = document.createTreeWalker(document.body ?? document.documentElement, NodeFilter.SHOW_TEXT, {
+        acceptNode: node => node.parentElement?.closest('script,style,noscript,template,textarea,select')
+          ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+      })
+      let text = '', space = true, previous
+      for (let node = walker.nextNode(); node && text.length < 2000000; node = walker.nextNode()) {
+        const el = node.parentElement
+        if (!el) continue
+        if (!shown.has(el)) shown.set(el, visible(el))
+        if (!shown.get(el)) continue
+        const block = blockOf(el)
+        if (previous !== undefined && block !== previous) { text += '\n'; owners.push(-1); offsets.push(-1); space = true }
+        previous = block
+        const index = nodes.push(node) - 1, data = node.data
+        let part = ''
+        for (let i = 0; i < data.length; i++) {
+          if (blank(data.charCodeAt(i))) {
+            if (space) continue
+            space = true
+            part += ' '
+          } else {
+            space = false
+            part += fold(data[i])
+          }
+          owners.push(index)
+          offsets.push(i)
+        }
+        text += part
+      }
+      let needle = '', gap = false
+      for (const ch of query) {
+        if (blank(ch.charCodeAt(0))) { if (!gap) needle += ' '; gap = true }
+        else { needle += fold(ch); gap = false }
+      }
+      const ranges = []
+      for (let at = text.indexOf(needle); at >= 0 && ranges.length < 1000; at = text.indexOf(needle, at + needle.length)) {
+        const end = at + needle.length - 1, range = document.createRange()
+        range.setStart(nodes[owners[at]], offsets[at])
+        range.setEnd(nodes[owners[end]], offsets[end] + 1)
+        ranges.push(range)
+      }
+      const below = ranges.findIndex(range => range.getBoundingClientRect().bottom >= 0)
+      Object.assign(state, { query, ranges, active: ranges.length ? Math.max(0, below) : -1 })
+    } else if (state.ranges.length) {
+      state.active = (state.active + Math.sign(step) + state.ranges.length) % state.ranges.length
+    }
+    const current = state.ranges[state.active]
+    if (highlights) {
+      if (!state.sheet) {
+        state.sheet = new CSSStyleSheet()
+        state.sheet.replaceSync('::highlight(kavex-find) { background-color: rgba(255, 213, 0, 0.45); } ::highlight(kavex-find-active) { background-color: rgb(255, 150, 50); color: black; }')
+      }
+      if (!document.adoptedStyleSheets.includes(state.sheet)) document.adoptedStyleSheets = [...document.adoptedStyleSheets, state.sheet]
+      const active = new Highlight(...(current ? [current] : []))
+      active.priority = 1
+      highlights.set('kavex-find', new Highlight(...state.ranges))
+      highlights.set('kavex-find-active', active)
+    } else if (current) {
+      getSelection()?.removeAllRanges()
+      getSelection()?.addRange(current)
+    }
+    if (current) {
+      const outside = rect => rect.top < 0 || rect.bottom > innerHeight || rect.left < 0 || rect.right > innerWidth
+      if (outside(current.getBoundingClientRect())) {
+        current.startContainer.parentElement?.scrollIntoView({ block: 'center', inline: 'nearest' })
+        const rect = current.getBoundingClientRect()
+        if (outside(rect)) scrollBy(rect.left < 0 || rect.right > innerWidth ? rect.left - innerWidth / 2 : 0, rect.top - innerHeight / 2)
+      }
+    }
+    return { matches: state.ranges.length, active: state.active + 1, capped: state.ranges.length >= 1000 }
+  }
   const visual = emulated && visualViewport
   const scale = visual ? visual.scale : 1
   const offsetX = visual ? visual.offsetLeft : 0

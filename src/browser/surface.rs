@@ -1232,6 +1232,21 @@ fn clipboard_action(stroke: &Keystroke) -> Option<ClipboardAction> {
     None
 }
 
+fn page_shortcut(stroke: &Keystroke) -> Option<&'static str> {
+    let m = stroke.modifiers;
+    if !m.secondary() || m.alt || (m.control && m.platform) {
+        return None;
+    }
+    match (stroke.key.to_ascii_lowercase().as_str(), m.shift) {
+        ("f", false) => Some("find"),
+        ("r", true) => Some("hard-reload"),
+        ("=" | "+", _) => Some("zoom-in"),
+        ("-", false) => Some("zoom-out"),
+        ("0", false) => Some("zoom-reset"),
+        _ => None,
+    }
+}
+
 fn devtools_shortcut(stroke: &Keystroke) -> bool {
     let modifiers = stroke.modifiers;
     if cfg!(target_os = "macos")
@@ -1578,6 +1593,19 @@ impl Render for Surface {
             // traversal inside a focused web page, including HTML forms.
             .on_action(cx.listener(|this, _: &gpui_shell::root::Tab, _, cx| this.page_tab(false, cx)))
             .on_action(cx.listener(|this, _: &gpui_shell::root::TabPrev, _, cx| this.page_tab(true, cx)))
+            // A focused page zooms itself with the keys bound to app zoom, as in a browser.
+            .on_action(cx.listener(|this, action: &gpui_shell::action::ShellAction, _, cx| {
+                let key = match action.id() {
+                    "app.zoom_in" => "zoom-in",
+                    "app.zoom_out" => "zoom-out",
+                    "app.zoom_reset" => "zoom-reset",
+                    _ => return cx.propagate(),
+                };
+                if this.dock {
+                    return cx.propagate();
+                }
+                this.session.event("shortcut", json!({ "key": key }));
+            }))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                 let stroke = &ev.keystroke;
                 if devtools_shortcut(stroke) {
@@ -1630,6 +1658,11 @@ impl Render for Surface {
                         this.session.event("shortcut", json!({"key": key}));
                     }
                     cx.stop_propagation();
+                } else if let Some(key) = page_shortcut(stroke) {
+                    if !ev.is_held || key.starts_with("zoom") {
+                        this.session.event("shortcut", json!({ "key": key }));
+                    }
+                    cx.stop_propagation();
                 } else if this.session.inspecting() {
                     // Space would reach the native layers as pass-through, which only Cmd/Ctrl starts.
                     if !this.session.region.load(Relaxed)
@@ -1672,6 +1705,7 @@ impl Render for Surface {
                         && !stroke.modifiers.alt
                         && !stroke.modifiers.shift
                         && matches!(stroke.key.as_str(), "l" | "r" | "t" | "w" | "[" | "]")
+                    || page_shortcut(stroke).is_some()
                     || clipboard_action(stroke).is_some()
                     || this.key("up", stroke, false)
                 {
@@ -2581,7 +2615,7 @@ mod tests {
 
     use super::{
         Badge, Highlight, Rect, RulerGuides, Viewport, contained, devtools_shortcut, drag_started,
-        emulated_frame, label_bounds, left_ruler_label, project, region_rect, ruler_point,
+        emulated_frame, label_bounds, left_ruler_label, page_shortcut, project, region_rect, ruler_point,
         ruler_ticks, surface_point,
     };
     use gpui::{Bounds, Keystroke, point, px, size};
@@ -2612,6 +2646,16 @@ mod tests {
         for key in ["shift-f12", "ctrl-f12", "ctrl-i", "ctrl-alt-shift-i"] {
             assert!(!devtools_shortcut(&Keystroke::parse(key).unwrap()), "{key}");
         }
+        let primary = if cfg!(target_os = "macos") { "cmd" } else { "ctrl" };
+        for (key, expected) in [
+            ("f", Some("find")), ("shift-r", Some("hard-reload")), ("=", Some("zoom-in")),
+            ("shift-=", Some("zoom-in")), ("-", Some("zoom-out")), ("0", Some("zoom-reset")),
+            ("r", None), ("shift-f", None), ("alt-f", None),
+        ] {
+            let stroke = Keystroke::parse(&format!("{primary}-{key}")).unwrap();
+            assert_eq!(page_shortcut(&stroke), expected, "{key}");
+        }
+        assert_eq!(page_shortcut(&Keystroke::parse("f").unwrap()), None);
     }
 
     #[test]
