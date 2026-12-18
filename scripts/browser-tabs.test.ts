@@ -64,6 +64,7 @@ mock.module("herdr", () => ({
   focused: () => ({ terminal: contextTerminal, agent: contextAgent }), spaces: () => [{ active: true, id: contextSpace }],
   window: () => ({ platform: "windows" }), layout: () => contextLayout, props: () => hostProps,
   shared: (key: string) => key === "browser.open" ? openings.shift() ?? null : null,
+  setShared: () => {}, openOverlay: () => {}, nextCommand: () => new Promise(() => {}),
   run: (name: string, args?: unknown) => { commands.push({ name, args }); }, hc: () => { throw new Error("unexpected send"); }, notify: () => {},
 }));
 const { default: Browser } = await import("../defaults/mods/browser/main.js");

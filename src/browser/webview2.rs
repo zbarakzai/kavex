@@ -3468,6 +3468,17 @@ async fn handle_request(
             tab.borrow_mut().loading = false;
             Ok(publish_state(&tab))
         }
+        "clearData" => {
+            // COREWEBVIEW2_BROWSING_DATA_KINDS: DISK_CACHE, or ALL_SITE | SERVICE_WORKERS.
+            let kinds = if params["data"] == "cache" { 0x100 } else { 0x80 | 0x8000 };
+            let (tx, rx) = async_channel::bounded(1);
+            let wv = tab.borrow().webview.clone();
+            wv.clear_browsing_data(kinds, move |done| {
+                let _ = tx.try_send(done);
+            })?;
+            rx.recv().await.map_err(|_| "WebView2 didn't finish clearing data".to_owned())??;
+            Ok(json!({ "ok": true }))
+        }
         "stop" => {
             let wv = tab.borrow().webview.clone();
             let _ = wv.stop();

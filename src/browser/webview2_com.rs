@@ -89,6 +89,8 @@ const IID_CONTROLLER2: Guid = Guid::from_u128(0xc979903e_d4ca_4228_92eb_47ee3fa9
 const IID_CONTROLLER3: Guid = Guid::from_u128(0xf9614724_5d2b_41dc_aef7_73d62b51543b);
 const IID_WEBVIEW2_2: Guid = Guid::from_u128(0x9e8f0cf8_e670_4b5e_b2bc_73e061e3184c);
 const IID_WEBVIEW2_11: Guid = Guid::from_u128(0x0be78e56_c193_4051_b943_23b460c08bdb);
+const IID_WEBVIEW2_13: Guid = Guid::from_u128(0xf75f09a8_667e_4983_88d6_c8773f315e84);
+const IID_PROFILE2: Guid = Guid::from_u128(0xfa740d4b_5eae_4344_a8ad_74be31925397);
 const IID_DEVTOOLS_EVENT_ARGS2: Guid = Guid::from_u128(0x2dc4959d_1494_4393_95ba_bea4cb9ebd1b);
 
 const IID_CREATE_ENV_COMPLETED: Guid = Guid::from_u128(0x4e8a3389_c9d8_4bd2_b6b5_124fee6cc14d);
@@ -96,6 +98,8 @@ const IID_CREATE_COMP_CTRL_COMPLETED: Guid =
     Guid::from_u128(0x02fab84b_1428_4fb7_ad45_1b2e64736184);
 const IID_CALL_CDP_COMPLETED: Guid = Guid::from_u128(0x5c4889f0_5ef6_4c5a_952c_d8f1b92d0574);
 const IID_CAPTURE_PREVIEW_COMPLETED: Guid = Guid::from_u128(0x697e05e9_3d8f_45fa_96f4_8ffe1ededaf5);
+const IID_CLEAR_BROWSING_DATA_COMPLETED: Guid =
+    Guid::from_u128(0xe9710a06_1d1d_49b2_8234_226f35846ae5);
 const IID_NAV_STARTING_HANDLER: Guid = Guid::from_u128(0x9adbe429_f36d_432b_9ddc_f8881fbd76e3);
 const IID_NAV_COMPLETED_HANDLER: Guid = Guid::from_u128(0xd33a35bf_1c49_4f98_93ab_006e0533fe1c);
 const IID_SOURCE_CHANGED_HANDLER: Guid = Guid::from_u128(0x3c067f9f_5388_4772_8b48_79f7ef1ab37c);
@@ -1157,6 +1161,38 @@ impl WebView2 {
             )
         };
         hr_ok(hr, "CapturePreview")
+    }
+
+    /// Clears `kinds` (COREWEBVIEW2_BROWSING_DATA_KINDS) from the profile every preview shares.
+    pub(crate) fn clear_browsing_data(
+        &self,
+        kinds: i32,
+        on_complete: impl FnOnce(Result<(), String>) + 'static,
+    ) -> Result<(), String> {
+        let wv13 = self.wv.query_interface(&IID_WEBVIEW2_13)?;
+        let mut out: *mut c_void = ptr::null_mut();
+        // ICoreWebView2_13::get_Profile is slot 105.
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult =
+                wv13.vtable_fn(105);
+            f(wv13.as_raw(), &mut out)
+        };
+        hr_ok(hr, "get_Profile")?;
+        let profile = unsafe { ComPtr::from_raw(out) }.ok_or("get_Profile returned null")?;
+        let profile2 = profile.query_interface(&IID_PROFILE2)?;
+        let mut on_complete = Some(on_complete);
+        let handler = Handler1Box::<HResult>::new(IID_CLEAR_BROWSING_DATA_COMPLETED, move |hr| {
+            if let Some(cb) = on_complete.take() {
+                cb(hr_ok(hr, "ClearBrowsingData"));
+            }
+        });
+        // ICoreWebView2Profile2::ClearBrowsingData is slot 10.
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, i32, *mut c_void) -> HResult =
+                profile2.vtable_fn(10);
+            f(profile2.as_raw(), kinds, handler.as_raw())
+        };
+        hr_ok(hr, "ClearBrowsingData")
     }
 
     pub(crate) fn call_cdp(

@@ -52,6 +52,7 @@ page. The Kavex Browser mod uses a new ID when a person opens a new tab.
 | `screenshot` | optional `{rect:{x,y,width,height}}` | `{path,width,height,mimeType:"image/png"}` |
 | `snapshot` | none | `{url,title,text,elements}`, bounded top-level document context. |
 | `console`, `network` | none | Bounded array of records for this page. |
+| `clearData` | `{data:"site"\|"cache"}` | `{ok:true,openPagesOnly?}`. Clears the whole profile's cookies or HTTP cache. Site storage is cleared per origin, so only for open pages. Browser UI only. |
 
 Pointer kinds are `move`, `down`, `up`, `click`, and `wheel`. Buttons are
 `left`, `middle`, and `right`. Modifiers are `alt`, `control`, `meta`, and

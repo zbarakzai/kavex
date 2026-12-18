@@ -52,6 +52,7 @@ let sizeHandlers: Map<string, SizeHandler>;
 let keyBindings: {keystroke: string; action: string; context?: string}[];
 let actionHandlers: Map<string, ClickHandler>;
 let noteKeyContext: string | undefined;
+let sharedValues: Map<string, unknown>, overlays: { props: any }[], nextCommands: ((name: string) => void)[], toasts: unknown[];
 // Only use cursor styles exposed by the Browser mod's GPUI shell bindings.
 // Rust CursorStyle variants are not automatically exposed as builder methods.
 const browserCursorMethods = new Set([
@@ -192,10 +193,13 @@ mock.module("herdr", () => ({
   window: () => ({ platform: mockPlatform }),
   layout: () => ({ id: "root", children: [hostPanel] }),
   props: () => panelProps,
-  shared: () => opening,
+  shared: (key: string) => key === "browser.open" ? opening : sharedValues.get(key),
+  setShared: (key: string, value: unknown) => { sharedValues.set(key, value); },
+  openOverlay: (overlay: { props: unknown }) => { overlays.push(overlay); },
+  nextCommand: () => new Promise<string>(resolve => { nextCommands.push(resolve); }),
   run: (name: string, args: unknown) => { commands.push({ name, args }); },
   exec: async (cmd: string, args: string[] = []) => { execCalls.push({ cmd, args }); return { code: 0, stdout: "", stderr: "" }; },
-  notify: () => {},
+  notify: (toast: unknown) => { toasts.push(toast); },
 }));
 mock.module("../defaults/mods/browser/delivery.js", () => ({
   submitBrowserNotes: async (target: { address: string }, notes: Parameters<typeof noteMessage>[0], options?: Parameters<typeof noteMessage>[1]) => {
@@ -336,6 +340,7 @@ beforeEach(() => {
   groupCapture = async () => crop();
   sendWait = null;
   opening = undefined; activeSpace = "project"; panelProps = {};
+  sharedValues = new Map(); overlays = []; nextCommands = []; toasts = [];
   focusedAddress = "t2";
   focusCount = 0; timers = [];
   hostPanel = { id: "panel", size: { px: 680 } };
@@ -480,6 +485,39 @@ test("Browser options opens at the top right with the page tools only; Batch sta
   draftNote(view);
   render(view);
   expect(renderedIds.has("browser-batch-edits")).toBe(true);
+});
+
+test("Browser options clears data only through its confirm dialog, then reloads open pages and says so", async () => {
+  const view = open();
+  timers.shift()!();
+  view.tab.started = true;
+  view.receive({ event: "state", data: state }, cx);
+  const command = async (name: string) => {
+    nextCommands.shift()!(name);
+    await new Promise(resolve => setTimeout(resolve, 0));
+  };
+  calls = [];
+  await command("clear");
+  openMenu(view, "browser");
+  click(view, "browser-clear-site-data");
+  expect(view.noteContext().menu).toBeNull();
+  expect(overlays.at(-1)?.props).toMatchObject({ title: "Clear cookies and site data?", danger: true, command: { name: "browser.clear" } });
+  await command("revert");
+  await command("clear");
+  expect(calls).toEqual([]);
+  openMenu(view, "browser");
+  click(view, "browser-clear-cache");
+  expect(overlays.at(-1)?.props.title).toBe("Clear cache?");
+  await command("clear");
+  await tasks.at(-1);
+  expect(calls).toEqual([{ method: "clearData", params: { data: "cache" } }]);
+  expect(toasts).toEqual([{ title: "Cache cleared", level: "success" }]);
+  render(view);
+  timers.at(-1)!();
+  expect(calls.at(-1)).toMatchObject({ method: "reload" });
+  const scheduled = timers.length;
+  render(view);
+  expect(timers).toHaveLength(scheduled);
 });
 
 test("keyboard opens Browser options and toggles Device preview at both widths", () => {
@@ -1325,7 +1363,7 @@ test("clicking + with Batch on queues the note using a live event context after 
 test("a blank panel does not start Chromium; navigation buttons use the retained session", async () => {
   const view = open();
   timers.shift()!(); // mount the otherwise idle event listener
-  tasks.shift(); // the event listener is intentionally still waiting
+  tasks.length = 0; // the event and command listeners are intentionally still waiting
   expect(calls).toEqual([]);
   view.addressInput.set_value("localhost:5173");
   submitAddress(view);
