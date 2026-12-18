@@ -1704,7 +1704,7 @@ unsafe extern "C" fn render_on_paint(
 }
 
 unsafe extern "C" fn life_span_on_before_popup(
-    _self: *mut c_void,
+    self_ptr: *mut c_void,
     browser: *mut c_void,
     frame: *mut c_void,
     _popup_id: c_int,
@@ -1720,7 +1720,10 @@ unsafe extern "C" fn life_span_on_before_popup(
     _no_js: *mut c_int,
 ) -> c_int {
     // Redirect target="_blank" popups into the same tab (matches WebView2/WKWebView).
-    if !target_url.is_null() && !browser.is_null() {
+    // While an agent drives the page, new windows stay closed.
+    let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_LIFE_SPAN_HANDLER, HandlerTag>)).state };
+    let locked = with_host(|host| host.tabs.get(&tag.session).is_some_and(|tab| tab.local_only)).unwrap_or(false);
+    if !locked && !target_url.is_null() && !browser.is_null() {
         let main = unsafe { browser_get_main_frame(browser) };
         if !main.is_null() {
             unsafe {
@@ -3411,16 +3414,30 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
         }
         "script" => {
             let w = writer.clone();
-            let expression = params["expression"].as_str().unwrap_or_default().to_owned();
+            // `timeout` makes V8 stop a script that never returns.
+            let evaluate = json!({
+                "expression": params["expression"],
+                "returnByValue": true,
+                "timeout": params["timeout"],
+            });
             let pkt = with_host(|host| {
                 let tab = host.tabs.get_mut(session)?;
                 if local_only && params["restrict"] == true {
                     tab.local_only = true;
                 }
-                tab.queue_eval_js(expression, move |res| match res {
-                    Ok(v) => reply_ok(&w, req_id, v),
-                    Err(e) => reply_err(&w, req_id, e),
-                })
+                tab.queue_cdp(
+                    "Runtime.evaluate",
+                    evaluate,
+                    Some(Box::new(move |res| match res {
+                        Ok(v) if v.get("exceptionDetails").is_some() => {
+                            let details = &v["exceptionDetails"];
+                            let message = details["exception"]["description"].as_str().or_else(|| details["text"].as_str());
+                            reply_err(&w, req_id, message.unwrap_or("The page script failed."))
+                        }
+                        Ok(v) => reply_ok(&w, req_id, v["result"]["value"].clone()),
+                        Err(e) => reply_err(&w, req_id, e),
+                    })),
+                )
             })
             .flatten();
             dispatch_cdp(session, pkt);

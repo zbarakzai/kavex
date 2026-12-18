@@ -555,7 +555,8 @@ fn enqueue_request(
     cx: &mut App,
 ) {
     // Stop and close bypass the per-tab queue so they can interrupt a long navigation immediately.
-    if matches!(method.as_str(), "stop" | "close") {
+    // A page script can run until its timeout, so it never holds the queue either.
+    if matches!(method.as_str(), "stop" | "close" | "script") {
         cx.spawn(async move |_| {
             let res = handle_request(session, &method, params).await;
             let _ = reply.try_send(res);
@@ -3513,10 +3514,11 @@ async fn handle_request(
                 tab.borrow_mut().local_only = true;
             }
             let wv = tab.borrow().webview.clone();
+            // `timeout` makes V8 stop a script that never returns.
             let resp = cdp_call(
                 &wv,
                 "Runtime.evaluate",
-                &json!({ "expression": params["expression"], "returnByValue": true }),
+                &json!({ "expression": params["expression"], "returnByValue": true, "timeout": params["timeout"] }),
             )
             .await?;
             if let Some(details) = resp.get("exceptionDetails") {

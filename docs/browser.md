@@ -210,17 +210,28 @@ kavex browser wait --selector .toast          # --ref, --text, --url, --load tru
 ```
 
 Each action returns the page's address, title and any console errors it
-caused. `press --ref e5` focuses the element first. `evaluate` returns the
-expression's JSON value, waits for a promise and stops at 64 KiB. `wait` takes
-`--gone true` to wait for something to disappear, and `--timeout` up to 20000
-milliseconds (5000 by default).
+caused, and `blocked` when Kavex kept the page from leaving localhost or from
+opening a new window (none open while an agent drives the page). A page
+that navigates later (after a timer, say) still shows the old address: follow
+with `wait --url`. `press --ref e5` focuses the element first. `type` enters
+exactly the given text and fails with a hint when a date, number or other typed
+field rejects it. The snapshot marks scrollable panes (`scroll --ref` them;
+anything else fails) and drop zones. `evaluate` takes one expression (wrap
+statements in `(() => { ... })()`), returns its JSON value, waits for a
+promise and stops at 64 KiB; a syntax error comes back as the error. `wait`
+takes `--gone true` to wait for something to disappear. `evaluate` and `wait`
+take `--timeout` up to 20000 milliseconds (10000 and 5000 by default); other
+actions give up after 10 seconds. A page stuck in a script stays stuck until
+it is reloaded or restarted, and your reload, navigation or restart always
+goes through.
 
 Actions are DOM events sent by a script, the same on every browser engine.
 CSS `:hover` styles don't change, links that open a new window stay closed,
 and pages that require trusted input may ignore them. They reach the
-top-level page, not the inside of iframes. Kavex refuses actions while you are
-in Design Mode. After an agent acts, the page can only navigate to localhost
-until you enter an address yourself.
+top-level page, not the inside of iframes or shadow roots. Kavex refuses
+actions while you are in Design Mode, and agents can't turn it on or off.
+After an agent acts, the page can only navigate to localhost until you enter
+an address yourself.
 
 ## Native browser runtimes and source builds
 

@@ -604,9 +604,7 @@ pub async fn agent(
                 .collect(),
         ));
     }
-    if !actions::handles(method) {
-        validate_method(method)?;
-    }
+    validate_agent_method(method)?;
     let session = agent_target(&sessions, params["session"].as_str(), owner)
         .ok_or("no active Browser preview; open a local page in Kavex first")?;
     if method == "navigate" && !params["url"].as_str().is_some_and(local_address) {
@@ -665,6 +663,16 @@ pub fn local_address(url: &str) -> bool {
             || suffix
                 .strip_prefix(':')
                 .is_some_and(|port| port.parse::<u16>().is_ok()))
+}
+
+/// Design Mode is the person's: an agent that could leave it could also lift
+/// the refusal that protects their annotations.
+fn validate_agent_method(method: &str) -> Result<(), String> {
+    match method {
+        "inspect" => Err("Design Mode is the person's to turn on and off.".into()),
+        _ if actions::handles(method) => Ok(()),
+        _ => validate_method(method),
+    }
 }
 
 fn validate_method(method: &str) -> Result<(), String> {

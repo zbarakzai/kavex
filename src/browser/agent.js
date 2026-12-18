@@ -23,6 +23,15 @@ function kavexAgent(readPage, args, run) {
   const textTypes = new Set(['text', 'search', 'email', 'url', 'tel', 'password', 'number'])
   const textField = el => el.localName === 'textarea' || el.localName === 'input' && textTypes.has(el.type)
   const editable = el => textField(el) || el.isContentEditable
+  const formats = {
+    number: 'a number such as 42', date: 'YYYY-MM-DD', time: 'HH:MM (24-hour)', 'datetime-local': 'YYYY-MM-DDTHH:MM',
+    month: 'YYYY-MM', week: 'YYYY-Www such as 2024-W05', color: '#rrggbb',
+  }
+  const scrolls = el => {
+    const style = getComputedStyle(el)
+    return el.scrollHeight > el.clientHeight && /auto|scroll|overlay/.test(style.overflowY) ||
+      el.scrollWidth > el.clientWidth && /auto|scroll|overlay/.test(style.overflowX)
+  }
 
   function element(ref, flag = 'ref') {
     if (typeof ref !== 'string' || !/^e\d{1,4}$/.test(ref)) fail(`--${flag} needs a ref such as e12 from kavex browser snapshot.`)
@@ -40,13 +49,19 @@ function kavexAgent(readPage, args, run) {
     if (disabled(el)) fail(`${ref} is disabled.`)
     reveal(el)
     if (!visible(el)) fail(`${ref} is not visible.`)
-    const rect = el.getBoundingClientRect()
-    const x = Math.min(Math.max(rect.left + rect.width / 2, 0), innerWidth - 1)
-    const y = Math.min(Math.max(rect.top + rect.height / 2, 0), innerHeight - 1)
-    const hit = document.elementFromPoint(x, y)
-    if (!hit || hit === el || el.contains(hit)) return { target: hit ?? el, x, y }
-    if (hit.contains(el) || [...(el.labels ?? [])].some(label => label.contains(hit))) return { target: el, x, y }
-    fail(`${ref} is covered by ${name(hit)}. Close or scroll past it, then try again.`)
+    // A link that wraps has one box per line; the middle of its bounds can be a neighbour.
+    const boxes = [...el.getClientRects()].filter(rect => rect.width > 0 && rect.height > 0)
+    let near, blocker
+    for (const rect of boxes.length ? boxes : [el.getBoundingClientRect()]) {
+      const x = Math.min(Math.max(rect.left + rect.width / 2, 0), innerWidth - 1)
+      const y = Math.min(Math.max(rect.top + rect.height / 2, 0), innerHeight - 1)
+      const hit = document.elementFromPoint(x, y)
+      if (!hit || hit === el || el.contains(hit)) return { target: hit ?? el, x, y }
+      if (hit.contains(el) || [...(el.labels ?? [])].some(label => label.contains(hit))) near ??= { target: el, x, y }
+      else blocker ??= hit
+    }
+    if (near) return near
+    fail(`${ref} is covered by ${name(blocker)}. Close or scroll past it, then try again.`)
   }
   function mouse(target, type, x, y, init = {}) {
     const lone = /(enter|leave)$/.test(type)
@@ -98,6 +113,10 @@ function kavexAgent(readPage, args, run) {
     if (!text) return document.execCommand('delete', false)
     return text === '\n' && !textField(el) ? document.execCommand('insertParagraph', false) : document.execCommand('insertText', false, text)
   }
+  function rejected(el, ref, text) {
+    const hint = el.type === 'range' ? `a number from ${el.min || 0} to ${el.max || 100}` : formats[el.type]
+    fail(`${ref} rejected ${JSON.stringify(text.slice(0, 80))}${hint ? `: a ${el.type} input takes ${hint}` : ''}.`)
+  }
   function type(el, ref, text, append) {
     if (typeof text !== 'string') fail('type needs --text.')
     if (text.length > 20000) fail('--text is limited to 20000 characters.')
@@ -109,15 +128,25 @@ function kavexAgent(readPage, args, run) {
         fail(`${ref} is a ${el.type} input. ${append ? 'Pass its whole value without --append.' : 'Use click, check or select instead.'}`)
       }
       el.focus({ preventScroll: true })
+      const before = el.value
       setValue(el, text)
-      fire(el, 'input')
-      fire(el, 'change')
+      if (el.type === 'color' ? el.value !== text.toLowerCase() : el.value !== text) {
+        setValue(el, before)
+        rejected(el, ref, text)
+      }
+      if (el.value !== before) {
+        fire(el, 'input')
+        fire(el, 'change')
+      }
       return {}
     }
     if (!editable(el)) fail(`${ref} is not a text field.`)
-    el.focus({ preventScroll: true })
     const field = textField(el)
-    const before = field ? el.value : el.textContent
+    const read = () => field ? el.value : el.textContent
+    const before = read()
+    const expected = append ? before + text : text
+    if (field && el.maxLength >= 0 && expected.length > el.maxLength) fail(`${ref} takes at most ${el.maxLength} characters.`)
+    el.focus({ preventScroll: true })
     if (field) {
       if (!append) el.select()
       else try { el.setSelectionRange(el.value.length, el.value.length) } catch {}
@@ -128,13 +157,27 @@ function kavexAgent(readPage, args, run) {
       getSelection().removeAllRanges()
       getSelection().addRange(range)
     }
-    const expected = append ? before + text : text
-    if ((!insert(el, text) || (field ? el.value : el.textContent) === before) && before !== expected) {
-      if (field) setValue(el, expected)
-      else el.textContent = expected
-      el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: text }))
+    // A field cleans what it keeps: one line, and trimmed for addresses.
+    const kept = value => {
+      if (!field) return value.replace(/\s+/g, '')
+      if (el.localName === 'textarea') return value.replace(/\r\n?/g, '\n')
+      const line = value.replace(/[\r\n]/g, '')
+      return ['email', 'url'].includes(el.type) ? line.trim() : line
     }
-    if (field) fire(el, 'change')
+    // Typing can be rewritten on the way in (macOS smart quotes and dashes), so set the exact text instead.
+    const native = insert(el, text) && read() !== before
+    if (kept(read()) !== kept(expected)) {
+      if (field) setValue(el, expected)
+      else el.innerText = expected
+      if (field && kept(el.value) !== kept(expected)) {
+        setValue(el, before)
+        if (native) el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'deleteContent' }))
+        rejected(el, ref, text)
+      }
+      el.dispatchEvent(new InputEvent('input', { bubbles: true, composed: true, inputType: 'insertText', data: text }))
+      // After a real edit the browser sends change when focus leaves; a set value gets none.
+      if (field && el.value !== before) fire(el, 'change')
+    }
     return {}
   }
   function select(el, ref, wanted) {
@@ -150,12 +193,18 @@ function kavexAgent(readPage, args, run) {
       const known = options.slice(0, 30).map(o => o.value === o.text.trim() ? o.value : `${o.value} (${o.text.trim()})`)
       fail(`${ref} has no option ${missing.join(', ')}. Options: ${known.join(', ')}`)
     }
+    const off = matches.find(o => o.disabled || o.parentElement?.localName === 'optgroup' && o.parentElement.disabled)
+    if (off) fail(`${ref}'s option ${off.value} is disabled.`)
     reveal(el)
     el.focus({ preventScroll: true })
+    const before = [...el.selectedOptions]
     for (const option of options) option.selected = matches.includes(option)
-    fire(el, 'input')
-    fire(el, 'change')
-    return { selected: [...el.selectedOptions].map(o => o.value) }
+    const after = [...el.selectedOptions]
+    if (after.length !== before.length || after.some((o, i) => o !== before[i])) {
+      fire(el, 'input')
+      fire(el, 'change')
+    }
+    return { selected: after.map(o => o.value) }
   }
   function check(el, ref, want) {
     const box = el.localName === 'label' && el.control ? el.control : el
@@ -247,7 +296,13 @@ function kavexAgent(readPage, args, run) {
         reveal(el)
         return { x: scrollX, y: scrollY }
       }
-      by(el, number(args.dx, 0), number(args.dy, 0))
+      const left = number(args.dx, 0), top = number(args.dy, 0)
+      if (el === document.body || el === document.documentElement) {
+        by(window, left, top)
+        return { x: scrollX, y: scrollY }
+      }
+      if (!scrolls(el)) fail(`${args.ref} does not scroll. Scroll the page without --ref, or use an element the snapshot marks scrollable.`)
+      by(el, left, top)
       return { left: el.scrollLeft, top: el.scrollTop }
     }
     by(window, number(args.dx, 0), number(args.dy, args.dx === undefined ? Math.round(innerHeight * 0.8) : 0))
@@ -287,8 +342,8 @@ function kavexAgent(readPage, args, run) {
     try {
       json = JSON.stringify(value === undefined ? null : value, (_, item) =>
         typeof item === 'bigint' ? String(item) : item instanceof Node ? (item instanceof Element ? `<${name(item)}>` : item.nodeName) : item)
-    } catch {
-      json = JSON.stringify(String(value))
+    } catch (error) {
+      return { error: `The expression ran, but its value is not JSON (${String(error).slice(0, 300)}). Return plain data, such as the fields you need.` }
     }
     json ??= 'null'
     return json.length > limit ? { truncated: true, json: json.slice(0, limit) } : { value: JSON.parse(json) }
@@ -348,10 +403,23 @@ function kavexAgent(readPage, args, run) {
         case 'scroll': return scroll(args)
         case 'drag': return drag(element(args.ref), element(args.to, 'to'), args)
         case 'evaluate': {
+          let start = run
+          if (!start) {
+            // Compiled here so a syntax error is an answer, not a page error. Both shapes must
+            // parse, so the expression can't close the parentheses around it.
+            const compile = (async () => {}).constructor
+            try {
+              start = compile(`return (\n${args.expression}\n)`)
+              compile(`return [\n${args.expression}\n]`)
+            } catch (error) {
+              if (!(error instanceof SyntaxError)) return { evalBlocked: true }
+              fail(`${String(error).replace(/\.+$/, '')}. Pass one expression; run statements as (() => { ... })().`)
+            }
+          }
           const id = ++state.seq
           state.pending.set(id, null)
           if (state.pending.size > 16) state.pending.delete(state.pending.keys().next().value)
-          run().then(value => state.pending.set(id, serialize(value, args.limit)),
+          start().then(value => state.pending.set(id, serialize(value, args.limit)),
             error => state.pending.set(id, { error: 'The expression threw: ' + String(error).slice(0, 2000) }))
           return { pending: id }
         }

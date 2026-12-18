@@ -257,12 +257,19 @@ To act on the preview, run `kavex browser snapshot` and use an element's `ref`
 (`--append true`), `select --ref e7 --value Beta`, `check`/`uncheck --ref e8`,
 `press --key Enter` (`--keys '["Shift+Tab","Enter"]'`, `--ref` focuses first),
 `scroll --dy 600` (`--ref` for an element), `drag --ref e1 --to e2`,
-`evaluate --expression "document.title"` (JSON result, promises awaited, 64 KiB)
-and `wait --selector .toast` (or `--ref`, `--text`, `--url`, `--load true`;
-`--gone true`; `--timeout` up to 20000 ms). Each action returns the URL, title
-and new `consoleErrors`. Actions are scripted DOM events: CSS `:hover` doesn't
-change, new windows don't open and iframes aren't reached. They fail while the
-person is in Design Mode; wait and retry instead of fighting them.
+`evaluate --expression "document.title"` (one expression, JSON result,
+promises awaited, 64 KiB) and `wait --selector .toast` (or `--ref`, `--text`,
+`--url`, `--load true`; `--gone true`). `evaluate` and `wait` take `--timeout`
+up to 20000 ms; other actions give up after 10 s if a page script hangs
+(`reload` or `restart` then). Each action returns the URL, title, new
+`consoleErrors` and `blocked` if the page tried to leave localhost or open a
+new window (refused while you drive it); use
+`wait --url` for navigation that happens later. `type` enters the exact text
+and fails with a hint if a date or number field rejects it. Snapshots mark
+`scrollable` panes and `dropTarget`s. Actions are scripted DOM events: CSS
+`:hover` doesn't change, new windows don't open, and iframes and shadow roots
+aren't reached. They fail while the person is in Design Mode, which only the
+person can toggle; wait and retry instead of fighting them.
 
 ## Customize layouts, keys, or mods
 

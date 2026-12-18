@@ -216,15 +216,24 @@ function readPage({ point, action, direction, entries, styleFields, documentEpoc
     const ident = el.id ? '#' + CSS.escape(el.id.slice(0, 80)) : [...el.classList].slice(0, 2).map(c => '.' + CSS.escape(c.slice(0, 80))).join('')
     return { element, label: (el.localName + ident).slice(0, 80), ...(id ? { id } : {}) }
   }
-  const nodes = document.querySelectorAll('a[href],button,input:not([type=hidden]),textarea,select,[role],[contenteditable],[draggable=true],[tabindex]:not([tabindex="-1"]),h1,h2,h3,h4,iframe,summary')
+  const wanted = 'a[href],button,input:not([type=hidden]),textarea,select,[role],[contenteditable],[draggable=true],[tabindex]:not([tabindex="-1"]),h1,h2,h3,h4,iframe,summary,[ondrop],[ondragover]'
+  const scrollable = node => {
+    if (node.scrollHeight <= node.clientHeight && node.scrollWidth <= node.clientWidth) return false
+    const style = getComputedStyle(node)
+    return node.scrollHeight > node.clientHeight && /auto|scroll|overlay/.test(style.overflowY) ||
+      node.scrollWidth > node.clientWidth && /auto|scroll|overlay/.test(style.overflowX)
+  }
   const elements = []
-  for (const node of nodes) {
+  const walker = document.createTreeWalker(document.body ?? document.documentElement, NodeFilter.SHOW_ELEMENT)
+  for (let node = walker.currentNode; node && elements.length < 180; node = walker.nextNode()) {
+    const scrolls = node !== document.body && scrollable(node)
+    if (!scrolls && !node.matches(wanted)) continue
     const rect = node.getBoundingClientRect()
     if (rect.width > 0 && rect.height > 0 && getComputedStyle(node).visibility === 'visible') {
       const ref = 'e' + (elements.length + 1)
-      elements.push({ ref, ...describe(node) })
+      const drop = node.hasAttribute('ondrop') || node.hasAttribute('ondragover')
+      elements.push({ ref, ...describe(node), ...(scrolls ? { scrollable: true } : {}), ...(drop ? { dropTarget: true } : {}) })
       refs?.set(ref, node)
-      if (elements.length === 180) break
     }
   }
   return { url: location.href, title: document.title, text: (document.body?.innerText ?? '').trim().slice(0, 16000), elements }
