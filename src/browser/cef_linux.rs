@@ -1251,6 +1251,8 @@ struct CefTab {
     inspector: InspectorInput,
     // Set while an agent drives the page: main-frame navigation stays on loopback.
     local_only: bool,
+    // The open dialog's `cef_jsdialog_callback_t` (one reference held), or null.
+    dialog: *mut c_void,
 }
 
 impl CefTab {
@@ -1453,6 +1455,7 @@ struct ClientData {
     load: *mut c_void,
     display: *mut c_void,
     request: *mut c_void,
+    jsdialog: *mut c_void,
 }
 
 impl Drop for ClientData {
@@ -1463,7 +1466,98 @@ impl Drop for ClientData {
             cef_release(self.load);
             cef_release(self.display);
             cef_release(self.request);
+            cef_release(self.jsdialog);
         }
+    }
+}
+
+unsafe extern "C" fn client_get_jsdialog(self_ptr: *mut c_void) -> *mut c_void {
+    let obj = self_ptr as *mut CefObj<SIZE_CLIENT, ClientData>;
+    let h = unsafe { (*obj).state.jsdialog };
+    unsafe { cef_add_ref(h) };
+    h
+}
+
+// Page dialogs wait for Kavex's own UI or an agent (`dialog`), never a native one.
+unsafe extern "C" fn jsdialog_on_jsdialog(
+    self_ptr: *mut c_void,
+    browser: *mut c_void,
+    _origin_url: *const CefString,
+    dialog_type: c_int,
+    message: *const CefString,
+    default_prompt_text: *const CefString,
+    callback: *mut c_void,
+    _suppress_message: *mut c_int,
+) -> c_int {
+    let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_JSDIALOG_HANDLER, HandlerTag>)).state };
+    let kind = match dialog_type {
+        1 => "confirm",
+        2 => "prompt",
+        _ => "alert",
+    };
+    hold_dialog(tag, kind, message, (kind == "prompt").then_some(default_prompt_text), callback);
+    unsafe { cef_release(browser) };
+    1
+}
+
+unsafe extern "C" fn jsdialog_on_before_unload(
+    self_ptr: *mut c_void,
+    browser: *mut c_void,
+    message: *const CefString,
+    _is_reload: c_int,
+    callback: *mut c_void,
+) -> c_int {
+    let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_JSDIALOG_HANDLER, HandlerTag>)).state };
+    hold_dialog(tag, "beforeunload", message, None, callback);
+    unsafe { cef_release(browser) };
+    1
+}
+
+unsafe extern "C" fn jsdialog_on_reset(self_ptr: *mut c_void, browser: *mut c_void) {
+    let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_JSDIALOG_HANDLER, HandlerTag>)).state };
+    if !tag.dock {
+        dismiss_dialog(&tag.session);
+    }
+    unsafe { cef_release(browser) };
+}
+
+/// Keeps the callback's reference until the dialog is answered. A second
+/// dialog while one waits, or one from DevTools, is dismissed at once.
+fn hold_dialog(tag: &HandlerTag, kind: &str, message: *const CefString, default_text: Option<*const CefString>, callback: *mut c_void) {
+    let held = !tag.dock
+        && with_host(|host| {
+            let message = host.lib.from_cef_string(message);
+            let default_text = default_text.map(|text| host.lib.from_cef_string(text));
+            let tab = host.tabs.get_mut(&tag.session).filter(|tab| tab.dialog.is_null())?;
+            tab.dialog = callback;
+            let data = json!({ "kind": kind, "message": message, "defaultText": default_text, "url": tab.url });
+            host.writer.send_json(&json!({ "op": "event", "session": tag.session, "event": "dialog", "data": data }));
+            Some(())
+        })
+        .flatten()
+        .is_some();
+    if !held {
+        unsafe {
+            jsdialog_continue(callback, false, ptr::null());
+            cef_release(callback);
+        }
+    }
+}
+
+fn take_dialog(session: &str) -> Option<*mut c_void> {
+    with_host(|host| host.tabs.get_mut(session).map(|tab| std::mem::replace(&mut tab.dialog, ptr::null_mut())))
+        .flatten()
+        .filter(|callback| !callback.is_null())
+}
+
+/// Continuing can re-enter CEF's handlers, so it runs outside `with_host`.
+fn dismiss_dialog(session: &str) {
+    if let Some(callback) = take_dialog(session) {
+        unsafe {
+            jsdialog_continue(callback, false, ptr::null());
+            cef_release(callback);
+        }
+        with_host(|host| host.writer.send_json(&json!({ "op": "event", "session": session, "event": "dialog", "data": null })));
     }
 }
 
@@ -1829,6 +1923,9 @@ unsafe extern "C" fn life_span_on_before_close(self_ptr: *mut c_void, browser: *
     let tag = unsafe { &(*(self_ptr as *mut CefObj<SIZE_LIFE_SPAN_HANDLER, HandlerTag>)).state };
     let session = tag.session.clone();
     let dock = tag.dock;
+    if !dock {
+        dismiss_dialog(&session);
+    }
     let (should_quit, lib, pending_cbs) = with_host(|host| {
         let mut cbs = Vec::new();
         if let Some(tab) = host.tabs.get_mut(&session) {
@@ -2370,6 +2467,33 @@ fn create_client(
         );
     }
 
+    let jsdialog = CefObj::<SIZE_JSDIALOG_HANDLER, HandlerTag>::alloc(tag.clone());
+    unsafe {
+        (*jsdialog).set_fn(
+            OFF_JSDIALOG_ON_JSDIALOG,
+            jsdialog_on_jsdialog
+                as unsafe extern "C" fn(
+                    *mut c_void,
+                    *mut c_void,
+                    *const CefString,
+                    c_int,
+                    *const CefString,
+                    *const CefString,
+                    *mut c_void,
+                    *mut c_int,
+                ) -> c_int,
+        );
+        (*jsdialog).set_fn(
+            OFF_JSDIALOG_ON_BEFORE_UNLOAD,
+            jsdialog_on_before_unload
+                as unsafe extern "C" fn(*mut c_void, *mut c_void, *const CefString, c_int, *mut c_void) -> c_int,
+        );
+        (*jsdialog).set_fn(
+            OFF_JSDIALOG_ON_RESET,
+            jsdialog_on_reset as unsafe extern "C" fn(*mut c_void, *mut c_void),
+        );
+    }
+
     let request = CefObj::<SIZE_REQUEST_HANDLER, HandlerTag>::alloc(tag);
     unsafe {
         (*request).set_fn(
@@ -2392,6 +2516,7 @@ fn create_client(
         load: load as *mut c_void,
         display: display as *mut c_void,
         request: request as *mut c_void,
+        jsdialog: jsdialog as *mut c_void,
     });
     unsafe {
         (*client).set_fn(
@@ -2413,6 +2538,10 @@ fn create_client(
         (*client).set_fn(
             OFF_CLIENT_GET_REQUEST,
             client_get_request as unsafe extern "C" fn(*mut c_void) -> *mut c_void,
+        );
+        (*client).set_fn(
+            OFF_CLIENT_GET_JSDIALOG,
+            client_get_jsdialog as unsafe extern "C" fn(*mut c_void) -> *mut c_void,
         );
     }
     client
@@ -2492,6 +2621,7 @@ fn ensure_tab_entry(
             pending_nav: None,
             inspector: Default::default(),
             local_only: false,
+            dialog: ptr::null_mut(),
         },
     );
     Some((host.lib, main_geom))
@@ -3124,6 +3254,23 @@ fn handle_host_request(req_id: u64, session: &str, method: &str, params: Value) 
         Some(w) => w,
         None => return,
     };
+
+    if method == "dialog" {
+        let Some((callback, lib)) = take_dialog(session).zip(with_host(|host| host.lib)) else {
+            return reply_err(&writer, req_id, "The page isn't showing a dialog.");
+        };
+        let mut input = lib.to_cef_string(params["text"].as_str().unwrap_or_default());
+        unsafe {
+            jsdialog_continue(callback, params["accept"] == true, &input);
+            cef_release(callback);
+        }
+        lib.clear_cef_string(&mut input);
+        writer.send_json(&json!({ "op": "event", "session": session, "event": "dialog", "data": null }));
+        return reply_ok(&writer, req_id, json!({ "ok": true }));
+    }
+    if method == "close" {
+        dismiss_dialog(session);
+    }
 
     if matches!(method, "state" | "close") {
         let close_browser_ref = with_host(|host| {

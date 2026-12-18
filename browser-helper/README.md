@@ -55,6 +55,7 @@ page. The Kavex Browser mod uses a new ID when a person opens a new tab.
 | `console`, `network` | none | Bounded array of records for this page. |
 | `script` | `{expression, timeout?}` | The expression's value from the page's own world; V8 stops it after `timeout` ms. Kavex sends it only for agent actions, outside the tab's queue. |
 | `clearData` | `{data:"site"\|"cache"}` | `{ok:true,openPagesOnly?}`. Clears the whole profile's cookies or HTTP cache. Site storage is cleared per origin, so only for open pages. Browser UI only. |
+| `dialog` | `{accept, text?}` | `{ok:true}`. Answers the page's open dialog (`text` for a prompt), outside the tab's queue; fails when none is open. |
 
 Pointer kinds are `move`, `down`, `up`, `click`, and `wheel`. Buttons are
 `left`, `middle`, and `right`. Modifiers are `alt`, `control`, `meta`, and
@@ -63,7 +64,10 @@ desktop. Input is directed only to the requested tab.
 
 Events are `state`, `frame` (`{png,width,height}`), `selection`
 (`{kind:"hover"|"pick"|"clear",element?,screenshot?}`), `console`, and
-`network`, and `popup` (`{token,activate}`). A visible page can emit a `popup`
+`network`, `popup` (`{token,activate}`), and `dialog`
+(`{kind:"alert"|"confirm"|"prompt"|"beforeunload",message,defaultText,url}`, or
+`null` once answered or gone). A dialog waits for `dialog`; a second one while
+it waits is dismissed. A visible page can emit a `popup`
 after a person's input. The mod claims the new page with `adopt` in a fresh
 session. If unclaimed, the helper closes it after five seconds or when its
 opener closes. Selection elements include a descriptive selector, tag, text,

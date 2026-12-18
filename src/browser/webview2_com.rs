@@ -113,6 +113,7 @@ const IID_CURSOR_CHANGED_HANDLER: Guid = Guid::from_u128(0x9da43ccc_26e1_4dad_b5
 const IID_CDP_EVENT_HANDLER: Guid = Guid::from_u128(0xe2fda4be_5456_406c_a261_3d452138362c);
 const IID_WEB_MESSAGE_HANDLER: Guid = Guid::from_u128(0x57213f19_00e6_49fa_8e07_898ea01ecbd2);
 const IID_PROCESS_FAILED_HANDLER: Guid = Guid::from_u128(0x79e0aea4_990b_42d9_aa1d_0fcc2e5bc7f1);
+const IID_SCRIPT_DIALOG_HANDLER: Guid = Guid::from_u128(0xef381bf9_afa8_4e37_91c4_8ac48524bdfb);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1531,6 +1532,32 @@ impl WebView2 {
         Ok(token)
     }
 
+    /// Raised only while default script dialogs are off (`AreDefaultScriptDialogsEnabled`).
+    pub(crate) fn add_script_dialog_opening(
+        &self,
+        mut on_event: impl FnMut(ScriptDialogEvent) + 'static,
+    ) -> Result<EventRegistrationToken, String> {
+        let handler = Handler2Box::<*mut c_void, *mut c_void>::new(
+            IID_SCRIPT_DIALOG_HANDLER,
+            move |_, raw_args| {
+                if let Some(ptr) = unsafe { ComPtr::from_borrowed(raw_args) } {
+                    on_event(ScriptDialogEvent { ptr });
+                }
+            },
+        );
+        let mut token = EventRegistrationToken::default();
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(
+                *mut c_void,
+                *mut c_void,
+                *mut EventRegistrationToken,
+            ) -> HResult = self.wv.vtable_fn(21);
+            f(self.wv.as_raw(), handler.as_raw(), &mut token)
+        };
+        hr_ok(hr, "add_ScriptDialogOpening")?;
+        Ok(token)
+    }
+
     pub(crate) fn add_process_failed(
         &self,
         mut on_event: impl FnMut(i32) + 'static,
@@ -1742,6 +1769,72 @@ impl NewWindowRequestedEvent {
         } else {
             None
         }
+    }
+}
+
+/// `ICoreWebView2ScriptDialogOpeningEventArgs`: Uri 3, Kind 4, Message 5,
+/// Accept 6, DefaultText 7, ResultText 8, put_ResultText 9, GetDeferral 10.
+pub(crate) struct ScriptDialogEvent {
+    ptr: ComPtr,
+}
+
+impl ScriptDialogEvent {
+    fn string(&self, slot: usize) -> String {
+        let mut out: *mut u16 = ptr::null_mut();
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut *mut u16) -> HResult =
+                self.ptr.vtable_fn(slot);
+            f(self.ptr.as_raw(), &mut out)
+        };
+        if hr >= 0 { unsafe { take_co_string(out) } } else { String::new() }
+    }
+
+    /// COREWEBVIEW2_SCRIPT_DIALOG_KIND: alert 0, confirm 1, prompt 2, beforeunload 3.
+    pub(crate) fn kind(&self) -> &'static str {
+        let mut out: i32 = 0;
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut i32) -> HResult = self.ptr.vtable_fn(4);
+            f(self.ptr.as_raw(), &mut out)
+        };
+        match (hr >= 0).then_some(out) {
+            Some(1) => "confirm",
+            Some(2) => "prompt",
+            Some(3) => "beforeunload",
+            _ => "alert",
+        }
+    }
+
+    pub(crate) fn message(&self) -> String {
+        self.string(5)
+    }
+
+    pub(crate) fn default_text(&self) -> String {
+        self.string(7)
+    }
+
+    pub(crate) fn accept(&self) {
+        unsafe {
+            let f: unsafe extern "system" fn(*mut c_void) -> HResult = self.ptr.vtable_fn(6);
+            let _ = f(self.ptr.as_raw());
+        }
+    }
+
+    pub(crate) fn set_result_text(&self, text: &str) {
+        let text = wide(text);
+        unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *const u16) -> HResult = self.ptr.vtable_fn(9);
+            let _ = f(self.ptr.as_raw(), text.as_ptr());
+        }
+    }
+
+    pub(crate) fn deferral(&self) -> Option<Deferral> {
+        let mut out: *mut c_void = ptr::null_mut();
+        let hr = unsafe {
+            let f: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult =
+                self.ptr.vtable_fn(10);
+            f(self.ptr.as_raw(), &mut out)
+        };
+        if hr >= 0 { unsafe { ComPtr::from_raw(out) }.map(|ptr| Deferral { ptr }) } else { None }
     }
 }
 

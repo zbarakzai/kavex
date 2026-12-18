@@ -16,7 +16,7 @@ const knownMethods = new Set([
   ...devToolsMethods,
   'state', 'navigate', 'back', 'forward', 'reload', 'stop', 'restart', 'close', 'history', 'adopt',
   'resize', 'visibility', 'pointer', 'key', 'text', 'clipboard', 'inspect', 'pick', 'screenshot', 'snapshot', 'console', 'network', 'annotations',
-  'emulation', 'script', 'clearData',
+  'emulation', 'script', 'clearData', 'dialog',
 ])
 const localMethods = new Set([...knownMethods].filter(method =>
   !devToolsMethods.has(method) && !['resize', 'visibility', 'adopt', 'annotations', 'emulation', 'clipboard', 'clearData'].includes(method)))
@@ -303,9 +303,17 @@ export class BrowserController {
       this.#changed(tab)
     })
     page.on('popup', popup => this.#popup(tab, popup))
+    // A dialog waits for Kavex's Browser or an agent to answer it (`dialog`); a second one is dismissed.
+    page.on('dialog', dialog => {
+      if (tab.dialog || this.#closing || this.#entries.get(id) !== tab) return void dialog.dismiss().catch(() => {})
+      tab.dialog = dialog
+      const kind = dialog.type()
+      this.#emit(id, 'dialog', { kind, message: dialog.message(), defaultText: kind === 'prompt' ? dialog.defaultValue() : null, url: this.#tabUrl(tab) })
+    })
     page.on('domcontentloaded', () => { tab.loading = false; this.#changed(tab) })
     page.on('load', () => { tab.loading = false; this.#changed(tab) })
     page.on('crash', () => {
+      this.#dropDialog(tab)
       view.visibility(false)
       tab.loading = false
       tab.error = 'This browser page crashed. Restart it to continue.'
@@ -314,6 +322,7 @@ export class BrowserController {
     page.on('close', () => {
       view.dispose()
       if (this.#entries.get(id) !== tab || this.#closing) return
+      this.#dropDialog(tab)
       tab.loading = false
       tab.error = 'This browser page closed unexpectedly. Restart it to continue.'
       this.#changed(tab)
@@ -437,6 +446,22 @@ export class BrowserController {
     // The command can be followed immediately by annotations for the new
     // document. Let the native surface leave its loading state first.
     return this.#publishState(tab, await this.#state(tab))
+  }
+
+  #dropDialog(tab) {
+    if (!tab.dialog) return
+    tab.dialog = null
+    this.#emit(tab.id, 'dialog', null)
+  }
+
+  // Never queued: the queued request may be the one the dialog holds.
+  async #answer(id, params) {
+    const tab = this.#entries.get(id), dialog = tab?.dialog
+    if (!dialog) throw new Error("The page isn't showing a dialog.")
+    this.#dropDialog(tab)
+    if (params.accept === true) await dialog.accept(typeof params.text === 'string' ? params.text : undefined)
+    else await dialog.dismiss()
+    return { ok: true }
   }
 
   async #close(tab) {
@@ -741,6 +766,7 @@ export class BrowserController {
       this.#entries.get(id)?.dock?.view.visibility(shown)
       return Promise.resolve(null)
     }
+    if (method === 'dialog') return this.#answer(id, params)
     // A page script can run until its timeout, so like stop it never waits in or holds the queue.
     if ((method === 'stop' || method === 'script') && this.#entries.has(id)) return this.#run(id, method, params)
     if (method === 'clearData') {

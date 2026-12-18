@@ -63,6 +63,14 @@ const METHODS: &[&str] = &[
 ];
 const DEVTOOLS_SUFFIX: &str = ":devtools";
 const DEVTOOLS_MOD_METHODS: &[&str] = &["devtoolsOpen", "devtoolsClose", "devtoolsInspect"];
+/// Commands that only read the page keep working while the person has control.
+const AGENT_READS: &[&str] = &["state", "history", "snapshot", "screenshot", "console", "network", "wait"];
+/// Spaces whose Browser the person closed to agents: `{"<space id>": false}`, set by the Browser mod.
+const AGENT_ACCESS: &str = "browser.agent-access";
+const ACCESS_OFF: &str = "The person turned off agent access to Kavex's Browser for this space. \
+    They can turn it back on in Browser options → Let agents use this browser.";
+const TAKEN: &str = "The person took control of this page. Wait until they click Let agent continue \
+    in the Browser, then try again. Reading commands (state, snapshot, screenshot, console, network) still work.";
 
 type Reply = Result<Value, String>;
 type Sender = async_channel::Sender<Reply>;
@@ -237,7 +245,7 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
             let id = args.string(0)?.to_owned();
             let session = get(copy, &id).map_err(HostError::new)?;
             let method = args.string(1)?.to_owned();
-            if !matches!(method.as_str(), "adopt" | "annotations" | "emulation" | "zoom" | "find" | "clearData")
+            if !matches!(method.as_str(), "adopt" | "annotations" | "emulation" | "zoom" | "find" | "clearData" | "dialog" | "control")
                 && !DEVTOOLS_MOD_METHODS.contains(&method.as_str())
             {
                 validate_method(&method).map_err(HostError::new)?;
@@ -257,10 +265,20 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
                     params["_ownerOpen"] = json!(true);
                 } else {
                     session.agent_open.store(false, Relaxed);
+                    session.release_agent();
                 }
             }
             Ok(async move {
-                let value = session.request(&method, params).await.map_err(HostError::new)?;
+                let mut value = match method.as_str() {
+                    "dialog" => session.answer_dialog(params["accept"] == true, params["text"].as_str()).await,
+                    "control" => Ok(session.hand_over(params["paused"] == true)),
+                    _ => session.request(&method, params).await,
+                }
+                .map_err(HostError::new)?;
+                if method == "state" && value.is_object() {
+                    value["dialog"] = session.dialog.lock().unwrap().clone();
+                    value["agent"] = session.agent.lock().unwrap().clone();
+                }
                 if method == "devtoolsOpen" {
                     let surface_id = format!("{id}{DEVTOOLS_SUFFIX}");
                     return Ok(crate::mods::to_host(&json!({"surfaceId":surface_id})));
@@ -406,6 +424,8 @@ fn get(copy: u64, id: &str) -> Result<Arc<Session>, String> {
             frames: async_channel::bounded(1),
         },
         state: Mutex::new(Value::Null),
+        dialog: Mutex::new(Value::Null),
+        agent: Mutex::new(Value::Null),
         highlight: Mutex::new(surface::Highlight::default()),
         region: AtomicBool::new(false),
         #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -590,25 +610,51 @@ pub async fn agent(
     owner: Option<&Owner>,
     timer: &gpui::BackgroundExecutor,
 ) -> Reply {
+    let access = crate::mods::shared(AGENT_ACCESS).unwrap_or_default();
+    let allowed = |space: &str| access[space] != false;
+    if owner.is_some_and(|owner| !allowed(&owner.0)) {
+        return Err(ACCESS_OFF.into());
+    }
     let sessions = all_sessions();
     if method == "list" {
         return Ok(Value::Array(
             sessions
                 .iter()
-                .filter(|s| s.available_to(owner))
+                .filter(|s| s.available_to(owner) && s.owner.get().is_none_or(|owner| allowed(&owner.0)))
                 .filter_map(|s| {
                     let state = s.state.lock().unwrap().clone();
                     local_address(state["url"].as_str()?)
-                        .then(|| json!({"session":s.key,"state":state}))
+                        .then(|| json!({"session":s.key,"state":state,"dialog":s.dialog.lock().unwrap().clone()}))
                 })
                 .collect(),
         ));
     }
-    validate_agent_method(method)?;
+    if method != "dialog" {
+        validate_agent_method(method)?;
+    }
     let session = agent_target(&sessions, params["session"].as_str(), owner)
         .ok_or("no active Browser preview; open a local page in Kavex first")?;
+    if session.owner.get().is_some_and(|owner| !allowed(&owner.0)) {
+        return Err(ACCESS_OFF.into());
+    }
     if method == "navigate" && !params["url"].as_str().is_some_and(local_address) {
         return Err("agent browser commands are limited to localhost previews".into());
+    }
+    let action = params["action"].as_str();
+    if method == "dialog" && action.is_none() {
+        return Ok(json!({"dialog": session.dialog.lock().unwrap().clone()}));
+    }
+    if !AGENT_READS.contains(&method) {
+        session.take_turn(owner)?;
+    }
+    if method == "dialog" {
+        return match action {
+            Some(action @ ("accept" | "dismiss")) => {
+                let text = params["text"].as_str().map(str::to_owned);
+                session.answer_dialog(action == "accept", text.as_deref()).await
+            }
+            _ => Err("Use kavex browser dialog accept [text] or kavex browser dialog dismiss.".into()),
+        };
     }
     let mut params = params.as_object().cloned().unwrap_or_default();
     params.remove("session");
@@ -621,7 +667,16 @@ pub async fn agent(
     if actions::handles(method) {
         return actions::run(session, method, params, timer).await;
     }
-    session.request(method, Value::Object(params)).await
+    if !matches!(method, "navigate" | "back" | "forward" | "reload") {
+        let mut reply = session.request(method, Value::Object(params)).await?;
+        if method == "state" && reply.is_object() {
+            reply["dialog"] = session.dialog.lock().unwrap().clone();
+        }
+        return Ok(reply);
+    }
+    // A beforeunload prompt holds the navigation: say so instead of waiting it out.
+    session.leave_dialog().await;
+    actions::unless_dialog(session, timer, session.request(method, Value::Object(params))).await
 }
 
 fn agent_target<'a>(
@@ -767,6 +822,10 @@ struct Session {
         async_channel::Receiver<FrameUpdate>,
     ),
     state: Mutex<Value>,
+    // The page's open alert, confirm, prompt or beforeunload ({kind, message, defaultText, url}), or null.
+    dialog: Mutex<Value>,
+    // The agent driving this page ({terminal, paused}), or null; `paused` while the person has control.
+    agent: Mutex<Value>,
     dock: Dock,
     highlight: Mutex<surface::Highlight>,
     region: AtomicBool,
@@ -812,7 +871,73 @@ impl Session {
         self.recent.store(RECENCY.fetch_add(1, Relaxed), Relaxed);
     }
 
+    /// An agent's command that changes the page: refused while the person has
+    /// control, otherwise the Browser shows that this agent is using the page.
+    fn take_turn(&self, owner: Option<&Owner>) -> Result<(), String> {
+        let mut agent = self.agent.lock().unwrap();
+        if agent["paused"] == true {
+            return Err(TAKEN.into());
+        }
+        let next = json!({"terminal": owner.and_then(|owner| owner.1.clone()), "paused": false});
+        if *agent != next {
+            *agent = next.clone();
+            drop(agent);
+            self.event("agent", next);
+        }
+        Ok(())
+    }
+
+    /// Take control (`paused`) or let the agent continue, from the Browser's bar.
+    fn hand_over(&self, paused: bool) -> Value {
+        let mut agent = self.agent.lock().unwrap();
+        if agent.is_null() || agent["paused"] == paused {
+            return agent.clone();
+        }
+        agent["paused"] = json!(paused);
+        let value = agent.clone();
+        drop(agent);
+        self.event("agent", value.clone());
+        value
+    }
+
+    /// The person entered an address: the page is theirs again, unless they
+    /// took control, which only they hand back.
+    fn release_agent(&self) {
+        let mut agent = self.agent.lock().unwrap();
+        if agent.is_object() && agent["paused"] != true {
+            *agent = Value::Null;
+            drop(agent);
+            self.event("agent", Value::Null);
+        }
+    }
+
+    async fn answer_dialog(self: &Arc<Self>, accept: bool, text: Option<&str>) -> Reply {
+        // The engine reports the dialog closed itself, before any dialog the page opens next.
+        let dialog = self.dialog.lock().unwrap().clone();
+        let kind = dialog["kind"].as_str().ok_or("The page isn't showing a dialog.")?;
+        let text = text.or(dialog["defaultText"].as_str()).filter(|_| accept && kind == "prompt");
+        if let Err(error) = self.request("dialog", json!({"accept": accept, "text": text})).await {
+            if *self.dialog.lock().unwrap() == dialog {
+                self.event("dialog", Value::Null);
+            }
+            return Err(error);
+        }
+        Ok(json!({"answered": kind, "accepted": accept}))
+    }
+
+    /// Navigating answers the page's dialog as a browser does: it leaves on a
+    /// beforeunload prompt and dismisses anything else.
+    async fn leave_dialog(self: &Arc<Self>) {
+        let kind = self.dialog.lock().unwrap()["kind"].clone();
+        if kind.is_string() {
+            let _ = self.answer_dialog(kind == "beforeunload", None).await;
+        }
+    }
+
     async fn request(self: &Arc<Self>, method: &str, mut params: Value) -> Reply {
+        if matches!(method, "navigate" | "back" | "forward" | "reload" | "restart") {
+            Box::pin(self.leave_dialog()).await;
+        }
         if params["localOnly"] == true
             && !self.shown.load(Relaxed)
             && !(params["_ownerOpen"] == true && self.agent_open.load(Relaxed))
@@ -1212,6 +1337,13 @@ impl Session {
                 *self.dock.sent_viewport.lock().unwrap() = None;
                 let _ = self.dock.frames.0.force_send(FrameUpdate::Clear);
             }
+        }
+        if event == "dialog" {
+            let mut dialog = self.dialog.lock().unwrap();
+            if *dialog == data {
+                return;
+            }
+            *dialog = data.clone();
         }
         if event == "emulation-state" {
             let mut current = self.emulation.lock().unwrap();
@@ -1854,6 +1986,7 @@ impl Service {
             if session.dock.open.load(Relaxed) {
                 session.event("devtools", json!({"open":false}));
             }
+            session.event("dialog", Value::Null);
             let mut state = session.state.lock().unwrap().clone();
             if !state.is_object() {
                 state = json!({});
@@ -2426,6 +2559,33 @@ mod tests {
         let first = session.events.1.try_recv().unwrap();
         assert_eq!(first["event"].as_str(), Some("state"));
         assert!(session.events.1.try_recv().is_err());
+        release(&session);
+    }
+
+    #[test]
+    fn a_page_keeps_its_dialog_and_the_person_can_take_control_from_an_agent() {
+        let session = get(78140, "dialog-control").unwrap();
+        let alert = json!({"kind": "alert", "message": "Saved", "defaultText": null, "url": "http://localhost:3000/"});
+        session.event("dialog", alert.clone());
+        session.event("dialog", alert.clone());
+        assert_eq!(*session.dialog.lock().unwrap(), alert);
+        assert_eq!(session.events.1.try_recv().unwrap(), json!({"event": "dialog", "data": alert}));
+        assert!(session.events.1.try_recv().is_err());
+        session.event("dialog", Value::Null);
+        assert!(session.dialog.lock().unwrap().is_null());
+
+        let owner = ("1".to_owned(), Some("t1".to_owned()));
+        assert!(session.hand_over(true).is_null());
+        assert!(session.take_turn(Some(&owner)).is_ok());
+        assert_eq!(*session.agent.lock().unwrap(), json!({"terminal": "t1", "paused": false}));
+        assert_eq!(session.hand_over(true)["paused"], true);
+        assert_eq!(session.take_turn(Some(&owner)), Err(TAKEN.to_owned()));
+        session.release_agent();
+        assert_eq!(session.agent.lock().unwrap()["paused"], true);
+        assert_eq!(session.hand_over(false)["paused"], false);
+        assert!(session.take_turn(Some(&owner)).is_ok());
+        session.release_agent();
+        assert!(session.agent.lock().unwrap().is_null());
         release(&session);
     }
 }

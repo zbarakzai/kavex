@@ -396,6 +396,7 @@ pub const OFF_APP_ON_BEFORE_CMDLINE: usize = 40;
 
 pub const SIZE_CLIENT: usize = 192;
 pub const OFF_CLIENT_GET_DISPLAY: usize = 72;
+pub const OFF_CLIENT_GET_JSDIALOG: usize = 128;
 pub const OFF_CLIENT_GET_LIFE_SPAN: usize = 144;
 pub const OFF_CLIENT_GET_LOAD: usize = 152;
 pub const OFF_CLIENT_GET_RENDER: usize = 168;
@@ -427,6 +428,13 @@ pub const OFF_DISPLAY_ON_CURSOR: usize = 112;
 
 pub const SIZE_REQUEST_HANDLER: usize = 128;
 pub const OFF_REQUEST_ON_BEFORE_BROWSE: usize = 40;
+
+// cef_jsdialog_handler_t: on_jsdialog, on_before_unload_dialog, on_reset_dialog_state, on_dialog_closed.
+pub const SIZE_JSDIALOG_HANDLER: usize = 72;
+pub const OFF_JSDIALOG_ON_JSDIALOG: usize = 40;
+pub const OFF_JSDIALOG_ON_BEFORE_UNLOAD: usize = 48;
+pub const OFF_JSDIALOG_ON_RESET: usize = 56;
+pub const OFF_JSDIALOG_ON_CLOSED: usize = 64;
 
 pub const SIZE_DEVTOOLS_OBSERVER: usize = 80;
 pub const OFF_DEVTOOLS_ON_MESSAGE: usize = 40;
@@ -650,6 +658,13 @@ pub unsafe fn frame_paste(frame: *mut c_void) {
     unsafe { f(frame) };
 }
 
+/// `cef_jsdialog_callback_t::cont(self, success, user_input)`, the one method after its base.
+pub unsafe fn jsdialog_continue(callback: *mut c_void, success: bool, user_input: *const CefString) {
+    let f: unsafe extern "C" fn(*mut c_void, c_int, *const CefString) =
+        unsafe { read_at(callback as *const u8, size_of::<CefBaseRefCounted>()) };
+    unsafe { f(callback, success as c_int, user_input) };
+}
+
 pub unsafe fn frame_load_url(frame: *mut c_void, url: *const CefString) {
     let f: unsafe extern "C" fn(*mut c_void, *const CefString) =
         unsafe { read_at(frame as *const u8, 144) };
@@ -840,5 +855,9 @@ mod tests {
         assert_eq!(offset_of!(CefKeyEvent, character), 28);
         assert_eq!(offset_of!(CefKeyEvent, unmodified_character), 30);
         assert_eq!(offset_of!(CefKeyEvent, focus_on_editable_field), 32);
+        // CefClient's getters in header order: jsdialog is the 12th, between permission and keyboard.
+        assert_eq!(OFF_CLIENT_GET_JSDIALOG, OFF_CLIENT_GET_DISPLAY + 7 * 8);
+        assert_eq!(OFF_CLIENT_GET_JSDIALOG + 2 * 8, OFF_CLIENT_GET_LIFE_SPAN);
+        assert_eq!(SIZE_JSDIALOG_HANDLER, OFF_JSDIALOG_ON_CLOSED + 8);
     }
 }

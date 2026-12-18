@@ -995,6 +995,8 @@ fn handle_web_event(ev: WebViewEvent) {
                 tab.pending_url = None;
                 let msg = "The page process ended unexpectedly. Reload to try again.".to_owned();
                 tab.error = Some(msg.clone());
+                tab.webview.answer_dialog(false, None);
+                tab.session.event("dialog", Value::Null);
                 tab.sync_native_visibility();
                 let waiters = std::mem::take(&mut tab.nav_waiters);
                 for w in waiters {
@@ -1005,6 +1007,18 @@ fn handle_web_event(ev: WebViewEvent) {
         }
         WebViewEvent::Shortcut { tab_id, key } => {
             with_tab_by_id(tab_id, |tab| tab.session.event("shortcut", json!({ "key": key })));
+        }
+        WebViewEvent::Dialog { tab_id, kind, message, default_text } => {
+            with_tab_by_id(tab_id, |tab| {
+                if tab_id != tab.tab_id {
+                    if let Some(dock) = &tab.dock_webview {
+                        dock.answer_dialog(false, None);
+                    }
+                    return;
+                }
+                let dialog = json!({ "kind": kind, "message": message, "defaultText": default_text, "url": tab.url });
+                tab.session.event("dialog", dialog);
+            });
         }
         WebViewEvent::ScriptMessage { tab_id, body } => {
             let Ok(msg) = serde_json::from_str::<Value>(&body) else {
@@ -1193,7 +1207,7 @@ fn enqueue_request(
     }
     // A page script can run forever, and restart must always win: neither waits
     // behind (or holds) the tab's queue.
-    if matches!(method.as_str(), "script" | "restart") {
+    if matches!(method.as_str(), "script" | "restart" | "dialog") {
         cx.spawn(async move |_| {
             let res = dispatch_request(session, &method, params).await;
             let _ = reply.send(res).await;
@@ -1562,6 +1576,16 @@ async fn dispatch_request(
             "canGoForward": false,
             "inspecting": false,
         }));
+    }
+
+    if method == "dialog" {
+        let tab = HOST.with(|s| s.borrow().as_ref().and_then(|h| h.tabs.get(&session.key).cloned()));
+        let answered = tab.is_some_and(|tab| tab.borrow().webview.answer_dialog(params["accept"] == true, params["text"].as_str()));
+        if !answered {
+            return Err("The page isn't showing a dialog.".into());
+        }
+        session.event("dialog", Value::Null);
+        return Ok(json!({ "ok": true }));
     }
 
     if method == "clearData" {

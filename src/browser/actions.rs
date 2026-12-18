@@ -2,7 +2,9 @@
 //! (`agent.js`) through its `script` method, so actions are synthetic DOM
 //! events on WKWebView, WebView2, CEF and the helper alike.
 
+use std::future::Future;
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use gpui::{BackgroundExecutor, FutureExt as _};
@@ -60,6 +62,9 @@ impl Page<'_> {
     /// Every page call has a deadline: a page script that never returns must
     /// not hold the agent. Chromium engines also stop the script at `timeout`.
     async fn script(&self, args: Value, restrict: bool, run: Option<&str>, deadline: Instant) -> Reply {
+        if let Some(error) = dialog_error(&self.session.dialog.lock().unwrap()) {
+            return Err(error);
+        }
         let left = deadline.saturating_duration_since(Instant::now()).max(Duration::from_millis(1));
         let read_page = if args["op"] == "snapshot" { READ_PAGE_JS } else { "null" };
         // Both copies must parse, so the expression can't close the parentheses around it.
@@ -71,11 +76,14 @@ impl Page<'_> {
         params["expression"] = json!(format!("({AGENT_JS})({read_page}, {args}, {run})"));
         params["restrict"] = json!(restrict);
         params["timeout"] = json!(left.as_millis() as u64);
-        let raw = match self.session.request("script", params).with_timeout(left, self.timer).await {
-            Ok(Ok(raw)) => raw,
-            Ok(Err(error)) if !error.contains("terminated") => return Err(error),
-            _ => return Err(busy(left)),
+        let request = async {
+            match self.session.request("script", params).with_timeout(left, self.timer).await {
+                Ok(Ok(raw)) => Ok(raw),
+                Ok(Err(error)) if !error.contains("terminated") => Err(error),
+                _ => Err(busy(left)),
+            }
         };
+        let raw = unless_dialog(self.session, self.timer, request).await?;
         raw.as_str()
             .and_then(|raw| serde_json::from_str(raw).ok())
             .ok_or_else(|| "The page did not answer.".to_owned())
@@ -136,6 +144,10 @@ impl Page<'_> {
         }
         let console = self.session.request("console", self.access.clone()).await.unwrap_or_default();
         result["consoleErrors"] = json!(console_errors(&console, started));
+        let dialog = self.session.dialog.lock().unwrap().clone();
+        if dialog.is_object() {
+            result["dialog"] = dialog;
+        }
         Ok(result)
     }
 
@@ -205,6 +217,7 @@ impl Page<'_> {
                     return Ok(here);
                 }
                 Ok(_) => {}
+                Err(error) if self.session.dialog.lock().unwrap().is_object() => return Err(error),
                 Err(error) => last = Some(error),
             }
             if Instant::now() >= deadline {
@@ -220,6 +233,39 @@ impl Page<'_> {
             self.pause(100).await;
         }
     }
+}
+
+/// What an agent reads while the page holds a dialog open.
+fn dialog_error(dialog: &Value) -> Option<String> {
+    let kind = dialog["kind"].as_str()?;
+    let message: String = dialog["message"].as_str().unwrap_or_default().chars().take(200).collect();
+    let message = if message.is_empty() { String::new() } else { format!(": {message:?}") };
+    let answer = match kind {
+        "alert" => "kavex browser dialog accept",
+        "prompt" => "kavex browser dialog accept \"<text>\" or kavex browser dialog dismiss",
+        "beforeunload" => "kavex browser dialog accept (leave the page) or kavex browser dialog dismiss (stay)",
+        _ => "kavex browser dialog accept or kavex browser dialog dismiss",
+    };
+    Some(format!("The page opened a {kind} dialog{message}. Answer it with {answer}."))
+}
+
+/// The request's reply, or an error naming a dialog the page opens meanwhile:
+/// the page's scripts wait until its dialog is answered.
+pub(super) async fn unless_dialog(session: &Session, timer: &BackgroundExecutor, request: impl Future<Output = Reply>) -> Reply {
+    let watch = async {
+        loop {
+            timer.timer(Duration::from_millis(50)).await;
+            if let Some(error) = dialog_error(&session.dialog.lock().unwrap()) {
+                return Err(error);
+            }
+        }
+    };
+    let (mut request, mut watch) = (std::pin::pin!(request), std::pin::pin!(watch));
+    std::future::poll_fn(|cx| match request.as_mut().poll(cx) {
+        Poll::Ready(reply) => Poll::Ready(reply),
+        Poll::Pending => watch.as_mut().poll(cx),
+    })
+    .await
 }
 
 fn answer(value: Value) -> Reply {
@@ -316,6 +362,10 @@ mod tests {
         assert_eq!(blocked(&state, 20_000), None);
         assert!(blocked(&json!({"error": LOCAL_ERROR}), 20_000).is_some());
         assert!(busy(Duration::from_millis(1_000)).contains("1000 ms"));
+        assert_eq!(dialog_error(&Value::Null), None);
+        let prompt = dialog_error(&json!({"kind": "prompt", "message": "Your name?"})).unwrap();
+        assert!(prompt.starts_with("The page opened a prompt dialog: \"Your name?\".") && prompt.contains("dialog dismiss"));
+        assert!(dialog_error(&json!({"kind": "beforeunload", "message": ""})).unwrap().contains("a beforeunload dialog. Answer it"));
 
         let since = 10_000;
         let webkit = json!({"entries": [
