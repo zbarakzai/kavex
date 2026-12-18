@@ -386,6 +386,15 @@ open new Browser tabs. Closing a tab closes its page and closing the last closes
 Browser (leaving a fresh blank tab for next time). Hiding the panel keeps the live tabs. Kavex remembers the
 selected address for each context after restart, but not the tab set or history. Reload retries
 a lost server at the same URL.
+A blank tab lists dev servers running on this computer (your TCP ports on
+localhost or every address, with the process name and the Kavex space/tab that
+started each), the selected terminal's and space's first. Click one to open
+`http://localhost:<port>`; middle-click or Cmd/Ctrl-click opens a background
+tab. Focusing the address on a page shows the same list, narrowed as you type:
+Up/Down highlight, Enter opens (the typed address if nothing is highlighted),
+Escape closes it. Kavex's own ports and databases are left out, and so are
+system-assigned ports (49152+, or 32768+ on Linux) unless a Kavex terminal
+started them, never the agent itself or an MCP server; remote machines are not listed.
 The docked Browser's tabs and visibility belong to the selected space and
 agent/terminal. Switching back restores its live pages without reloading; an
 unopened context keeps Browser hidden. A page's popups stay with its owner.

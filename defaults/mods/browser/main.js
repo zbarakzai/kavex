@@ -9,6 +9,7 @@ import { insertChip, readComment, removeChip, seedComment } from "./note-runs.js
 import { submitBrowserNotes } from "./delivery.js";
 import { clampDimension, cssDimension, DEVICE_DPRS, DEVICE_SCALES, DEVICES, deviceGrips, dockWidth, dprLabel, fitDevice, initialDevice, percent } from "./device.js";
 import { kx, look, popoverOn, menuSeparator, MONO, soft, spinner } from "./look.js";
+import { findServers } from "./servers.js";
 
 const EMPTY = { url: "", title: "", loading: false, canBack: false, canForward: false, error: null, inspecting: false };
 const ICONS = "mods/workspace-chrome/icons/heroicons/";
@@ -47,6 +48,9 @@ const pathCount = paths => paths.length === 1 ? "1 path" : `${paths.length} path
 const NOTE_CONTEXT = "KavexBrowserNote";
 const SEND_NOTE = "kavex-browser-send-note";
 const CANCEL_NOTE = "kavex-browser-cancel-note";
+const ADDRESS_CONTEXT = "KavexBrowserAddress";
+const SERVER_KEYS = { up: "kavex-browser-server-up", down: "kavex-browser-server-down",
+  enter: "kavex-browser-server-open", escape: "kavex-browser-server-close" };
 const cancelLabel = draft => draft.submitting ? "Close editor" : draft.editing ? "Cancel edit" : "Cancel annotation";
 const tokenKey = (tokens) => tokens.map(span => span.token.id).join("\0");
 const sameTheme = (a, b) => {
@@ -142,6 +146,7 @@ const RECIPIENT_ROW = 32, RECIPIENT_GAP = 2, RECIPIENT_PADDING = 4, RECIPIENT_MA
 const PIN_ROW = 34, PIN_MAX = 140, LOG_ROW = 22, LOG_MAX = 132, DRAFT_LINE = 18, DRAFT_MAX = 108;
 // Menus: 6 px padding, 30 px rows 2 px apart, an 11 px separator.
 const MENU_ROW = 30, MENU_GAP = 2, MENU_SEPARATOR = 11, FEEDBACK = 20;
+const SERVER_ROW = 34, SERVER_POLL = 3000, SERVER_RETRY = 15000;
 
 const icon = path => svg(path).size(16).flex_none();
 const separator = (k, color = k.border) => div().w(1).h(18).flex_none().bg(color);
@@ -251,6 +256,7 @@ export default class Browser extends View {
     this.setupCopied = null;
     this.addressInput = InputState.new({ value: this.tab.address, placeholder: "Type a URL" });
     this.addressInput.on("change", (_e, cx) => {
+      this.serverPick = this.serverMenuClosed = null;
       this.tab.address = this.addressInput.value();
       this.tab.addressError = null;
       this.tab.editingAddress = this.tab.address !== this.tab.displayedAddress;
@@ -258,12 +264,13 @@ export default class Browser extends View {
       cx.notify();
     });
     this.addressInput.on("submit", (_e, cx) => this.go(cx));
-    this.addressInput.on("focus", (_e, cx) => { this.addressFocused = true; cx.notify(); });
-    this.addressInput.on("blur", (_e, cx) => { this.addressFocused = false; cx.notify(); });
+    this.addressInput.on("focus", (_e, cx) => { this.addressFocused = true; this.serverPick = this.serverMenuClosed = null; cx.notify(); });
+    this.addressInput.on("blur", (_e, cx) => { this.addressFocused = false; this.serverPick = this.serverMenuClosed = null; cx.notify(); });
     // Match at the native textarea's Input depth. Shift+Enter stays native.
     cx.bind_keys?.([
       { keystroke: "enter", action: SEND_NOTE, context: NOTE_CONTEXT + " > Input" },
       { keystroke: "escape", action: CANCEL_NOTE, context: NOTE_CONTEXT + " > Input" },
+      ...Object.entries(SERVER_KEYS).map(([keystroke, action]) => ({ keystroke, action, context: ADDRESS_CONTEXT + " > Input" })),
     ]);
     cx.timer.after(0, (cx) => this.start(cx));
   }
@@ -1698,6 +1705,7 @@ export default class Browser extends View {
     const narrow = this.narrowChrome, page = this.page, error = this.tab.addressError;
     const designDisabled = !page.url || page.url === "about:blank" || page.loading || Boolean(page.error);
     const send = page.inspecting ? null : this.sendSplit(k, false);
+    const serverKey = key => (_e, cx) => { cx.stop_propagation(); this.serverKey(key, cx); };
     return h_flex().id("browser-toolbar").flex_none().min_w(0).px(10).pb(8).items_start()
       .child(h_flex().h(30).gap(2).flex_none().items_center()
         .child(iconControl(k, "browser-back", "Back", hero("chevron-left"), cx => this.command("back", cx), { disabled: !page.canBack }))
@@ -1707,6 +1715,8 @@ export default class Browser extends View {
           : iconControl(k, "browser-reload", "Reload", hero("arrow-path"), cx => this.retry(cx), { disabled: !this.started })))
       .child(v_flex().id("browser-address").flex_1().min_w(0).px(narrow ? 4 : 8).gap(4)
         .child(h_flex().h(30).min_w(0).px(12).items_center().rounded(10).bg(k.well).border_1()
+          .key_context(ADDRESS_CONTEXT).on_action(SERVER_KEYS.up, serverKey("up")).on_action(SERVER_KEYS.down, serverKey("down"))
+          .on_action(SERVER_KEYS.enter, serverKey("enter")).on_action(SERVER_KEYS.escape, serverKey("escape"))
           .border_color(error ? k.failed : this.addressFocused ? k.accent : k.border)
           // The address reads quieter until it's being edited.
           .child(Input.new(this.addressInput).accessibility_label("Web address").w_full().h(28).min_w(0)
@@ -2437,10 +2447,119 @@ export default class Browser extends View {
       .child(retry);
   }
 
-  emptyState(k) {
+  emptyState(k, servers) {
+    const room = () => (this.previewSize?.height ?? 400) / (herdr.settings().zoom || 1) - 120;
     return v_flex().gap(6).pt(26).px(22).pb(40)
       .child(div().text_size(15).font_semibold().child("Open a development preview"))
-      .child(div().text_color(k.text_secondary).child("Start your server, then enter its address above."));
+      .child(div().text_color(k.text_secondary).child(servers.length
+        ? "Choose a server running on this computer, or enter an address above."
+        : "Start your server, then enter its address above."))
+      .when(servers.length > 0, el => el.child(scrollRows("browser-servers", servers.length, SERVER_ROW,
+        Math.max(3 * SERVER_ROW, room())).mt(8).children(servers.map(server => this.serverRow(k, server, false)))));
+  }
+
+  serverView() {
+    if (this.page.inspecting) return null;
+    if (!this.started && !this.page.error) return "start";
+    return this.addressFocused ? "menu" : null;
+  }
+
+  wantsServers() {
+    if (typeof herdr.exec !== "function" || !this.serverView() || window()?.active === false || this.dockHidden()) return false;
+    const host = props();
+    if (!host?.browserTab && !host?.pane) return true;
+    const tab = focused()?.tab;
+    return panes().some(pane => pane.mod === "browser" && pane.tab === tab);
+  }
+
+  pollServers(cx) {
+    if (!this.wantsServers()) { this.serverPoll = false; return; }
+    cx.spawn(async cx => {
+      let found = null;
+      try { found = await findServers(window()?.platform, herdr.exec, herdr.systemSnapshot, terminals()); } catch {}
+      if (found && JSON.stringify(found) !== JSON.stringify(this.servers)) {
+        this.servers = found;
+        cx.notify();
+      }
+      cx.timer.after(found ? SERVER_POLL : SERVER_RETRY, cx => this.pollServers(cx));
+    });
+  }
+
+  // This Browser's terminal first, then its space, other Kavex terminals, then the rest.
+  serverRows() {
+    if (!this.servers?.length) return [];
+    let owner = [];
+    try { owner = JSON.parse(this.owner); } catch {}
+    const tabs = new Map(spaces().flatMap(item => (item.tabs ?? []).map(tab => [tab.id, { space: item, tab }])));
+    const paneTabs = new Map(panes().filter(pane => pane.terminal).map(pane => [pane.terminal, pane.tab]));
+    return this.servers.map(server => {
+      const chain = server.chain ?? [], place = chain.map(address => tabs.get(paneTabs.get(address))).find(Boolean);
+      const rank = chain.includes(owner[1]) ? 0 : place?.space.id === owner[0] ? 1 : chain.length ? 2 : 3;
+      const where = place ? [place.space.name, place.tab.named ? place.tab.name : ""].filter(Boolean).join(" · ") : "";
+      return { ...server, rank, where };
+    }).sort((a, b) => a.rank - b.rank || a.port - b.port);
+  }
+
+  serverMenuRows() {
+    if (this.serverView() !== "menu" || this.serverMenuClosed || this.noteContext().menu || this.deviceMenu) return [];
+    const typed = this.tab.editingAddress ? this.addressInput.value().trim().toLowerCase().replace(/^https?:\/\//, "") : "";
+    return this.serverRows().filter(server => !typed || `localhost:${server.port}`.includes(typed) || server.name.toLowerCase().includes(typed));
+  }
+
+  // The address field's Up, Down, Enter and Escape, bound at its depth so they reach the open menu.
+  serverKey(key, cx) {
+    const rows = this.serverMenuRows(), at = rows.findIndex(server => server.port === this.serverPick);
+    if (key === "enter") {
+      if (at < 0) this.go(cx);
+      else this.openServer(rows[at].port, false, cx);
+    } else if (key === "escape") {
+      if (!rows.length) return this.key({ key: "escape", modifiers: {} }, cx);
+      this.serverMenuClosed = true;
+      this.serverPick = null;
+    } else if (rows.length) {
+      this.serverPick = rows[key === "down" ? (at + 1) % rows.length : at < 1 ? rows.length - 1 : at - 1].port;
+    } else {
+      const end = key === "down" ? this.addressInput.value().length : 0;
+      this.addressInput.set_selected_range({ start: end, end });
+    }
+    cx.notify();
+  }
+
+  openServer(port, background, cx) {
+    const url = `http://localhost:${port}/`;
+    if (background) this.go(cx, url, false, this.addTab(cx, false));
+    else this.go(cx, url);
+  }
+
+  serverRow(k, server, menu) {
+    const address = `localhost:${server.port}`, mac = window()?.platform === "macos";
+    const apart = event => Boolean(mac ? event?.modifiers?.platform : event?.modifiers?.control);
+    const open = (background, cx) => { cx.stop_propagation(); this.openServer(server.port, background, cx); };
+    const row = h_flex().id(`browser-server-${menu ? "menu" : "start"}-${server.port}`).role("button")
+      .accessibility_label(`Open ${address}, ${server.name}${server.where ? `, ${server.where}` : ""}`)
+      .tooltip(`Open ${address} · ${mac ? "Cmd" : "Ctrl"}-click or middle-click for a new tab`)
+      .h(SERVER_ROW).px(10).gap(10).flex_none().min_w(0).items_center().rounded(9).cursor_pointer().hover(s => s.bg(k.hover))
+      .when(menu && server.port === this.serverPick, el => el.bg(k.pill))
+      .child(icon(hero("server-stack")).text_color(k.muted))
+      .child(div().flex_none().font_family(MONO).text_size(12).text_color(k.foreground).child(address))
+      .child(div().flex_1().min_w(0).truncate().text_color(k.text_secondary).child(server.name))
+      .when(Boolean(server.where), el => el.child(div().max_w("45%").min_w(0).truncate().text_size(12).text_color(k.muted).child(server.where)));
+    // The address keeps focus under its menu: act on the press, before anything can blur it.
+    if (menu) return row.on_mouse_down("left", (event, cx) => open(apart(event), cx)).on_mouse_down("middle", (_event, cx) => open(true, cx));
+    return row.tab_index(0).focus(style => style.border_2().border_color(k.foreground))
+      .on_key_down((event, cx) => { if (event.key === "enter" || event.key === "space") open(false, cx); })
+      .on_click((event, cx) => open(apart(event), cx))
+      .on_mouse_up("middle", (_event, cx) => open(true, cx));
+  }
+
+  serverMenu(k, servers) {
+    const left = this.narrowChrome ? 102 : 106;
+    const width = Math.max(1, Math.min(420, (this.bodyWidth ?? this.chromeWidth ?? 512) - left - 8));
+    return pageOverlay(v_flex().id("browser-server-menu")).absolute().top(4).left(left).w(width).p(6)
+      .rounded(14).bg(popoverOn(k, k.well)).shadow_md().accessibility_label("Running servers")
+      .child(div().h(22).px(10).flex_none().text_size(12).text_color(k.muted).child("Running on this computer"))
+      .child(scrollRows("browser-server-menu-list", servers.length, SERVER_ROW, 6 * SERVER_ROW)
+        .children(servers.map(server => this.serverRow(k, server, true))));
   }
 
   render(cx) {
@@ -2465,9 +2584,14 @@ export default class Browser extends View {
         if (this.ownsSelection(tab) && !tab.started) this.restoreAddress(cx);
       });
     }
+    if (!this.serverPoll && this.wantsServers()) {
+      this.serverPoll = true;
+      cx.timer.after(0, cx => this.pollServers(cx));
+    }
     this._frame = { id, tab: this.tab, recipients: null, pins: null };
     try {
       const k = this.themeLook(), context = this.noteContext(this.tab, id), design = this.page.inspecting;
+      const servers = this.serverView() === "start" ? this.serverRows() : [], menuServers = this.serverMenuRows();
       const draft = context.draft ?? null, error = this.page.error;
       const responsive = this.tab.devicePreview, dock = this.devtoolsSurface;
       const showDock = this.tab.devtoolsWanted;
@@ -2495,7 +2619,7 @@ export default class Browser extends View {
           if (this.draft) this.fitNoteRows(this.draft);
           if (resizeDevice || this.draft || this.deviceMenu === "scale") cx.notify();
         })
-        .child(error ? this.pageError(k, error) : this.started ? BrowserSurface.new(this.tab.id).size_full() : this.emptyState(k))
+        .child(error ? this.pageError(k, error) : this.started ? BrowserSurface.new(this.tab.id).size_full() : this.emptyState(k, servers))
         .when(resizeDevice, el => el.children(this.gripElements(k)))
         .when(Boolean(draft && (design || draft.editing)), el => el.child(pageOverlay(div().id(anchor ? "browser-anchored-editor" : "browser-note-dock")).absolute()
           .flex_none()
@@ -2546,6 +2670,7 @@ export default class Browser extends View {
           .child(pageOverlay(div().id("browser-device-menu-backdrop").absolute().inset(0))
             .on_click((_event, cx) => this.closeDeviceMenu(cx)))
           .child(this.devicePopup(k)))
+        .when(menuServers.length > 0, el => el.child(this.serverMenu(k, menuServers)))
         .when(Boolean(this.dockDrag && showDock), el => el.child(this.devtoolsDragLayer()))
         .when(Boolean(this.deviceDrag && resizeDevice), el => el.child(this.deviceDragLayer()))
         .when(Boolean(toolError) && !this.deviceMenu, el => el.child(pageOverlay(h_flex().id("browser-tool-error"))

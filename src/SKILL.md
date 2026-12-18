@@ -168,7 +168,11 @@ Local HTML previews use the nearest folder with an `index.html` as their site ro
 Without an index, Kavex serves the page's folder and follows relative links to
 shared assets such as `../assets/course.css` and `../assets/quiz.js`.
 Kavex previews pages on this computer. For a development server, start it first.
-Use **+ New tab** inside Browser to open a blank address field. Click a tab to switch pages. Back and
+Use **+ New tab** inside Browser to open a blank address field. A blank tab, and the focused
+address on a page, list dev servers listening on localhost on this computer; those started from
+the selected terminal and its space come first, and a click (or Up/Down and Enter) opens one.
+A server on another machine, or on a system-assigned port (49152 and up, 32768 on Linux) that no
+Kavex terminal started (or that the agent or an MCP server holds), isn't listed: give `browser.open` its URL. Click a tab to switch pages. Back and
 Forward work within each tab. Closing a tab closes its page, and closing the
 last tab closes Browser (leaving a fresh blank tab for next time). Hiding the panel keeps the live tabs. Kavex
 remembers each context's selected address after restarting, but not the tabs or history.

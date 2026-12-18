@@ -47,6 +47,26 @@ history, and diagnostics. A link that opens a new page can open a
 Browser tab too. Middle-click or Ctrl-click (Cmd-click on macOS) opens it in the
 background.
 
+A blank tab lists the development servers running on this computer: TCP ports
+listening on localhost or every address, owned by you. Each row shows
+`localhost:<port>`, the process name, and the space and named tab of the Kavex
+terminal that started it. Servers from the selected terminal or agent come
+first, then this space, then other Kavex terminals, then the rest. Click a row
+to open it in this tab; middle-click or Ctrl-click (Cmd-click on macOS) opens it
+in a background tab. On a page, focusing the address shows the same list under
+it, narrowed as you type. Use Up and Down to highlight a server and Enter to
+open it; with nothing highlighted, Enter opens the typed address. Escape closes
+the list, and a second Escape leaves the address. Kavex leaves out its own and
+herdr-core's ports and well-known database ports and programs. Ports the system
+assigns on request (49152 and up, or 32768 and up on Linux), where agents' and
+apps' helpers listen, are listed only when a Kavex terminal started the program,
+and never for the terminal's own program (the agent itself) or, on macOS and
+Linux, a process whose command line names MCP.
+Kavex checks every 3 seconds, only while the list is on screen, with
+`lsof` on macOS, `ss` (or `lsof`) on Linux, and `netstat` and `tasklist` on
+Windows, where "owned by you" means processes in Kavex's Windows session.
+Servers on other machines are not listed.
+
 Closing a Browser tab closes its page. If it was selected, the next tab to the
 right is selected, or the one to the left if there is no right neighbor. Closing
 the last tab leaves a fresh blank tab. In the main layout, drag the Browser's
