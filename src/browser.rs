@@ -237,7 +237,7 @@ pub fn attach(module: HostModule, copy: u64, allowed: bool) -> HostModule {
             let id = args.string(0)?.to_owned();
             let session = get(copy, &id).map_err(HostError::new)?;
             let method = args.string(1)?.to_owned();
-            if !matches!(method.as_str(), "adopt" | "annotations" | "emulation")
+            if !matches!(method.as_str(), "adopt" | "annotations" | "emulation" | "zoom" | "find")
                 && !DEVTOOLS_MOD_METHODS.contains(&method.as_str())
             {
                 validate_method(&method).map_err(HostError::new)?;
@@ -870,6 +870,9 @@ impl Session {
                 let _ = self.frames.0.force_send(FrameUpdate::Clear);
             }
             return reply;
+        }
+        if matches!(method, "zoom" | "find") {
+            return Err(format!("{method} isn't available with the legacy browser helper"));
         }
         let (service, recv) = {
             let retired = self.retired.lock().unwrap();
@@ -2228,7 +2231,7 @@ mod tests {
 
     #[test]
     fn devtools_lifecycle_stays_with_the_preview_and_out_of_the_agent_api() {
-        for method in DEVTOOLS_MOD_METHODS {
+        for method in DEVTOOLS_MOD_METHODS.iter().chain(&["zoom", "find"]) {
             assert!(validate_method(method).is_err());
         }
         assert!(session_key(7, "test:devtools").is_err());

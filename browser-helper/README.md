@@ -39,7 +39,8 @@ page. The Kavex Browser mod uses a new ID when a person opens a new tab.
 | --- | --- | --- |
 | `state` | none | `{url,title,loading,canBack,canForward,error,inspecting}` |
 | `navigate` | `{url}` | Updated state. Schemeless hostnames use HTTPS, loopback uses HTTP. |
-| `back`, `forward`, `reload`, `stop`, `restart`, `close` | none | Updated state, or null after close. Restart recreates that page at its last URL. |
+| `back`, `forward`, `stop`, `restart`, `close` | none | Updated state, or null after close. Restart recreates that page at its last URL. |
+| `reload` | optional `{ignoreCache: true}` | Updated state. `ignoreCache` reloads without the HTTP cache. |
 | `history` | none | `{entries:[{url,title}],currentIndex}` |
 | `resize` | `{width,height,scale}` | Actual viewport `{width,height}` in CSS pixels. |
 | `visibility` | `{visible}` | Null. Only visible tabs stream frames. |

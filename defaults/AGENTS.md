@@ -417,13 +417,20 @@ while the inspector loads. You can still use the page. Drag the divider to
 resize it. Switching tabs hides the inspector without closing it. On Windows
 use F12 or Ctrl+Shift+I to toggle DevTools. This is a manual Browser control and
 does not extend agent access.
-**Browser options** (the ••• at the top right) opens under it with **Console** and
-**Network** snapshots and **Restart preview**, plus Device preview and DevTools in
-narrow panels. The Network snapshot shows metadata, not bodies or headers.
+**Browser options** (the ••• at the top right) opens under it with **Find on page**,
+page **Zoom** (− percent +), **Hard reload**, **Console** and **Network** snapshots
+and **Restart preview**, plus Device preview and DevTools in narrow panels. The
+Network snapshot shows metadata, not bodies or headers.
 
 With the page focused, Cmd/Ctrl+L selects the address, Cmd/Ctrl+R reloads,
-Cmd/Ctrl+T opens a tab and Cmd/Ctrl+W closes it. Cmd/Ctrl+[ and Cmd/Ctrl+]
-go back and forward. Cmd/Ctrl+Shift+D enters Design mode.
+Cmd/Ctrl+Shift+R reloads without the cache, Cmd/Ctrl+T opens a tab and
+Cmd/Ctrl+W closes it. Cmd/Ctrl+[ and Cmd/Ctrl+] go back and forward.
+Cmd/Ctrl+Shift+D enters Design mode. Cmd/Ctrl+= / - / 0 zoom the page (25% to
+500%) instead of Kavex; zoom is kept per host across restarts and shows beside
+the address when it isn't 100%. Device preview lays the page out at 100%; its
+Fit or percentage only scales the picture. Cmd/Ctrl+F opens a find bar with a
+match count: Enter / Shift+Enter step, Escape closes it. Not in Design mode.
+Page zoom and find are mod controls, not agent commands.
 
 The **Design** button at the end of the address row (a target icon in narrow panels)
 turns on **Design mode**; once notes are queued, the counted **Send** button appears

@@ -907,6 +907,9 @@ fn handle_web_event(ev: WebViewEvent) {
                 emit_tab_state(tab);
             });
         }
+        WebViewEvent::Shortcut { tab_id, key } => {
+            with_tab_by_id(tab_id, |tab| tab.session.event("shortcut", json!({ "key": key })));
+        }
         WebViewEvent::ScriptMessage { tab_id, body } => {
             let Ok(msg) = serde_json::from_str::<Value>(&body) else {
                 return;
@@ -1001,6 +1004,7 @@ fn ensure_tab(session: &Arc<Session>) -> Result<Rc<RefCell<WebKitTab>>, String> 
         let tab_id = NEXT_TAB_ID.fetch_add(1, Relaxed);
         let non_persistent = std::env::var_os("HERDR_APP_HOME").is_some();
         let webview = NativeWebView::new(tab_id, host.host_view, INIT_BRIDGE_JS, non_persistent)?;
+        webview.set_mod_shortcuts(true);
         let pending_layout = host.pending_layouts.remove(&(session.key.clone(), false));
         let pending_dock_layout = host.pending_layouts.remove(&(session.key.clone(), true));
         let vp = if let Some(layout) = pending_layout {
@@ -1549,6 +1553,8 @@ async fn dispatch_request(
                 {
                     let effective = rewrite_webkit_url(&target_url);
                     t.webview.navigate(&effective);
+                } else if params["ignoreCache"] == true {
+                    t.webview.reload_from_origin();
                 } else {
                     t.webview.reload();
                 }
@@ -1717,6 +1723,12 @@ async fn dispatch_request(
         }
         "clipboard" => handle_clipboard(&tab, params).await,
         "emulation" => handle_emulation(&tab, params).await,
+        "zoom" => {
+            let factor = params["factor"].as_f64().filter(|f| f.is_finite()).ok_or("zoom needs a factor")?;
+            tab.borrow().webview.set_page_zoom(factor);
+            Ok(json!({ "factor": factor }))
+        }
+        "find" => read_page(&tab, Value::Null, json!("find"), Value::Null, params).await,
         "devtoolsOpen" => {
             open_dock(&tab)?;
             Ok(json!({ "open": true }))
@@ -2163,6 +2175,10 @@ mod tests {
         assert!(is_browser_fallback_macos_shortcut("\u{F702}", true, false, false, false));
         assert!(is_browser_fallback_macos_shortcut("\u{F703}", true, false, false, false));
         assert!(is_browser_fallback_macos_shortcut(".", true, false, false, false));
+        // Cmd+F opens Kavex's find bar only once the page declines it.
+        assert!(is_browser_fallback_macos_shortcut("f", true, false, false, false));
+        assert!(!is_browser_fallback_macos_shortcut("f", true, true, false, false));
+        assert!(!is_kavex_macos_shortcut("f", true, false, false, false));
         // Browser zoom & history shortcuts must not leak to Kavex app zoom / agent switch.
         assert!(!is_kavex_macos_shortcut("=", true, false, false, false));
         assert!(!is_kavex_macos_shortcut("-", true, false, false, false));

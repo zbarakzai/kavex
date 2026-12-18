@@ -645,7 +645,10 @@ export class BrowserController {
         return this.#navigation(tab, () => method === 'back' ?
           tab.page.goBack(this.#navigateOptions()) : tab.page.goForward(this.#navigateOptions()))
       }
-      case 'reload': return this.#navigation(tab, () => tab.page.reload(this.#navigateOptions()))
+      case 'reload': return this.#navigation(tab, () => params.ignoreCache !== true
+        ? tab.page.reload(this.#navigateOptions())
+        : Promise.all([tab.page.waitForNavigation(this.#navigateOptions()), tab.cdp.send('Page.reload', { ignoreCache: true })])
+          .then(([response]) => response))
       case 'history': return this.#history(tab, local)
       case 'stop':
         await tab.cdp.send('Page.stopLoading')

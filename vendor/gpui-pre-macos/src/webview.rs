@@ -37,6 +37,7 @@ const HOST_VIEW_IVAR: &str = "kavexHostView";
 const ALLOWS_FOCUS_IVAR: &str = "kavexAllowsFocus";
 const ALLOWS_GESTURES_IVAR: &str = "kavexAllowsGestures";
 const KEYS_TO_HOST_IVAR: &str = "kavexKeysToHost";
+const MOD_SHORTCUTS_IVAR: &str = "kavexModShortcuts";
 const NS_EVENT_TYPE_SMART_MAGNIFY: u64 = 32;
 const PAGE_ZOOM_LEVELS: &[f64] = &[
     0.5, 0.67, 0.75, 0.8, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 2.5, 3.0,
@@ -149,6 +150,7 @@ pub enum WebViewEvent {
     Popup { tab_id: u64, url: String, activate: bool },
     ProcessTerminated { tab_id: u64 },
     ScriptMessage { tab_id: u64, body: String },
+    Shortcut { tab_id: u64, key: &'static str },
 }
 
 type EventSink = Box<dyn Fn(WebViewEvent) + Send + Sync>;
@@ -277,10 +279,10 @@ pub fn is_pre_webview_macos_shortcut(
     matches!(lower.as_str(), "h" | "l" | "q" | "t" | "w" | ",")
 }
 
-/// Returns true for standard macOS browser shortcuts (page zoom, history
-/// navigation, reload/stop) that execute natively on `WKWebView` AFTER
-/// WebContent gets a chance to `preventDefault()` them (so web canvases like
-/// Figma / Bloom Studio still own Cmd+/-/0, Cmd+Shift+R, etc.).
+/// Returns true for standard macOS browser shortcuts (page zoom, find, history
+/// navigation, reload/stop) that run AFTER WebContent gets a chance to
+/// `preventDefault()` them (so web canvases like Figma / Bloom Studio still
+/// own Cmd+/-/0, Cmd+F, Cmd+Shift+R, etc.).
 pub fn is_browser_fallback_macos_shortcut(
     key: &str,
     cmd: bool,
@@ -297,7 +299,7 @@ pub fn is_browser_fallback_macos_shortcut(
     if matches!(lower.as_str(), "=" | "+" | "-") {
         return true;
     }
-    if !shift && lower == "0" {
+    if !shift && matches!(lower.as_str(), "0" | "f") {
         return true;
     }
     // Cmd+R reload, Cmd+Shift+R hard reload.
@@ -540,6 +542,24 @@ unsafe fn adjust_wk_page_zoom(wv: id, delta: i32) {
     }
 }
 
+// Page zoom and find of a Browser page belong to the Browser mod, which keeps zoom per host.
+unsafe fn emit_shortcut(wv: id, key: &'static str, focus_host: bool) -> bool {
+    let ptr = wv as usize;
+    let Some(tab_id) = webview_map()
+        .lock()
+        .iter()
+        .find_map(|(&tab, &view)| (view == ptr).then_some(tab))
+    else {
+        return false;
+    };
+    if focus_host {
+        let host: usize = unsafe { *(*(wv as *const Object)).get_ivar(HOST_VIEW_IVAR) };
+        return_focus_to_host(host);
+    }
+    emit_event(WebViewEvent::Shortcut { tab_id, key });
+    true
+}
+
 unsafe fn dispatch_wk_browser_shortcut(wv: id, event: id) -> bool {
     unsafe {
         let flags: NSEventModifierFlags = msg_send![event, modifierFlags];
@@ -554,6 +574,19 @@ unsafe fn dispatch_wk_browser_shortcut(wv: id, event: id) -> bool {
         }
         let first_u16 = key.chars().next().map(|c| c as u16);
         let lower = key.to_ascii_lowercase();
+        let to_mod: BOOL = *(*(wv as *const Object)).get_ivar(MOD_SHORTCUTS_IVAR);
+        if to_mod == YES {
+            let shortcut = match lower.as_str() {
+                "=" | "+" => Some(("zoom-in", false)),
+                "-" => Some(("zoom-out", false)),
+                "0" if !shift => Some(("zoom-reset", false)),
+                "f" if !shift => Some(("find", true)),
+                _ => None,
+            };
+            if let Some((key, focus_host)) = shortcut {
+                return emit_shortcut(wv, key, focus_host);
+            }
+        }
         match lower.as_str() {
             "=" | "+" => {
                 adjust_wk_page_zoom(wv, 1);
@@ -1257,6 +1290,7 @@ fn ensure_classes() {
         wv_decl.add_ivar::<BOOL>(ALLOWS_FOCUS_IVAR);
         wv_decl.add_ivar::<BOOL>(ALLOWS_GESTURES_IVAR);
         wv_decl.add_ivar::<BOOL>(KEYS_TO_HOST_IVAR);
+        wv_decl.add_ivar::<BOOL>(MOD_SHORTCUTS_IVAR);
         wv_decl.add_method(
             sel!(canBecomeKeyView),
             wk_can_become_key_view as extern "C" fn(&Object, Sel) -> BOOL,
@@ -1524,6 +1558,7 @@ impl NativeWebView {
             (*webview).set_ivar(ALLOWS_FOCUS_IVAR, NO);
             (*webview).set_ivar(ALLOWS_GESTURES_IVAR, YES);
             (*webview).set_ivar(KEYS_TO_HOST_IVAR, NO);
+            (*webview).set_ivar(MOD_SHORTCUTS_IVAR, NO);
             let can_magnify: BOOL =
                 msg_send![webview, respondsToSelector: sel!(setAllowsMagnification:)];
             if can_magnify == YES {
@@ -1669,6 +1704,12 @@ impl NativeWebView {
         }
     }
 
+    pub fn reload_from_origin(&self) {
+        unsafe {
+            let _: id = msg_send![self.webview, reloadFromOrigin];
+        }
+    }
+
     pub fn stop(&self) {
         unsafe {
             let _: () = msg_send![self.webview, stopLoading];
@@ -1725,7 +1766,7 @@ impl NativeWebView {
         unsafe {
             let responds: BOOL = msg_send![self.webview, respondsToSelector: sel!(setPageZoom:)];
             if responds == YES {
-                let _: () = msg_send![self.webview, setPageZoom: zoom.clamp(0.25, 4.0)];
+                let _: () = msg_send![self.webview, setPageZoom: zoom.clamp(0.25, 5.0)];
             }
         }
     }
@@ -1821,6 +1862,12 @@ impl NativeWebView {
     pub fn set_keys_to_host(&self, on: bool) {
         unsafe {
             (*(self.webview as *mut Object)).set_ivar(KEYS_TO_HOST_IVAR, if on { YES } else { NO });
+        }
+    }
+
+    pub fn set_mod_shortcuts(&self, on: bool) {
+        unsafe {
+            (*(self.webview as *mut Object)).set_ivar(MOD_SHORTCUTS_IVAR, if on { YES } else { NO });
         }
     }
 
